@@ -1,0 +1,311 @@
+# =============================================================================
+# Wairu Configuration File
+# =============================================================================
+# This file configures Wairu's agentic CLI and its integration with llmcore.
+# Copy to ~/.config/wairu/config.toml and customize as needed.
+#
+# Configuration is loaded in order (later sources override earlier):
+#   1. llmcore defaults
+#   2. This file (if found)
+#   3. ~/.config/wairu/config.toml (user config)
+#   4. Environment variables (WAIRU_* and LLMCORE_*)
+#   5. CLI arguments
+#
+# Environment variable mapping:
+#   WAIRU_DEFAULT_PROVIDER -> wairu.default_provider
+#   LLMCORE_DEFAULT_MODEL -> llmcore.default_model
+#   Nested keys use double underscores: LLMCORE_STORAGE__SESSION__BACKEND
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Wairu CLI Settings
+# -----------------------------------------------------------------------------
+[wairu]
+# Default LLM provider for chat interactions
+# Options: "anthropic", "openai", "google", "ollama", "mistral", "xai", "deepseek"
+default_provider = "ollama"
+
+# Default model (provider-specific, leave empty to use provider's default)
+# Examples:
+#   anthropic: "claude-sonnet-4-20250514", "claude-opus-4-20250514"
+#   openai: "gpt-4-turbo", "gpt-4o"
+#   ollama: "llama3.2", "mistral", "codellama"
+#   google: "gemini-1.5-pro", "gemini-1.5-flash"
+default_model = ""
+
+# Enable Rich TUI features (progress bars, spinners, panels)
+tui_enabled = true
+
+# Log level: "DEBUG", "INFO", "WARNING", "ERROR"
+log_level = "WARNING"
+
+# Data directory for sessions, goals, history
+# Default: ~/.local/share/wairu
+data_dir = ""
+
+# -----------------------------------------------------------------------------
+# Interactive Mode (wairu run)
+# -----------------------------------------------------------------------------
+[wairu.interactive]
+# Show welcome banner on start
+show_banner = true
+
+# Auto-save session on exit
+auto_save = true
+
+# Maximum history entries to keep
+max_history = 1000
+
+# Prompt style: "simple", "full"
+# simple: "wairu> "
+# full: "wairu [session_id]> "
+prompt_style = "full"
+
+# -----------------------------------------------------------------------------
+# Autonomous Mode (wairu fly)
+# -----------------------------------------------------------------------------
+[wairu.autonomous]
+# Default maximum cognitive cycle iterations
+max_iterations = 10
+
+# Default maximum cost in USD
+max_cost_usd = 10.0
+
+# Default maximum runtime in hours
+max_hours = 24.0
+
+# Require confirmation before destructive actions
+confirm_destructive = true
+
+# Checkpoint interval (save progress every N iterations)
+checkpoint_interval = 5
+
+# Escalation behavior: "prompt", "auto_skip", "auto_abort"
+# prompt: Ask user for decision
+# auto_skip: Automatically skip decisions and continue
+# auto_abort: Abort on any escalation
+escalation_mode = "prompt"
+
+# -----------------------------------------------------------------------------
+# LLMCore Settings (passed through to llmcore)
+# -----------------------------------------------------------------------------
+[llmcore]
+# These settings are passed directly to LLMCore.create()
+# See llmcore documentation for full options
+
+# Default provider (overridden by wairu.default_provider if set)
+default_provider = "ollama"
+
+# Default model (overridden by wairu.default_model if set)
+default_model = ""
+
+# Request timeout in seconds
+timeout = 120
+
+# Maximum retries on transient errors
+max_retries = 3
+
+# -----------------------------------------------------------------------------
+# Provider Configuration
+# -----------------------------------------------------------------------------
+# API keys should be set via environment variables for security:
+#   ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, etc.
+
+[llmcore.providers.anthropic]
+# Anthropic Claude configuration
+# api_key = ""  # Use ANTHROPIC_API_KEY env var instead
+default_model = "claude-sonnet-4-20250514"
+# api_url = "https://api.anthropic.com"  # Custom API URL (for proxies)
+max_tokens = 4096
+
+[llmcore.providers.openai]
+# OpenAI configuration
+# api_key = ""  # Use OPENAI_API_KEY env var instead
+default_model = "gpt-4-turbo"
+# api_url = "https://api.openai.com/v1"  # Custom API URL
+max_tokens = 4096
+
+[llmcore.providers.google]
+# Google AI (Gemini) configuration
+# api_key = ""  # Use GOOGLE_API_KEY env var instead
+default_model = "gemini-1.5-pro"
+max_tokens = 4096
+
+[llmcore.providers.ollama]
+# Ollama local models
+api_url = "http://localhost:11434"
+default_model = "llama3.2"
+# No API key needed for local Ollama
+
+[llmcore.providers.mistral]
+# Mistral AI configuration
+# api_key = ""  # Use MISTRAL_API_KEY env var instead
+default_model = "mistral-large-latest"
+
+[llmcore.providers.xai]
+# xAI (Grok) configuration
+# api_key = ""  # Use XAI_API_KEY env var instead
+default_model = "grok-2"
+
+[llmcore.providers.deepseek]
+# DeepSeek configuration
+# api_key = ""  # Use DEEPSEEK_API_KEY env var instead
+default_model = "deepseek-chat"
+
+# -----------------------------------------------------------------------------
+# Session Storage Configuration
+# -----------------------------------------------------------------------------
+[llmcore.storage.session]
+# Backend: "sqlite", "postgresql"
+backend = "sqlite"
+
+# SQLite settings (used when backend = "sqlite")
+[llmcore.storage.session.sqlite]
+# Database file path (relative to data_dir or absolute)
+# Default: ~/.local/share/llmcore/sessions.db
+path = ""
+
+# PostgreSQL settings (used when backend = "postgresql")
+[llmcore.storage.session.postgresql]
+# Connection string
+# Format: postgresql://user:password@host:port/database
+# Use LLMCORE_STORAGE__SESSION__POSTGRESQL__URL env var for security
+url = ""
+# Or individual components:
+host = "localhost"
+port = 5432
+database = "llmcore"
+user = ""
+password = ""  # Use env var LLMCORE_STORAGE__SESSION__POSTGRESQL__PASSWORD
+
+# Connection pool settings
+pool_size = 5
+max_overflow = 10
+
+# -----------------------------------------------------------------------------
+# Vector Storage Configuration
+# -----------------------------------------------------------------------------
+[llmcore.storage.vector]
+# Backend: "chromadb", "pgvector"
+backend = "chromadb"
+
+# ChromaDB settings (used when backend = "chromadb")
+[llmcore.storage.vector.chromadb]
+# Persistence directory
+# Default: ~/.local/share/llmcore/chromadb
+path = ""
+# Collection name for embeddings
+collection_name = "llmcore_embeddings"
+
+# pgvector settings (used when backend = "pgvector")
+[llmcore.storage.vector.pgvector]
+# Uses same PostgreSQL connection as session storage by default
+# Set to override with different connection
+url = ""
+# Or use session PostgreSQL settings (recommended):
+use_session_connection = true
+
+# Vector dimension (must match embedding model)
+# Common values: 384 (MiniLM), 768 (BERT), 1536 (OpenAI ada-002), 3072 (OpenAI text-embedding-3-large)
+dimension = 1536
+
+# Index type: "ivfflat", "hnsw"
+index_type = "hnsw"
+
+# HNSW parameters (for index_type = "hnsw")
+hnsw_m = 16
+hnsw_ef_construction = 64
+
+# -----------------------------------------------------------------------------
+# Embedding Configuration
+# -----------------------------------------------------------------------------
+[llmcore.embedding]
+# Provider: "openai", "ollama", "sentence_transformers", "huggingface"
+provider = "openai"
+
+# Model name (provider-specific)
+# openai: "text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002"
+# ollama: "nomic-embed-text", "mxbai-embed-large"
+# sentence_transformers: "all-MiniLM-L6-v2", "all-mpnet-base-v2"
+model = "text-embedding-3-small"
+
+# Batch size for embedding multiple texts
+batch_size = 100
+
+# Cache embeddings to avoid recomputation
+cache_enabled = true
+cache_dir = ""  # Default: ~/.cache/llmcore/embeddings
+
+# -----------------------------------------------------------------------------
+# RAG (Retrieval-Augmented Generation) Configuration
+# -----------------------------------------------------------------------------
+[llmcore.rag]
+# Enable RAG by default in chat
+enabled = false
+
+# Number of documents to retrieve
+retrieval_k = 5
+
+# Minimum similarity score (0.0 - 1.0)
+similarity_threshold = 0.7
+
+# Default collection name
+default_collection = "default"
+
+# Context window management
+max_context_tokens = 4000
+
+# -----------------------------------------------------------------------------
+# Agent Configuration (Darwin Cognitive Cycle)
+# -----------------------------------------------------------------------------
+[llmcore.agents]
+# Enable agent mode (Darwin cognitive cycle)
+enabled = true
+
+# Agent persona
+persona = "helpful_assistant"
+
+# Sandbox mode for code execution: "none", "docker", "vm"
+sandbox_mode = "docker"
+
+# Tool calling settings
+[llmcore.agents.tools]
+# Enable tool/function calling
+enabled = true
+
+# Maximum tool calls per turn
+max_calls_per_turn = 10
+
+# Require approval for certain tools
+approval_required = []  # List of tool names requiring approval
+
+# -----------------------------------------------------------------------------
+# Logging Configuration
+# -----------------------------------------------------------------------------
+[logging]
+# Global log level
+level = "WARNING"
+
+# Per-component log levels
+[logging.components]
+wairu = "INFO"
+llmcore = "WARNING"
+httpx = "WARNING"
+aiosqlite = "WARNING"
+
+# Log to file
+[logging.file]
+enabled = false
+path = ""  # Default: ~/.local/share/wairu/wairu.log
+max_size_mb = 10
+backup_count = 3
+
+# -----------------------------------------------------------------------------
+# Telemetry (optional, disabled by default)
+# -----------------------------------------------------------------------------
+[telemetry]
+# Enable anonymous usage telemetry
+enabled = false
+
+# OpenTelemetry exporter endpoint (if enabled)
+otlp_endpoint = ""

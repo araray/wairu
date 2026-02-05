@@ -178,7 +178,8 @@ def _check_ollama_status() -> str:
 
 def _display_storage_status(verbose: bool) -> None:
     """Display storage backend status."""
-    table = Table(title="Storage Backends", box=None)
+    # Relational storage
+    table = Table(title="Session Storage", box=None)
     table.add_column("Backend", style="cyan")
     table.add_column("Status", style="green")
 
@@ -193,15 +194,32 @@ def _display_storage_status(verbose: bool) -> None:
     except ImportError:
         table.add_row("PostgreSQL", "[dim]Not installed[/dim]")
 
+    console.print(table)
+    console.print()
+
+    # Vector storage
+    vector_table = Table(title="Vector Storage", box=None)
+    vector_table.add_column("Backend", style="cyan")
+    vector_table.add_column("Status", style="green")
+
     # Check ChromaDB
     try:
         import chromadb
 
-        table.add_row("ChromaDB", "✓ Available")
+        vector_table.add_row("ChromaDB", "✓ Available")
     except ImportError:
-        table.add_row("ChromaDB", "[dim]Not installed[/dim]")
+        vector_table.add_row("ChromaDB", "[dim]Not installed[/dim]")
 
-    console.print(table)
+    # Check pgvector (requires psycopg + pgvector extension)
+    try:
+        import pgvector  # noqa: F401
+        import psycopg
+
+        vector_table.add_row("pgvector", "✓ Available")
+    except ImportError:
+        vector_table.add_row("pgvector", "[dim]Not installed[/dim]")
+
+    console.print(vector_table)
     console.print()
 
 

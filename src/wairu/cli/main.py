@@ -325,6 +325,55 @@ def goal(
     )
 
 
+@app.command()
+def init(
+    ctx: typer.Context,
+    force: bool = typer.Option(
+        False,
+        "--force",
+        "-f",
+        help="Overwrite existing configuration",
+    ),
+) -> None:
+    """
+    Initialize wairu configuration.
+
+    Creates a configuration file at ~/.config/wairu/config.toml
+    with all available options documented.
+
+    [bold]Examples:[/bold]
+        wairu init
+        wairu init --force
+    """
+    import shutil
+
+    from wairu.config import get_default_config_path, get_user_config_path
+
+    default_config = get_default_config_path()
+    user_config = get_user_config_path()
+
+    # Check if user config exists
+    if user_config.exists() and not force:
+        console.print(f"[yellow]Configuration already exists:[/yellow] {user_config}")
+        console.print("[dim]Use --force to overwrite[/dim]")
+        raise typer.Exit(1)
+
+    # Create config directory
+    user_config.parent.mkdir(parents=True, exist_ok=True)
+
+    # Copy default config
+    if default_config.exists():
+        shutil.copy(default_config, user_config)
+        console.print(f"[green]✓ Configuration created:[/green] {user_config}")
+        console.print("\n[dim]Edit this file to customize your settings.[/dim]")
+        console.print("[dim]API keys should be set via environment variables:[/dim]")
+        console.print("[dim]  export ANTHROPIC_API_KEY=sk-ant-...[/dim]")
+        console.print("[dim]  export OPENAI_API_KEY=sk-...[/dim]")
+    else:
+        console.print("[red]Error:[/red] Default configuration not found in package")
+        raise typer.Exit(1)
+
+
 def main() -> None:
     """
     Main entry point for the CLI.

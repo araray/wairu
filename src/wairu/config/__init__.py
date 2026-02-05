@@ -1,0 +1,60 @@
+"""
+Wairu Configuration Module
+
+Handles loading and managing configuration for the Wairu CLI.
+Configuration is loaded via llmcore's confy integration.
+"""
+
+import importlib.resources
+from pathlib import Path
+from typing import Any
+
+__all__ = ["get_default_config_path", "get_user_config_path", "load_default_config"]
+
+
+def get_default_config_path() -> Path:
+    """
+    Get the path to the default configuration file shipped with wairu.
+
+    Returns:
+        Path to default_config.toml within the package.
+    """
+    if hasattr(importlib.resources, "files"):
+        # Python 3.9+
+        config_files = importlib.resources.files("wairu.config")
+        return Path(str(config_files / "default_config.toml"))
+    else:
+        # Fallback for older Python
+        with importlib.resources.path("wairu.config", "default_config.toml") as p:
+            return p
+
+
+def get_user_config_path() -> Path:
+    """
+    Get the path to the user's configuration file.
+
+    Returns:
+        Path to ~/.config/wairu/config.toml
+    """
+    return Path.home() / ".config" / "wairu" / "config.toml"
+
+
+def load_default_config() -> dict[str, Any]:
+    """
+    Load the default configuration as a dictionary.
+
+    Returns:
+        Default configuration dictionary.
+    """
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+
+    config_path = get_default_config_path()
+
+    if config_path.exists():
+        with open(config_path, "rb") as f:
+            return tomllib.load(f)
+
+    return {}
