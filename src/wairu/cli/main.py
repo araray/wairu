@@ -20,7 +20,7 @@ Commands:
 import logging
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 from rich.console import Console
@@ -54,8 +54,52 @@ def version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-def configure_logging(verbose: bool, debug: bool) -> None:
-    """Configure logging based on verbosity settings."""
+def _load_toml_config(config_path: Optional[Path]) -> dict[str, Any]:
+    """
+    Load TOML config file.
+
+    Returns empty dict if path is None, doesn't exist, or fails to load.
+    """
+    if not config_path or not config_path.exists():
+        return {}
+
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib  # type: ignore[import-not-found]
+        except ImportError:
+            return {}
+
+    try:
+        with open(config_path, "rb") as f:
+            return tomllib.load(f)
+    except Exception:
+        return {}
+
+
+def configure_logging(
+    verbose: bool,
+    debug: bool,
+    config_path: Optional[Path] = None,
+) -> None:
+    """
+    Configure logging based on CLI flags and config file.
+
+    Priority (highest to lowest):
+    1. --debug flag (DEBUG level)
+    2. --verbose flag (INFO level)
+    3. Config file logging.level or wairu.log_level
+    4. Default (WARNING level)
+
+    Also suppresses noisy third-party loggers.
+    """
+    # Load config file if provided
+    config = _load_toml_config(config_path)
+    wairu_config = config.get("wairu", {})
+    logging_config = config.get("logging", {})
+
+    # Determine log level (CLI flags take precedence)
     if debug:
         level = logging.DEBUG
         fmt = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -63,14 +107,42 @@ def configure_logging(verbose: bool, debug: bool) -> None:
         level = logging.INFO
         fmt = "%(levelname)s: %(message)s"
     else:
-        level = logging.WARNING
+        # Read from config
+        level_str = logging_config.get("level") or wairu_config.get("log_level", "WARNING")
+        level = getattr(logging, level_str.upper(), logging.WARNING)
         fmt = "%(message)s"
 
+    # Configure root logger
     logging.basicConfig(level=level, format=fmt, force=True)
 
-    # Also configure llmcore logging
-    llmcore_logger = logging.getLogger("llmcore")
-    llmcore_logger.setLevel(level)
+    # Suppress noisy loggers (always at least WARNING unless debug mode)
+    noisy_loggers = [
+        "llmcore",
+        "llmcore.providers",
+        "llmcore.providers.manager",
+        "llmcore.storage",
+        "llmcore.storage.manager",
+        "llmcore.api",
+        "httpx",
+        "httpcore",
+        "openai",
+        "anthropic",
+        "google",
+        "google.genai",
+        "aiosqlite",
+        "chromadb",
+        "urllib3",
+    ]
+
+    min_level = logging.DEBUG if debug else max(level, logging.WARNING)
+    for logger_name in noisy_loggers:
+        logging.getLogger(logger_name).setLevel(min_level)
+
+    # Apply component-specific levels from config
+    components = logging_config.get("components", {})
+    for component, level_str in components.items():
+        comp_level = getattr(logging, level_str.upper(), logging.WARNING)
+        logging.getLogger(component).setLevel(comp_level)
 
 
 @app.callback(invoke_without_command=True)
@@ -115,13 +187,18 @@ def main_callback(
     [bold]Background Daemon[/bold]:
         wairu daemon start
     """
-    configure_logging(verbose, debug)
+    # Configure logging early, BEFORE any llmcore imports
+    # This must happen first to suppress provider init messages
+    configure_logging(verbose, debug, config_path=config)
 
     # Store global options in context for subcommands
     ctx.ensure_object(dict)
     ctx.obj["config_path"] = config
     ctx.obj["verbose"] = verbose
     ctx.obj["debug"] = debug
+
+    # Also store loaded config to avoid re-loading
+    ctx.obj["early_config"] = _load_toml_config(config)
 
     # If no command specified, default to 'run'
     if ctx.invoked_subcommand is None:
@@ -134,6 +211,7 @@ def main_callback(
             model=None,
             session=None,
             tui=True,
+            early_config=ctx.obj["early_config"],
         )
 
 
@@ -182,12 +260,14 @@ def run(
     from wairu.cli.commands.run import run_command
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
+    early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     run_command(
         config=config_path,
         provider=provider,
         model=model,
         session=session,
         tui=tui,
+        early_config=early_config,
     )
 
 
@@ -247,6 +327,7 @@ def fly(
     from wairu.cli.commands.fly import fly_command
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
+    early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     fly_command(
         goal=goal,
         config=config_path,
@@ -256,6 +337,7 @@ def fly(
         max_hours=max_hours,
         max_cost=max_cost,
         dry_run=dry_run,
+        early_config=early_config,
     )
 
 

@@ -17,7 +17,7 @@ Features:
 import asyncio
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -31,12 +31,38 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 
+def _load_config_early(config_path: Optional[Path]) -> dict[str, Any]:
+    """
+    Load configuration file early for logging setup and banner display.
+
+    This is a lightweight config load before full LLMCore initialization.
+    Only used as fallback when early_config is not passed.
+    """
+    if not config_path or not config_path.exists():
+        return {}
+
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib  # type: ignore[import-not-found]
+        except ImportError:
+            return {}
+
+    try:
+        with open(config_path, "rb") as f:
+            return tomllib.load(f)
+    except Exception:
+        return {}
+
+
 def run_command(
     config: Optional[Path] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
     session: Optional[str] = None,
     tui: bool = True,
+    early_config: Optional[dict[str, Any]] = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -47,7 +73,12 @@ def run_command(
         model: Model override
         session: Session ID to resume
         tui: Enable rich TUI (default: True)
+        early_config: Pre-loaded config dict (to avoid re-loading)
     """
+    # Use provided early_config or load fresh (for direct invocation without CLI)
+    if early_config is None:
+        early_config = _load_config_early(config)
+
     try:
         asyncio.run(
             _run_interactive(
@@ -56,6 +87,7 @@ def run_command(
                 model=model,
                 session_id=session,
                 enable_tui=tui,
+                early_config=early_config,
             )
         )
     except KeyboardInterrupt:
@@ -72,6 +104,7 @@ async def _run_interactive(
     model: Optional[str],
     session_id: Optional[str],
     enable_tui: bool,
+    early_config: dict[str, Any],
 ) -> None:
     """
     Run the interactive session.
@@ -81,19 +114,36 @@ async def _run_interactive(
     """
     from wairu import __version__
 
-    # Display welcome banner
+    # Determine provider and model from config (CLI args take precedence)
+    wairu_config = early_config.get("wairu", {})
+    llmcore_config = early_config.get("llmcore", {})
+
+    effective_provider = (
+        provider
+        or wairu_config.get("default_provider")
+        or llmcore_config.get("default_provider")
+        or "default"
+    )
+    effective_model = (
+        model
+        or wairu_config.get("default_model")
+        or llmcore_config.get("default_model")
+        or "default"
+    )
+
+    # Display welcome banner with actual values
     display_welcome(
         version=__version__,
-        provider=provider or "default",
-        model=model or "default",
+        provider=effective_provider,
+        model=effective_model,
         session_id=session_id,
     )
 
     # Initialize REPL session
     repl_session = REPLSession(
         config_path=config,
-        provider=provider,
-        model=model,
+        provider=provider,  # Pass CLI override (may be None)
+        model=model,  # Pass CLI override (may be None)
         session_id=session_id,
         enable_tui=enable_tui,
     )

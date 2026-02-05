@@ -327,8 +327,13 @@ class REPLSession:
         if self._llmcore is not None:
             try:
                 await self._llmcore.close()
+            except AttributeError as e:
+                # Suppress Google genai cleanup errors (upstream bug)
+                # "BaseApiClient object has no attribute '_async_httpx_client'"
+                if "_async_httpx_client" not in str(e):
+                    logger.debug(f"Attribute error during LLMCore cleanup: {e}")
             except Exception as e:
-                logger.warning(f"Error closing LLMCore: {e}")
+                logger.debug(f"Error closing LLMCore (safe to ignore): {e}")
             self._llmcore = None
 
         self._running = False
@@ -340,12 +345,29 @@ class REPLSession:
 
     def get_session_info(self) -> dict:
         """Get session information for status display."""
+        # Get provider/model from loaded config if available
+        effective_provider = self.provider
+        effective_model = self.model
+
+        if self._config:
+            wairu_config = self._config.get("wairu", {})
+            llmcore_config = self._config.get("llmcore", {})
+
+            if not effective_provider:
+                effective_provider = wairu_config.get("default_provider") or llmcore_config.get(
+                    "default_provider"
+                )
+            if not effective_model:
+                effective_model = wairu_config.get("default_model") or llmcore_config.get(
+                    "default_model"
+                )
+
         return {
             "session_id": self.session_id,
             "turn_count": self._turn_count,
             "tokens_used": self._tokens_used,
-            "provider": self.provider or "default",
-            "model": self.model or "default",
+            "provider": effective_provider or "default",
+            "model": effective_model or "default",
         }
 
     # Private helper methods
@@ -357,6 +379,24 @@ class REPLSession:
         LLMCore handles all configuration loading internally via confy,
         supporting multiple sources (defaults, files, environment variables).
         """
+        # First, load raw config for session info and logging
+        self._config = {}
+        if self.config_path and self.config_path.exists():
+            try:
+                import tomllib
+            except ImportError:
+                try:
+                    import tomli as tomllib
+                except ImportError:
+                    tomllib = None
+
+            if tomllib:
+                try:
+                    with open(self.config_path, "rb") as f:
+                        self._config = tomllib.load(f)
+                except Exception as e:
+                    logger.debug(f"Failed to load raw config: {e}")
+
         try:
             from llmcore.api import LLMCore
 
@@ -372,9 +412,6 @@ class REPLSession:
                 config_file_path=str(self.config_path) if self.config_path else None,
                 config_overrides=config_overrides if config_overrides else None,
             )
-
-            # Store config reference for other components
-            self._config = self._llmcore._config if hasattr(self._llmcore, "_config") else {}
 
             logger.info("LLMCore initialized with configuration")
 

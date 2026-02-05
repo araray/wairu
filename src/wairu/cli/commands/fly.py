@@ -20,7 +20,7 @@ import logging
 import signal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from rich.console import Console
 from rich.live import Live
@@ -44,6 +44,7 @@ def fly_command(
     max_hours: float = 24.0,
     max_cost: float = 10.0,
     dry_run: bool = False,
+    early_config: Optional[dict[str, Any]] = None,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -57,6 +58,7 @@ def fly_command(
         max_hours: Maximum runtime in hours
         max_cost: Maximum cost in USD
         dry_run: If True, plan only without executing
+        early_config: Pre-loaded config dict (to avoid re-loading)
     """
     console.print(f"\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
