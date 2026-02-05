@@ -117,7 +117,12 @@ class SessionManager:
                         "id": str(g.id) if hasattr(g, "id") else str(uuid.uuid4()),
                         "description": g.description if hasattr(g, "description") else str(g),
                         "progress": g.progress if hasattr(g, "progress") else 0.0,
-                        "status": g.status if hasattr(g, "status") else "active",
+                        # Convert enum to string value
+                        "status": g.status.value
+                        if hasattr(g.status, "value")
+                        else str(g.status)
+                        if hasattr(g, "status")
+                        else "active",
                     }
                     for g in goals
                 ]
@@ -140,15 +145,20 @@ class SessionManager:
         await self._ensure_goal_manager()
 
         goal_id = str(uuid.uuid4())[:8]
+        goal_set = False
 
         try:
             if self._goal_manager:
-                await self._goal_manager.set_primary_goal(goal_text)
+                goal = await self._goal_manager.set_primary_goal(goal_text)
+                if goal:
+                    goal_id = goal.id[:8] if len(goal.id) > 8 else goal.id
+                    goal_set = True
         except Exception as e:
             logger.warning(f"Failed to set goal via manager: {e}")
 
-        # Also save to file for persistence
-        await self._save_goal_to_file(goal_id, goal_text)
+        # Only use file-based storage as fallback if GoalManager failed
+        if not goal_set:
+            await self._save_goal_to_file(goal_id, goal_text)
 
         return goal_id
 
@@ -165,14 +175,24 @@ class SessionManager:
 
         try:
             if self._goal_manager:
-                await self._goal_manager.clear_all_goals()
+                # Get all goals and delete them one by one
+                all_goals = await self._goal_manager.get_all_goals()
+                for goal in all_goals:
+                    try:
+                        await self._goal_manager.storage.delete_goal(goal.id)
+                        count += 1
+                    except Exception as e:
+                        logger.warning(f"Failed to delete goal {goal.id}: {e}")
+                # Reset the manager's internal state
+                self._goal_manager = None
         except Exception as e:
             logger.warning(f"Failed to clear goals via manager: {e}")
 
-        # Clear file-based goals
+        # Clear file-based goals (fallback storage)
         if self._goals_file.exists():
             goals = await self._load_goals_from_file()
-            count = len(goals)
+            if not count:
+                count = len(goals)
             self._goals_file.unlink()
 
         return count
@@ -193,6 +213,8 @@ class SessionManager:
                 goal_store_path = self._data_dir / "llmcore_goals.json"
                 goal_store = GoalStore(str(goal_store_path))
                 self._goal_manager = GoalManager(storage=goal_store)
+                # Must call initialize() to load existing goals from storage
+                await self._goal_manager.initialize()
             except ImportError:
                 logger.debug("GoalManager not available")
             except Exception as e:
@@ -277,14 +299,14 @@ class AutonomousSession:
     async def initialize(self) -> None:
         """Initialize the autonomous session."""
         try:
-            from llmcore.agents.cognitive.models import AgentState
+            from llmcore.models import AgentState
 
+            # AgentState requires 'goal' field
             self._agent_state = AgentState(
-                session_id=self.session_id,
+                goal=self.goal,
             )
 
-            # Set the goal
-            self._agent_state.set_goal(self.goal)
+            logger.info(f"Initialized autonomous session with goal: {self.goal[:50]}...")
 
         except ImportError as e:
             logger.warning(f"llmcore not fully available: {e}")

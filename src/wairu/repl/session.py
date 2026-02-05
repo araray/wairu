@@ -396,26 +396,29 @@ class REPLSession:
         _load_config() for provider access.
         """
         try:
-            from llmcore.agents.cognitive.models import AgentState
             from llmcore.agents.cognitive.phases import (
                 CognitiveCycle,
                 create_default_synthesizer,
             )
             from llmcore.autonomous.goals import GoalManager, GoalStore
+            from llmcore.models import AgentState
 
             # Initialize goal manager with file-based storage
-            goal_store_path = self._data_dir / "goals.json"
+            # Use the same path as SessionManager for consistency
+            goal_store_path = self._data_dir / "llmcore_goals.json"
             goal_store = GoalStore(str(goal_store_path))
             self._goal_manager = GoalManager(storage=goal_store)
+            # Must call initialize() to load existing goals
+            await self._goal_manager.initialize()
 
             # Create context synthesizer
             synthesizer = create_default_synthesizer(
                 goal_manager=self._goal_manager,
             )
 
-            # Create agent state
+            # Create agent state with a default goal for interactive mode
             self._agent_state = AgentState(
-                session_id=self.session_id,
+                goal="Assist the user in interactive conversation",
             )
 
             # Initialize CognitiveCycle if we have a working LLMCore instance
@@ -434,6 +437,8 @@ class REPLSession:
             self._goal_manager = None
             self._agent_state = None
             self._cognitive_cycle = None
+        except Exception as e:
+            logger.warning(f"Failed to initialize llmcore: {e}")
         except Exception as e:
             logger.warning(f"Failed to initialize llmcore: {e}")
 
