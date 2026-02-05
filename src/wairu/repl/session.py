@@ -1,0 +1,489 @@
+"""
+Wairu REPL Session Manager
+
+The REPLSession class manages an interactive conversation session with
+the Darwin cognitive cycle. It handles:
+- Session lifecycle (create, resume, save)
+- User input processing
+- Command handling (/help, /goal, etc.)
+- Agent interaction via CognitiveCycle
+- Output rendering
+
+This is the core of Wairu's interactive mode.
+"""
+
+import asyncio
+import logging
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, AsyncIterator, Optional
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+from prompt_toolkit.history import FileHistory
+from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.panel import Panel
+
+from wairu.exceptions import ConfigurationError, SessionError
+from wairu.repl.commands import REPLCommandHandler
+from wairu.tui.components import (
+    ThinkingSpinner,
+    display_assistant_message,
+    display_error,
+    display_system_message,
+)
+
+logger = logging.getLogger(__name__)
+console = Console()
+
+
+class REPLSession:
+    """
+    REPL Session Manager.
+
+    Manages an interactive session with the Darwin cognitive cycle.
+    Handles session persistence, command processing, and agent interaction.
+
+    Args:
+        config_path: Path to configuration file
+        provider: LLM provider override
+        model: Model override
+        session_id: Existing session ID to resume
+        enable_tui: Enable rich TUI features
+    """
+
+    def __init__(
+        self,
+        config_path: Optional[Path] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        session_id: Optional[str] = None,
+        enable_tui: bool = True,
+    ):
+        self.config_path = config_path
+        self.provider = provider
+        self.model = model
+        self.session_id = session_id or str(uuid.uuid4())[:8]
+        self.enable_tui = enable_tui
+
+        # Components initialized in initialize()
+        self._llmcore: Optional[Any] = None  # LLMCore instance (handles confy config)
+        self._config: Optional[Any] = None
+        self._cognitive_cycle: Optional[Any] = None
+        self._agent_state: Optional[Any] = None
+        self._goal_manager: Optional[Any] = None
+        self._command_handler: Optional[REPLCommandHandler] = None
+        self._prompt_session: Optional[PromptSession] = None
+
+        # Session state
+        self._initialized = False
+        self._running = False
+        self._turn_count = 0
+        self._tokens_used = 0
+
+        # Data directory
+        self._data_dir = Path.home() / ".local" / "share" / "wairu"
+        self._session_dir = self._data_dir / "sessions"
+        self._history_file = self._data_dir / "history"
+
+    async def initialize(self) -> None:
+        """
+        Initialize the REPL session.
+
+        Loads configuration, initializes llmcore components, and sets up
+        the cognitive cycle. If a session_id was provided, attempts to
+        restore that session.
+        """
+        if self._initialized:
+            return
+
+        logger.info(f"Initializing REPL session: {self.session_id}")
+
+        # Ensure data directories exist
+        self._session_dir.mkdir(parents=True, exist_ok=True)
+
+        # Load configuration
+        await self._load_config()
+
+        # Initialize llmcore components
+        await self._init_llmcore()
+
+        # Initialize command handler
+        self._command_handler = REPLCommandHandler(self)
+
+        # Initialize prompt toolkit session
+        self._prompt_session = PromptSession(
+            history=FileHistory(str(self._history_file)),
+            auto_suggest=AutoSuggestFromHistory(),
+        )
+
+        # Try to restore existing session
+        if await self._session_exists(self.session_id):
+            await self._restore_session()
+
+        self._initialized = True
+        logger.info("REPL session initialized")
+
+    async def run(self) -> None:
+        """
+        Run the main REPL loop.
+
+        Continuously prompts for user input and processes it until
+        the user exits or an error occurs.
+        """
+        if not self._initialized:
+            raise SessionError("Session not initialized", session_id=self.session_id)
+
+        self._running = True
+
+        console.print("\n[dim]Type /help for commands, or just chat![/dim]\n")
+
+        while self._running:
+            try:
+                # Get user input
+                user_input = await self._prompt_session.prompt_async(f"wairu [{self.session_id}]> ")
+
+                if not user_input.strip():
+                    continue
+
+                # Process input
+                await self.process_input(user_input)
+
+            except EOFError:
+                # Ctrl+D - exit cleanly
+                break
+            except KeyboardInterrupt:
+                # Ctrl+C - show hint
+                console.print("\n[yellow]Interrupted. Type /quit to exit.[/yellow]")
+                continue
+            except Exception as e:
+                display_error(f"Error: {e}")
+                logger.exception("Error in REPL loop")
+
+    async def process_input(self, user_input: str) -> None:
+        """
+        Process user input.
+
+        Handles REPL commands (starting with /) or sends regular
+        messages through the cognitive cycle.
+
+        Args:
+            user_input: The raw user input string
+        """
+        user_input = user_input.strip()
+
+        if not user_input:
+            return
+
+        # Check for REPL commands
+        if user_input.startswith("/"):
+            await self._handle_command(user_input)
+            return
+
+        # Regular conversation - send to agent
+        await self._chat(user_input)
+
+    async def _handle_command(self, command: str) -> None:
+        """Handle a REPL command."""
+        try:
+            should_continue = await self._command_handler.handle(command)
+            if not should_continue:
+                self._running = False
+        except Exception as e:
+            display_error(f"Command error: {e}")
+            logger.exception(f"Error handling command: {command}")
+
+    async def _chat(self, message: str) -> None:
+        """
+        Send a message through the cognitive cycle.
+
+        This is the main interaction path with the Darwin agent.
+        """
+        self._turn_count += 1
+
+        # Show thinking indicator if TUI enabled
+        if self.enable_tui:
+            spinner = ThinkingSpinner()
+
+        try:
+            if self.enable_tui:
+                spinner.start()
+
+            # Run cognitive cycle iteration
+            response = await self._run_cognitive_cycle(message)
+
+            if self.enable_tui:
+                spinner.stop()
+
+            # Display response
+            if response:
+                display_assistant_message(response)
+
+        except Exception as e:
+            if self.enable_tui:
+                spinner.stop()
+            display_error(f"Agent error: {e}")
+            logger.exception("Error in cognitive cycle")
+
+    async def _run_cognitive_cycle(self, user_message: str) -> str:
+        """
+        Run one iteration of the cognitive cycle.
+
+        Uses LLMCore.chat() for actual LLM interaction when available,
+        or falls back to simple pattern matching for development/testing.
+        """
+        # Try LLMCore first (provides actual LLM responses via confy-configured providers)
+        if self._llmcore is not None:
+            try:
+                response = await self._llmcore.chat(
+                    message=user_message,
+                    session_id=self.session_id,
+                    enable_rag=False,  # Disable RAG for simple chat
+                )
+
+                # Handle streaming vs non-streaming
+                if hasattr(response, "__aiter__"):
+                    # Streaming response - collect chunks
+                    chunks = []
+                    async for chunk in response:
+                        chunks.append(chunk)
+                    return "".join(chunks)
+                else:
+                    return str(response)
+
+            except Exception as e:
+                logger.warning(f"LLMCore chat failed, trying cognitive cycle: {e}")
+
+        # Try full cognitive cycle if available
+        if self._cognitive_cycle is not None:
+            try:
+                # Update agent state with user message
+                self._agent_state.add_user_message(user_message)
+
+                # Run cognitive cycle iteration
+                result = await self._cognitive_cycle.run_iteration(
+                    agent_state=self._agent_state,
+                    session_id=self.session_id,
+                )
+
+                # Extract response
+                if hasattr(result, "response"):
+                    response = result.response
+                elif isinstance(result, dict):
+                    response = result.get("response", str(result))
+                else:
+                    response = str(result)
+
+                # Track token usage
+                if hasattr(result, "tokens_used"):
+                    self._tokens_used += result.tokens_used
+
+                return response
+
+            except Exception as e:
+                logger.exception("Cognitive cycle error")
+                return f"I encountered an error: {e}"
+
+        # Fallback for when nothing is available
+        return await self._simple_response(user_message)
+
+    async def _simple_response(self, message: str) -> str:
+        """
+        Generate a simple response when full cognitive cycle isn't available.
+
+        This is a fallback for testing and development.
+        """
+        # Check for common patterns
+        if any(word in message.lower() for word in ["hello", "hi", "hey"]):
+            return "Hello! I'm Wairu, your AI assistant. How can I help you today?"
+
+        if "help" in message.lower():
+            return (
+                "I'm here to assist you with various tasks:\n\n"
+                "- **Coding**: I can help write, review, and debug code\n"
+                "- **Analysis**: I can analyze data and provide insights\n"
+                "- **Research**: I can help research topics and summarize information\n"
+                "- **Planning**: I can help break down tasks and create plans\n\n"
+                "Just tell me what you'd like to work on!"
+            )
+
+        return f"I received your message: '{message}'. How can I assist you further?"
+
+    async def cleanup(self) -> None:
+        """
+        Clean up session resources.
+
+        Saves session state, closes LLMCore connection, and releases resources.
+        """
+        logger.info(f"Cleaning up session: {self.session_id}")
+
+        # Save session state
+        await self._save_session()
+
+        # Close LLMCore (releases provider connections, storage handles)
+        if self._llmcore is not None:
+            try:
+                await self._llmcore.close()
+            except Exception as e:
+                logger.warning(f"Error closing LLMCore: {e}")
+            self._llmcore = None
+
+        self._running = False
+        self._initialized = False
+
+    def get_history_path(self) -> Path:
+        """Get the path to the history file."""
+        return self._history_file
+
+    def get_session_info(self) -> dict:
+        """Get session information for status display."""
+        return {
+            "session_id": self.session_id,
+            "turn_count": self._turn_count,
+            "tokens_used": self._tokens_used,
+            "provider": self.provider or "default",
+            "model": self.model or "default",
+        }
+
+    # Private helper methods
+
+    async def _load_config(self) -> None:
+        """
+        Load configuration via LLMCore.
+
+        LLMCore handles all configuration loading internally via confy,
+        supporting multiple sources (defaults, files, environment variables).
+        """
+        try:
+            from llmcore.api import LLMCore
+
+            # Build config overrides from CLI arguments
+            config_overrides = {}
+            if self.provider:
+                config_overrides["llmcore.default_provider"] = self.provider
+            if self.model:
+                config_overrides["llmcore.default_model"] = self.model
+
+            # Initialize LLMCore - this loads config via confy internally
+            self._llmcore = await LLMCore.create(
+                config_file_path=str(self.config_path) if self.config_path else None,
+                config_overrides=config_overrides if config_overrides else None,
+            )
+
+            # Store config reference for other components
+            self._config = self._llmcore._config if hasattr(self._llmcore, "_config") else {}
+
+            logger.info("LLMCore initialized with configuration")
+
+        except ImportError as e:
+            logger.warning(f"llmcore not available: {e}")
+            self._llmcore = None
+            self._config = {}
+        except Exception as e:
+            logger.warning(f"Failed to initialize LLMCore: {e}")
+            self._llmcore = None
+            self._config = {}
+
+    async def _init_llmcore(self) -> None:
+        """
+        Initialize llmcore cognitive components.
+
+        Sets up the GoalManager with proper storage, AgentState, and
+        prepares the cognitive cycle. Uses the LLMCore instance from
+        _load_config() for provider access.
+        """
+        try:
+            from llmcore.agents.cognitive.models import AgentState
+            from llmcore.agents.cognitive.phases import (
+                CognitiveCycle,
+                create_default_synthesizer,
+            )
+            from llmcore.autonomous.goals import GoalManager, GoalStore
+
+            # Initialize goal manager with file-based storage
+            goal_store_path = self._data_dir / "goals.json"
+            goal_store = GoalStore(str(goal_store_path))
+            self._goal_manager = GoalManager(storage=goal_store)
+
+            # Create context synthesizer
+            synthesizer = create_default_synthesizer(
+                goal_manager=self._goal_manager,
+            )
+
+            # Create agent state
+            self._agent_state = AgentState(
+                session_id=self.session_id,
+            )
+
+            # Initialize CognitiveCycle if we have a working LLMCore instance
+            if self._llmcore is not None:
+                # CognitiveCycle can now use llmcore for completions
+                # Full integration requires provider_manager and storage_manager
+                # which are available from self._llmcore
+                self._cognitive_cycle = None  # TODO: Wire up when CognitiveCycle API is finalized
+            else:
+                self._cognitive_cycle = None
+
+            logger.info("llmcore cognitive components initialized")
+
+        except ImportError as e:
+            logger.warning(f"llmcore cognitive modules not available: {e}")
+            self._goal_manager = None
+            self._agent_state = None
+            self._cognitive_cycle = None
+        except Exception as e:
+            logger.warning(f"Failed to initialize llmcore: {e}")
+
+    async def _session_exists(self, session_id: str) -> bool:
+        """Check if a session exists."""
+        session_file = self._session_dir / f"{session_id}.json"
+        return session_file.exists()
+
+    async def _restore_session(self) -> None:
+        """Restore an existing session."""
+        import json
+
+        session_file = self._session_dir / f"{self.session_id}.json"
+
+        try:
+            with open(session_file) as f:
+                data = json.load(f)
+
+            self._turn_count = data.get("turn_count", 0)
+            self._tokens_used = data.get("tokens_used", 0)
+
+            display_system_message(f"Resumed session: {self.session_id}")
+            logger.info(f"Restored session: {self.session_id}")
+
+        except Exception as e:
+            logger.warning(f"Failed to restore session: {e}")
+
+    async def _save_session(self) -> None:
+        """Save session state."""
+        import json
+
+        session_file = self._session_dir / f"{self.session_id}.json"
+
+        data = {
+            "session_id": self.session_id,
+            "turn_count": self._turn_count,
+            "tokens_used": self._tokens_used,
+            "provider": self.provider,
+            "model": self.model,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        try:
+            with open(session_file, "w") as f:
+                json.dump(data, f, indent=2)
+
+            logger.info(f"Saved session: {self.session_id}")
+
+        except Exception as e:
+            logger.warning(f"Failed to save session: {e}")
+
+
+__all__ = ["REPLSession"]

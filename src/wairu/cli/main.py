@@ -1,0 +1,351 @@
+"""
+Wairu CLI Main Entry Point
+
+This module provides the main Typer application and CLI entry point.
+It registers all command groups and handles global options.
+
+Usage:
+    wairu [OPTIONS] COMMAND [ARGS]...
+
+Commands:
+    run      Start interactive REPL mode (default)
+    fly      Start autonomous operation with a goal
+    daemon   Manage daemon mode
+    status   Show system status
+    goal     Manage goals
+    plugin   Manage plugins
+    config   Configuration management
+"""
+
+import logging
+import sys
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+
+from wairu import __version__
+from wairu.exceptions import WairuError
+
+# Initialize Typer app with rich help formatting
+app = typer.Typer(
+    name="wairu",
+    help="Agentic CLI for AI-assisted development",
+    add_completion=True,
+    no_args_is_help=False,
+    rich_markup_mode="rich",
+    pretty_exceptions_show_locals=False,
+)
+
+# Rich console for output
+console = Console()
+
+# Configure logging
+logger = logging.getLogger("wairu")
+
+
+def version_callback(value: bool) -> None:
+    """Display version information and exit."""
+    if value:
+        console.print(f"[bold blue]wairu[/bold blue] version [green]{__version__}[/green]")
+        console.print("[dim]Powered by llmcore's Darwin cognitive cycle[/dim]")
+        raise typer.Exit()
+
+
+def configure_logging(verbose: bool, debug: bool) -> None:
+    """Configure logging based on verbosity settings."""
+    if debug:
+        level = logging.DEBUG
+        fmt = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    elif verbose:
+        level = logging.INFO
+        fmt = "%(levelname)s: %(message)s"
+    else:
+        level = logging.WARNING
+        fmt = "%(message)s"
+
+    logging.basicConfig(level=level, format=fmt, force=True)
+
+    # Also configure llmcore logging
+    llmcore_logger = logging.getLogger("llmcore")
+    llmcore_logger.setLevel(level)
+
+
+@app.callback(invoke_without_command=True)
+def main_callback(
+    ctx: typer.Context,
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-v",
+        help="Show version and exit.",
+        callback=version_callback,
+        is_eager=True,
+    ),
+    config: Optional[Path] = typer.Option(
+        None,
+        "--config",
+        "-c",
+        help="Path to configuration file.",
+        envvar="WAIRU_CONFIG",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-V",
+        help="Enable verbose output.",
+    ),
+    debug: bool = typer.Option(
+        False,
+        "--debug",
+        help="Enable debug output.",
+    ),
+) -> None:
+    """
+    Wairu - Agentic CLI for AI-assisted development.
+
+    [bold]Interactive Mode[/bold] (default):
+        wairu run
+
+    [bold]Autonomous Mode[/bold]:
+        wairu fly "Your goal here"
+
+    [bold]Background Daemon[/bold]:
+        wairu daemon start
+    """
+    configure_logging(verbose, debug)
+
+    # Store global options in context for subcommands
+    ctx.ensure_object(dict)
+    ctx.obj["config_path"] = config
+    ctx.obj["verbose"] = verbose
+    ctx.obj["debug"] = debug
+
+    # If no command specified, default to 'run'
+    if ctx.invoked_subcommand is None:
+        # Import here to avoid circular imports
+        from wairu.cli.commands.run import run_command
+
+        run_command(
+            config=config,
+            provider=None,
+            model=None,
+            session=None,
+            tui=True,
+        )
+
+
+# Import and register command groups
+# Note: Commands are registered via add_typer or @app.command()
+
+
+@app.command(name="run")
+def run(
+    ctx: typer.Context,
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        "-p",
+        help="LLM provider (anthropic, openai, etc.)",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Model to use (e.g., claude-sonnet-4-20250514)",
+    ),
+    session: Optional[str] = typer.Option(
+        None,
+        "--session",
+        "-s",
+        help="Resume existing session by ID",
+    ),
+    tui: bool = typer.Option(
+        True,
+        "--tui/--no-tui",
+        help="Enable/disable rich TUI (default: enabled)",
+    ),
+) -> None:
+    """
+    Start Wairu in interactive REPL mode.
+
+    This is the default command when running wairu without arguments.
+    Provides a conversational interface with Darwin agent capabilities.
+
+    [bold]Examples:[/bold]
+        wairu run
+        wairu run -p anthropic -m claude-sonnet-4-20250514
+        wairu run -s my-session --no-tui
+    """
+    from wairu.cli.commands.run import run_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    run_command(
+        config=config_path,
+        provider=provider,
+        model=model,
+        session=session,
+        tui=tui,
+    )
+
+
+@app.command(name="fly")
+def fly(
+    ctx: typer.Context,
+    goal: str = typer.Argument(
+        ...,
+        help="The goal to pursue autonomously",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        "-p",
+        help="LLM provider",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Model to use",
+    ),
+    max_iterations: int = typer.Option(
+        10,
+        "--max-iterations",
+        "-n",
+        help="Maximum cognitive cycle iterations",
+    ),
+    max_hours: float = typer.Option(
+        24.0,
+        "--max-hours",
+        help="Maximum runtime in hours",
+    ),
+    max_cost: float = typer.Option(
+        10.0,
+        "--max-cost",
+        help="Maximum cost in USD",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Plan only, don't execute",
+    ),
+) -> None:
+    """
+    Start autonomous operation with a goal.
+
+    The agent will pursue the goal using Darwin's cognitive cycle,
+    making decisions and taking actions until the goal is complete
+    or constraints are hit.
+
+    [bold]Examples:[/bold]
+        wairu fly "Fix all failing tests"
+        wairu fly "Create a REST API for user management" --max-hours 4
+        wairu fly "Monitor repo for issues" --max-cost 5.0
+    """
+    from wairu.cli.commands.fly import fly_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    fly_command(
+        goal=goal,
+        config=config_path,
+        provider=provider,
+        model=model,
+        max_iterations=max_iterations,
+        max_hours=max_hours,
+        max_cost=max_cost,
+        dry_run=dry_run,
+    )
+
+
+@app.command(name="status")
+def status(
+    ctx: typer.Context,
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-V",
+        help="Show detailed status",
+    ),
+) -> None:
+    """
+    Show system status.
+
+    Displays information about:
+    - Configuration status
+    - Provider availability
+    - Storage backends
+    - Active sessions
+    - Resource usage
+
+    [bold]Examples:[/bold]
+        wairu status
+        wairu status --verbose
+    """
+    from wairu.cli.commands.status import status_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    status_command(config=config_path, verbose=verbose)
+
+
+@app.command(name="goal")
+def goal(
+    ctx: typer.Context,
+    action: str = typer.Argument(
+        "list",
+        help="Action: list, set, progress, clear",
+    ),
+    goal_text: Optional[str] = typer.Argument(
+        None,
+        help="Goal text (for 'set' action)",
+    ),
+) -> None:
+    """
+    Manage goals.
+
+    [bold]Actions:[/bold]
+        list     List active goals
+        set      Set a new primary goal
+        progress Show goal progress
+        clear    Clear all goals
+
+    [bold]Examples:[/bold]
+        wairu goal list
+        wairu goal set "Complete the implementation"
+        wairu goal progress
+    """
+    from wairu.cli.commands.goal import goal_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    goal_command(
+        action=action,
+        goal_text=goal_text,
+        config=config_path,
+    )
+
+
+def main() -> None:
+    """
+    Main entry point for the CLI.
+
+    This function is called when running `wairu` from the command line.
+    It wraps the Typer app with error handling.
+    """
+    try:
+        app()
+    except WairuError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        logger.debug("Wairu error details", exc_info=True)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted by user[/yellow]")
+        sys.exit(130)
+    except Exception as e:
+        console.print(f"[red]Unexpected error:[/red] {e}")
+        logger.exception("Unexpected error")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

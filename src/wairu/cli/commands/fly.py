@@ -1,0 +1,274 @@
+"""
+Wairu Fly Command - Autonomous Operation Mode
+
+This command starts autonomous operation with a specified goal.
+The agent will work toward the goal using Darwin's cognitive cycle,
+making decisions and taking actions until completion or constraints are hit.
+
+Usage:
+    wairu fly "Your goal here" [OPTIONS]
+
+Features:
+- Goal-driven autonomous execution
+- Resource constraints (time, cost, iterations)
+- Progress visualization
+- Escalation for human decisions
+"""
+
+import asyncio
+import logging
+import signal
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+from rich.console import Console
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
+from rich.table import Table
+
+from wairu.exceptions import GoalError, TimeoutError
+from wairu.tui.components import create_progress_panel, display_error
+
+logger = logging.getLogger(__name__)
+console = Console()
+
+
+def fly_command(
+    goal: str,
+    config: Optional[Path] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    max_iterations: int = 10,
+    max_hours: float = 24.0,
+    max_cost: float = 10.0,
+    dry_run: bool = False,
+) -> None:
+    """
+    Start autonomous operation with a goal.
+
+    Args:
+        goal: The goal to pursue
+        config: Path to configuration file
+        provider: LLM provider override
+        model: Model override
+        max_iterations: Maximum cognitive cycle iterations
+        max_hours: Maximum runtime in hours
+        max_cost: Maximum cost in USD
+        dry_run: If True, plan only without executing
+    """
+    console.print(f"\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
+    console.print(f"[dim]Goal: {goal}[/dim]")
+
+    if dry_run:
+        console.print("[yellow]DRY RUN - planning only, no execution[/yellow]")
+
+    console.print()
+
+    try:
+        asyncio.run(
+            _run_autonomous(
+                goal=goal,
+                config=config,
+                provider=provider,
+                model=model,
+                max_iterations=max_iterations,
+                max_hours=max_hours,
+                max_cost=max_cost,
+                dry_run=dry_run,
+            )
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Autonomous operation interrupted by user[/yellow]")
+    except Exception as e:
+        display_error(f"Autonomous operation failed: {e}")
+        logger.exception("Fly command failed")
+        raise
+
+
+async def _run_autonomous(
+    goal: str,
+    config: Optional[Path],
+    provider: Optional[str],
+    model: Optional[str],
+    max_iterations: int,
+    max_hours: float,
+    max_cost: float,
+    dry_run: bool,
+) -> None:
+    """
+    Run autonomous operation.
+
+    This is the main async entry point for autonomous mode.
+    """
+    from wairu.sessions.manager import SessionManager
+
+    # Calculate deadline
+    start_time = datetime.now(timezone.utc)
+    deadline = start_time + timedelta(hours=max_hours)
+
+    # Display constraints
+    _display_constraints(max_iterations, max_hours, max_cost, deadline)
+
+    # Initialize session manager
+    session_manager = SessionManager(config_path=config)
+
+    try:
+        # Create autonomous session
+        session = await session_manager.create_autonomous_session(
+            goal=goal,
+            provider=provider,
+            model=model,
+            max_iterations=max_iterations,
+            max_cost_usd=max_cost,
+            deadline=deadline,
+        )
+
+        if dry_run:
+            # In dry run mode, just show the plan
+            await _show_plan(session, goal)
+            return
+
+        # Set up signal handlers for graceful shutdown
+        shutdown_requested = False
+
+        def handle_signal(signum: int, frame) -> None:
+            nonlocal shutdown_requested
+            shutdown_requested = True
+            console.print("\n[yellow]Shutdown requested, completing current iteration...[/yellow]")
+
+        signal.signal(signal.SIGINT, handle_signal)
+        signal.signal(signal.SIGTERM, handle_signal)
+
+        # Run the cognitive cycle
+        iteration = 0
+        total_cost = 0.0
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task(
+                f"[cyan]Working on: {goal[:50]}...",
+                total=max_iterations,
+            )
+
+            while iteration < max_iterations and not shutdown_requested:
+                # Check deadline
+                if datetime.now(timezone.utc) >= deadline:
+                    console.print("[yellow]Deadline reached[/yellow]")
+                    break
+
+                # Check cost
+                if total_cost >= max_cost:
+                    console.print("[yellow]Cost limit reached[/yellow]")
+                    break
+
+                # Run one iteration
+                result = await session.run_iteration()
+
+                iteration += 1
+                total_cost += result.get("cost", 0.0)
+
+                # Update progress
+                progress.update(
+                    task,
+                    advance=1,
+                    description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
+                )
+
+                # Check if goal is complete
+                if result.get("goal_complete", False):
+                    console.print("\n[green]✓ Goal completed![/green]")
+                    break
+
+                # Check if escalation needed
+                if result.get("needs_escalation", False):
+                    await _handle_escalation(result)
+
+        # Display final status
+        _display_completion(iteration, total_cost, start_time)
+
+    finally:
+        # Cleanup
+        await session_manager.close()
+
+
+def _display_constraints(
+    max_iterations: int,
+    max_hours: float,
+    max_cost: float,
+    deadline: datetime,
+) -> None:
+    """Display operation constraints."""
+    table = Table(title="Operation Constraints", box=None)
+    table.add_column("Constraint", style="cyan")
+    table.add_column("Value", style="green")
+
+    table.add_row("Max iterations", str(max_iterations))
+    table.add_row("Max runtime", f"{max_hours} hours")
+    table.add_row("Max cost", f"${max_cost:.2f}")
+    table.add_row("Deadline", deadline.strftime("%Y-%m-%d %H:%M:%S UTC"))
+
+    console.print(table)
+    console.print()
+
+
+async def _show_plan(session, goal: str) -> None:
+    """Show the execution plan without running."""
+    console.print("\n[bold]Execution Plan (DRY RUN)[/bold]\n")
+
+    # Get plan from session
+    plan = await session.get_plan()
+
+    if plan:
+        for i, step in enumerate(plan, 1):
+            console.print(f"  {i}. {step.get('description', 'Unknown step')}")
+    else:
+        console.print("[dim]Plan would be generated dynamically during execution[/dim]")
+
+    console.print("\n[dim]Use without --dry-run to execute[/dim]")
+
+
+async def _handle_escalation(result: dict) -> None:
+    """Handle escalation requiring human input."""
+    console.print("\n[yellow]⚠ Human input required[/yellow]")
+    console.print(
+        Panel(
+            result.get("escalation_message", "Decision needed"),
+            title="Escalation",
+            border_style="yellow",
+        )
+    )
+
+    # For now, just prompt for continue/abort
+    response = console.input("[bold]Continue? (y/n):[/bold] ")
+    if response.lower() not in ("y", "yes"):
+        raise KeyboardInterrupt("User declined to continue")
+
+
+def _display_completion(
+    iterations: int,
+    total_cost: float,
+    start_time: datetime,
+) -> None:
+    """Display completion summary."""
+    duration = datetime.now(timezone.utc) - start_time
+
+    console.print("\n[bold]Operation Summary[/bold]")
+    table = Table(box=None)
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="green")
+
+    table.add_row("Iterations", str(iterations))
+    table.add_row("Duration", str(duration).split(".")[0])
+    table.add_row("Total cost", f"${total_cost:.4f}")
+
+    console.print(table)
+
+
+__all__ = ["fly_command"]
