@@ -6,12 +6,14 @@ Manages session lifecycle for both interactive and autonomous modes:
 - Goal management
 - State persistence
 - Autonomous session handling
+- Autonomous infrastructure (GoalManager, ContextSynthesizer,
+  ResourceMonitor, EscalationManager) integration
 """
 
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -265,8 +267,20 @@ class AutonomousSession:
     Autonomous session for goal-driven execution.
 
     Manages a single autonomous run with a specific goal,
-    tracking progress and handling iterations. Uses LLMCore
-    for actual LLM reasoning via the cognitive cycle.
+    tracking progress and handling iterations.  Uses LLMCore
+    for actual LLM reasoning and optionally integrates:
+
+    - **GoalManager** — LLM-powered goal decomposition and progress tracking.
+    - **ContextSynthesizer** — multi-source context assembly (goals, recent,
+      semantic, skills) with token-budget fitting.
+    - **ResourceMonitor** — CPU / memory / cost / temperature constraint
+      enforcement with automatic throttling.
+    - **EscalationManager** — deduplication-aware escalation for human
+      decisions.
+
+    All autonomous infrastructure components are **optional**.  If any
+    component fails to initialise the session falls back to the basic
+    ``LLMCore.chat()`` loop that already works end-to-end.
     """
 
     def __init__(
@@ -278,7 +292,7 @@ class AutonomousSession:
         max_iterations: int,
         max_cost_usd: float,
         deadline: Optional[datetime],
-        manager: SessionManager,
+        manager: "SessionManager",
     ):
         self.session_id = session_id
         self.goal = goal
@@ -297,22 +311,50 @@ class AutonomousSession:
         self._agent_state: Optional[Any] = None
         self._plan: list[str] = []
 
+        # Autonomous infrastructure (all optional, initialised in initialize())
+        self._goal_manager: Optional[Any] = None
+        self._context_synthesizer: Optional[Any] = None
+        self._resource_monitor: Optional[Any] = None
+        self._escalation_manager: Optional[Any] = None
+        self._recent_source: Optional[Any] = None
+        self._current_subgoal: Optional[Any] = None
+
+    # ------------------------------------------------------------------
+    # Initialisation
+    # ------------------------------------------------------------------
+
     async def initialize(self) -> None:
-        """Initialize the autonomous session with LLMCore and cognitive components."""
+        """Initialize the autonomous session with LLMCore and cognitive components.
+
+        Attempts to set up each autonomous infrastructure component in order.
+        Failures are logged but non-fatal — the session will degrade
+        gracefully to a simple LLMCore.chat() loop.
+        """
         try:
             from llmcore.models import AgentState
 
-            # AgentState requires 'goal' field
-            self._agent_state = AgentState(
-                goal=self.goal,
-            )
-
+            self._agent_state = AgentState(goal=self.goal)
             logger.info(f"Initialized autonomous session with goal: {self.goal[:50]}...")
-
         except ImportError as e:
             logger.warning(f"llmcore not fully available: {e}")
 
-        # Initialize LLMCore for actual LLM calls
+        # 1. Initialize LLMCore for actual LLM calls
+        await self._init_llmcore()
+
+        # 2. Initialize GoalManager for goal decomposition + progress
+        await self._init_goal_manager()
+
+        # 3. Initialize ContextSynthesizer for multi-source context assembly
+        await self._init_context_synthesizer()
+
+        # 4. Initialize ResourceMonitor for constraint enforcement
+        await self._init_resource_monitor()
+
+        # 5. Initialize EscalationManager for human-decision routing
+        await self._init_escalation_manager()
+
+    async def _init_llmcore(self) -> None:
+        """Initialize LLMCore for LLM calls."""
         try:
             from llmcore.api import LLMCore
 
@@ -328,54 +370,237 @@ class AutonomousSession:
                 config_overrides=config_overrides if config_overrides else None,
             )
             logger.info("LLMCore initialized for autonomous session")
-
         except ImportError as e:
             logger.warning(f"llmcore not available for autonomous mode: {e}")
         except Exception as e:
             logger.warning(f"Failed to initialize LLMCore for autonomous mode: {e}")
 
+    async def _init_goal_manager(self) -> None:
+        """Initialize GoalManager for goal decomposition and tracking.
+
+        Creates a GoalStore backed by a JSON file in the wairu data
+        directory, then sets the primary goal (which may trigger LLM-
+        powered decomposition if an LLM provider is available).
+        """
+        try:
+            from llmcore.autonomous.goals import GoalManager, GoalStore
+
+            goal_store_path = self._manager._data_dir / "llmcore_goals.json"
+            store = GoalStore(str(goal_store_path))
+            self._goal_manager = GoalManager(storage=store)
+            await self._goal_manager.initialize()
+
+            # Set the primary goal — may trigger decomposition
+            try:
+                await self._goal_manager.set_primary_goal(
+                    self.goal,
+                    decompose=False,  # Don't decompose by default (costs LLM call)
+                )
+                logger.info("GoalManager: primary goal set")
+            except TypeError:
+                # Older GoalManager.set_primary_goal() may not accept
+                # decompose kwarg — fall back to basic set
+                await self._goal_manager.set_primary_goal(self.goal)
+                logger.info("GoalManager: primary goal set (no decompose param)")
+            except Exception as e:
+                logger.warning(f"GoalManager: failed to set primary goal: {e}")
+
+        except ImportError:
+            logger.debug("GoalManager not available (llmcore.autonomous not installed)")
+        except Exception as e:
+            logger.info(f"GoalManager init skipped: {e}")
+
+    async def _init_context_synthesizer(self) -> None:
+        """Initialize ContextSynthesizer with goal and recent sources.
+
+        Registers:
+          - GoalContextSource  (priority 100) — if GoalManager is available
+          - RecentContextSource (priority 80) — always, for conversation history
+        """
+        try:
+            from llmcore.context.sources.recent import RecentContextSource
+            from llmcore.context.synthesis import ContextSynthesizer
+
+            self._context_synthesizer = ContextSynthesizer(max_tokens=100_000)
+
+            # Always add a recent-context source
+            self._recent_source = RecentContextSource(max_turns=20)
+            self._context_synthesizer.add_source("recent", self._recent_source, priority=80)
+
+            # Add goal source if GoalManager is available
+            if self._goal_manager is not None:
+                try:
+                    from llmcore.context.sources.goals import GoalContextSource
+
+                    goal_source = GoalContextSource(self._goal_manager)
+                    self._context_synthesizer.add_source("goals", goal_source, priority=100)
+                    logger.info("ContextSynthesizer: goal + recent sources registered")
+                except Exception as e:
+                    logger.debug(f"GoalContextSource not available: {e}")
+            else:
+                logger.info("ContextSynthesizer: recent source registered (no goal source)")
+
+        except ImportError:
+            logger.debug("ContextSynthesizer not available (llmcore.context not installed)")
+        except Exception as e:
+            logger.info(f"ContextSynthesizer init skipped: {e}")
+
+    async def _init_resource_monitor(self) -> None:
+        """Initialize ResourceMonitor for constraint enforcement."""
+        try:
+            from llmcore.autonomous.resource import ResourceConstraints, ResourceMonitor
+
+            constraints = ResourceConstraints(
+                max_cpu_percent=80.0,
+                max_memory_percent=85.0,
+                max_hourly_cost_usd=self.max_cost_usd,
+                max_daily_cost_usd=self.max_cost_usd * 3,
+            )
+            self._resource_monitor = ResourceMonitor(
+                constraints=constraints,
+                check_interval=timedelta(seconds=30),
+            )
+            await self._resource_monitor.start()
+            logger.info("ResourceMonitor started")
+        except ImportError:
+            logger.debug("ResourceMonitor not available")
+        except Exception as e:
+            logger.info(f"ResourceMonitor init skipped: {e}")
+
+    async def _init_escalation_manager(self) -> None:
+        """Initialize EscalationManager for human-decision routing."""
+        try:
+            from llmcore.autonomous.escalation import EscalationManager
+
+            self._escalation_manager = EscalationManager(
+                response_timeout=300,
+                dedup_window=60,
+            )
+            logger.info("EscalationManager initialized")
+        except ImportError:
+            logger.debug("EscalationManager not available")
+        except Exception as e:
+            logger.info(f"EscalationManager init skipped: {e}")
+
+    # ------------------------------------------------------------------
+    # Iteration loop
+    # ------------------------------------------------------------------
+
     async def run_iteration(self) -> dict:
         """
         Run one iteration of the cognitive cycle.
 
-        Uses LLMCore.chat() for actual LLM reasoning about the goal.
-        Falls back to a stub result if LLMCore is unavailable.
+        When autonomous infrastructure is available:
+        1. Check ResourceMonitor constraints (throttle/wait if needed).
+        2. Synthesize context from GoalManager + recent history.
+        3. Call LLMCore.chat() with synthesized system prompt.
+        4. Record usage in ResourceMonitor.
+        5. Update GoalManager progress.
+        6. Feed turn into RecentContextSource.
+
+        Falls back to basic LLMCore.chat() or stub if components
+        are unavailable.
 
         Returns:
-            Dictionary with iteration results including:
-            - iteration: current iteration number
-            - phase: current cognitive phase name
-            - response: LLM response text (if available)
-            - goal_complete: whether the goal appears complete
-            - needs_escalation: whether human input is needed
-            - cost: estimated cost for this iteration
+            Dictionary with iteration results.
         """
         self._iteration += 1
 
+        # Resource check (non-blocking; warns but does not hard-block)
+        resource_warning = await self._check_resources()
+
         # Use LLMCore for real reasoning if available
         if self._llmcore is not None:
-            return await self._run_llmcore_iteration()
+            result = await self._run_llmcore_iteration()
+        else:
+            # Fallback: stub iteration (no LLM available)
+            logger.warning("LLMCore unavailable, running stub iteration")
+            result = {
+                "iteration": self._iteration,
+                "phase": "stub",
+                "response": None,
+                "goal_complete": self._iteration >= self.max_iterations,
+                "needs_escalation": False,
+                "cost": 0.0,
+            }
 
-        # Fallback: stub iteration (no LLM available)
-        logger.warning("LLMCore unavailable, running stub iteration")
-        return {
-            "iteration": self._iteration,
-            "phase": "stub",
-            "response": None,
-            "goal_complete": self._iteration >= self.max_iterations,
-            "needs_escalation": False,
-            "cost": 0.0,
-        }
+        # Post-iteration bookkeeping
+        await self._post_iteration(result)
+
+        # Attach resource warning if any
+        if resource_warning:
+            result["resource_warning"] = resource_warning
+
+        return result
+
+    async def _check_resources(self) -> Optional[str]:
+        """Check ResourceMonitor constraints before an iteration.
+
+        Returns:
+            Warning message string if resources are constrained, else None.
+        """
+        if self._resource_monitor is None:
+            return None
+
+        try:
+            if not self._resource_monitor.can_proceed():
+                logger.warning("Resource constraints active — attempting to wait")
+                try:
+                    await self._resource_monitor.wait_for_resources(timeout=60)
+                except TimeoutError:
+                    return "Resource constraints exceeded (CPU/memory/cost)"
+            if self._resource_monitor.should_throttle():
+                return "Throttling due to resource pressure"
+        except Exception as e:
+            logger.debug(f"Resource check failed (non-fatal): {e}")
+
+        return None
+
+    async def _post_iteration(self, result: dict) -> None:
+        """Post-iteration bookkeeping: update goals, recent context, resources."""
+        response_text = result.get("response", "")
+
+        # Feed into recent context source
+        if self._recent_source is not None and response_text:
+            try:
+                self._recent_source.add_turn(
+                    "user",
+                    f"[Iteration {self._iteration}] Goal: {self.goal}",
+                )
+                self._recent_source.add_turn("assistant", response_text)
+            except Exception as e:
+                logger.debug(f"RecentContextSource update failed: {e}")
+
+        # Record usage in ResourceMonitor
+        cost = result.get("cost", 0.0)
+        if self._resource_monitor is not None:
+            try:
+                self._resource_monitor.record_usage(cost_usd=cost)
+            except Exception as e:
+                logger.debug(f"ResourceMonitor record_usage failed: {e}")
+
+        # Update GoalManager progress
+        if self._goal_manager is not None:
+            try:
+                goal_complete = result.get("goal_complete", False)
+                if goal_complete:
+                    active = await self._goal_manager.get_active_goals()
+                    for g in active:
+                        await self._goal_manager.report_success(
+                            g.id, result=response_text[:200] if response_text else "completed"
+                        )
+                        break  # Mark first active goal as complete
+            except Exception as e:
+                logger.debug(f"GoalManager update failed: {e}")
 
     async def _run_llmcore_iteration(self) -> dict:
-        """Run a real cognitive iteration using LLMCore.chat()."""
-        # Build a reasoning prompt for this iteration
-        system_prompt = (
-            "You are an autonomous AI agent executing a goal. "
-            "Analyze the goal, reason about the next step, and provide your "
-            "assessment. If you believe the goal is complete, say 'GOAL_COMPLETE'. "
-            "If you need human input, say 'NEEDS_ESCALATION: <reason>'."
-        )
+        """Run a real cognitive iteration using LLMCore.chat().
+
+        If ContextSynthesizer is available, uses it to build a rich
+        system prompt.  Otherwise falls back to the static prompt.
+        """
+        # Build system prompt — use synthesizer if available
+        system_prompt = await self._build_system_prompt()
 
         iteration_prompt = (
             f"Goal: {self.goal}\n\nIteration: {self._iteration} of {self.max_iterations}\n"
@@ -459,6 +684,44 @@ class AutonomousSession:
                 "cost": 0.0,
             }
 
+    async def _build_system_prompt(self) -> str:
+        """Build the system prompt, using ContextSynthesizer if available.
+
+        Falls back to the static prompt when the synthesizer is not
+        initialised or fails.
+        """
+        static_prompt = (
+            "You are an autonomous AI agent executing a goal. "
+            "Analyze the goal, reason about the next step, and provide your "
+            "assessment. If you believe the goal is complete, say 'GOAL_COMPLETE'. "
+            "If you need human input, say 'NEEDS_ESCALATION: <reason>'."
+        )
+
+        if self._context_synthesizer is None:
+            return static_prompt
+
+        try:
+            ctx = await self._context_synthesizer.synthesize(
+                current_task=self.goal,
+            )
+            if ctx and hasattr(ctx, "content") and ctx.content:
+                # Prepend the agent instructions, append synthesized context
+                synthesized = ctx.content
+                logger.debug(
+                    "ContextSynthesizer produced %d tokens (%.0f%% utilization)",
+                    getattr(ctx, "total_tokens", 0),
+                    getattr(ctx, "utilization", 0.0) * 100,
+                )
+                return f"{static_prompt}\n\n--- Context ---\n{synthesized}"
+        except Exception as e:
+            logger.warning(f"ContextSynthesizer failed, using static prompt: {e}")
+
+        return static_prompt
+
+    # ------------------------------------------------------------------
+    # Plan, status & cleanup
+    # ------------------------------------------------------------------
+
     async def get_plan(self) -> list[dict]:
         """
         Get the execution plan, optionally using LLM to generate it.
@@ -507,14 +770,51 @@ class AutonomousSession:
             {"description": "Report completion or escalate issues"},
         ]
 
+    def get_goal_status(self) -> Optional[dict]:
+        """Get current goal status from GoalManager.
+
+        Returns:
+            Dict with goal progress info, or None if GoalManager is not available.
+        """
+        if self._goal_manager is None:
+            return None
+
+        try:
+            # Synchronous access to cached state
+            return {
+                "goal": self.goal,
+                "iteration": self._iteration,
+                "total_cost": self._total_cost,
+                "has_synthesizer": self._context_synthesizer is not None,
+                "has_resource_monitor": self._resource_monitor is not None,
+                "has_escalation_manager": self._escalation_manager is not None,
+            }
+        except Exception:
+            return None
+
     async def close(self) -> None:
-        """Clean up LLMCore resources."""
+        """Clean up all resources."""
+        # Stop ResourceMonitor background task
+        if self._resource_monitor is not None:
+            try:
+                await self._resource_monitor.stop()
+            except Exception as e:
+                logger.debug(f"Error stopping ResourceMonitor: {e}")
+            self._resource_monitor = None
+
+        # Close LLMCore
         if self._llmcore is not None:
             try:
                 await self._llmcore.close()
             except Exception as e:
                 logger.debug(f"Error closing LLMCore (safe to ignore): {e}")
             self._llmcore = None
+
+        # Clear references
+        self._goal_manager = None
+        self._context_synthesizer = None
+        self._recent_source = None
+        self._escalation_manager = None
 
 
 __all__ = ["AutonomousSession", "SessionManager"]

@@ -199,6 +199,11 @@ async def _run_autonomous(
                         description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
                     )
 
+                    # Display resource warning if any
+                    resource_warning = result.get("resource_warning")
+                    if resource_warning:
+                        progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
+
                     # Display the LLM's response if available.
                     # Use progress.print() so output is safely interleaved
                     # with the live progress display.  The previous
@@ -241,12 +246,14 @@ async def _run_autonomous(
             signal.signal(signal.SIGTERM, original_sigterm)
 
         # Display final status
+        goal_status = session.get_goal_status() if session else None
         _display_completion(
             iteration,
             total_cost,
             start_time,
             last_response=last_response,
             pricing_available=pricing_available,
+            goal_status=goal_status,
         )
 
     finally:
@@ -336,6 +343,7 @@ def _display_completion(
     *,
     last_response: str = "",
     pricing_available: bool = True,
+    goal_status: Optional[dict[str, Any]] = None,
 ) -> None:
     """Display completion summary.
 
@@ -345,6 +353,7 @@ def _display_completion(
         start_time: When the operation started (UTC).
         last_response: The final LLM response text (for summary).
         pricing_available: Whether the model had pricing data.
+        goal_status: Optional dict from AutonomousSession.get_goal_status().
     """
     duration = datetime.now(timezone.utc) - start_time
 
@@ -369,6 +378,18 @@ def _display_completion(
         table.add_row("Total cost", f"${total_cost:.4f}")
     else:
         table.add_row("Total cost", "N/A (local model)")
+
+    # Show autonomous infrastructure status if available
+    if goal_status:
+        infra_parts = []
+        if goal_status.get("has_synthesizer"):
+            infra_parts.append("ContextSynthesizer")
+        if goal_status.get("has_resource_monitor"):
+            infra_parts.append("ResourceMonitor")
+        if goal_status.get("has_escalation_manager"):
+            infra_parts.append("EscalationManager")
+        if infra_parts:
+            table.add_row("Infrastructure", ", ".join(infra_parts))
 
     console.print(table)
 
