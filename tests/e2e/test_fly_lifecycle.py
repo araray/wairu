@@ -7,6 +7,7 @@ Validates:
 - Session cleanup happens even on dry-run and on exceptions
 """
 
+import os
 import signal
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -175,6 +176,45 @@ class TestSignalHandlerRestoration:
         restored_handler = signal.getsignal(signal.SIGTERM)
         assert restored_handler is original_handler, "SIGTERM handler was not restored"
 
+    @pytest.mark.asyncio
+    async def test_double_ctrlc_raises_keyboard_interrupt(
+        self,
+        mock_session,
+        mock_session_manager,
+    ):
+        """Second Ctrl+C must raise KeyboardInterrupt to force exit."""
+        # Make iteration slow enough to send two signals
+        call_count = 0
+
+        async def slow_iteration():
+            nonlocal call_count
+            call_count += 1
+            # On first call, simulate two rapid SIGINTs
+            if call_count == 1:
+                os.kill(os.getpid(), signal.SIGINT)  # First: sets flag
+                os.kill(os.getpid(), signal.SIGINT)  # Second: raises
+            return {
+                "goal_complete": False,
+                "needs_escalation": False,
+                "cost": 0.0,
+                "phase": "think",
+            }
+
+        mock_session.run_iteration = AsyncMock(side_effect=slow_iteration)
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            with pytest.raises(KeyboardInterrupt):
+                await _run_autonomous(
+                    goal="test",
+                    config=None,
+                    provider=None,
+                    model=None,
+                    max_iterations=10,
+                    max_hours=1.0,
+                    max_cost=10.0,
+                    dry_run=False,
+                )
+
 
 class TestGoalCompletionStopsLoop:
     """Verify that goal_complete=True stops iteration."""
@@ -238,3 +278,82 @@ class TestGoalCompletionStopsLoop:
             )
 
         assert mock_session.run_iteration.await_count == 3
+
+
+class TestEscalationHandling:
+    """Verify escalation pauses progress and allows user input."""
+
+    @pytest.mark.asyncio
+    async def test_escalation_user_continues(self, mock_session, mock_session_manager):
+        """User typing 'y' at escalation prompt should continue the loop."""
+        call_count = 0
+
+        async def iteration_with_escalation():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return {
+                    "goal_complete": False,
+                    "needs_escalation": True,
+                    "escalation_message": "Need help",
+                    "cost": 0.001,
+                    "phase": "think",
+                }
+            return {
+                "goal_complete": True,
+                "needs_escalation": False,
+                "cost": 0.001,
+                "phase": "think",
+            }
+
+        mock_session.run_iteration = AsyncMock(side_effect=iteration_with_escalation)
+
+        with (
+            patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager),
+            patch("wairu.cli.commands.fly.console.input", return_value="y"),
+        ):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=5,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+            )
+
+        # Should have run 2 iterations: escalation on 1st, complete on 2nd
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_escalation_user_declines(self, mock_session, mock_session_manager):
+        """User typing 'n' at escalation prompt should raise KeyboardInterrupt."""
+        mock_session.run_iteration = AsyncMock(
+            return_value={
+                "goal_complete": False,
+                "needs_escalation": True,
+                "escalation_message": "Need help",
+                "cost": 0.001,
+                "phase": "think",
+            }
+        )
+
+        with (
+            patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager),
+            patch("wairu.cli.commands.fly.console.input", return_value="n"),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                await _run_autonomous(
+                    goal="test",
+                    config=None,
+                    provider=None,
+                    model=None,
+                    max_iterations=5,
+                    max_hours=1.0,
+                    max_cost=10.0,
+                    dry_run=False,
+                )
+
+        # Cleanup still called
+        mock_session.close.assert_awaited_once()

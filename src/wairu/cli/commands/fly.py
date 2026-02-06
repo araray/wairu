@@ -140,8 +140,16 @@ async def _run_autonomous(
 
         def handle_signal(signum: int, frame) -> None:
             nonlocal shutdown_requested
+            if shutdown_requested:
+                # Second Ctrl+C — force exit immediately
+                console.print("\n[red]Forced shutdown.[/red]")
+                signal.signal(signal.SIGINT, original_sigint)
+                signal.signal(signal.SIGTERM, original_sigterm)
+                raise KeyboardInterrupt
             shutdown_requested = True
-            console.print("\n[yellow]Shutdown requested, completing current iteration...[/yellow]")
+            console.print(
+                "\n[yellow]Shutdown requested, completing current iteration... (press Ctrl+C again to force)[/yellow]"
+            )
 
         signal.signal(signal.SIGINT, handle_signal)
         signal.signal(signal.SIGTERM, handle_signal)
@@ -194,7 +202,19 @@ async def _run_autonomous(
 
                     # Check if escalation needed
                     if result.get("needs_escalation", False):
-                        await _handle_escalation(result)
+                        # Stop the Progress spinner before prompting — Rich's
+                        # Live display fights with console.input() for terminal
+                        # control, causing the input to hang.
+                        progress.stop()
+                        try:
+                            await _handle_escalation(
+                                result,
+                                original_sigint,
+                                original_sigterm,
+                                handle_signal,
+                            )
+                        finally:
+                            progress.start()
         finally:
             # Restore signal handlers so Ctrl+C works normally again
             signal.signal(signal.SIGINT, original_sigint)
@@ -247,8 +267,18 @@ async def _show_plan(session, goal: str) -> None:
     console.print("\n[dim]Use without --dry-run to execute[/dim]")
 
 
-async def _handle_escalation(result: dict) -> None:
-    """Handle escalation requiring human input."""
+async def _handle_escalation(
+    result: dict,
+    original_sigint=None,
+    original_sigterm=None,
+    custom_handler=None,
+) -> None:
+    """Handle escalation requiring human input.
+
+    Temporarily restores the original SIGINT handler so that Ctrl+C
+    raises KeyboardInterrupt and breaks out of the blocking input() call,
+    rather than being swallowed by the custom graceful-shutdown handler.
+    """
     console.print("\n[yellow]⚠ Human input required[/yellow]")
     console.print(
         Panel(
@@ -258,8 +288,17 @@ async def _handle_escalation(result: dict) -> None:
         )
     )
 
-    # For now, just prompt for continue/abort
-    response = console.input("[bold]Continue? (y/n):[/bold] ")
+    # Temporarily restore default SIGINT so Ctrl+C raises KeyboardInterrupt
+    # during the blocking console.input() call.
+    if original_sigint is not None:
+        signal.signal(signal.SIGINT, original_sigint)
+    try:
+        response = console.input("[bold]Continue? (y/n):[/bold] ")
+    finally:
+        # Re-install the custom handler for the next iteration
+        if custom_handler is not None:
+            signal.signal(signal.SIGINT, custom_handler)
+
     if response.lower() not in ("y", "yes"):
         raise KeyboardInterrupt("User declined to continue")
 
