@@ -137,11 +137,13 @@ async def _run_interactive(
         session_id=session_id,
     )
 
-    # Initialize REPL session
+    # Initialize REPL session.
+    # Pass the effective (resolved) provider/model so the session always has
+    # the correct values even when no CLI overrides were given.
     repl_session = REPLSession(
         config_path=config,
-        provider=provider,  # Pass CLI override (may be None)
-        model=model,  # Pass CLI override (may be None)
+        provider=effective_provider if effective_provider != "default" else provider,
+        model=effective_model if effective_model != "default" else model,
         session_id=session_id,
         enable_tui=enable_tui,
     )

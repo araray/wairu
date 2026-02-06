@@ -265,7 +265,8 @@ class AutonomousSession:
     Autonomous session for goal-driven execution.
 
     Manages a single autonomous run with a specific goal,
-    tracking progress and handling iterations.
+    tracking progress and handling iterations. Uses LLMCore
+    for actual LLM reasoning via the cognitive cycle.
     """
 
     def __init__(
@@ -291,11 +292,13 @@ class AutonomousSession:
         # Runtime state
         self._iteration = 0
         self._total_cost = 0.0
+        self._llmcore: Optional[Any] = None
         self._cognitive_cycle: Optional[Any] = None
         self._agent_state: Optional[Any] = None
+        self._plan: list[str] = []
 
     async def initialize(self) -> None:
-        """Initialize the autonomous session."""
+        """Initialize the autonomous session with LLMCore and cognitive components."""
         try:
             from llmcore.models import AgentState
 
@@ -309,42 +312,196 @@ class AutonomousSession:
         except ImportError as e:
             logger.warning(f"llmcore not fully available: {e}")
 
+        # Initialize LLMCore for actual LLM calls
+        try:
+            from llmcore.api import LLMCore
+
+            config_overrides = {}
+            if self.provider:
+                config_overrides["llmcore.default_provider"] = self.provider
+            if self.model:
+                config_overrides["llmcore.default_model"] = self.model
+
+            config_path = str(self._manager.config_path) if self._manager.config_path else None
+            self._llmcore = await LLMCore.create(
+                config_file_path=config_path,
+                config_overrides=config_overrides if config_overrides else None,
+            )
+            logger.info("LLMCore initialized for autonomous session")
+
+        except ImportError as e:
+            logger.warning(f"llmcore not available for autonomous mode: {e}")
+        except Exception as e:
+            logger.warning(f"Failed to initialize LLMCore for autonomous mode: {e}")
+
     async def run_iteration(self) -> dict:
         """
         Run one iteration of the cognitive cycle.
 
+        Uses LLMCore.chat() for actual LLM reasoning about the goal.
+        Falls back to a stub result if LLMCore is unavailable.
+
         Returns:
-            Dictionary with iteration results
+            Dictionary with iteration results including:
+            - iteration: current iteration number
+            - phase: current cognitive phase name
+            - response: LLM response text (if available)
+            - goal_complete: whether the goal appears complete
+            - needs_escalation: whether human input is needed
+            - cost: estimated cost for this iteration
         """
         self._iteration += 1
 
-        # Simulate iteration for now (full implementation would use CognitiveCycle)
-        result = {
+        # Use LLMCore for real reasoning if available
+        if self._llmcore is not None:
+            return await self._run_llmcore_iteration()
+
+        # Fallback: stub iteration (no LLM available)
+        logger.warning("LLMCore unavailable, running stub iteration")
+        return {
             "iteration": self._iteration,
-            "phase": "processing",
+            "phase": "stub",
+            "response": None,
             "goal_complete": self._iteration >= self.max_iterations,
             "needs_escalation": False,
-            "cost": 0.001,  # Simulated cost
+            "cost": 0.0,
         }
 
-        self._total_cost += result["cost"]
+    async def _run_llmcore_iteration(self) -> dict:
+        """Run a real cognitive iteration using LLMCore.chat()."""
+        # Build a reasoning prompt for this iteration
+        system_prompt = (
+            "You are an autonomous AI agent executing a goal. "
+            "Analyze the goal, reason about the next step, and provide your "
+            "assessment. If you believe the goal is complete, say 'GOAL_COMPLETE'. "
+            "If you need human input, say 'NEEDS_ESCALATION: <reason>'."
+        )
 
-        return result
+        iteration_prompt = (
+            f"Goal: {self.goal}\n\nIteration: {self._iteration} of {self.max_iterations}\n"
+        )
+
+        if self._plan:
+            plan_text = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(self._plan))
+            iteration_prompt += f"Current plan:\n{plan_text}\n\n"
+
+        iteration_prompt += (
+            "Analyze the goal and describe what action you would take next. "
+            "Be specific and actionable."
+        )
+
+        try:
+            response = await self._llmcore.chat(
+                message=iteration_prompt,
+                session_id=f"fly-{self.session_id}",
+                system_message=system_prompt,
+                provider_name=self.provider,
+                model_name=self.model,
+                enable_rag=False,
+                save_session=True,
+            )
+
+            response_text = str(response) if response else ""
+
+            # Estimate cost from introspection if available
+            cost = 0.0
+            try:
+                info = self._llmcore.get_last_interaction_context_info(f"fly-{self.session_id}")
+                if info and hasattr(info, "total_tokens"):
+                    # Rough estimate: $0.001 per 1K tokens (conservative)
+                    cost = (info.total_tokens or 0) * 0.000001
+            except Exception:
+                pass
+
+            self._total_cost += cost
+
+            # Check for completion/escalation signals in response
+            goal_complete = "GOAL_COMPLETE" in response_text.upper()
+            needs_escalation = "NEEDS_ESCALATION" in response_text.upper()
+            escalation_msg = ""
+            if needs_escalation:
+                parts = response_text.split("NEEDS_ESCALATION:", 1)
+                if len(parts) > 1:
+                    escalation_msg = parts[1].strip()
+
+            return {
+                "iteration": self._iteration,
+                "phase": "think",
+                "response": response_text,
+                "goal_complete": goal_complete,
+                "needs_escalation": needs_escalation,
+                "escalation_message": escalation_msg,
+                "cost": cost,
+            }
+
+        except Exception as e:
+            logger.error(f"LLMCore iteration failed: {e}")
+            return {
+                "iteration": self._iteration,
+                "phase": "error",
+                "response": None,
+                "goal_complete": False,
+                "needs_escalation": True,
+                "escalation_message": f"LLM call failed: {e}",
+                "cost": 0.0,
+            }
 
     async def get_plan(self) -> list[dict]:
         """
-        Get the execution plan.
+        Get the execution plan, optionally using LLM to generate it.
 
         Returns:
             List of plan steps
         """
-        # Return a simulated plan
+        if self._llmcore is not None:
+            try:
+                response = await self._llmcore.chat(
+                    message=(
+                        f"Create a concise 3-5 step plan for this goal:\n\n"
+                        f"Goal: {self.goal}\n\n"
+                        f"Respond with numbered steps only, one per line."
+                    ),
+                    session_id=f"plan-{self.session_id}",
+                    provider_name=self.provider,
+                    model_name=self.model,
+                    enable_rag=False,
+                    save_session=False,
+                )
+
+                response_text = str(response) if response else ""
+                # Parse numbered steps
+                steps = []
+                for line in response_text.strip().split("\n"):
+                    line = line.strip()
+                    if line and (line[0].isdigit() or line.startswith("-")):
+                        # Remove numbering prefix
+                        clean = line.lstrip("0123456789.-) ").strip()
+                        if clean:
+                            steps.append({"description": clean})
+                            self._plan.append(clean)
+
+                if steps:
+                    return steps
+
+            except Exception as e:
+                logger.warning(f"LLM plan generation failed: {e}")
+
+        # Fallback: generic plan
         return [
             {"description": "Analyze goal and decompose into sub-tasks"},
             {"description": "Execute sub-tasks in order"},
             {"description": "Verify results and iterate if needed"},
             {"description": "Report completion or escalate issues"},
         ]
+
+    async def close(self) -> None:
+        """Clean up LLMCore resources."""
+        if self._llmcore is not None:
+            try:
+                await self._llmcore.close()
+            except Exception as e:
+                logger.debug(f"Error closing LLMCore (safe to ignore): {e}")
+            self._llmcore = None
 
 
 __all__ = ["AutonomousSession", "SessionManager"]

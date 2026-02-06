@@ -240,13 +240,15 @@ class REPLCommandHandler:
     async def _cmd_model(self, args: str) -> bool:
         """Show or change model."""
         if not args:
-            # Show current model
-            console.print(f"\n[bold]Current model:[/bold] {self.session.model or 'default'}")
-            console.print(f"[bold]Provider:[/bold] {self.session.provider or 'default'}\n")
+            # Show current model using session info (which resolves from config)
+            info = self.session.get_session_info()
+            console.print(f"\n[bold]Current model:[/bold] {info['model']}")
+            console.print(f"[bold]Provider:[/bold] {info['provider']}\n")
         else:
             # Change model
-            self.session.model = args.strip()
-            console.print(f"[green]✓ Model changed to:[/green] {self.session.model}")
+            new_model = args.strip()
+            self.session.model = new_model
+            console.print(f"[green]✓ Model changed to:[/green] {new_model}")
         return True
 
 

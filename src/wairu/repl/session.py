@@ -237,6 +237,8 @@ class REPLSession:
                 response = await self._llmcore.chat(
                     message=user_message,
                     session_id=self.session_id,
+                    provider_name=self.provider,
+                    model_name=self.model,
                     enable_rag=False,  # Disable RAG for simple chat
                 )
 
@@ -341,22 +343,26 @@ class REPLSession:
 
     def get_session_info(self) -> dict:
         """Get session information for status display."""
-        # Get provider/model from loaded config if available
+        # self.model and self.provider are set from effective values
+        # (config-resolved or CLI-overridden) during initialization.
+        # They may be updated at runtime via /model or /provider commands.
         effective_provider = self.provider
         effective_model = self.model
 
-        if self._config:
-            wairu_config = self._config.get("wairu", {})
-            llmcore_config = self._config.get("llmcore", {})
+        # Fallback to raw config if attributes are somehow unset
+        if not effective_provider or not effective_model:
+            if self._config:
+                wairu_config = self._config.get("wairu", {})
+                llmcore_config = self._config.get("llmcore", {})
 
-            if not effective_provider:
-                effective_provider = wairu_config.get("default_provider") or llmcore_config.get(
-                    "default_provider"
-                )
-            if not effective_model:
-                effective_model = wairu_config.get("default_model") or llmcore_config.get(
-                    "default_model"
-                )
+                if not effective_provider:
+                    effective_provider = wairu_config.get("default_provider") or llmcore_config.get(
+                        "default_provider"
+                    )
+                if not effective_model:
+                    effective_model = wairu_config.get("default_model") or llmcore_config.get(
+                        "default_model"
+                    )
 
         return {
             "session_id": self.session_id,
@@ -470,8 +476,6 @@ class REPLSession:
             self._goal_manager = None
             self._agent_state = None
             self._cognitive_cycle = None
-        except Exception as e:
-            logger.warning(f"Failed to initialize llmcore: {e}")
         except Exception as e:
             logger.warning(f"Failed to initialize llmcore: {e}")
 
