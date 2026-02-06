@@ -1,3 +1,4 @@
+# src/wairu/daemon/__init__.py
 """
 Wairu Daemon Module
 

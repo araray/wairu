@@ -1,3 +1,4 @@
+# src/wairu/cli/commands/run.py
 """
 Wairu Run Command - Interactive REPL Mode
 

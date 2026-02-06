@@ -1,3 +1,4 @@
+# src/wairu/exceptions.py
 """
 Wairu Exceptions Module
 

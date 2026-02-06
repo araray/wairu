@@ -1,3 +1,4 @@
+# src/wairu/plugins/__init__.py
 """
 Wairu Plugins Module
 

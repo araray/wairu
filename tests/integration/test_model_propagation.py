@@ -1,3 +1,4 @@
+# tests/integration/test_model_propagation.py
 """
 Unit tests for model propagation fixes.
 

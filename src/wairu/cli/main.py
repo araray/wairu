@@ -1,3 +1,4 @@
+# src/wairu/cli/main.py
 """
 Wairu CLI Main Entry Point
 

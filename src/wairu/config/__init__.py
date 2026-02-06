@@ -1,3 +1,4 @@
+# src/wairu/config/__init__.py
 """
 Wairu Configuration Module
 

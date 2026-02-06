@@ -1,3 +1,4 @@
+# tests/unit/test_config.py
 """
 Unit tests for Wairu Config module.
 

@@ -1,3 +1,4 @@
+# tests/integration/test_cli_integration.py
 """
 Integration tests for Wairu CLI.
 

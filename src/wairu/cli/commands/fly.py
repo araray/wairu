@@ -1,3 +1,4 @@
+# src/wairu/cli/commands/fly.py
 """
 Wairu Fly Command - Autonomous Operation Mode
 

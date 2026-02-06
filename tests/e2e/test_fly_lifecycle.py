@@ -1,3 +1,4 @@
+# tests/e2e/test_fly_lifecycle.py
 """
 Tests for fly.py autonomous mode lifecycle.
 

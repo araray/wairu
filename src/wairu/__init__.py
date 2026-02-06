@@ -1,3 +1,4 @@
+# src/wairu/__init__.py
 """
 Wairu - Agentic CLI for AI-Assisted Development
 

@@ -1,3 +1,4 @@
+# src/wairu/cli/__init__.py
 """
 Wairu CLI Module
 

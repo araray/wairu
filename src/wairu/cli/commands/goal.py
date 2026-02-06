@@ -1,3 +1,4 @@
+# src/wairu/cli/commands/goal.py
 """
 Wairu Goal Command
 

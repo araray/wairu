@@ -1,3 +1,4 @@
+# src/wairu/cli/commands/status.py
 """
 Wairu Status Command
 

@@ -1,3 +1,4 @@
+# tests/integration/test_autonomous_infrastructure.py
 """
 Unit tests for AutonomousSession autonomous infrastructure integration.
 

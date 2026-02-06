@@ -1,3 +1,4 @@
+# tests/integration/test_autonomous_session.py
 """
 Unit tests for AutonomousSession LLMCore integration.
 

@@ -1,3 +1,4 @@
+# tests/unit/test_cli.py
 """
 Unit tests for Wairu CLI module.
 

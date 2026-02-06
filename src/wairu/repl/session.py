@@ -1,3 +1,4 @@
+# src/wairu/repl/session.py
 """
 Wairu REPL Session Manager
 

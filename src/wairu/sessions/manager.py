@@ -1,3 +1,4 @@
+# src/wairu/sessions/manager.py
 """
 Wairu Session Manager
 

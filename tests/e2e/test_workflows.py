@@ -1,3 +1,4 @@
+# tests/e2e/test_workflows.py
 """
 End-to-end tests for Wairu CLI.
 

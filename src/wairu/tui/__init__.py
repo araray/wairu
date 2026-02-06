@@ -1,3 +1,4 @@
+# src/wairu/tui/__init__.py
 """
 Wairu TUI Module
 

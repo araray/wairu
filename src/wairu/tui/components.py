@@ -1,3 +1,4 @@
+# src/wairu/tui/components.py
 """
 Wairu TUI Components
 

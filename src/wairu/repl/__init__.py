@@ -1,3 +1,4 @@
+# src/wairu/repl/__init__.py
 """
 Wairu REPL Module
 
