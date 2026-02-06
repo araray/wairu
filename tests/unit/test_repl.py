@@ -5,11 +5,10 @@ Tests the REPL session, command handling, and interaction flow.
 """
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
 from wairu.repl.session import REPLSession
 

@@ -15,8 +15,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from wairu.exceptions import SessionError
-
 logger = logging.getLogger(__name__)
 
 
@@ -349,4 +347,4 @@ class AutonomousSession:
         ]
 
 
-__all__ = ["SessionManager", "AutonomousSession"]
+__all__ = ["AutonomousSession", "SessionManager"]

@@ -9,7 +9,6 @@ Rich-based terminal UI components for Wairu:
 """
 
 import threading
-import time
 from typing import Optional
 
 from rich.console import Console
@@ -274,14 +273,14 @@ def create_goal_panel(
 
 __all__ = [
     "ThinkingSpinner",
-    "display_welcome",
-    "display_assistant_message",
-    "display_user_message",
-    "display_error",
-    "display_warning",
-    "display_system_message",
-    "display_code",
+    "create_goal_panel",
     "create_progress_panel",
     "create_status_table",
-    "create_goal_panel",
+    "display_assistant_message",
+    "display_code",
+    "display_error",
+    "display_system_message",
+    "display_user_message",
+    "display_warning",
+    "display_welcome",
 ]

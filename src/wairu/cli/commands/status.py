@@ -18,11 +18,9 @@ from pathlib import Path
 from typing import Optional
 
 from rich.console import Console
-from rich.panel import Panel
 from rich.table import Table
 
 from wairu import __version__
-from wairu.exceptions import ConfigurationError
 
 logger = logging.getLogger(__name__)
 console = Console()

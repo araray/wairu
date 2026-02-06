@@ -8,7 +8,6 @@ Run with: pytest tests/e2e/ -v --run-e2e
 """
 
 import os
-from unittest.mock import patch
 
 import pytest
 

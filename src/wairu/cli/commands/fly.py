@@ -23,13 +23,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from rich.console import Console
-from rich.live import Live
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 from rich.table import Table
 
-from wairu.exceptions import GoalError, TimeoutError
-from wairu.tui.components import create_progress_panel, display_error
+from wairu.tui.components import display_error
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -60,7 +58,7 @@ def fly_command(
         dry_run: If True, plan only without executing
         early_config: Pre-loaded config dict (to avoid re-loading)
     """
-    console.print(f"\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
+    console.print("\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
 
     if dry_run:

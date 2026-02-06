@@ -12,22 +12,18 @@ the Darwin cognitive cycle. It handles:
 This is the core of Wairu's interactive mode.
 """
 
-import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.history import FileHistory
 from rich.console import Console
-from rich.live import Live
-from rich.markdown import Markdown
-from rich.panel import Panel
 
-from wairu.exceptions import ConfigurationError, SessionError
+from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
 from wairu.tui.components import (
     ThinkingSpinner,

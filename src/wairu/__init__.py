@@ -37,11 +37,11 @@ from wairu.exceptions import (
 )
 
 __all__ = [
-    "__version__",
-    "__author__",
-    "__license__",
-    "WairuError",
-    "SessionError",
     "ConfigurationError",
     "PluginError",
+    "SessionError",
+    "WairuError",
+    "__author__",
+    "__license__",
+    "__version__",
 ]

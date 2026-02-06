@@ -6,7 +6,7 @@ Commands are prefixed with / to distinguish from regular chat messages.
 """
 
 import logging
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable
 
 from rich.console import Console
 from rich.panel import Panel

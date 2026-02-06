@@ -16,8 +16,8 @@ from wairu.cli.commands.run import run_command
 from wairu.cli.commands.status import status_command
 
 __all__ = [
-    "run_command",
     "fly_command",
-    "status_command",
     "goal_command",
+    "run_command",
+    "status_command",
 ]

@@ -15,9 +15,9 @@ from wairu.tui.components import (
 
 __all__ = [
     "ThinkingSpinner",
-    "display_welcome",
+    "create_progress_panel",
     "display_assistant_message",
     "display_error",
     "display_system_message",
-    "create_progress_panel",
+    "display_welcome",
 ]
