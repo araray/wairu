@@ -1,0 +1,240 @@
+"""
+Tests for fly.py autonomous mode lifecycle.
+
+Validates:
+- Signal handlers are saved/restored so Ctrl+C works after loop exits
+- Autonomous session is properly closed (LLMCore connections released)
+- Session cleanup happens even on dry-run and on exceptions
+"""
+
+import signal
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from wairu.cli.commands.fly import _run_autonomous
+
+
+@pytest.fixture
+def mock_session():
+    """Create a mock AutonomousSession with AsyncMock methods."""
+    session = MagicMock()
+    session.session_id = "test-fly-session"
+    session.goal = "Test goal"
+    session.close = AsyncMock()
+    session.get_plan = AsyncMock(return_value=[{"description": "Step 1"}])
+    session.run_iteration = AsyncMock(
+        return_value={
+            "iteration": 1,
+            "goal_complete": True,
+            "needs_escalation": False,
+            "cost": 0.001,
+            "phase": "think",
+        }
+    )
+    return session
+
+
+@pytest.fixture
+def mock_session_manager(mock_session):
+    """Create a mock SessionManager that returns mock_session."""
+    manager = MagicMock()
+    manager.create_autonomous_session = AsyncMock(return_value=mock_session)
+    manager.close = AsyncMock()
+    return manager
+
+
+class TestSessionCleanup:
+    """Verify autonomous session and manager are properly closed."""
+
+    @pytest.mark.asyncio
+    async def test_session_closed_on_completion(self, mock_session, mock_session_manager):
+        """Session.close() must be called after normal completion."""
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+            )
+
+        mock_session.close.assert_awaited_once()
+        mock_session_manager.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_session_closed_on_dry_run(self, mock_session, mock_session_manager):
+        """Session.close() must be called even for dry-run."""
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=True,
+            )
+
+        mock_session.close.assert_awaited_once()
+        mock_session_manager.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_session_closed_on_iteration_error(self, mock_session, mock_session_manager):
+        """Session.close() must be called even when iteration raises."""
+        mock_session.run_iteration = AsyncMock(side_effect=RuntimeError("LLM failed"))
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            with pytest.raises(RuntimeError, match="LLM failed"):
+                await _run_autonomous(
+                    goal="test",
+                    config=None,
+                    provider=None,
+                    model=None,
+                    max_iterations=3,
+                    max_hours=1.0,
+                    max_cost=10.0,
+                    dry_run=False,
+                )
+
+        # Cleanup still happened
+        mock_session.close.assert_awaited_once()
+        mock_session_manager.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_manager_closed_when_session_creation_fails(self, mock_session_manager):
+        """Manager.close() called even when session creation fails."""
+        mock_session_manager.create_autonomous_session = AsyncMock(
+            side_effect=RuntimeError("Config error")
+        )
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            with pytest.raises(RuntimeError, match="Config error"):
+                await _run_autonomous(
+                    goal="test",
+                    config=None,
+                    provider=None,
+                    model=None,
+                    max_iterations=1,
+                    max_hours=1.0,
+                    max_cost=10.0,
+                    dry_run=False,
+                )
+
+        # Session was never created, so no session.close(), but manager cleanup runs
+        mock_session_manager.close.assert_awaited_once()
+
+
+class TestSignalHandlerRestoration:
+    """Verify SIGINT/SIGTERM handlers are restored after the loop."""
+
+    @pytest.mark.asyncio
+    async def test_sigint_restored_after_normal_run(self, mock_session, mock_session_manager):
+        """SIGINT handler must be restored so Ctrl+C works after the loop."""
+        original_handler = signal.getsignal(signal.SIGINT)
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+            )
+
+        restored_handler = signal.getsignal(signal.SIGINT)
+        assert restored_handler is original_handler, (
+            "SIGINT handler was not restored — process would hang on Ctrl+C"
+        )
+
+    @pytest.mark.asyncio
+    async def test_sigterm_restored_after_normal_run(self, mock_session, mock_session_manager):
+        """SIGTERM handler must be restored after the loop."""
+        original_handler = signal.getsignal(signal.SIGTERM)
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+            )
+
+        restored_handler = signal.getsignal(signal.SIGTERM)
+        assert restored_handler is original_handler, "SIGTERM handler was not restored"
+
+
+class TestGoalCompletionStopsLoop:
+    """Verify that goal_complete=True stops iteration."""
+
+    @pytest.mark.asyncio
+    async def test_stops_on_goal_complete(self, mock_session, mock_session_manager):
+        """Loop should stop immediately when goal_complete is True."""
+        call_count = 0
+
+        async def iteration_side_effect():
+            nonlocal call_count
+            call_count += 1
+            return {
+                "iteration": call_count,
+                "goal_complete": call_count >= 2,
+                "needs_escalation": False,
+                "cost": 0.001,
+                "phase": "think",
+            }
+
+        mock_session.run_iteration = AsyncMock(side_effect=iteration_side_effect)
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=10,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+            )
+
+        # Should have run exactly 2 iterations (goal complete on 2nd)
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_stops_on_max_iterations(self, mock_session, mock_session_manager):
+        """Loop should stop when max_iterations is reached."""
+        mock_session.run_iteration = AsyncMock(
+            return_value={
+                "iteration": 1,
+                "goal_complete": False,
+                "needs_escalation": False,
+                "cost": 0.001,
+                "phase": "think",
+            }
+        )
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=3,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+            )
+
+        assert mock_session.run_iteration.await_count == 3

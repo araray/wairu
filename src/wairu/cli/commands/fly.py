@@ -113,6 +113,7 @@ async def _run_autonomous(
 
     # Initialize session manager
     session_manager = SessionManager(config_path=config)
+    session = None
 
     try:
         # Create autonomous session
@@ -130,8 +131,12 @@ async def _run_autonomous(
             await _show_plan(session, goal)
             return
 
-        # Set up signal handlers for graceful shutdown
+        # Set up signal handlers for graceful shutdown.
+        # Save originals so we can restore after the loop — otherwise
+        # Ctrl+C does nothing once the loop exits and the process hangs.
         shutdown_requested = False
+        original_sigint = signal.getsignal(signal.SIGINT)
+        original_sigterm = signal.getsignal(signal.SIGTERM)
 
         def handle_signal(signum: int, frame) -> None:
             nonlocal shutdown_requested
@@ -145,56 +150,64 @@ async def _run_autonomous(
         iteration = 0
         total_cost = 0.0
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            console=console,
-        ) as progress:
-            task = progress.add_task(
-                f"[cyan]Working on: {goal[:50]}...",
-                total=max_iterations,
-            )
-
-            while iteration < max_iterations and not shutdown_requested:
-                # Check deadline
-                if datetime.now(timezone.utc) >= deadline:
-                    console.print("[yellow]Deadline reached[/yellow]")
-                    break
-
-                # Check cost
-                if total_cost >= max_cost:
-                    console.print("[yellow]Cost limit reached[/yellow]")
-                    break
-
-                # Run one iteration
-                result = await session.run_iteration()
-
-                iteration += 1
-                total_cost += result.get("cost", 0.0)
-
-                # Update progress
-                progress.update(
-                    task,
-                    advance=1,
-                    description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
+        try:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                console=console,
+            ) as progress:
+                task = progress.add_task(
+                    f"[cyan]Working on: {goal[:50]}...",
+                    total=max_iterations,
                 )
 
-                # Check if goal is complete
-                if result.get("goal_complete", False):
-                    console.print("\n[green]✓ Goal completed![/green]")
-                    break
+                while iteration < max_iterations and not shutdown_requested:
+                    # Check deadline
+                    if datetime.now(timezone.utc) >= deadline:
+                        console.print("[yellow]Deadline reached[/yellow]")
+                        break
 
-                # Check if escalation needed
-                if result.get("needs_escalation", False):
-                    await _handle_escalation(result)
+                    # Check cost
+                    if total_cost >= max_cost:
+                        console.print("[yellow]Cost limit reached[/yellow]")
+                        break
+
+                    # Run one iteration
+                    result = await session.run_iteration()
+
+                    iteration += 1
+                    total_cost += result.get("cost", 0.0)
+
+                    # Update progress
+                    progress.update(
+                        task,
+                        advance=1,
+                        description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
+                    )
+
+                    # Check if goal is complete
+                    if result.get("goal_complete", False):
+                        console.print("\n[green]✓ Goal completed![/green]")
+                        break
+
+                    # Check if escalation needed
+                    if result.get("needs_escalation", False):
+                        await _handle_escalation(result)
+        finally:
+            # Restore signal handlers so Ctrl+C works normally again
+            signal.signal(signal.SIGINT, original_sigint)
+            signal.signal(signal.SIGTERM, original_sigterm)
 
         # Display final status
         _display_completion(iteration, total_cost, start_time)
 
     finally:
-        # Cleanup
+        # Cleanup: close autonomous session first (shuts down LLMCore
+        # connections), then the session manager
+        if session is not None:
+            await session.close()
         await session_manager.close()
 
 

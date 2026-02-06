@@ -110,6 +110,7 @@ class TestFlyIntegration:
             mock_session = MagicMock()
             mock_session.session_id = "test-session"
             mock_session.goal = "Test dry run"
+            mock_session.close = AsyncMock()
             mock_session.get_plan = AsyncMock(
                 return_value=[
                     {"description": "Step 1: Analyze"},
