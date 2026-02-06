@@ -403,13 +403,25 @@ class AutonomousSession:
 
             response_text = str(response) if response else ""
 
-            # Estimate cost from introspection if available
+            # Compute cost using model card pricing.  Returns $0 for local
+            # models like Ollama that have no pricing data.
             cost = 0.0
+            pricing_available = True
             try:
                 info = self._llmcore.get_last_interaction_context_info(f"fly-{self.session_id}")
-                if info and hasattr(info, "total_tokens"):
-                    # Rough estimate: $0.001 per 1K tokens (conservative)
-                    cost = (info.total_tokens or 0) * 0.000001
+                if info and hasattr(info, "prompt_tokens") and hasattr(info, "completion_tokens"):
+                    estimate = self._llmcore.estimate_cost(
+                        provider_name=info.provider or self.provider or "ollama",
+                        model_name=info.model or self.model or "",
+                        prompt_tokens=info.prompt_tokens or 0,
+                        completion_tokens=info.completion_tokens or 0,
+                    )
+                    if estimate.pricing_source == "unavailable":
+                        # Local model with no pricing — cost is meaningless
+                        cost = 0.0
+                        pricing_available = False
+                    else:
+                        cost = estimate.total_cost
             except Exception:
                 pass
 
@@ -432,6 +444,7 @@ class AutonomousSession:
                 "needs_escalation": needs_escalation,
                 "escalation_message": escalation_msg,
                 "cost": cost,
+                "pricing_available": pricing_available,
             }
 
         except Exception as e:

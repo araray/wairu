@@ -157,6 +157,8 @@ async def _run_autonomous(
         # Run the cognitive cycle
         iteration = 0
         total_cost = 0.0
+        last_response = ""
+        pricing_available = True  # assume true until proven otherwise
 
         try:
             with Progress(
@@ -187,6 +189,8 @@ async def _run_autonomous(
 
                     iteration += 1
                     total_cost += result.get("cost", 0.0)
+                    if not result.get("pricing_available", True):
+                        pricing_available = False
 
                     # Update progress
                     progress.update(
@@ -194,6 +198,22 @@ async def _run_autonomous(
                         advance=1,
                         description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
                     )
+
+                    # Display the LLM's response if available.
+                    # Use progress.print() so output is safely interleaved
+                    # with the live progress display.  The previous
+                    # stop() → console.print() → start() approach caused
+                    # the Panel to be trampled by the next Progress redraw.
+                    response_text = result.get("response", "")
+                    if response_text:
+                        progress.print(
+                            Panel(
+                                response_text.strip(),
+                                title=f"[bold]Iteration {iteration}[/bold]",
+                                border_style="blue",
+                            )
+                        )
+                        last_response = response_text
 
                     # Check if goal is complete
                     if result.get("goal_complete", False):
@@ -221,7 +241,13 @@ async def _run_autonomous(
             signal.signal(signal.SIGTERM, original_sigterm)
 
         # Display final status
-        _display_completion(iteration, total_cost, start_time)
+        _display_completion(
+            iteration,
+            total_cost,
+            start_time,
+            last_response=last_response,
+            pricing_available=pricing_available,
+        )
 
     finally:
         # Cleanup: close autonomous session first (shuts down LLMCore
@@ -307,9 +333,30 @@ def _display_completion(
     iterations: int,
     total_cost: float,
     start_time: datetime,
+    *,
+    last_response: str = "",
+    pricing_available: bool = True,
 ) -> None:
-    """Display completion summary."""
+    """Display completion summary.
+
+    Args:
+        iterations: Number of iterations completed.
+        total_cost: Accumulated cost across iterations.
+        start_time: When the operation started (UTC).
+        last_response: The final LLM response text (for summary).
+        pricing_available: Whether the model had pricing data.
+    """
     duration = datetime.now(timezone.utc) - start_time
+
+    # Show the last LLM response as a final summary if available
+    if last_response:
+        console.print(
+            Panel(
+                last_response.strip(),
+                title="[bold]Final Response[/bold]",
+                border_style="green",
+            )
+        )
 
     console.print("\n[bold]Operation Summary[/bold]")
     table = Table(box=None)
@@ -318,7 +365,10 @@ def _display_completion(
 
     table.add_row("Iterations", str(iterations))
     table.add_row("Duration", str(duration).split(".")[0])
-    table.add_row("Total cost", f"${total_cost:.4f}")
+    if pricing_available and total_cost > 0:
+        table.add_row("Total cost", f"${total_cost:.4f}")
+    else:
+        table.add_row("Total cost", "N/A (local model)")
 
     console.print(table)
 

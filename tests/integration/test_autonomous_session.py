@@ -320,7 +320,7 @@ class TestEscalationDetection:
 
 
 class TestCostTracking:
-    """Test cost tracking from ContextPreparationDetails."""
+    """Test cost tracking via LLMCore.estimate_cost() and model card pricing."""
 
     @pytest.fixture
     def session_with_llm(self, auto_session):
@@ -330,17 +330,47 @@ class TestCostTracking:
         auto_session._llmcore = mock_llm
         return auto_session
 
-    async def test_cost_from_context_info(self, session_with_llm):
-        """Cost is computed from total_tokens in ContextPreparationDetails."""
+    async def test_cost_zero_for_local_model(self, session_with_llm):
+        """Local models (Ollama) have no pricing → cost is $0."""
         mock_info = MagicMock()
-        mock_info.total_tokens = 1000
+        mock_info.prompt_tokens = 500
+        mock_info.completion_tokens = 500
+        mock_info.provider = "ollama"
+        mock_info.model = "qwen3:4b"
         session_with_llm._llmcore.get_last_interaction_context_info = MagicMock(
             return_value=mock_info
         )
 
+        # estimate_cost returns a CostEstimate with total_cost=0 and
+        # pricing_source="unavailable" for local models
+        mock_estimate = MagicMock()
+        mock_estimate.total_cost = 0.0
+        mock_estimate.pricing_source = "unavailable"
+        session_with_llm._llmcore.estimate_cost = MagicMock(return_value=mock_estimate)
+
         result = await session_with_llm.run_iteration()
-        # 1000 * 0.000001 = 0.001
-        assert result["cost"] == pytest.approx(0.001)
+        assert result["cost"] == 0.0
+        assert result["pricing_available"] is False
+
+    async def test_cost_from_cloud_model_pricing(self, session_with_llm):
+        """Cloud models with pricing return real cost from estimate_cost()."""
+        mock_info = MagicMock()
+        mock_info.prompt_tokens = 1000
+        mock_info.completion_tokens = 500
+        mock_info.provider = "anthropic"
+        mock_info.model = "claude-sonnet-4"
+        session_with_llm._llmcore.get_last_interaction_context_info = MagicMock(
+            return_value=mock_info
+        )
+
+        mock_estimate = MagicMock()
+        mock_estimate.total_cost = 0.0045  # Realistic cloud cost
+        mock_estimate.pricing_source = "model_card"
+        session_with_llm._llmcore.estimate_cost = MagicMock(return_value=mock_estimate)
+
+        result = await session_with_llm.run_iteration()
+        assert result["cost"] == pytest.approx(0.0045)
+        assert result["pricing_available"] is True
 
     async def test_cost_zero_when_no_info(self, session_with_llm):
         """Cost is 0.0 when context info is unavailable."""
@@ -352,16 +382,24 @@ class TestCostTracking:
     async def test_cumulative_cost_tracking(self, session_with_llm):
         """Total cost accumulates across iterations."""
         mock_info = MagicMock()
-        mock_info.total_tokens = 500
+        mock_info.prompt_tokens = 500
+        mock_info.completion_tokens = 200
+        mock_info.provider = "anthropic"
+        mock_info.model = "claude-sonnet-4"
         session_with_llm._llmcore.get_last_interaction_context_info = MagicMock(
             return_value=mock_info
         )
 
+        mock_estimate = MagicMock()
+        mock_estimate.total_cost = 0.002
+        mock_estimate.pricing_source = "model_card"
+        session_with_llm._llmcore.estimate_cost = MagicMock(return_value=mock_estimate)
+
         await session_with_llm.run_iteration()
         await session_with_llm.run_iteration()
 
-        # 500 * 0.000001 * 2 = 0.001
-        assert session_with_llm._total_cost == pytest.approx(0.001)
+        # 0.002 * 2 iterations = 0.004
+        assert session_with_llm._total_cost == pytest.approx(0.004)
 
 
 # ---------------------------------------------------------------------------
