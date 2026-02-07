@@ -388,21 +388,26 @@ class AutonomousSession:
 
             goal_store_path = self._manager._data_dir / "llmcore_goals.json"
             store = GoalStore(str(goal_store_path))
-            self._goal_manager = GoalManager(storage=store)
+            # Pass LLMCore as llm_provider so goal decomposition can work
+            self._goal_manager = GoalManager(
+                storage=store,
+                llm_provider=self._llmcore,
+            )
             await self._goal_manager.initialize()
 
-            # Set the primary goal — may trigger decomposition
+            # Set the primary goal — don't auto-decompose by default
+            # (decomposition requires an LLM call per sub-goal)
             try:
                 await self._goal_manager.set_primary_goal(
                     self.goal,
-                    decompose=False,  # Don't decompose by default (costs LLM call)
+                    auto_decompose=False,
                 )
                 logger.info("GoalManager: primary goal set")
             except TypeError:
                 # Older GoalManager.set_primary_goal() may not accept
-                # decompose kwarg — fall back to basic set
+                # auto_decompose kwarg — fall back to basic set
                 await self._goal_manager.set_primary_goal(self.goal)
-                logger.info("GoalManager: primary goal set (no decompose param)")
+                logger.info("GoalManager: primary goal set (no auto_decompose param)")
             except Exception as e:
                 logger.warning(f"GoalManager: failed to set primary goal: {e}")
 
@@ -572,25 +577,52 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"RecentContextSource update failed: {e}")
 
-        # Record usage in ResourceMonitor
+        # Record usage in ResourceMonitor (tokens + cost)
         cost = result.get("cost", 0.0)
         if self._resource_monitor is not None:
             try:
-                self._resource_monitor.record_usage(cost_usd=cost)
+                self._resource_monitor.record_usage(
+                    tokens=result.get("tokens", 0),
+                    cost_usd=cost,
+                )
             except Exception as e:
                 logger.debug(f"ResourceMonitor record_usage failed: {e}")
 
         # Update GoalManager progress
         if self._goal_manager is not None:
             try:
+                phase = result.get("phase", "")
                 goal_complete = result.get("goal_complete", False)
-                if goal_complete:
+
+                if phase == "error":
+                    # Report failure so GoalManager tracks attempts/backoff
+                    active = await self._goal_manager.get_active_goals()
+                    for g in active:
+                        await self._goal_manager.report_failure(
+                            g.id,
+                            reason=result.get("escalation_message", "iteration error"),
+                        )
+                        break
+                elif goal_complete:
+                    # Mark first active goal as completed (progress → 1.0)
                     active = await self._goal_manager.get_active_goals()
                     for g in active:
                         await self._goal_manager.report_success(
-                            g.id, result=response_text[:200] if response_text else "completed"
+                            g.id,
+                            progress_delta=1.0,
+                            notes=response_text[:200] if response_text else "completed",
                         )
-                        break  # Mark first active goal as complete
+                        break
+                elif response_text:
+                    # Incremental progress for successful non-completing iterations
+                    active = await self._goal_manager.get_active_goals()
+                    for g in active:
+                        await self._goal_manager.report_success(
+                            g.id,
+                            progress_delta=0.1,
+                            notes=f"Iteration {self._iteration}",
+                        )
+                        break
             except Exception as e:
                 logger.debug(f"GoalManager update failed: {e}")
 
@@ -632,10 +664,12 @@ class AutonomousSession:
             # Compute cost using model card pricing.  Returns $0 for local
             # models like Ollama that have no pricing data.
             cost = 0.0
+            total_tokens = 0
             pricing_available = True
             try:
                 info = self._llmcore.get_last_interaction_context_info(f"fly-{self.session_id}")
                 if info and hasattr(info, "prompt_tokens") and hasattr(info, "completion_tokens"):
+                    total_tokens = (info.prompt_tokens or 0) + (info.completion_tokens or 0)
                     estimate = self._llmcore.estimate_cost(
                         provider_name=info.provider or self.provider or "ollama",
                         model_name=info.model or self.model or "",
@@ -670,6 +704,7 @@ class AutonomousSession:
                 "needs_escalation": needs_escalation,
                 "escalation_message": escalation_msg,
                 "cost": cost,
+                "tokens": total_tokens,
                 "pricing_available": pricing_available,
             }
 
@@ -683,6 +718,7 @@ class AutonomousSession:
                 "needs_escalation": True,
                 "escalation_message": f"LLM call failed: {e}",
                 "cost": 0.0,
+                "tokens": 0,
             }
 
     async def _build_system_prompt(self) -> str:

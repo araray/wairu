@@ -407,6 +407,35 @@ def goal(
     )
 
 
+@app.command(name="config")
+def config(
+    ctx: typer.Context,
+    action: str = typer.Argument(
+        "show",
+        help="Action: show, edit, validate, path",
+    ),
+) -> None:
+    """
+    Configuration management.
+
+    [bold]Actions:[/bold]
+        show       Display effective configuration with source annotations
+        edit       Open user config file in $EDITOR
+        validate   Check config syntax and values
+        path       Print config file locations
+
+    [bold]Examples:[/bold]
+        wairu config
+        wairu config show
+        wairu config edit
+        wairu config validate
+    """
+    from wairu.cli.commands.config import config_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    config_command(action=action, config=config_path)
+
+
 @app.command()
 def init(
     ctx: typer.Context,
