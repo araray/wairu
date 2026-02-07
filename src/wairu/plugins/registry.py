@@ -1,0 +1,331 @@
+# src/wairu/plugins/registry.py
+"""
+Plugin Registry — Discovers, loads, and manages plugins.
+
+Plugins can come from three sources:
+
+1. **Built-in plugins** — shipped with Wairu (``wairu.plugins.builtin``).
+2. **User plugins** — dropped into ``~/.wairu/plugins/<name>/``.
+3. **Installed packages** — any package registering the
+   ``wairu.plugins`` entry-point group.
+
+Lifecycle::
+
+    registry = PluginRegistry()
+    await registry.discover_and_load()
+
+    tools = registry.get_all_tools()          # from enabled plugins
+    registry.disable("shell")                 # disable at runtime
+    await registry.shutdown()                 # cleanup on exit
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.metadata
+import importlib.util
+import logging
+from pathlib import Path
+from typing import Any, Type
+
+from wairu.plugins.base import PluginMetadata, ToolDefinition, WairuPlugin
+
+logger = logging.getLogger(__name__)
+
+
+class PluginRegistry:
+    """Registry for Wairu plugins.
+
+    Manages the full plugin lifecycle: discovery → loading →
+    initialisation → enable / disable → shutdown.
+
+    Args:
+        user_plugin_dir: Directory for user-installed plugins.
+            Defaults to ``~/.wairu/plugins``.
+        auto_enable_builtin: Whether built-in plugins are enabled
+            automatically after loading.
+        plugin_config: Mapping of plugin name → config dict, typically
+            sourced from ``[wairu.plugins.<name>]`` TOML sections.
+    """
+
+    def __init__(
+        self,
+        user_plugin_dir: Path | None = None,
+        auto_enable_builtin: bool = True,
+        plugin_config: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        self.user_plugin_dir: Path = user_plugin_dir or (Path.home() / ".wairu" / "plugins")
+        self.auto_enable_builtin: bool = auto_enable_builtin
+        self._plugin_config: dict[str, dict[str, Any]] = plugin_config or {}
+
+        # plugin name → live instance
+        self._plugins: dict[str, WairuPlugin] = {}
+        # plugin name → class (for potential re-instantiation)
+        self._plugin_classes: dict[str, Type[WairuPlugin]] = {}
+        # set of enabled plugin names
+        self._enabled: set[str] = set()
+
+    # ------------------------------------------------------------------
+    # Discovery & loading
+    # ------------------------------------------------------------------
+
+    async def discover_and_load(self) -> None:
+        """Discover and load all available plugins.
+
+        Searches three sources in order:
+        1. Built-in plugins (``wairu.plugins.builtin.BUILTIN_PLUGINS``).
+        2. User plugins (``~/.wairu/plugins/``).
+        3. Installed packages (``wairu.plugins`` entry-point group).
+        """
+        # 1. Built-in plugins
+        await self._load_builtin_plugins()
+
+        # 2. User plugins
+        await self._load_user_plugins()
+
+        # 3. Installed packages
+        await self._load_installed_plugins()
+
+        logger.info(
+            "Loaded %d plugin(s): %s",
+            len(self._plugins),
+            ", ".join(sorted(self._plugins.keys())) or "(none)",
+        )
+
+    async def _load_builtin_plugins(self) -> None:
+        """Load built-in plugins from ``wairu.plugins.builtin``."""
+        try:
+            from wairu.plugins.builtin import BUILTIN_PLUGINS
+
+            for plugin_class in BUILTIN_PLUGINS:
+                await self._load_plugin_class(plugin_class, source="builtin")
+                if self.auto_enable_builtin:
+                    self._enabled.add(plugin_class.name)
+        except ImportError:
+            logger.debug("No built-in plugins found (wairu.plugins.builtin import failed)")
+        except Exception as e:
+            logger.warning("Failed to load built-in plugins: %s", e)
+
+    async def _load_user_plugins(self) -> None:
+        """Load plugins from the user plugin directory.
+
+        Each sub-directory must contain an ``__init__.py`` that defines a
+        :class:`WairuPlugin` subclass.
+        """
+        if not self.user_plugin_dir.exists():
+            return
+
+        for plugin_dir in sorted(self.user_plugin_dir.iterdir()):
+            if not plugin_dir.is_dir():
+                continue
+
+            init_file = plugin_dir / "__init__.py"
+            if not init_file.exists():
+                continue
+
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    plugin_dir.name,
+                    init_file,
+                )
+                if spec is None or spec.loader is None:
+                    continue
+
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)  # type: ignore[union-attr]
+
+                # Find the first WairuPlugin subclass in the module.
+                for attr_name in dir(module):
+                    attr = getattr(module, attr_name)
+                    if (
+                        isinstance(attr, type)
+                        and issubclass(attr, WairuPlugin)
+                        and attr is not WairuPlugin
+                    ):
+                        await self._load_plugin_class(attr, source=f"user:{plugin_dir.name}")
+                        break
+
+            except Exception as e:
+                logger.error("Failed to load user plugin %s: %s", plugin_dir.name, e)
+
+    async def _load_installed_plugins(self) -> None:
+        """Load plugins from installed packages via entry-points.
+
+        Packages register plugins using the ``wairu.plugins`` entry-point
+        group in their ``pyproject.toml``::
+
+            [project.entry-points."wairu.plugins"]
+            moltbook = "wairu_plugin_moltbook:MoltbookPlugin"
+        """
+        try:
+            entry_points = importlib.metadata.entry_points()
+
+            # Python 3.12+ / 3.10+ with select()
+            if hasattr(entry_points, "select"):
+                wairu_plugins = entry_points.select(group="wairu.plugins")
+            else:
+                wairu_plugins = entry_points.get("wairu.plugins", [])  # type: ignore[assignment]
+
+            for ep in wairu_plugins:
+                try:
+                    plugin_class = ep.load()
+                    await self._load_plugin_class(plugin_class, source=f"entrypoint:{ep.name}")
+                except Exception as e:
+                    logger.error("Failed to load plugin entry-point %s: %s", ep.name, e)
+
+        except Exception as e:
+            logger.warning("Failed to discover installed plugins: %s", e)
+
+    async def _load_plugin_class(
+        self,
+        plugin_class: Type[WairuPlugin],
+        *,
+        source: str = "unknown",
+        config: dict[str, Any] | None = None,
+    ) -> None:
+        """Instantiate, initialise, and register a single plugin class.
+
+        Args:
+            plugin_class: The plugin class to load.
+            source: Human-readable source label (for logging).
+            config: Override config; falls back to ``_plugin_config[name]``.
+        """
+        plugin_name = getattr(plugin_class, "name", "unknown")
+
+        if plugin_name in self._plugins:
+            logger.debug(
+                "Plugin %r already loaded — skipping duplicate from %s", plugin_name, source
+            )
+            return
+
+        # Resolve config: explicit > registry-level > empty
+        effective_config = config or self._plugin_config.get(plugin_name, {})
+
+        try:
+            plugin = plugin_class(effective_config)
+            await plugin.initialize()
+            plugin._initialized = True
+
+            self._plugins[plugin.name] = plugin
+            self._plugin_classes[plugin.name] = plugin_class
+
+            logger.debug("Loaded plugin: %s v%s (source=%s)", plugin.name, plugin.version, source)
+
+        except Exception as e:
+            logger.error("Failed to initialise plugin %s: %s", plugin_name, e)
+
+    # ------------------------------------------------------------------
+    # Accessors
+    # ------------------------------------------------------------------
+
+    def get(self, name: str) -> WairuPlugin | None:
+        """Get a plugin by name, or ``None`` if not loaded."""
+        return self._plugins.get(name)
+
+    def get_enabled(self) -> list[WairuPlugin]:
+        """Get all currently enabled plugins."""
+        return [p for name, p in self._plugins.items() if name in self._enabled]
+
+    def get_all(self) -> list[WairuPlugin]:
+        """Get all loaded plugins (enabled and disabled)."""
+        return list(self._plugins.values())
+
+    def get_all_metadata(self) -> list[PluginMetadata]:
+        """Get metadata for all loaded plugins."""
+        return [p.get_metadata() for p in self._plugins.values()]
+
+    # ------------------------------------------------------------------
+    # Enable / disable
+    # ------------------------------------------------------------------
+
+    def enable(self, name: str) -> bool:
+        """Enable a loaded plugin.
+
+        Returns:
+            ``True`` if the plugin was found and enabled.
+        """
+        if name in self._plugins:
+            self._enabled.add(name)
+            return True
+        return False
+
+    def disable(self, name: str) -> bool:
+        """Disable a loaded plugin.
+
+        Returns:
+            ``True`` if the plugin was previously enabled and is now disabled.
+        """
+        if name in self._enabled:
+            self._enabled.discard(name)
+            return True
+        return False
+
+    def is_enabled(self, name: str) -> bool:
+        """Check whether a plugin is currently enabled."""
+        return name in self._enabled
+
+    # ------------------------------------------------------------------
+    # Tool aggregation
+    # ------------------------------------------------------------------
+
+    def get_all_tools(self) -> list[ToolDefinition]:
+        """Collect tools from all *enabled* plugins.
+
+        Returns:
+            Flat list of :class:`ToolDefinition` objects.
+        """
+        tools: list[ToolDefinition] = []
+        for plugin in self.get_enabled():
+            try:
+                tools.extend(plugin.get_tools())
+            except Exception as e:
+                logger.warning("Error getting tools from plugin %s: %s", plugin.name, e)
+        return tools
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def notify_session_start(self, session_id: str) -> None:
+        """Notify all enabled plugins that a session has started."""
+        for plugin in self.get_enabled():
+            try:
+                await plugin.on_session_start(session_id)
+            except Exception as e:
+                logger.warning("Plugin %s on_session_start failed: %s", plugin.name, e)
+
+    async def notify_session_end(self, session_id: str) -> None:
+        """Notify all enabled plugins that a session has ended."""
+        for plugin in self.get_enabled():
+            try:
+                await plugin.on_session_end(session_id)
+            except Exception as e:
+                logger.warning("Plugin %s on_session_end failed: %s", plugin.name, e)
+
+    async def shutdown(self) -> None:
+        """Shutdown all loaded plugins."""
+        for plugin in self._plugins.values():
+            try:
+                await plugin.shutdown()
+            except Exception as e:
+                logger.error("Error shutting down plugin %s: %s", plugin.name, e)
+
+        self._plugins.clear()
+        self._plugin_classes.clear()
+        self._enabled.clear()
+
+    # ------------------------------------------------------------------
+    # Dunder
+    # ------------------------------------------------------------------
+
+    def __len__(self) -> int:
+        return len(self._plugins)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._plugins
+
+    def __repr__(self) -> str:
+        return f"<PluginRegistry loaded={len(self._plugins)} enabled={len(self._enabled)}>"
+
+
+__all__ = ["PluginRegistry"]

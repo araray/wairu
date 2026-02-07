@@ -319,6 +319,7 @@ class AutonomousSession:
         self._escalation_manager: Optional[Any] = None
         self._recent_source: Optional[Any] = None
         self._current_subgoal: Optional[Any] = None
+        self._plugin_registry: Optional[Any] = None
 
     # ------------------------------------------------------------------
     # Initialisation
@@ -353,6 +354,9 @@ class AutonomousSession:
 
         # 5. Initialize EscalationManager for human-decision routing
         await self._init_escalation_manager()
+
+        # 6. Initialize PluginRegistry for tool discovery
+        await self._init_plugin_registry()
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls."""
@@ -487,6 +491,36 @@ class AutonomousSession:
             logger.debug("EscalationManager not available")
         except Exception as e:
             logger.info(f"EscalationManager init skipped: {e}")
+
+    async def _init_plugin_registry(self) -> None:
+        """Initialize PluginRegistry for tool discovery.
+
+        Loads built-in, user, and installed plugins.  Plugin tools are
+        made available to the agent via the system prompt (tool list is
+        appended in ``_build_system_prompt``).
+        """
+        try:
+            from wairu.plugins.registry import PluginRegistry
+
+            registry = PluginRegistry(auto_enable_builtin=True)
+            await registry.discover_and_load()
+
+            # Notify plugins about the session
+            await registry.notify_session_start(self.session_id)
+
+            self._plugin_registry = registry
+
+            tool_count = len(registry.get_all_tools())
+            logger.info(
+                "PluginRegistry: %d plugin(s), %d tool(s)",
+                len(registry),
+                tool_count,
+            )
+        except ImportError:
+            logger.debug("PluginRegistry not available")
+        except Exception as e:
+            logger.info(f"PluginRegistry init skipped: {e}")
+            self._plugin_registry = None
 
     # ------------------------------------------------------------------
     # Iteration loop
@@ -725,7 +759,7 @@ class AutonomousSession:
         """Build the system prompt, using ContextSynthesizer if available.
 
         Falls back to the static prompt when the synthesizer is not
-        initialised or fails.
+        initialised or fails.  Plugin tools are appended when available.
         """
         static_prompt = (
             "You are an autonomous AI agent executing a goal. "
@@ -734,26 +768,41 @@ class AutonomousSession:
             "If you need human input, say 'NEEDS_ESCALATION: <reason>'."
         )
 
-        if self._context_synthesizer is None:
-            return static_prompt
+        prompt = static_prompt
 
-        try:
-            ctx = await self._context_synthesizer.synthesize(
-                current_task=self.goal,
-            )
-            if ctx and hasattr(ctx, "content") and ctx.content:
-                # Prepend the agent instructions, append synthesized context
-                synthesized = ctx.content
-                logger.debug(
-                    "ContextSynthesizer produced %d tokens (%.0f%% utilization)",
-                    getattr(ctx, "total_tokens", 0),
-                    getattr(ctx, "utilization", 0.0) * 100,
+        # Context synthesis
+        if self._context_synthesizer is not None:
+            try:
+                ctx = await self._context_synthesizer.synthesize(
+                    current_task=self.goal,
                 )
-                return f"{static_prompt}\n\n--- Context ---\n{synthesized}"
-        except Exception as e:
-            logger.warning(f"ContextSynthesizer failed, using static prompt: {e}")
+                if ctx and hasattr(ctx, "content") and ctx.content:
+                    synthesized = ctx.content
+                    logger.debug(
+                        "ContextSynthesizer produced %d tokens (%.0f%% utilization)",
+                        getattr(ctx, "total_tokens", 0),
+                        getattr(ctx, "utilization", 0.0) * 100,
+                    )
+                    prompt = f"{static_prompt}\n\n--- Context ---\n{synthesized}"
+            except Exception as e:
+                logger.warning(f"ContextSynthesizer failed, using static prompt: {e}")
 
-        return static_prompt
+        # Append plugin tools summary
+        if self._plugin_registry is not None:
+            try:
+                tools = self._plugin_registry.get_all_tools()
+                if tools:
+                    tool_lines = []
+                    for t in tools:
+                        params = ", ".join(
+                            f"{k}: {v.get('type', 'string')}" for k, v in t.parameters.items()
+                        )
+                        tool_lines.append(f"  - {t.name}({params}): {t.description}")
+                    prompt += "\n\n--- Available Tools ---\n" + "\n".join(tool_lines)
+            except Exception as e:
+                logger.debug(f"Failed to append plugin tools to prompt: {e}")
+
+        return prompt
 
     # ------------------------------------------------------------------
     # Plan, status & cleanup
@@ -829,6 +878,20 @@ class AutonomousSession:
         except Exception:
             return None
 
+    def get_plugin_tools(self) -> list:
+        """Get all tools from enabled plugins.
+
+        Returns:
+            List of :class:`~wairu.plugins.base.ToolDefinition` objects,
+            or empty list if no registry is available.
+        """
+        if self._plugin_registry is None:
+            return []
+        try:
+            return self._plugin_registry.get_all_tools()
+        except Exception:
+            return []
+
     async def close(self) -> None:
         """Clean up all resources."""
         # Stop ResourceMonitor background task
@@ -838,6 +901,15 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"Error stopping ResourceMonitor: {e}")
             self._resource_monitor = None
+
+        # Shutdown plugins
+        if self._plugin_registry is not None:
+            try:
+                await self._plugin_registry.notify_session_end(self.session_id)
+                await self._plugin_registry.shutdown()
+            except Exception as e:
+                logger.debug(f"Error shutting down PluginRegistry: {e}")
+            self._plugin_registry = None
 
         # Close LLMCore
         if self._llmcore is not None:

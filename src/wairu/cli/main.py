@@ -436,6 +436,40 @@ def config(
     config_command(action=action, config=config_path)
 
 
+@app.command(name="plugin")
+def plugin(
+    ctx: typer.Context,
+    action: str = typer.Argument(
+        "list",
+        help="Action: list, info, enable, disable",
+    ),
+    plugin_name: Optional[str] = typer.Argument(
+        None,
+        help="Plugin name (for info/enable/disable actions)",
+    ),
+) -> None:
+    """
+    Manage plugins.
+
+    [bold]Actions:[/bold]
+        list     List all loaded plugins and their status
+        info     Show detailed information about a plugin
+        enable   Enable a disabled plugin
+        disable  Disable an enabled plugin
+
+    [bold]Examples:[/bold]
+        wairu plugin
+        wairu plugin list
+        wairu plugin info shell
+        wairu plugin enable shell
+        wairu plugin disable shell
+    """
+    from wairu.cli.commands.plugin import plugin_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    plugin_command(action=action, plugin_name=plugin_name, config=config_path)
+
+
 @app.command()
 def init(
     ctx: typer.Context,

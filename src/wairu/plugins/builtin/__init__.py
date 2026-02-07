@@ -1,9 +1,23 @@
 # src/wairu/plugins/builtin/__init__.py
 """
-Wairu Built-in Plugins
+Wairu Built-in Plugins.
 
-Built-in plugins that ship with Wairu.
+Built-in plugins that ship with Wairu and are loaded automatically
+by the :class:`~wairu.plugins.registry.PluginRegistry`.
 """
 
-# Placeholder for future built-in plugins
-__all__: list[str] = []
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from wairu.plugins.builtin.shell import ShellPlugin
+
+if TYPE_CHECKING:
+    from wairu.plugins.base import WairuPlugin
+
+# All built-in plugin classes — loaded by PluginRegistry._load_builtin_plugins().
+BUILTIN_PLUGINS: list[type[WairuPlugin]] = [
+    ShellPlugin,
+]
+
+__all__ = ["BUILTIN_PLUGINS", "ShellPlugin"]
