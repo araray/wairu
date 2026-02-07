@@ -464,7 +464,7 @@ class TestPostIteration:
         result = {"response": "done", "cost": 0.0042}
         await session._post_iteration(result)
 
-        mock_monitor.record_usage.assert_called_once_with(cost_usd=0.0042)
+        mock_monitor.record_usage.assert_called_once_with(tokens=0, cost_usd=0.0042)
 
     @pytest.mark.asyncio
     async def test_goal_manager_marks_complete(self, session):
@@ -482,7 +482,8 @@ class TestPostIteration:
 
         mock_gm.report_success.assert_awaited_once_with(
             "goal-001",
-            result="Done! GOAL_COMPLETE"[:200],
+            progress_delta=1.0,
+            notes="Done! GOAL_COMPLETE",
         )
 
     @pytest.mark.asyncio
