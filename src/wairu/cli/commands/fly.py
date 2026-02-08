@@ -155,11 +155,31 @@ async def _run_autonomous(
         signal.signal(signal.SIGINT, handle_signal)
         signal.signal(signal.SIGTERM, handle_signal)
 
+        # Initialize solver strategy
+        solver = None
+        solver_state = None
+        try:
+            from wairu.solvers import SolverAction, create_solver
+
+            strategy = "hybrid"
+            try:
+                cfg = _load_early_config(config)
+                strategy = cfg.get("wairu", {}).get("solver", {}).get("default_strategy", "hybrid")
+            except Exception:
+                pass
+
+            solver = create_solver(strategy)
+            solver_state = await solver.prepare(goal)
+            console.print(f"[dim]Solver strategy: {solver.mode.value}[/dim]")
+        except Exception as e:
+            logger.debug(f"Solver init skipped (non-fatal): {e}")
+
         # Run the cognitive cycle
         iteration = 0
         total_cost = 0.0
         last_response = ""
         pricing_available = True  # assume true until proven otherwise
+        iteration_results: list[dict] = []  # collected for transcript export
 
         try:
             with Progress(
@@ -185,13 +205,82 @@ async def _run_autonomous(
                         console.print("[yellow]Cost limit reached[/yellow]")
                         break
 
+                    # --- Solver pre-iteration hook ---
+                    prompt_augmentation = ""
+                    if solver is not None and solver_state is not None:
+                        try:
+                            pre_decision = await solver.before_iteration(
+                                solver_state,
+                                iteration + 1,
+                            )
+                            prompt_augmentation = pre_decision.prompt_augmentation or ""
+                            # Handle pre-iteration abort/complete signals
+                            if pre_decision.action == SolverAction.COMPLETE:
+                                console.print(
+                                    f"\n[green]✓ Solver: goal complete — {pre_decision.reason}[/green]"
+                                )
+                                break
+                            if pre_decision.action == SolverAction.ABORT:
+                                console.print(
+                                    f"\n[red]✗ Solver abort — {pre_decision.reason}[/red]"
+                                )
+                                break
+                        except Exception as e:
+                            logger.debug(f"Solver before_iteration failed (non-fatal): {e}")
+
                     # Run one iteration
-                    result = await session.run_iteration()
+                    result = await session.run_iteration(
+                        prompt_augmentation=prompt_augmentation,
+                    )
 
                     iteration += 1
                     total_cost += result.get("cost", 0.0)
                     if not result.get("pricing_available", True):
                         pricing_available = False
+                    iteration_results.append(result)
+
+                    # --- Solver post-iteration hook ---
+                    if solver is not None and solver_state is not None:
+                        try:
+                            post_decision = await solver.after_iteration(
+                                solver_state,
+                                iteration,
+                                result,
+                            )
+                            solver_state.last_action = post_decision.action
+                            solver_state.iteration_count = iteration
+
+                            if post_decision.action == SolverAction.COMPLETE:
+                                progress.update(task, advance=1)
+                                result["goal_complete"] = True
+                                console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
+                                break
+                            elif post_decision.action == SolverAction.ABORT:
+                                progress.update(task, advance=1)
+                                console.print(
+                                    f"\n[red]✗ Solver abort: {post_decision.reason}[/red]"
+                                )
+                                break
+                            elif post_decision.action == SolverAction.REPLAN:
+                                try:
+                                    new_steps = await solver.on_replan(
+                                        solver_state,
+                                        post_decision.reason,
+                                    )
+                                    if new_steps:
+                                        solver_state.set_plan(new_steps)
+                                        progress.print(
+                                            f"[dim]Solver replanned: {len(new_steps)} steps[/dim]"
+                                        )
+                                except Exception as e:
+                                    logger.debug(f"Solver replan failed: {e}")
+                            elif post_decision.action == SolverAction.ESCALATE:
+                                result["needs_escalation"] = True
+                                result["escalation_message"] = (
+                                    post_decision.reason or "Solver requests human input"
+                                )
+                        except Exception as e:
+                            logger.debug(f"Solver after_iteration failed (non-fatal): {e}")
 
                     # Update progress
                     progress.update(
@@ -255,6 +344,15 @@ async def _run_autonomous(
             last_response=last_response,
             pricing_available=pricing_available,
             goal_status=goal_status,
+            solver=solver,
+        )
+
+        # Export transcript
+        await _export_transcript(
+            session,
+            iteration_results,
+            solver,
+            start_time,
         )
 
     finally:
@@ -345,6 +443,7 @@ def _display_completion(
     last_response: str = "",
     pricing_available: bool = True,
     goal_status: Optional[dict[str, Any]] = None,
+    solver: Optional[Any] = None,
 ) -> None:
     """Display completion summary.
 
@@ -355,6 +454,7 @@ def _display_completion(
         last_response: The final LLM response text (for summary).
         pricing_available: Whether the model had pricing data.
         goal_status: Optional dict from AutonomousSession.get_goal_status().
+        solver: Optional SolverStrategy instance.
     """
     duration = datetime.now(timezone.utc) - start_time
 
@@ -392,7 +492,107 @@ def _display_completion(
         if infra_parts:
             table.add_row("Infrastructure", ", ".join(infra_parts))
 
+    # Show solver status
+    if solver is not None:
+        try:
+            status = solver.get_status()
+            mode = status.get("mode", "unknown")
+            progress_pct = status.get("plan_progress", 0.0) * 100
+            table.add_row("Solver", f"{mode} ({progress_pct:.0f}% plan progress)")
+        except Exception:
+            pass
+
     console.print(table)
+
+
+def _load_early_config(config_path: Optional[Path]) -> dict:
+    """Load TOML config, returning empty dict on failure.
+
+    Args:
+        config_path: Optional path to TOML config file.
+
+    Returns:
+        Parsed config dict.
+    """
+    try:
+        if config_path is not None and config_path.exists():
+            import toml
+
+            return toml.load(config_path)
+        # Try default location
+        default = Path.home() / ".config" / "wairu" / "config.toml"
+        if default.exists():
+            import toml
+
+            return toml.load(default)
+    except Exception:
+        pass
+    return {}
+
+
+async def _export_transcript(
+    session: Any,
+    iteration_results: list[dict],
+    solver: Optional[Any],
+    start_time: datetime,
+) -> None:
+    """Export session transcript to file.
+
+    Creates a Markdown transcript in the wairu transcripts directory.
+    Non-fatal — failures are logged but do not crash the session.
+
+    Args:
+        session: AutonomousSession instance.
+        iteration_results: Collected iteration result dicts.
+        solver: Optional SolverStrategy for status info.
+        start_time: When the session started (UTC).
+    """
+    try:
+        from wairu.sessions.export import (
+            ExportFormat,
+            SessionExporter,
+            create_transcript_from_session,
+        )
+
+        transcript = create_transcript_from_session(session, iterations=iteration_results)
+        transcript.started_at = start_time.isoformat()
+        transcript.ended_at = datetime.now(timezone.utc).isoformat()
+
+        # Determine final status
+        if iteration_results:
+            last = iteration_results[-1]
+            if last.get("goal_complete"):
+                transcript.final_status = "completed"
+            elif last.get("needs_escalation"):
+                transcript.final_status = "escalated"
+            elif last.get("phase") == "error":
+                transcript.final_status = "error"
+            else:
+                transcript.final_status = "stopped"
+        else:
+            transcript.final_status = "no_iterations"
+
+        # Attach solver info if available
+        if solver is not None:
+            try:
+                transcript.solver_mode = solver.mode.value
+                transcript.solver_status = solver.get_status()
+            except Exception:
+                pass
+
+        # Write to file
+        transcripts_dir = Path.home() / ".local" / "share" / "wairu" / "transcripts"
+        transcripts_dir.mkdir(parents=True, exist_ok=True)
+
+        session_id = getattr(session, "session_id", "unknown")
+        output_path = transcripts_dir / f"{session_id}.md"
+
+        exporter = SessionExporter()
+        exporter.export_to_file(transcript, output_path, ExportFormat.MARKDOWN)
+
+        console.print(f"[dim]Transcript saved: {output_path}[/dim]")
+    except Exception as e:
+        logger.debug(f"Transcript export failed (non-fatal): {e}")
 
 
 __all__ = ["fly_command"]

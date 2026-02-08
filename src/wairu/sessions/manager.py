@@ -526,7 +526,7 @@ class AutonomousSession:
     # Iteration loop
     # ------------------------------------------------------------------
 
-    async def run_iteration(self) -> dict:
+    async def run_iteration(self, prompt_augmentation: str = "") -> dict:
         """
         Run one iteration of the cognitive cycle.
 
@@ -541,6 +541,10 @@ class AutonomousSession:
         Falls back to basic LLMCore.chat() or stub if components
         are unavailable.
 
+        Args:
+            prompt_augmentation: Optional extra text from a solver strategy
+                to prepend to the iteration prompt.
+
         Returns:
             Dictionary with iteration results.
         """
@@ -551,7 +555,9 @@ class AutonomousSession:
 
         # Use LLMCore for real reasoning if available
         if self._llmcore is not None:
-            result = await self._run_llmcore_iteration()
+            result = await self._run_llmcore_iteration(
+                prompt_augmentation=prompt_augmentation,
+            )
         else:
             # Fallback: stub iteration (no LLM available)
             logger.warning("LLMCore unavailable, running stub iteration")
@@ -660,11 +666,15 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"GoalManager update failed: {e}")
 
-    async def _run_llmcore_iteration(self) -> dict:
+    async def _run_llmcore_iteration(self, prompt_augmentation: str = "") -> dict:
         """Run a real cognitive iteration using LLMCore.chat().
 
         If ContextSynthesizer is available, uses it to build a rich
         system prompt.  Otherwise falls back to the static prompt.
+
+        Args:
+            prompt_augmentation: Optional solver-provided text to prepend
+                to the iteration prompt.
         """
         # Build system prompt — use synthesizer if available
         system_prompt = await self._build_system_prompt()
@@ -672,6 +682,10 @@ class AutonomousSession:
         iteration_prompt = (
             f"Goal: {self.goal}\n\nIteration: {self._iteration} of {self.max_iterations}\n"
         )
+
+        # Prepend solver augmentation if provided
+        if prompt_augmentation:
+            iteration_prompt = f"{prompt_augmentation}\n\n{iteration_prompt}"
 
         if self._plan:
             plan_text = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(self._plan))

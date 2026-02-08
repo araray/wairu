@@ -125,6 +125,19 @@ max_replans = 3
 max_replans_before_reactive = 2
 
 # -----------------------------------------------------------------------------
+# Transcript / Export Settings
+# -----------------------------------------------------------------------------
+[wairu.transcript]
+# Auto-export transcript after autonomous (fly) sessions
+auto_export = true
+
+# Default export format: "markdown", "json", "text"
+default_format = "markdown"
+
+# Directory for transcript files (~ is expanded)
+directory = "~/.local/share/wairu/transcripts"
+
+# -----------------------------------------------------------------------------
 # LLMCore Settings (passed through to llmcore)
 # -----------------------------------------------------------------------------
 [llmcore]
