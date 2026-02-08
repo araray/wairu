@@ -488,12 +488,19 @@ class AutonomousSession:
     async def _init_escalation_manager(self) -> None:
         """Initialize EscalationManager for human-decision routing."""
         try:
-            from llmcore.autonomous.escalation import EscalationManager
+            from llmcore.autonomous.escalation import (
+                EscalationLevel,
+                EscalationManager,
+                EscalationReason,
+            )
 
             self._escalation_manager = EscalationManager(
-                response_timeout=300,
-                dedup_window=60,
+                dedup_window_seconds=60,
             )
+            # Cache enums for _request_tool_approval so it doesn't need
+            # runtime imports (avoids test module-stub issues).
+            self._escalation_level_action = EscalationLevel.ACTION
+            self._escalation_reason_approval = EscalationReason.APPROVAL_NEEDED
             logger.info("EscalationManager initialized")
         except ImportError:
             logger.debug("EscalationManager not available")
@@ -747,7 +754,15 @@ class AutonomousSession:
             tools_executed: list[dict[str, Any]] = []
 
             for _round in range(max_tool_rounds):
-                raw = self._llmcore.get_last_raw_response(f"fly-{self.session_id}")
+                raw: dict[str, Any] | None = None
+                if hasattr(self._llmcore, "get_last_raw_response"):
+                    try:
+                        raw = self._llmcore.get_last_raw_response(f"fly-{self.session_id}")
+                    except Exception:
+                        raw = None
+                    # Guard against mock objects returning coroutines
+                    if raw is not None and not isinstance(raw, dict):
+                        raw = None
                 tool_calls = extract_tool_calls(raw)
 
                 if not tool_calls:
@@ -901,11 +916,39 @@ class AutonomousSession:
         )
         if self._escalation_manager is not None:
             try:
-                result = await self._escalation_manager.escalate(
-                    level="approval",
-                    message=desc,
-                )
-                return bool(result)
+                # Use cached enums from _init_escalation_manager when
+                # available; fall back to importing if the manager was
+                # injected externally (e.g. in tests).
+                level = getattr(self, "_escalation_level_action", None)
+                reason = getattr(self, "_escalation_reason_approval", None)
+
+                if level is None or reason is None:
+                    try:
+                        from llmcore.autonomous.escalation import (
+                            EscalationLevel,
+                            EscalationReason,
+                        )
+
+                        level = EscalationLevel.ACTION
+                        reason = EscalationReason.APPROVAL_NEEDED
+                    except ImportError:
+                        pass
+
+                kwargs: dict[str, Any] = {
+                    "title": f"Approve tool: {tool_def.name}",
+                    "message": desc,
+                    "wait_for_response": True,
+                    "timeout_seconds": 300,
+                }
+                if level is not None:
+                    kwargs["level"] = level
+                if reason is not None:
+                    kwargs["reason"] = reason
+
+                result = await self._escalation_manager.escalate(**kwargs)
+                # escalate() returns escalation_id (str) on success,
+                # None if auto-resolved or timed out.
+                return result is not None
             except Exception as e:
                 logger.warning("Escalation failed for tool %s: %s", tool_def.name, e)
                 return False

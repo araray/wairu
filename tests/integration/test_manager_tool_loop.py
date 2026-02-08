@@ -15,7 +15,6 @@ logic without requiring real LLM calls.
 from __future__ import annotations
 
 import asyncio
-import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -338,7 +337,7 @@ class TestToolDispatchLoop:
         )
 
         escalation = AsyncMock()
-        escalation.escalate = AsyncMock(return_value=True)
+        escalation.escalate = AsyncMock(return_value="esc_123")  # returns escalation_id
 
         session = _build_session(llm, [tool], escalation_manager=escalation)
         session._iteration = 1
