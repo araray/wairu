@@ -470,7 +470,90 @@ def plugin(
     plugin_command(action=action, plugin_name=plugin_name, config=config_path)
 
 
-@app.command()
+@app.command(name="daemon")
+def daemon(
+    ctx: typer.Context,
+    action: str = typer.Argument(
+        "status",
+        help="Action: start, stop, status, logs, systemd",
+    ),
+    goal: Optional[str] = typer.Option(
+        None,
+        "--goal",
+        "-g",
+        help="Goal for autonomous operation (required for start/systemd)",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        "-p",
+        help="LLM provider override",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Model override",
+    ),
+    max_iterations: int = typer.Option(
+        100,
+        "--max-iterations",
+        help="Maximum cognitive cycle iterations",
+    ),
+    max_cost: float = typer.Option(
+        50.0,
+        "--max-cost",
+        help="Maximum cost in USD",
+    ),
+    lines: int = typer.Option(
+        50,
+        "--lines",
+        "-n",
+        help="Number of log lines to display (for logs action)",
+    ),
+    output: Optional[str] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output file path (for systemd action)",
+    ),
+) -> None:
+    """
+    Manage the background daemon for 24/7 autonomous operation.
+
+    The daemon runs an autonomous session in the background,
+    communicating via Unix domain socket IPC.
+
+    [bold]Actions:[/bold]
+        start    Start the daemon with a goal
+        stop     Stop the running daemon
+        status   Show daemon status
+        logs     View recent daemon logs
+        systemd  Generate a systemd unit file
+
+    [bold]Examples:[/bold]
+        wairu daemon start --goal "Monitor and fix failing tests"
+        wairu daemon status
+        wairu daemon logs --lines 100
+        wairu daemon stop
+        wairu daemon systemd --goal "Monitor codebase" --output wairu.service
+    """
+    from wairu.cli.commands.daemon import daemon_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    daemon_command(
+        action=action,
+        goal=goal,
+        config=config_path,
+        provider=provider,
+        model=model,
+        max_iterations=max_iterations,
+        max_cost=max_cost,
+        lines=lines,
+        output=output,
+    )
+
+
 def init(
     ctx: typer.Context,
     force: bool = typer.Option(

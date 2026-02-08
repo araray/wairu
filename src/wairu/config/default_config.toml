@@ -87,6 +87,44 @@ checkpoint_interval = 5
 escalation_mode = "prompt"
 
 # -----------------------------------------------------------------------------
+# Daemon Mode (wairu daemon)
+# -----------------------------------------------------------------------------
+[wairu.daemon]
+# Unix domain socket path for IPC
+socket_path = "/tmp/wairu.sock"
+
+# PID file location
+pid_file = "/tmp/wairu.pid"
+
+# Log file (empty = stderr only)
+log_file = ""
+
+# Graceful shutdown timeout in seconds
+shutdown_timeout = 30
+
+# Health check interval in seconds
+health_check_interval = 60
+
+# How often to save checkpoints (every N iterations)
+checkpoint_interval = 5
+
+# -----------------------------------------------------------------------------
+# Solver Strategies (wairu fly / wairu daemon)
+# -----------------------------------------------------------------------------
+[wairu.solver]
+# Default solver strategy: "reactive", "proactive", "hybrid"
+default_strategy = "hybrid"
+
+# Maximum consecutive failures before escalation (reactive)
+max_consecutive_failures = 3
+
+# Maximum replan attempts before switching to reactive (proactive/hybrid)
+max_replans = 3
+
+# Maximum replans before hybrid switches to reactive mode
+max_replans_before_reactive = 2
+
+# -----------------------------------------------------------------------------
 # LLMCore Settings (passed through to llmcore)
 # -----------------------------------------------------------------------------
 [llmcore]
