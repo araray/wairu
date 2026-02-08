@@ -1,0 +1,918 @@
+# tests/unit/test_solvers_and_export.py
+"""
+Tests for Wairu Solver Strategies and Session Export.
+
+Covers:
+    - SolverState / PlanStep data structures
+    - ReactiveSolver lifecycle and decision-making
+    - ProactiveSolver plan management and replanning
+    - HybridSolver mode switching
+    - create_solver factory
+    - SessionExporter (Markdown, JSON, Text)
+    - IterationRecord / SessionTranscript
+    - create_transcript_from_session helper
+"""
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+# =========================================================================
+# Solver Base Tests
+# =========================================================================
+
+
+class TestSolverState:
+    """Test SolverState data structure and plan helpers."""
+
+    def test_initial_state(self):
+        from wairu.solvers.base import SolverAction, SolverState
+
+        state = SolverState(goal="test goal")
+        assert state.goal == "test goal"
+        assert state.plan == []
+        assert state.current_step_index == -1
+        assert state.iteration_count == 0
+        assert state.failure_count == 0
+        assert state.total_failures == 0
+        assert state.last_action == SolverAction.CONTINUE
+        assert state.active_step is None
+        assert state.plan_progress == 0.0
+        assert state.remaining_steps == []
+
+    def test_set_plan(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["Step A", "Step B", "Step C"])
+
+        assert len(state.plan) == 3
+        assert state.plan[0].description == "Step A"
+        assert state.plan[0].status == "active"
+        assert state.plan[1].status == "pending"
+        assert state.plan[2].status == "pending"
+        assert state.current_step_index == 0
+        assert state.active_step is not None
+        assert state.active_step.description == "Step A"
+
+    def test_advance_step(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["A", "B", "C"])
+
+        # Advance from A to B
+        next_step = state.advance_step("A completed")
+        assert next_step is not None
+        assert next_step.description == "B"
+        assert state.plan[0].status == "done"
+        assert state.plan[0].result_summary == "A completed"
+        assert state.plan[1].status == "active"
+
+        # Advance from B to C
+        next_step = state.advance_step("B done")
+        assert next_step is not None
+        assert next_step.description == "C"
+
+        # Advance from C — no more steps
+        next_step = state.advance_step("C done")
+        assert next_step is None
+        assert state.current_step_index == -1
+
+    def test_plan_progress(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["A", "B", "C", "D"])
+
+        assert state.plan_progress == 0.0
+
+        state.advance_step("done")
+        assert state.plan_progress == pytest.approx(0.25)
+
+        state.advance_step("done")
+        assert state.plan_progress == pytest.approx(0.5)
+
+    def test_fail_step(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["A", "B"])
+
+        state.fail_step("error occurred")
+        assert state.plan[0].status == "failed"
+        assert state.plan[0].result_summary == "error occurred"
+
+    def test_remaining_steps(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["A", "B", "C"])
+
+        assert len(state.remaining_steps) == 3  # active + 2 pending
+
+        state.advance_step()
+        assert len(state.remaining_steps) == 2
+
+    def test_empty_plan_progress(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        assert state.plan_progress == 0.0
+
+
+class TestPlanStep:
+    """Test PlanStep data structure."""
+
+    def test_creation(self):
+        from wairu.solvers.base import PlanStep
+
+        step = PlanStep(index=0, description="Do something")
+        assert step.index == 0
+        assert step.description == "Do something"
+        assert step.status == "pending"
+        assert step.result_summary == ""
+
+
+class TestSolverDecision:
+    """Test SolverDecision data structure."""
+
+    def test_defaults(self):
+        from wairu.solvers.base import SolverAction, SolverDecision
+
+        d = SolverDecision()
+        assert d.action == SolverAction.CONTINUE
+        assert d.prompt_augmentation == ""
+        assert d.reason == ""
+        assert d.confidence == 1.0
+        assert d.metadata == {}
+
+    def test_custom(self):
+        from wairu.solvers.base import SolverAction, SolverDecision
+
+        d = SolverDecision(
+            action=SolverAction.REPLAN,
+            reason="plan stale",
+            confidence=0.6,
+        )
+        assert d.action == SolverAction.REPLAN
+        assert d.reason == "plan stale"
+
+
+# =========================================================================
+# ReactiveSolver Tests
+# =========================================================================
+
+
+class TestReactiveSolver:
+    """Test ReactiveSolver strategy."""
+
+    @pytest.fixture
+    def solver(self):
+        from wairu.solvers.reactive import ReactiveSolver
+
+        return ReactiveSolver()
+
+    async def test_prepare(self, solver):
+        state = await solver.prepare("Fix tests")
+        assert state.goal == "Fix tests"
+        assert state.plan == []  # Reactive has no plan
+        assert solver.state is not None
+
+    async def test_mode(self, solver):
+        from wairu.solvers.base import SolverMode
+
+        assert solver.mode == SolverMode.REACTIVE
+
+    async def test_before_iteration_clean(self, solver):
+        state = await solver.prepare("test")
+        decision = await solver.before_iteration(state, iteration=1)
+        assert decision.action.value == "continue"
+        assert decision.prompt_augmentation == ""
+
+    async def test_before_iteration_with_failures(self, solver):
+        state = await solver.prepare("test")
+        state.failure_count = 2
+        decision = await solver.before_iteration(state, iteration=3)
+        assert "2 consecutive" in decision.prompt_augmentation
+
+    async def test_after_iteration_normal(self, solver):
+        state = await solver.prepare("test")
+        result = {"iteration": 1, "phase": "think", "response": "working on it"}
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
+        assert state.failure_count == 0
+
+    async def test_after_iteration_goal_complete(self, solver):
+        state = await solver.prepare("test")
+        result = {"iteration": 1, "goal_complete": True, "response": "done"}
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "complete"
+
+    async def test_after_iteration_completion_keyword(self, solver):
+        state = await solver.prepare("test")
+        result = {"iteration": 1, "response": "GOAL_COMPLETE the work is done", "phase": "think"}
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "complete"
+
+    async def test_after_iteration_escalation_flag(self, solver):
+        state = await solver.prepare("test")
+        result = {
+            "iteration": 1,
+            "needs_escalation": True,
+            "escalation_message": "need help",
+            "response": "stuck",
+        }
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "escalate"
+
+    async def test_after_iteration_escalation_keyword(self, solver):
+        state = await solver.prepare("test")
+        result = {"iteration": 1, "response": "I NEEDS_ESCALATION for this", "phase": "think"}
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "escalate"
+
+    async def test_after_iteration_error_tracking(self, solver):
+        state = await solver.prepare("test")
+
+        # First error
+        result = {"iteration": 1, "phase": "error", "response": None}
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
+        assert state.failure_count == 1
+
+        # Second error
+        decision = await solver.after_iteration(state, 2, result)
+        assert state.failure_count == 2
+
+    async def test_after_iteration_consecutive_failures_escalate(self, solver):
+        state = await solver.prepare("test")
+        result = {"iteration": 1, "phase": "error", "response": None}
+
+        for i in range(1, 4):
+            decision = await solver.after_iteration(state, i, result)
+
+        # 3rd failure triggers escalation (default threshold)
+        assert decision.action.value == "escalate"
+
+    async def test_after_iteration_failure_reset_on_success(self, solver):
+        state = await solver.prepare("test")
+
+        # Two failures
+        for i in range(1, 3):
+            await solver.after_iteration(state, i, {"phase": "error", "response": None})
+        assert state.failure_count == 2
+
+        # Success resets counter
+        await solver.after_iteration(state, 3, {"phase": "think", "response": "ok"})
+        assert state.failure_count == 0
+
+    async def test_custom_failure_threshold(self):
+        from wairu.solvers.reactive import ReactiveSolver
+
+        solver = ReactiveSolver(config={"max_consecutive_failures": 1})
+        state = await solver.prepare("test")
+
+        result = {"phase": "error", "response": None}
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "escalate"
+
+    async def test_history_tracking(self, solver):
+        state = await solver.prepare("test")
+
+        await solver.after_iteration(state, 1, {"phase": "think", "response": "ok"})
+        await solver.after_iteration(state, 2, {"phase": "think", "response": "ok2"})
+
+        assert len(state.history) == 2
+        assert state.history[0][0] == 1
+        assert state.history[1][0] == 2
+
+    async def test_get_status(self, solver):
+        status = solver.get_status()
+        assert status["mode"] == "reactive"
+        assert status["initialized"] is False
+
+        await solver.prepare("test goal")
+        status = solver.get_status()
+        assert status["initialized"] is True
+        assert status["goal"] == "test goal"
+
+
+# =========================================================================
+# ProactiveSolver Tests
+# =========================================================================
+
+
+class TestProactiveSolver:
+    """Test ProactiveSolver strategy."""
+
+    @pytest.fixture
+    def solver(self):
+        from wairu.solvers.proactive import ProactiveSolver
+
+        return ProactiveSolver()
+
+    async def test_prepare_default_plan(self, solver):
+        state = await solver.prepare("Build feature")
+        assert state.goal == "Build feature"
+        assert len(state.plan) == 4  # Default plan has 4 steps
+        assert state.plan[0].status == "active"
+
+    async def test_prepare_with_context_plan(self, solver):
+        context = {"plan": ["Step X", "Step Y"]}
+        state = await solver.prepare("test", context=context)
+        assert len(state.plan) == 2
+        assert state.plan[0].description == "Step X"
+
+    async def test_prepare_with_config_plan(self):
+        from wairu.solvers.proactive import ProactiveSolver
+
+        solver = ProactiveSolver(config={"default_plan": ["Custom 1", "Custom 2"]})
+        state = await solver.prepare("test")
+        assert len(state.plan) == 2
+        assert state.plan[0].description == "Custom 1"
+
+    async def test_mode(self, solver):
+        from wairu.solvers.base import SolverMode
+
+        assert solver.mode == SolverMode.PROACTIVE
+
+    async def test_before_iteration_shows_step(self, solver):
+        state = await solver.prepare("test")
+        decision = await solver.before_iteration(state, 1)
+        assert "Current step" in decision.prompt_augmentation
+        assert "1/" in decision.prompt_augmentation
+
+    async def test_before_iteration_all_done(self, solver):
+        state = await solver.prepare("test", context={"plan": ["A"]})
+        state.advance_step("done")  # Complete the only step
+        decision = await solver.before_iteration(state, 2)
+        assert "GOAL_COMPLETE" in decision.prompt_augmentation
+
+    async def test_after_iteration_advances_plan(self, solver):
+        state = await solver.prepare("test", context={"plan": ["A", "B"]})
+        result = {"iteration": 1, "phase": "think", "response": "Step A done"}
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
+        assert state.plan[0].status == "done"
+        assert state.plan[1].status == "active"
+
+    async def test_after_iteration_plan_exhausted_completes(self, solver):
+        state = await solver.prepare("test", context={"plan": ["A"]})
+        result = {"iteration": 1, "phase": "think", "response": "done"}
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "complete"
+
+    async def test_after_iteration_errors_trigger_replan(self, solver):
+        state = await solver.prepare("test", context={"plan": ["A", "B"]})
+        error_result = {"iteration": 1, "phase": "error", "response": None}
+
+        # First error — continue
+        d = await solver.after_iteration(state, 1, error_result)
+        assert d.action.value == "continue"
+
+        # Second error — replan (threshold = 2)
+        d = await solver.after_iteration(state, 2, error_result)
+        assert d.action.value == "replan"
+
+    async def test_on_replan_generates_new_plan(self, solver):
+        state = await solver.prepare("test", context={"plan": ["A", "B"]})
+        state.plan[0].status = "done"
+        state.plan[1].status = "failed"
+
+        new_steps = await solver.on_replan(state, reason="step B failed")
+        assert len(new_steps) > 0
+        assert state.plan[0].status == "active"  # New plan has active first step
+
+    async def test_max_replans_escalates(self, solver):
+        from wairu.solvers.proactive import ProactiveSolver
+
+        solver = ProactiveSolver(config={"max_consecutive_failures": 1, "max_replans": 1})
+        state = await solver.prepare("test", context={"plan": ["A"]})
+        error_result = {"phase": "error", "response": None}
+
+        # First error → replan
+        d = await solver.after_iteration(state, 1, error_result)
+        assert d.action.value == "replan"
+
+        # Do the replan
+        await solver.on_replan(state, "failed")
+
+        # Next error → escalate (max_replans exhausted)
+        d = await solver.after_iteration(state, 2, error_result)
+        assert d.action.value == "escalate"
+
+    async def test_get_status_includes_plan(self, solver):
+        await solver.prepare("test", context={"plan": ["A", "B"]})
+        status = solver.get_status()
+        assert "plan_detail" in status
+        assert len(status["plan_detail"]) == 2
+        assert status["replan_count"] == 0
+
+
+# =========================================================================
+# HybridSolver Tests
+# =========================================================================
+
+
+class TestHybridSolver:
+    """Test HybridSolver strategy."""
+
+    @pytest.fixture
+    def solver(self):
+        from wairu.solvers.hybrid import HybridSolver
+
+        return HybridSolver()
+
+    async def test_prepare_starts_proactive(self, solver):
+        from wairu.solvers.base import SolverMode
+
+        state = await solver.prepare("test goal")
+        assert solver.active_mode == SolverMode.PROACTIVE
+        assert len(state.plan) > 0
+
+    async def test_mode(self, solver):
+        from wairu.solvers.base import SolverMode
+
+        assert solver.mode == SolverMode.HYBRID
+
+    async def test_normal_flow_stays_proactive(self, solver):
+        from wairu.solvers.base import SolverMode
+
+        state = await solver.prepare("test", context={"plan": ["A", "B"]})
+        result = {"iteration": 1, "phase": "think", "response": "done A"}
+
+        d = await solver.after_iteration(state, 1, result)
+        assert d.action.value in ("continue", "complete")
+        assert solver.active_mode == SolverMode.PROACTIVE
+
+    async def test_switches_to_reactive_on_repeated_replans(self, solver):
+        from wairu.solvers.base import SolverMode
+        from wairu.solvers.hybrid import HybridSolver
+
+        solver = HybridSolver(
+            config={
+                "max_consecutive_failures": 1,
+                "max_replans": 1,
+                "max_replans_before_reactive": 1,
+            }
+        )
+        state = await solver.prepare("test", context={"plan": ["A"]})
+        error_result = {"phase": "error", "response": None}
+
+        # First error → proactive tries to replan
+        d = await solver.after_iteration(state, 1, error_result)
+        # Proactive replan triggered; do the replan
+        if d.action.value == "replan":
+            await solver.on_replan(state, "failed")
+
+        # Next error → exceeds replan budget → switches to reactive
+        d = await solver.after_iteration(state, 2, error_result)
+        assert solver.active_mode == SolverMode.REACTIVE
+
+    async def test_reactive_continues_after_switch(self, solver):
+        from wairu.solvers.base import SolverMode
+        from wairu.solvers.hybrid import HybridSolver
+
+        solver = HybridSolver(
+            config={
+                "max_consecutive_failures": 1,
+                "max_replans_before_reactive": 0,  # Switch immediately on replan
+            }
+        )
+        state = await solver.prepare("test", context={"plan": ["A"]})
+
+        # Error → proactive replan → but budget is 0 → switch to reactive
+        error_result = {"phase": "error", "response": None}
+        d = await solver.after_iteration(state, 1, error_result)
+        assert solver.active_mode == SolverMode.REACTIVE
+
+        # Now in reactive mode, success should work normally
+        success_result = {"phase": "think", "response": "got it"}
+        d = await solver.after_iteration(state, 2, success_result)
+        assert d.action.value == "continue"
+
+    async def test_before_iteration_delegates(self, solver):
+        state = await solver.prepare("test")
+        d = await solver.before_iteration(state, 1)
+        assert "active_mode" in d.metadata
+        assert d.metadata["active_mode"] == "proactive"
+
+    async def test_get_status(self, solver):
+        await solver.prepare("test")
+        status = solver.get_status()
+        assert status["active_mode"] == "proactive"
+        assert status["switch_iteration"] is None
+        assert "proactive_replans" in status
+
+    async def test_goal_complete_works(self, solver):
+        state = await solver.prepare("test")
+        result = {"iteration": 1, "goal_complete": True, "response": "done"}
+        d = await solver.after_iteration(state, 1, result)
+        assert d.action.value == "complete"
+
+
+# =========================================================================
+# Factory Tests
+# =========================================================================
+
+
+class TestCreateSolver:
+    """Test the create_solver factory function."""
+
+    def test_create_reactive(self):
+        from wairu.solvers import SolverMode, create_solver
+        from wairu.solvers.reactive import ReactiveSolver
+
+        solver = create_solver(SolverMode.REACTIVE)
+        assert isinstance(solver, ReactiveSolver)
+
+    def test_create_proactive(self):
+        from wairu.solvers import SolverMode, create_solver
+        from wairu.solvers.proactive import ProactiveSolver
+
+        solver = create_solver(SolverMode.PROACTIVE)
+        assert isinstance(solver, ProactiveSolver)
+
+    def test_create_hybrid(self):
+        from wairu.solvers import SolverMode, create_solver
+        from wairu.solvers.hybrid import HybridSolver
+
+        solver = create_solver(SolverMode.HYBRID)
+        assert isinstance(solver, HybridSolver)
+
+    def test_create_from_string(self):
+        from wairu.solvers import create_solver
+        from wairu.solvers.reactive import ReactiveSolver
+
+        solver = create_solver("reactive")
+        assert isinstance(solver, ReactiveSolver)
+
+    def test_create_with_config(self):
+        from wairu.solvers import create_solver
+
+        solver = create_solver("reactive", config={"max_consecutive_failures": 5})
+        assert solver._config["max_consecutive_failures"] == 5
+
+    def test_create_invalid_mode(self):
+        from wairu.solvers import create_solver
+
+        with pytest.raises(ValueError, match="Unknown solver mode"):
+            create_solver("invalid_mode")
+
+    def test_default_is_hybrid(self):
+        from wairu.solvers import create_solver
+        from wairu.solvers.hybrid import HybridSolver
+
+        solver = create_solver()
+        assert isinstance(solver, HybridSolver)
+
+
+# =========================================================================
+# Session Export Tests
+# =========================================================================
+
+
+class TestIterationRecord:
+    """Test IterationRecord data structure."""
+
+    def test_from_result(self):
+        from wairu.sessions.export import IterationRecord
+
+        result = {
+            "iteration": 3,
+            "phase": "think",
+            "response": "Working on it",
+            "cost": 0.005,
+            "tokens": 150,
+            "goal_complete": False,
+        }
+        record = IterationRecord.from_result(result)
+        assert record.iteration == 3
+        assert record.phase == "think"
+        assert record.response == "Working on it"
+        assert record.cost == 0.005
+        assert record.tokens == 150
+        assert record.timestamp is not None
+
+    def test_from_result_with_overrides(self):
+        from wairu.sessions.export import IterationRecord
+
+        result = {"iteration": 1, "phase": "error"}
+        record = IterationRecord.from_result(result, solver_action="replan")
+        assert record.solver_action == "replan"
+
+
+class TestSessionTranscript:
+    """Test SessionTranscript data structure."""
+
+    def test_add_iteration(self):
+        from wairu.sessions.export import IterationRecord, SessionTranscript
+
+        t = SessionTranscript(session_id="test-123", goal="Fix tests")
+        t.add_iteration(IterationRecord(iteration=1, cost=0.01, tokens=100))
+        t.add_iteration(IterationRecord(iteration=2, cost=0.02, tokens=200))
+
+        assert len(t.iterations) == 2
+        assert t.total_cost == pytest.approx(0.03)
+        assert t.total_tokens == 300
+
+
+class TestSessionExporter:
+    """Test SessionExporter format rendering."""
+
+    @pytest.fixture
+    def transcript(self):
+        from wairu.sessions.export import IterationRecord, SessionTranscript
+
+        t = SessionTranscript(
+            session_id="abc-123",
+            goal="Fix all failing tests",
+            provider="anthropic",
+            model="claude-sonnet",
+            max_iterations=10,
+            max_cost_usd=5.0,
+            started_at="2026-02-08T10:00:00Z",
+            ended_at="2026-02-08T10:15:00Z",
+            final_status="completed",
+            solver_mode="hybrid",
+        )
+        t.add_iteration(
+            IterationRecord(
+                iteration=1,
+                phase="think",
+                response="Analyzing the codebase for failures...",
+                cost=0.005,
+                tokens=150,
+            )
+        )
+        t.add_iteration(
+            IterationRecord(
+                iteration=2,
+                phase="think",
+                response="GOAL_COMPLETE: All tests pass now.",
+                cost=0.008,
+                tokens=200,
+                goal_complete=True,
+            )
+        )
+        return t
+
+    def test_export_markdown(self, transcript):
+        from wairu.sessions.export import ExportFormat, SessionExporter
+
+        exporter = SessionExporter()
+        md = exporter.export_transcript(transcript, ExportFormat.MARKDOWN)
+
+        assert "# Session: abc-123" in md
+        assert "Fix all failing tests" in md
+        assert "anthropic" in md
+        assert "Iteration 1" in md
+        assert "Iteration 2" in md
+        assert "GOAL_COMPLETE" in md
+
+    def test_export_json(self, transcript):
+        from wairu.sessions.export import ExportFormat, SessionExporter
+
+        exporter = SessionExporter()
+        json_str = exporter.export_transcript(transcript, ExportFormat.JSON)
+
+        data = json.loads(json_str)
+        assert data["session_id"] == "abc-123"
+        assert data["goal"] == "Fix all failing tests"
+        assert len(data["iterations"]) == 2
+
+    def test_export_text(self, transcript):
+        from wairu.sessions.export import ExportFormat, SessionExporter
+
+        exporter = SessionExporter()
+        text = exporter.export_transcript(transcript, ExportFormat.TEXT)
+
+        assert "Session: abc-123" in text
+        assert "Fix all failing tests" in text
+        assert "Iteration 1" in text
+        assert "GOAL COMPLETE" in text
+
+    def test_export_to_file_markdown(self, transcript, tmp_path):
+        from wairu.sessions.export import SessionExporter
+
+        exporter = SessionExporter()
+        path = tmp_path / "session.md"
+        result = exporter.export_to_file(transcript, path)
+
+        assert result == path
+        assert path.exists()
+        content = path.read_text()
+        assert "# Session: abc-123" in content
+
+    def test_export_to_file_json(self, transcript, tmp_path):
+        from wairu.sessions.export import SessionExporter
+
+        exporter = SessionExporter()
+        path = tmp_path / "session.json"
+        exporter.export_to_file(transcript, path)
+
+        data = json.loads(path.read_text())
+        assert data["session_id"] == "abc-123"
+
+    def test_export_to_file_text(self, transcript, tmp_path):
+        from wairu.sessions.export import SessionExporter
+
+        exporter = SessionExporter()
+        path = tmp_path / "session.txt"
+        exporter.export_to_file(transcript, path)
+
+        content = path.read_text()
+        assert "Session: abc-123" in content
+
+    def test_export_to_file_auto_detect_format(self, transcript, tmp_path):
+        from wairu.sessions.export import SessionExporter
+
+        exporter = SessionExporter()
+
+        # .md → markdown
+        md_path = tmp_path / "test.md"
+        exporter.export_to_file(transcript, md_path)
+        assert "# Session" in md_path.read_text()
+
+        # .json → json
+        json_path = tmp_path / "test.json"
+        exporter.export_to_file(transcript, json_path)
+        data = json.loads(json_path.read_text())
+        assert "session_id" in data
+
+    def test_export_invalid_format(self, transcript):
+        from wairu.sessions.export import SessionExporter
+
+        exporter = SessionExporter()
+        with pytest.raises(ValueError, match="Unsupported"):
+            exporter.export_transcript(transcript, "xml")
+
+    def test_markdown_with_escalation(self):
+        from wairu.sessions.export import (
+            ExportFormat,
+            IterationRecord,
+            SessionExporter,
+            SessionTranscript,
+        )
+
+        t = SessionTranscript(session_id="esc-test", goal="test")
+        t.add_iteration(
+            IterationRecord(
+                iteration=1,
+                phase="think",
+                response="stuck",
+                needs_escalation=True,
+                escalation_message="Need database credentials",
+            )
+        )
+        exporter = SessionExporter()
+        md = exporter.export_transcript(t, ExportFormat.MARKDOWN)
+        assert "Escalation" in md
+        assert "database credentials" in md
+
+    def test_markdown_with_solver_status(self, transcript):
+        from wairu.sessions.export import ExportFormat, SessionExporter
+
+        transcript.solver_status = {"mode": "hybrid", "plan_progress": 0.75}
+        exporter = SessionExporter()
+        md = exporter.export_transcript(transcript, ExportFormat.MARKDOWN)
+        assert "Solver Status" in md
+        assert "plan_progress" in md
+
+    def test_empty_transcript(self):
+        from wairu.sessions.export import ExportFormat, SessionExporter, SessionTranscript
+
+        t = SessionTranscript(session_id="empty", goal="nothing")
+        exporter = SessionExporter()
+
+        md = exporter.export_transcript(t, ExportFormat.MARKDOWN)
+        assert "# Session: empty" in md
+
+        json_str = exporter.export_transcript(t, ExportFormat.JSON)
+        data = json.loads(json_str)
+        assert data["iterations"] == []
+
+
+class TestCreateTranscriptFromSession:
+    """Test the create_transcript_from_session helper."""
+
+    def test_extracts_session_attributes(self):
+        from wairu.sessions.export import create_transcript_from_session
+
+        session = MagicMock()
+        session.session_id = "test-sess"
+        session.goal = "Test goal"
+        session.provider = "openai"
+        session.model = "gpt-4"
+        session.max_iterations = 20
+        session.max_cost_usd = 10.0
+
+        transcript = create_transcript_from_session(session)
+        assert transcript.session_id == "test-sess"
+        assert transcript.goal == "Test goal"
+        assert transcript.provider == "openai"
+        assert transcript.model == "gpt-4"
+        assert transcript.max_iterations == 20
+
+    def test_with_iterations(self):
+        from wairu.sessions.export import create_transcript_from_session
+
+        session = MagicMock()
+        session.session_id = "test"
+        session.goal = "test"
+        session.provider = None
+        session.model = None
+        session.max_iterations = 5
+        session.max_cost_usd = 1.0
+
+        iterations = [
+            {"iteration": 1, "phase": "think", "response": "working", "cost": 0.01, "tokens": 50},
+            {"iteration": 2, "phase": "think", "response": "done", "cost": 0.02, "tokens": 80},
+        ]
+
+        transcript = create_transcript_from_session(session, iterations=iterations)
+        assert len(transcript.iterations) == 2
+        assert transcript.total_cost == pytest.approx(0.03)
+        assert transcript.total_tokens == 130
+
+    def test_handles_missing_attributes(self):
+        from wairu.sessions.export import create_transcript_from_session
+
+        session = MagicMock(spec=[])  # No attributes
+
+        transcript = create_transcript_from_session(session)
+        assert transcript.session_id == "unknown"
+        assert transcript.goal == ""
+
+
+# =========================================================================
+# Integration: Solver + Export
+# =========================================================================
+
+
+class TestSolverExportIntegration:
+    """Test using solver decisions to enrich export records."""
+
+    async def test_solver_decisions_in_export(self):
+        from wairu.sessions.export import (
+            ExportFormat,
+            IterationRecord,
+            SessionExporter,
+            SessionTranscript,
+        )
+        from wairu.solvers import create_solver
+
+        solver = create_solver("reactive")
+        state = await solver.prepare("Fix tests")
+
+        t = SessionTranscript(session_id="int-test", goal="Fix tests", solver_mode="reactive")
+
+        # Simulate iteration
+        result = {
+            "iteration": 1,
+            "phase": "think",
+            "response": "analyzing",
+            "cost": 0.01,
+            "tokens": 50,
+        }
+        decision = await solver.after_iteration(state, 1, result)
+
+        record = IterationRecord.from_result(
+            result,
+            solver_action=decision.action.value,
+            solver_reason=decision.reason,
+        )
+        t.add_iteration(record)
+
+        # Export and verify solver info is present
+        exporter = SessionExporter()
+        md = exporter.export_transcript(t, ExportFormat.MARKDOWN)
+        assert "continue" in md
+        assert "Solver" in md
+
+
+__all__ = [
+    "TestSolverState",
+    "TestPlanStep",
+    "TestSolverDecision",
+    "TestReactiveSolver",
+    "TestProactiveSolver",
+    "TestHybridSolver",
+    "TestCreateSolver",
+    "TestIterationRecord",
+    "TestSessionTranscript",
+    "TestSessionExporter",
+    "TestCreateTranscriptFromSession",
+    "TestSolverExportIntegration",
+]

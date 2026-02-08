@@ -2,9 +2,68 @@
 """
 Wairu Sessions Module
 
-Provides session management for both interactive and autonomous modes.
+Provides session management for both interactive and autonomous modes,
+session recovery via checkpointing, and transcript export.
 """
 
 from wairu.sessions.manager import SessionManager
 
-__all__ = ["SessionManager"]
+# Lazy imports to avoid circular dependencies and keep startup fast.
+# These are only needed when explicitly used.
+
+
+def __getattr__(name: str):
+    if name in ("RecoveryManager", "SessionCheckpoint", "create_checkpoint_from_session"):
+        from wairu.sessions.recovery import (
+            RecoveryManager,
+            SessionCheckpoint,
+            create_checkpoint_from_session,
+        )
+
+        _map = {
+            "RecoveryManager": RecoveryManager,
+            "SessionCheckpoint": SessionCheckpoint,
+            "create_checkpoint_from_session": create_checkpoint_from_session,
+        }
+        return _map[name]
+
+    if name in (
+        "SessionExporter",
+        "SessionTranscript",
+        "IterationRecord",
+        "ExportFormat",
+        "create_transcript_from_session",
+    ):
+        from wairu.sessions.export import (
+            ExportFormat,
+            IterationRecord,
+            SessionExporter,
+            SessionTranscript,
+            create_transcript_from_session,
+        )
+
+        _map = {
+            "SessionExporter": SessionExporter,
+            "SessionTranscript": SessionTranscript,
+            "IterationRecord": IterationRecord,
+            "ExportFormat": ExportFormat,
+            "create_transcript_from_session": create_transcript_from_session,
+        }
+        return _map[name]
+
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "SessionManager",
+    # Recovery
+    "RecoveryManager",
+    "SessionCheckpoint",
+    "create_checkpoint_from_session",
+    # Export
+    "SessionExporter",
+    "SessionTranscript",
+    "IterationRecord",
+    "ExportFormat",
+    "create_transcript_from_session",
+]
