@@ -3,7 +3,8 @@
 Wairu Sessions Module
 
 Provides session management for both interactive and autonomous modes,
-session recovery via checkpointing, and transcript export.
+session recovery via checkpointing, transcript export, and tool
+dispatch for autonomous agent tool-calling.
 """
 
 from wairu.sessions.manager import SessionManager
@@ -51,6 +52,30 @@ def __getattr__(name: str):
         }
         return _map[name]
 
+    if name in (
+        "convert_tools_to_llmcore",
+        "extract_tool_calls",
+        "find_tool_handler",
+        "execute_tool",
+        "format_tool_results_as_message",
+    ):
+        from wairu.sessions.tool_dispatch import (
+            convert_tools_to_llmcore,
+            execute_tool,
+            extract_tool_calls,
+            find_tool_handler,
+            format_tool_results_as_message,
+        )
+
+        _map = {
+            "convert_tools_to_llmcore": convert_tools_to_llmcore,
+            "extract_tool_calls": extract_tool_calls,
+            "find_tool_handler": find_tool_handler,
+            "execute_tool": execute_tool,
+            "format_tool_results_as_message": format_tool_results_as_message,
+        }
+        return _map[name]
+
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -66,4 +91,10 @@ __all__ = [
     "IterationRecord",
     "ExportFormat",
     "create_transcript_from_session",
+    # Tool dispatch
+    "convert_tools_to_llmcore",
+    "extract_tool_calls",
+    "find_tool_handler",
+    "execute_tool",
+    "format_tool_results_as_message",
 ]

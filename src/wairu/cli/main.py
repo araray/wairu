@@ -117,6 +117,12 @@ def configure_logging(
 
     # Suppress noisy loggers (always at least WARNING unless debug mode)
     noisy_loggers = [
+        "wairu",
+        "wairu.sessions",
+        "wairu.sessions.manager",
+        "wairu.plugins",
+        "wairu.plugins.registry",
+        "wairu.solvers",
         "llmcore",
         "llmcore.providers",
         "llmcore.providers.manager",

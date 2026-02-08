@@ -18,6 +18,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.sessions.tool_dispatch import (
+    convert_tools_to_llmcore,
+    execute_tool,
+    extract_tool_calls,
+    find_tool_handler,
+    format_tool_results_as_message,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -672,6 +680,11 @@ class AutonomousSession:
         If ContextSynthesizer is available, uses it to build a rich
         system prompt.  Otherwise falls back to the static prompt.
 
+        When plugin tools are available, they are passed to LLMCore as
+        native tool definitions.  If the LLM responds with tool calls,
+        the dispatch loop executes them (with HITL approval for
+        ``requires_approval=True`` tools) and feeds results back.
+
         Args:
             prompt_augmentation: Optional solver-provided text to prepend
                 to the iteration prompt.
@@ -692,9 +705,25 @@ class AutonomousSession:
             iteration_prompt += f"Current plan:\n{plan_text}\n\n"
 
         iteration_prompt += (
-            "Analyze the goal and describe what action you would take next. "
+            "Analyze the goal and decide what action to take next. "
+            "If tools are available, call the appropriate tool. "
             "Be specific and actionable."
         )
+
+        # ── Gather native tools ──────────────────────────────────────
+        wairu_tools: list[Any] = []
+        llmcore_tools: list[Any] | None = None
+        if self._plugin_registry is not None:
+            try:
+                wairu_tools = self._plugin_registry.get_all_tools()
+                if wairu_tools:
+                    llmcore_tools = convert_tools_to_llmcore(wairu_tools)
+                    logger.debug(
+                        "Passing %d native tools to LLMCore",
+                        len(llmcore_tools),
+                    )
+            except Exception as e:
+                logger.debug("Tool conversion failed (non-fatal): %s", e)
 
         try:
             response = await self._llmcore.chat(
@@ -705,12 +734,89 @@ class AutonomousSession:
                 model_name=self.model,
                 enable_rag=False,
                 save_session=True,
+                tools=llmcore_tools,
             )
 
             response_text = str(response) if response else ""
 
-            # Compute cost using model card pricing.  Returns $0 for local
-            # models like Ollama that have no pricing data.
+            # ── Tool dispatch loop ───────────────────────────────────
+            # Inspect raw response for tool_calls.  If present, execute
+            # them and feed results back for a follow-up LLM turn.
+            # Limit rounds to prevent runaway tool loops.
+            max_tool_rounds = 5
+            tools_executed: list[dict[str, Any]] = []
+
+            for _round in range(max_tool_rounds):
+                raw = self._llmcore.get_last_raw_response(f"fly-{self.session_id}")
+                tool_calls = extract_tool_calls(raw)
+
+                if not tool_calls:
+                    break  # LLM produced a final text response
+
+                round_results: list[dict[str, Any]] = []
+                for call in tool_calls:
+                    tool_def = find_tool_handler(call["name"], wairu_tools)
+                    if tool_def is None:
+                        logger.warning("LLM called unknown tool: %s", call["name"])
+                        round_results.append(
+                            {
+                                "tool_name": call["name"],
+                                "call_id": call["id"],
+                                "success": False,
+                                "result": None,
+                                "error": f"Unknown tool: {call['name']}",
+                            }
+                        )
+                        continue
+
+                    # HITL approval for high-risk tools
+                    if tool_def.requires_approval:
+                        approved = await self._request_tool_approval(
+                            tool_def,
+                            call["arguments"],
+                        )
+                        if not approved:
+                            round_results.append(
+                                {
+                                    "tool_name": call["name"],
+                                    "call_id": call["id"],
+                                    "success": False,
+                                    "result": None,
+                                    "error": "Tool execution denied by user",
+                                }
+                            )
+                            continue
+
+                    logger.info(
+                        "Executing tool: %s(%s)",
+                        call["name"],
+                        ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
+                    )
+                    exec_result = await execute_tool(tool_def, call["arguments"])
+                    round_results.append(
+                        {
+                            "tool_name": call["name"],
+                            "call_id": call["id"],
+                            **exec_result,
+                        }
+                    )
+                    tools_executed.append(round_results[-1])
+
+                # Feed results back to the LLM
+                results_msg = format_tool_results_as_message(round_results)
+                response = await self._llmcore.chat(
+                    message=results_msg,
+                    session_id=f"fly-{self.session_id}",
+                    system_message=system_prompt,
+                    provider_name=self.provider,
+                    model_name=self.model,
+                    enable_rag=False,
+                    save_session=True,
+                    tools=llmcore_tools,
+                )
+                response_text = str(response) if response else ""
+
+            # ── Cost tracking ────────────────────────────────────────
             cost = 0.0
             total_tokens = 0
             pricing_available = True
@@ -746,7 +852,7 @@ class AutonomousSession:
 
             return {
                 "iteration": self._iteration,
-                "phase": "think",
+                "phase": "act" if tools_executed else "think",
                 "response": response_text,
                 "goal_complete": goal_complete,
                 "needs_escalation": needs_escalation,
@@ -754,6 +860,7 @@ class AutonomousSession:
                 "cost": cost,
                 "tokens": total_tokens,
                 "pricing_available": pricing_available,
+                "tools_executed": tools_executed,
             }
 
         except Exception as e:
@@ -768,6 +875,46 @@ class AutonomousSession:
                 "cost": 0.0,
                 "tokens": 0,
             }
+
+    async def _request_tool_approval(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+    ) -> bool:
+        """Request HITL approval for a tool that requires it.
+
+        Uses the EscalationManager when available.  Falls back to
+        denying the request with a warning when no escalation path
+        is configured.
+
+        Args:
+            tool_def: The ToolDefinition requiring approval.
+            arguments: The arguments the LLM wants to pass.
+
+        Returns:
+            True if approved, False otherwise.
+        """
+        desc = (
+            f"Tool '{tool_def.name}' (risk={tool_def.risk_level}) "
+            f"requests approval.\n"
+            f"Arguments: {arguments}"
+        )
+        if self._escalation_manager is not None:
+            try:
+                result = await self._escalation_manager.escalate(
+                    level="approval",
+                    message=desc,
+                )
+                return bool(result)
+            except Exception as e:
+                logger.warning("Escalation failed for tool %s: %s", tool_def.name, e)
+                return False
+        else:
+            logger.warning(
+                "Tool %s requires approval but no escalation manager configured — denying",
+                tool_def.name,
+            )
+            return False
 
     async def _build_system_prompt(self) -> str:
         """Build the system prompt, using ContextSynthesizer if available.
@@ -812,7 +959,13 @@ class AutonomousSession:
                             f"{k}: {v.get('type', 'string')}" for k, v in t.parameters.items()
                         )
                         tool_lines.append(f"  - {t.name}({params}): {t.description}")
-                    prompt += "\n\n--- Available Tools ---\n" + "\n".join(tool_lines)
+                    prompt += (
+                        "\n\n--- Available Tools ---\n"
+                        + "\n".join(tool_lines)
+                        + "\n\nYou MUST call these tools to perform actions. "
+                        "Do NOT merely describe what you would do — invoke the "
+                        "appropriate tool function to execute the action."
+                    )
             except Exception as e:
                 logger.debug(f"Failed to append plugin tools to prompt: {e}")
 

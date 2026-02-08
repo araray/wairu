@@ -1,0 +1,291 @@
+# src/wairu/sessions/tool_dispatch.py
+"""
+Tool Dispatch — Bridges wairu plugin tools to LLMCore tool-calling.
+
+Provides the ReAct-style tool execution loop that was missing from the
+original autonomous session implementation.  Converts wairu
+``ToolDefinition`` objects to ``llmcore.models.Tool`` objects, detects
+tool-call responses from the LLM, executes tool handlers (with
+HITL approval for ``requires_approval=True`` tools), and feeds results
+back to the LLM for continued reasoning.
+
+Architecture::
+
+    ┌──────────────┐   tools=  ┌──────────┐
+    │ Autonomous   │──────────→│ LLMCore  │
+    │  Session     │           │ .chat()  │
+    │              │←──────────│          │
+    │              │  str +    └──────────┘
+    │              │  raw_resp
+    │              │
+    │ToolDispatcher│──execute──→ PluginTool.handler()
+    │              │←──result──
+    │              │
+    │              │──follow-up→ LLMCore.chat()
+    └──────────────┘
+
+This module intentionally keeps the AutonomousSession clean by
+encapsulating all tool-related logic here.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Callable, Coroutine, Optional
+
+logger = logging.getLogger(__name__)
+
+
+def convert_tools_to_llmcore(
+    tool_definitions: list[Any],
+) -> list[Any]:
+    """Convert wairu ``ToolDefinition`` objects to ``llmcore.models.Tool``.
+
+    Performs a lazy import of ``llmcore.models.Tool`` to avoid hard
+    coupling at module level.
+
+    Args:
+        tool_definitions: List of
+            :class:`~wairu.plugins.base.ToolDefinition` objects.
+
+    Returns:
+        List of ``llmcore.models.Tool`` objects suitable for passing
+        to ``LLMCore.chat(tools=...)``.
+    """
+    from llmcore.models import Tool
+
+    llmcore_tools: list[Tool] = []
+
+    for td in tool_definitions:
+        # Build JSON Schema "properties" from ToolDefinition.parameters
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+
+        for param_name, param_info in td.parameters.items():
+            prop: dict[str, Any] = {
+                "type": param_info.get("type", "string"),
+            }
+            if "description" in param_info:
+                prop["description"] = param_info["description"]
+            if "default" in param_info:
+                prop["default"] = param_info["default"]
+
+            properties[param_name] = prop
+
+            if param_info.get("required", False):
+                required.append(param_name)
+
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+        }
+        if required:
+            schema["required"] = required
+
+        llmcore_tools.append(
+            Tool(
+                name=td.name,
+                description=td.description,
+                parameters=schema,
+            )
+        )
+
+    return llmcore_tools
+
+
+def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract tool-call requests from a raw LLM provider response.
+
+    Supports the Ollama response format::
+
+        {
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "function": {
+                  "name": "run_command",
+                  "arguments": {"command": "ls -la", "timeout": 10}
+                }
+              }
+            ]
+          }
+        }
+
+    Also handles the OpenAI format where ``tool_calls`` have an ``id``
+    field and ``arguments`` may be a JSON string.
+
+    Args:
+        raw_response: The raw response dict from the provider,
+            obtained via ``LLMCore.get_last_raw_response()``.
+
+    Returns:
+        List of normalised tool-call dicts, each with keys:
+        ``name``, ``arguments`` (dict), ``id`` (str or generated).
+    """
+    if raw_response is None:
+        return []
+
+    # Ollama / OpenAI: tool_calls in message
+    message = raw_response.get("message", {})
+    if isinstance(message, dict):
+        tool_calls_raw = message.get("tool_calls", [])
+    else:
+        return []
+
+    if not tool_calls_raw:
+        return []
+
+    calls: list[dict[str, Any]] = []
+    for i, tc in enumerate(tool_calls_raw):
+        # Normalise from different formats
+        func = tc.get("function", tc)
+
+        name = func.get("name", "")
+        arguments = func.get("arguments", {})
+
+        # OpenAI sometimes returns arguments as a JSON string
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except (json.JSONDecodeError, TypeError):
+                arguments = {"raw": arguments}
+
+        call_id = tc.get("id", f"call_{i}")
+
+        if name:
+            calls.append(
+                {
+                    "id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }
+            )
+
+    return calls
+
+
+def find_tool_handler(
+    tool_name: str,
+    tool_definitions: list[Any],
+) -> Optional[Any]:
+    """Find the ``ToolDefinition`` for a given tool name.
+
+    Args:
+        tool_name: The name of the tool to find.
+        tool_definitions: List of
+            :class:`~wairu.plugins.base.ToolDefinition` objects.
+
+    Returns:
+        The matching ``ToolDefinition``, or ``None`` if not found.
+    """
+    for td in tool_definitions:
+        if td.name == tool_name:
+            return td
+    return None
+
+
+async def execute_tool(
+    tool_def: Any,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute a tool handler and return the result.
+
+    Calls the tool's async handler with the provided arguments.
+    Catches exceptions and returns them as error results rather
+    than letting them propagate.
+
+    Args:
+        tool_def: The :class:`~wairu.plugins.base.ToolDefinition`.
+        arguments: Keyword arguments parsed from the LLM's tool call.
+
+    Returns:
+        Dict with ``success`` (bool), ``result`` (Any), and optionally
+        ``error`` (str) keys.
+    """
+    try:
+        result = await tool_def.handler(**arguments)
+        return {
+            "success": True,
+            "result": result,
+        }
+    except TypeError as e:
+        # Argument mismatch — common with LLM-generated calls
+        logger.warning(
+            "Tool %s argument error: %s (args: %s)",
+            tool_def.name,
+            e,
+            arguments,
+        )
+        return {
+            "success": False,
+            "result": None,
+            "error": f"Invalid arguments for {tool_def.name}: {e}",
+        }
+    except Exception as e:
+        logger.error("Tool %s execution failed: %s", tool_def.name, e)
+        return {
+            "success": False,
+            "result": None,
+            "error": f"Tool {tool_def.name} failed: {e}",
+        }
+
+
+def format_tool_results_as_message(
+    tool_results: list[dict[str, Any]],
+) -> str:
+    """Format tool execution results into a user-message string.
+
+    This is used to feed tool results back to the LLM as a follow-up
+    message when the LLM session management doesn't natively support
+    the ``tool`` role.
+
+    Args:
+        tool_results: List of dicts, each with ``tool_name``,
+            ``call_id``, ``success``, ``result``, and optionally
+            ``error``.
+
+    Returns:
+        Formatted string describing all tool results.
+    """
+    parts: list[str] = ["Tool execution results:\n"]
+
+    for tr in tool_results:
+        tool_name = tr.get("tool_name", "unknown")
+        success = tr.get("success", False)
+        result = tr.get("result")
+        error = tr.get("error")
+
+        if success:
+            # Serialise the result for the LLM
+            if isinstance(result, dict):
+                result_str = json.dumps(result, indent=2, default=str)
+            elif isinstance(result, (list, tuple)):
+                result_str = json.dumps(result, indent=2, default=str)
+            else:
+                result_str = str(result)
+            parts.append(f"[{tool_name}] SUCCESS:\n{result_str}")
+        else:
+            parts.append(f"[{tool_name}] ERROR: {error or 'unknown error'}")
+
+        parts.append("")  # blank line separator
+
+    parts.append(
+        "Analyze the results above and continue working toward the goal. "
+        "If you need to use more tools, describe which tool to call. "
+        "If the goal is complete, say GOAL_COMPLETE. "
+        "If you need human input, say NEEDS_ESCALATION: <reason>."
+    )
+
+    return "\n".join(parts)
+
+
+__all__ = [
+    "convert_tools_to_llmcore",
+    "execute_tool",
+    "extract_tool_calls",
+    "find_tool_handler",
+    "format_tool_results_as_message",
+]

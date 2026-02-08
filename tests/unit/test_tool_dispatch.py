@@ -1,0 +1,491 @@
+# tests/unit/test_tool_dispatch.py
+"""
+Unit tests for wairu.sessions.tool_dispatch.
+
+Covers:
+- convert_tools_to_llmcore: ToolDefinition → llmcore.models.Tool
+- extract_tool_calls: raw provider response → normalised call dicts
+- find_tool_handler: name → ToolDefinition lookup
+- execute_tool: async handler invocation with error handling
+- format_tool_results_as_message: result dict → LLM follow-up string
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from unittest.mock import AsyncMock
+
+import pytest
+
+# ---------------------------------------------------------------------------
+# Minimal stubs — avoid importing the real wairu/llmcore packages so these
+# tests run standalone without the full dependency tree.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ToolDefinition:
+    """Stub mirroring wairu.plugins.base.ToolDefinition."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    handler: Callable[..., Any]
+    requires_approval: bool = False
+    risk_level: str = "low"
+
+
+@dataclass
+class StubTool:
+    """Stub mirroring llmcore.models.Tool for assertion."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+# Patch llmcore.models so the import inside tool_dispatch succeeds.
+class _FakeModels:
+    Tool = StubTool
+
+
+sys.modules.setdefault("llmcore", type(sys)("llmcore"))
+sys.modules.setdefault("llmcore.models", _FakeModels)
+
+# Now safe to import
+from wairu.sessions.tool_dispatch import (  # noqa: E402
+    convert_tools_to_llmcore,
+    execute_tool,
+    extract_tool_calls,
+    find_tool_handler,
+    format_tool_results_as_message,
+)
+
+# =========================================================================
+# Fixtures
+# =========================================================================
+
+
+def _make_tool(
+    name: str = "test_tool",
+    description: str = "A test tool",
+    parameters: dict[str, Any] | None = None,
+    handler: Callable[..., Any] | None = None,
+    requires_approval: bool = False,
+    risk_level: str = "low",
+) -> ToolDefinition:
+    """Helper to build a ToolDefinition with sensible defaults."""
+    if parameters is None:
+        parameters = {
+            "arg1": {"type": "string", "required": True},
+            "arg2": {"type": "integer", "default": 10},
+        }
+    if handler is None:
+        handler = AsyncMock(return_value="ok")
+    return ToolDefinition(
+        name=name,
+        description=description,
+        parameters=parameters,
+        handler=handler,
+        requires_approval=requires_approval,
+        risk_level=risk_level,
+    )
+
+
+# =========================================================================
+# convert_tools_to_llmcore
+# =========================================================================
+
+
+class TestConvertToolsToLLMCore:
+    """Tests for convert_tools_to_llmcore()."""
+
+    def test_empty_list_returns_empty(self):
+        assert convert_tools_to_llmcore([]) == []
+
+    def test_single_tool_basic_conversion(self):
+        td = _make_tool(
+            name="run_command",
+            description="Execute a shell command",
+            parameters={
+                "command": {"type": "string", "required": True},
+                "timeout": {"type": "integer", "default": 30},
+            },
+        )
+        result = convert_tools_to_llmcore([td])
+
+        assert len(result) == 1
+        tool = result[0]
+        assert tool.name == "run_command"
+        assert tool.description == "Execute a shell command"
+        assert tool.parameters["type"] == "object"
+        assert "command" in tool.parameters["properties"]
+        assert tool.parameters["properties"]["command"]["type"] == "string"
+        assert tool.parameters["required"] == ["command"]
+
+    def test_no_required_params(self):
+        td = _make_tool(
+            parameters={
+                "optional_a": {"type": "string", "default": "hello"},
+                "optional_b": {"type": "integer", "default": 0},
+            },
+        )
+        result = convert_tools_to_llmcore([td])
+        assert "required" not in result[0].parameters
+
+    def test_all_required_params(self):
+        td = _make_tool(
+            parameters={
+                "a": {"type": "string", "required": True},
+                "b": {"type": "integer", "required": True},
+            },
+        )
+        result = convert_tools_to_llmcore([td])
+        assert sorted(result[0].parameters["required"]) == ["a", "b"]
+
+    def test_parameter_description_preserved(self):
+        td = _make_tool(
+            parameters={
+                "path": {
+                    "type": "string",
+                    "required": True,
+                    "description": "Path to the file",
+                },
+            },
+        )
+        result = convert_tools_to_llmcore([td])
+        props = result[0].parameters["properties"]
+        assert props["path"]["description"] == "Path to the file"
+
+    def test_parameter_default_preserved(self):
+        td = _make_tool(
+            parameters={
+                "timeout": {"type": "integer", "default": 30},
+            },
+        )
+        result = convert_tools_to_llmcore([td])
+        props = result[0].parameters["properties"]
+        assert props["timeout"]["default"] == 30
+
+    def test_multiple_tools(self):
+        tools = [
+            _make_tool(name="tool_a"),
+            _make_tool(name="tool_b"),
+            _make_tool(name="tool_c"),
+        ]
+        result = convert_tools_to_llmcore(tools)
+        assert len(result) == 3
+        names = [t.name for t in result]
+        assert names == ["tool_a", "tool_b", "tool_c"]
+
+    def test_missing_type_defaults_to_string(self):
+        td = _make_tool(parameters={"x": {"required": True}})
+        result = convert_tools_to_llmcore([td])
+        assert result[0].parameters["properties"]["x"]["type"] == "string"
+
+    def test_empty_parameters(self):
+        td = _make_tool(parameters={})
+        result = convert_tools_to_llmcore([td])
+        assert result[0].parameters["properties"] == {}
+
+
+# =========================================================================
+# extract_tool_calls
+# =========================================================================
+
+
+class TestExtractToolCalls:
+    """Tests for extract_tool_calls()."""
+
+    def test_none_response_returns_empty(self):
+        assert extract_tool_calls(None) == []
+
+    def test_empty_dict_returns_empty(self):
+        assert extract_tool_calls({}) == []
+
+    def test_no_tool_calls_returns_empty(self):
+        raw = {"message": {"role": "assistant", "content": "I'll list files."}}
+        assert extract_tool_calls(raw) == []
+
+    def test_empty_tool_calls_returns_empty(self):
+        raw = {"message": {"role": "assistant", "content": "", "tool_calls": []}}
+        assert extract_tool_calls(raw) == []
+
+    def test_ollama_format(self):
+        """Ollama returns tool_calls with function.name and function.arguments (dict)."""
+        raw = {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "run_command",
+                            "arguments": {"command": "ls -la", "timeout": 10},
+                        }
+                    }
+                ],
+            }
+        }
+        calls = extract_tool_calls(raw)
+        assert len(calls) == 1
+        assert calls[0]["name"] == "run_command"
+        assert calls[0]["arguments"] == {"command": "ls -la", "timeout": 10}
+        assert calls[0]["id"] == "call_0"
+
+    def test_openai_format_with_id_and_json_string_args(self):
+        """OpenAI returns tool_calls with id and arguments as JSON string."""
+        raw = {
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_abc123",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": "/etc/hosts"}),
+                        },
+                    }
+                ],
+            }
+        }
+        calls = extract_tool_calls(raw)
+        assert len(calls) == 1
+        assert calls[0]["id"] == "call_abc123"
+        assert calls[0]["name"] == "read_file"
+        assert calls[0]["arguments"] == {"path": "/etc/hosts"}
+
+    def test_multiple_tool_calls(self):
+        raw = {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "a", "arguments": {"x": 1}}},
+                    {"function": {"name": "b", "arguments": {"y": 2}}},
+                ],
+            }
+        }
+        calls = extract_tool_calls(raw)
+        assert len(calls) == 2
+        assert calls[0]["name"] == "a"
+        assert calls[1]["name"] == "b"
+
+    def test_malformed_json_string_arguments(self):
+        """When arguments is an unparseable string, wrap in {"raw": ...}."""
+        raw = {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "test",
+                            "arguments": "not valid json {{{",
+                        }
+                    }
+                ],
+            }
+        }
+        calls = extract_tool_calls(raw)
+        assert calls[0]["arguments"] == {"raw": "not valid json {{{"}
+
+    def test_tool_call_without_name_is_skipped(self):
+        raw = {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "", "arguments": {}}},
+                    {"function": {"name": "valid", "arguments": {}}},
+                ],
+            }
+        }
+        calls = extract_tool_calls(raw)
+        assert len(calls) == 1
+        assert calls[0]["name"] == "valid"
+
+    def test_non_dict_message_returns_empty(self):
+        """Edge case: message is not a dict."""
+        raw = {"message": "just a string"}
+        assert extract_tool_calls(raw) == []
+
+
+# =========================================================================
+# find_tool_handler
+# =========================================================================
+
+
+class TestFindToolHandler:
+    """Tests for find_tool_handler()."""
+
+    def test_finds_matching_tool(self):
+        tools = [_make_tool(name="a"), _make_tool(name="b"), _make_tool(name="c")]
+        result = find_tool_handler("b", tools)
+        assert result is not None
+        assert result.name == "b"
+
+    def test_returns_none_for_unknown(self):
+        tools = [_make_tool(name="a")]
+        assert find_tool_handler("z", tools) is None
+
+    def test_empty_list(self):
+        assert find_tool_handler("anything", []) is None
+
+    def test_first_match_wins(self):
+        """If duplicates exist, first one is returned."""
+        handler_a = AsyncMock()
+        handler_b = AsyncMock()
+        tools = [
+            _make_tool(name="dup", handler=handler_a),
+            _make_tool(name="dup", handler=handler_b),
+        ]
+        result = find_tool_handler("dup", tools)
+        assert result is not None
+        assert result.handler is handler_a
+
+
+# =========================================================================
+# execute_tool
+# =========================================================================
+
+
+class TestExecuteTool:
+    """Tests for execute_tool()."""
+
+    @pytest.mark.asyncio
+    async def test_successful_execution(self):
+        handler = AsyncMock(return_value={"files": ["a.py", "b.py"]})
+        td = _make_tool(handler=handler)
+        result = await execute_tool(td, {"arg1": "hello", "arg2": 5})
+
+        assert result["success"] is True
+        assert result["result"] == {"files": ["a.py", "b.py"]}
+        handler.assert_awaited_once_with(arg1="hello", arg2=5)
+
+    @pytest.mark.asyncio
+    async def test_handler_returns_string(self):
+        handler = AsyncMock(return_value="command output here")
+        td = _make_tool(handler=handler)
+        result = await execute_tool(td, {"arg1": "test"})
+
+        assert result["success"] is True
+        assert result["result"] == "command output here"
+
+    @pytest.mark.asyncio
+    async def test_type_error_on_wrong_arguments(self):
+        """LLM provides wrong argument names → TypeError."""
+
+        async def strict_handler(command: str, timeout: int = 30) -> str:
+            return f"ran {command}"
+
+        td = _make_tool(handler=strict_handler)
+        result = await execute_tool(td, {"wrong_arg": "oops"})
+
+        assert result["success"] is False
+        assert "Invalid arguments" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_general_exception(self):
+        handler = AsyncMock(side_effect=RuntimeError("disk full"))
+        td = _make_tool(handler=handler)
+        result = await execute_tool(td, {"arg1": "x"})
+
+        assert result["success"] is False
+        assert "disk full" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_empty_arguments(self):
+        handler = AsyncMock(return_value="ok")
+        td = _make_tool(parameters={}, handler=handler)
+        result = await execute_tool(td, {})
+
+        assert result["success"] is True
+        handler.assert_awaited_once_with()
+
+
+# =========================================================================
+# format_tool_results_as_message
+# =========================================================================
+
+
+class TestFormatToolResultsAsMessage:
+    """Tests for format_tool_results_as_message()."""
+
+    def test_single_success(self):
+        results = [
+            {
+                "tool_name": "run_command",
+                "call_id": "call_0",
+                "success": True,
+                "result": "total 4\n-rw-r--r-- 1 user user 100 Jan 1 file.txt",
+            }
+        ]
+        msg = format_tool_results_as_message(results)
+        assert "[run_command] SUCCESS:" in msg
+        assert "file.txt" in msg
+        assert "GOAL_COMPLETE" in msg  # continuation prompt
+
+    def test_single_error(self):
+        results = [
+            {
+                "tool_name": "write_file",
+                "call_id": "call_1",
+                "success": False,
+                "result": None,
+                "error": "Permission denied",
+            }
+        ]
+        msg = format_tool_results_as_message(results)
+        assert "[write_file] ERROR:" in msg
+        assert "Permission denied" in msg
+
+    def test_mixed_results(self):
+        results = [
+            {"tool_name": "a", "success": True, "result": "ok"},
+            {"tool_name": "b", "success": False, "error": "fail"},
+        ]
+        msg = format_tool_results_as_message(results)
+        assert "[a] SUCCESS:" in msg
+        assert "[b] ERROR:" in msg
+
+    def test_dict_result_is_json_serialized(self):
+        results = [
+            {
+                "tool_name": "t",
+                "success": True,
+                "result": {"key": "value", "num": 42},
+            }
+        ]
+        msg = format_tool_results_as_message(results)
+        assert '"key": "value"' in msg
+
+    def test_list_result_is_json_serialized(self):
+        results = [
+            {
+                "tool_name": "t",
+                "success": True,
+                "result": ["a", "b", "c"],
+            }
+        ]
+        msg = format_tool_results_as_message(results)
+        assert '"a"' in msg
+        assert '"b"' in msg
+        assert '"c"' in msg
+
+    def test_empty_results_still_has_continuation(self):
+        msg = format_tool_results_as_message([])
+        assert "GOAL_COMPLETE" in msg
+
+
+# =========================================================================
+# Entry point
+# =========================================================================
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
