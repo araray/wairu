@@ -187,7 +187,7 @@ class TestSignalHandlerRestoration:
         # Make iteration slow enough to send two signals
         call_count = 0
 
-        async def slow_iteration():
+        async def slow_iteration(**kwargs):
             nonlocal call_count
             call_count += 1
             # On first call, simulate two rapid SIGINTs
@@ -225,7 +225,7 @@ class TestGoalCompletionStopsLoop:
         """Loop should stop immediately when goal_complete is True."""
         call_count = 0
 
-        async def iteration_side_effect():
+        async def iteration_side_effect(**kwargs):
             nonlocal call_count
             call_count += 1
             return {
@@ -289,7 +289,7 @@ class TestEscalationHandling:
         """User typing 'y' at escalation prompt should continue the loop."""
         call_count = 0
 
-        async def iteration_with_escalation():
+        async def iteration_with_escalation(**kwargs):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
