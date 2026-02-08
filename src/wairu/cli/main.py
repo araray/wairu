@@ -554,6 +554,7 @@ def daemon(
     )
 
 
+@app.command()
 def init(
     ctx: typer.Context,
     force: bool = typer.Option(
