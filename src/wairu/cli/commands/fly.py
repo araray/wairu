@@ -327,6 +327,7 @@ async def _run_autonomous(
                                 original_sigint,
                                 original_sigterm,
                                 handle_signal,
+                                session=session,
                             )
                         finally:
                             progress.start()
@@ -404,18 +405,29 @@ async def _handle_escalation(
     original_sigint=None,
     original_sigterm=None,
     custom_handler=None,
+    session: Optional[Any] = None,
 ) -> None:
     """Handle escalation requiring human input.
+
+    When the escalation carries ``pending_tool_approval`` info (set by
+    the non-blocking tool-approval flow in
+    :class:`~wairu.sessions.manager.AutonomousSession`), the user is
+    prompted per-tool and approvals are registered via
+    :meth:`session.approve_tool` so the LLM can retry on the next
+    iteration.
 
     Temporarily restores the original SIGINT handler so that Ctrl+C
     raises KeyboardInterrupt and breaks out of the blocking input() call,
     rather than being swallowed by the custom graceful-shutdown handler.
     """
+    pending = result.get("pending_tool_approval")
+    is_tool_approval = bool(pending and session is not None)
+
     console.print("\n[yellow]⚠ Human input required[/yellow]")
     console.print(
         Panel(
             result.get("escalation_message", "Decision needed"),
-            title="Escalation",
+            title="Tool Approval" if is_tool_approval else "Escalation",
             border_style="yellow",
         )
     )
@@ -425,14 +437,26 @@ async def _handle_escalation(
     if original_sigint is not None:
         signal.signal(signal.SIGINT, original_sigint)
     try:
-        response = console.input("[bold]Continue? (y/n):[/bold] ")
+        if is_tool_approval:
+            # Per-tool approval prompt.  Approved tools are added to the
+            # session whitelist so the next iteration succeeds.
+            for tool_info in pending:
+                tool_name = tool_info.get("tool_name", "unknown")
+                prompt_text = f"[bold]Approve tool '{tool_name}'? (y/n):[/bold] "
+                response = console.input(prompt_text)
+                if response.strip().lower() in ("y", "yes"):
+                    session.approve_tool(tool_name)
+                    console.print(f"[green]✓ Tool '{tool_name}' approved[/green]")
+                else:
+                    console.print(f"[red]✗ Tool '{tool_name}' denied[/red]")
+        else:
+            response = console.input("[bold]Continue? (y/n):[/bold] ")
+            if response.lower() not in ("y", "yes"):
+                raise KeyboardInterrupt("User declined to continue")
     finally:
         # Re-install the custom handler for the next iteration
         if custom_handler is not None:
             signal.signal(signal.SIGINT, custom_handler)
-
-    if response.lower() not in ("y", "yes"):
-        raise KeyboardInterrupt("User declined to continue")
 
 
 def _display_completion(

@@ -114,8 +114,26 @@ def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, An
           }
         }
 
-    Also handles the OpenAI format where ``tool_calls`` have an ``id``
-    field and ``arguments`` may be a JSON string.
+    Also handles the OpenAI format where ``tool_calls`` live inside
+    ``choices[0].message`` and ``arguments`` may be a JSON string::
+
+        {
+          "choices": [
+            {
+              "message": {
+                "tool_calls": [
+                  {
+                    "id": "call_abc",
+                    "function": {
+                      "name": "run_command",
+                      "arguments": "{\"command\": \"ls\"}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
 
     Args:
         raw_response: The raw response dict from the provider,
@@ -128,8 +146,15 @@ def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, An
     if raw_response is None:
         return []
 
-    # Ollama / OpenAI: tool_calls in message
+    # Ollama / flat format: tool_calls in top-level "message"
     message = raw_response.get("message", {})
+
+    # OpenAI / choices format: tool_calls in choices[0].message
+    if not isinstance(message, dict) or not message:
+        choices = raw_response.get("choices")
+        if isinstance(choices, list) and choices:
+            message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
+
     if isinstance(message, dict):
         tool_calls_raw = message.get("tool_calls", [])
     else:

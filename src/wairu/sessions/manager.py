@@ -329,6 +329,10 @@ class AutonomousSession:
         self._current_subgoal: Optional[Any] = None
         self._plugin_registry: Optional[Any] = None
 
+        # Tool approval whitelist — populated by ``approve_tool()`` when
+        # the user grants permission through the escalation UI.
+        self._approved_tools: set[str] = set()
+
     # ------------------------------------------------------------------
     # Initialisation
     # ------------------------------------------------------------------
@@ -752,6 +756,7 @@ class AutonomousSession:
             # Limit rounds to prevent runaway tool loops.
             max_tool_rounds = 5
             tools_executed: list[dict[str, Any]] = []
+            pending_approvals: list[dict[str, Any]] = []
 
             for _round in range(max_tool_rounds):
                 raw: dict[str, Any] | None = None
@@ -791,13 +796,20 @@ class AutonomousSession:
                             call["arguments"],
                         )
                         if not approved:
+                            pending_approvals.append(
+                                {
+                                    "tool_name": call["name"],
+                                    "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
+                                    "arguments": call["arguments"],
+                                }
+                            )
                             round_results.append(
                                 {
                                     "tool_name": call["name"],
                                     "call_id": call["id"],
                                     "success": False,
                                     "result": None,
-                                    "error": "Tool execution denied by user",
+                                    "error": "Tool execution denied — awaiting user approval",
                                 }
                             )
                             continue
@@ -865,7 +877,18 @@ class AutonomousSession:
                 if len(parts) > 1:
                     escalation_msg = parts[1].strip()
 
-            return {
+            # If any tool was denied pending approval, escalate so the
+            # UI layer can prompt the user and call approve_tool().
+            if pending_approvals:
+                needs_escalation = True
+                tool_names = ", ".join(pa["tool_name"] for pa in pending_approvals)
+                first = pending_approvals[0]
+                escalation_msg = (
+                    f"Tool '{first['tool_name']}' (risk={first['risk_level']}) "
+                    f"requests approval.\nArguments: {first['arguments']}"
+                )
+
+            result_dict: dict[str, Any] = {
                 "iteration": self._iteration,
                 "phase": "act" if tools_executed else "think",
                 "response": response_text,
@@ -877,6 +900,9 @@ class AutonomousSession:
                 "pricing_available": pricing_available,
                 "tools_executed": tools_executed,
             }
+            if pending_approvals:
+                result_dict["pending_tool_approval"] = pending_approvals
+            return result_dict
 
         except Exception as e:
             logger.error(f"LLMCore iteration failed: {e}")
@@ -898,27 +924,40 @@ class AutonomousSession:
     ) -> bool:
         """Request HITL approval for a tool that requires it.
 
-        Uses the EscalationManager when available.  Falls back to
-        denying the request with a warning when no escalation path
-        is configured.
+        If the tool has already been pre-approved via :meth:`approve_tool`,
+        returns ``True`` immediately.  Otherwise fires a non-blocking
+        escalation (for logging/notification) and returns ``False`` so the
+        caller can surface the approval requirement in the iteration result.
+
+        The fly command detects the ``pending_tool_approval`` key in the
+        result, prompts the user, and calls :meth:`approve_tool` if
+        granted — the LLM will typically re-invoke the tool on the next
+        iteration and the pre-approval whitelist will let it through.
 
         Args:
             tool_def: The ToolDefinition requiring approval.
             arguments: The arguments the LLM wants to pass.
 
         Returns:
-            True if approved, False otherwise.
+            True if approved (pre-approved), False otherwise.
         """
+        # Fast path: already approved for this session
+        if tool_def.name in self._approved_tools:
+            logger.debug("Tool '%s' already pre-approved", tool_def.name)
+            return True
+
         desc = (
             f"Tool '{tool_def.name}' (risk={tool_def.risk_level}) "
             f"requests approval.\n"
             f"Arguments: {arguments}"
         )
+
+        # Fire a non-blocking escalation for logging/notification only.
+        # We do NOT use wait_for_response=True here because there is no
+        # handler wired to call respond() — the original code blocked for
+        # up to 300 s with nobody to answer.
         if self._escalation_manager is not None:
             try:
-                # Use cached enums from _init_escalation_manager when
-                # available; fall back to importing if the manager was
-                # injected externally (e.g. in tests).
                 level = getattr(self, "_escalation_level_action", None)
                 reason = getattr(self, "_escalation_reason_approval", None)
 
@@ -937,27 +976,25 @@ class AutonomousSession:
                 kwargs: dict[str, Any] = {
                     "title": f"Approve tool: {tool_def.name}",
                     "message": desc,
-                    "wait_for_response": True,
-                    "timeout_seconds": 300,
+                    "wait_for_response": False,  # non-blocking!
                 }
                 if level is not None:
                     kwargs["level"] = level
                 if reason is not None:
                     kwargs["reason"] = reason
 
-                result = await self._escalation_manager.escalate(**kwargs)
-                # escalate() returns escalation_id (str) on success,
-                # None if auto-resolved or timed out.
-                return result is not None
+                await self._escalation_manager.escalate(**kwargs)
             except Exception as e:
-                logger.warning("Escalation failed for tool %s: %s", tool_def.name, e)
-                return False
+                logger.warning("Escalation fire failed for tool %s: %s", tool_def.name, e)
         else:
             logger.warning(
                 "Tool %s requires approval but no escalation manager configured — denying",
                 tool_def.name,
             )
-            return False
+
+        # Deny for now — the iteration result will carry
+        # ``pending_tool_approval`` so the UI layer can prompt.
+        return False
 
     async def _build_system_prompt(self) -> str:
         """Build the system prompt, using ContextSynthesizer if available.
@@ -1101,6 +1138,18 @@ class AutonomousSession:
             return self._plugin_registry.get_all_tools()
         except Exception:
             return []
+
+    def approve_tool(self, tool_name: str) -> None:
+        """Grant pre-approval for a tool that requires HITL confirmation.
+
+        Once approved, subsequent invocations of *tool_name* within this
+        session will be executed without prompting.
+
+        Args:
+            tool_name: The registered tool name (e.g. ``"run_command"``).
+        """
+        self._approved_tools.add(tool_name)
+        logger.info("Tool '%s' pre-approved for this session", tool_name)
 
     async def close(self) -> None:
         """Clean up all resources."""

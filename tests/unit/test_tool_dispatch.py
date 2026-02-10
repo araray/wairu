@@ -315,6 +315,52 @@ class TestExtractToolCalls:
         raw = {"message": "just a string"}
         assert extract_tool_calls(raw) == []
 
+    def test_openai_choices_wrapper_format(self):
+        """OpenAI responses may wrap tool_calls inside choices[0].message."""
+        raw = {
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "function": {
+                                    "name": "run_command",
+                                    "arguments": json.dumps({"command": "ls -R"}),
+                                },
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        calls = extract_tool_calls(raw)
+        assert len(calls) == 1
+        assert calls[0]["name"] == "run_command"
+        assert calls[0]["arguments"] == {"command": "ls -R"}
+        assert calls[0]["id"] == "call_1"
+
+    def test_choices_without_tool_calls_returns_empty(self):
+        """Choices format with no tool_calls → empty list."""
+        raw = {"choices": [{"message": {"role": "assistant", "content": "Hello."}}]}
+        assert extract_tool_calls(raw) == []
+
+    def test_flat_message_preferred_over_choices(self):
+        """When both 'message' and 'choices' exist, flat message wins."""
+        raw = {
+            "message": {"tool_calls": [{"function": {"name": "flat_tool", "arguments": {}}}]},
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [{"function": {"name": "choices_tool", "arguments": {}}}]
+                    }
+                }
+            ],
+        }
+        calls = extract_tool_calls(raw)
+        assert len(calls) == 1
+        assert calls[0]["name"] == "flat_tool"
+
 
 # =========================================================================
 # find_tool_handler
