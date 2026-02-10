@@ -467,6 +467,10 @@ class TestPluginRegistry:
 
         registry.disable("shell")
         assert not registry.is_enabled("shell")
+
+        # Disable all remaining builtins to verify empty tools
+        for name in list(registry._plugins.keys()):
+            registry.disable(name)
         assert registry.get_all_tools() == []  # no enabled plugins
 
         registry.enable("shell")

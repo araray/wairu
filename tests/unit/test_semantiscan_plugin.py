@@ -1,0 +1,293 @@
+# tests/unit/test_semantiscan_plugin.py
+"""
+Tests for the Semantiscan Built-in Plugin.
+
+Covers:
+- Plugin metadata and construction
+- Tool discovery (index_code, search_code, get_context)
+- Lazy pipeline initialization
+- set_llmcore injection
+- Error handling (missing semantiscan, missing llmcore, indexing failures)
+- search_code result formatting
+- get_context with mock pipeline
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
+
+from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
+
+# =============================================================================
+# Fixtures
+# =============================================================================
+
+
+@pytest.fixture
+def plugin():
+    """Create and initialize a SemantiscanPlugin."""
+    p = SemantiscanPlugin(
+        config={
+            "collection": "test-collection",
+            "target_path": "/tmp/test-repo",
+            "top_k": 5,
+        }
+    )
+    return p
+
+
+@pytest.fixture
+async def initialized_plugin(plugin):
+    """Plugin after initialize() has been called."""
+    await plugin.initialize()
+    return plugin
+
+
+# =============================================================================
+# Metadata & Construction
+# =============================================================================
+
+
+class TestPluginMetadata:
+    """Tests for plugin identification."""
+
+    def test_name(self):
+        p = SemantiscanPlugin()
+        assert p.name == "semantiscan"
+
+    def test_version(self):
+        p = SemantiscanPlugin()
+        assert p.version == "1.0.0"
+
+    def test_tags(self):
+        p = SemantiscanPlugin()
+        assert "rag" in p.tags
+        assert "builtin" in p.tags
+
+    def test_metadata(self):
+        p = SemantiscanPlugin()
+        meta = p.get_metadata()
+        assert meta.name == "semantiscan"
+        assert meta.version == "1.0.0"
+
+
+# =============================================================================
+# Initialization
+# =============================================================================
+
+
+class TestInitialization:
+    """Tests for plugin initialization."""
+
+    @pytest.mark.asyncio
+    async def test_initialize_defaults(self):
+        """Default config values are applied."""
+        p = SemantiscanPlugin()
+        await p.initialize()
+        assert p.collection == "default"
+        assert p.top_k == 10
+        assert p._initialized is True
+
+    @pytest.mark.asyncio
+    async def test_initialize_custom_config(self, plugin):
+        """Custom config is read correctly."""
+        await plugin.initialize()
+        assert plugin.collection == "test-collection"
+        assert plugin.top_k == 5
+        assert plugin.target_path == "/tmp/test-repo"
+
+    @pytest.mark.asyncio
+    async def test_shutdown(self, initialized_plugin):
+        """Shutdown clears pipeline references."""
+        p = initialized_plugin
+        p._ingest_pipeline = MagicMock()
+        p._query_pipeline = MagicMock()
+        await p.shutdown()
+        assert p._ingest_pipeline is None
+        assert p._query_pipeline is None
+
+
+# =============================================================================
+# Tool Discovery
+# =============================================================================
+
+
+class TestToolDiscovery:
+    """Tests for tool registration."""
+
+    @pytest.mark.asyncio
+    async def test_discovers_three_tools(self, initialized_plugin):
+        """Plugin provides index_code, search_code, get_context."""
+        tools = initialized_plugin.get_tools()
+        tool_names = {t.name for t in tools}
+        assert "index_code" in tool_names
+        assert "search_code" in tool_names
+        assert "get_context" in tool_names
+
+    @pytest.mark.asyncio
+    async def test_index_code_requires_approval(self, initialized_plugin):
+        """index_code requires HITL approval."""
+        tools = initialized_plugin.get_tools()
+        index_tool = next(t for t in tools if t.name == "index_code")
+        assert index_tool.requires_approval is True
+        assert index_tool.risk_level == "medium"
+
+    @pytest.mark.asyncio
+    async def test_search_code_low_risk(self, initialized_plugin):
+        """search_code is low risk, no approval needed."""
+        tools = initialized_plugin.get_tools()
+        search_tool = next(t for t in tools if t.name == "search_code")
+        assert search_tool.requires_approval is False
+        assert search_tool.risk_level == "low"
+
+
+# =============================================================================
+# LLMCore Injection
+# =============================================================================
+
+
+class TestLLMCoreInjection:
+    """Tests for set_llmcore()."""
+
+    @pytest.mark.asyncio
+    async def test_set_llmcore(self, initialized_plugin):
+        """set_llmcore() stores and invalidates cached pipelines."""
+        mock_llmcore = MagicMock()
+        initialized_plugin._query_pipeline = MagicMock()
+
+        initialized_plugin.set_llmcore(mock_llmcore)
+        assert initialized_plugin._llmcore is mock_llmcore
+        assert initialized_plugin._query_pipeline is None  # Invalidated
+
+
+# =============================================================================
+# search_code Tool
+# =============================================================================
+
+
+class TestSearchCode:
+    """Tests for the search_code tool."""
+
+    @pytest.mark.asyncio
+    async def test_semantiscan_not_installed(self, initialized_plugin):
+        """Returns error when semantiscan is not importable."""
+        initialized_plugin._semantiscan_available = False
+        result = await initialized_plugin.search_code(query="hello")
+        assert result["status"] == "error"
+        assert "not installed" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_search_returns_results(self, initialized_plugin):
+        """search_code returns formatted results from pipeline."""
+        mock_chunk = MagicMock()
+        mock_chunk.content = "def hello(): pass"
+        mock_chunk.file_path = "src/main.py"
+        mock_chunk.score = 0.95
+        mock_chunk.start_line = 10
+        mock_chunk.end_line = 12
+        mock_chunk.chunk_type = "function"
+        mock_chunk.language = "python"
+
+        mock_pipeline = MagicMock()
+        mock_pipeline.retrieve.return_value = [mock_chunk]
+
+        initialized_plugin._query_pipeline = mock_pipeline
+        initialized_plugin._semantiscan_available = True
+
+        result = await initialized_plugin.search_code(query="hello function")
+        assert result["status"] == "success"
+        assert result["count"] == 1
+        assert result["results"][0]["file_path"] == "src/main.py"
+        assert result["results"][0]["score"] == 0.95
+        assert result["results"][0]["language"] == "python"
+
+    @pytest.mark.asyncio
+    async def test_search_exception_handled(self, initialized_plugin):
+        """Pipeline exceptions produce error dict, not crash."""
+        mock_pipeline = MagicMock()
+        mock_pipeline.retrieve.side_effect = RuntimeError("DB offline")
+
+        initialized_plugin._query_pipeline = mock_pipeline
+        initialized_plugin._semantiscan_available = True
+
+        result = await initialized_plugin.search_code(query="test")
+        assert result["status"] == "error"
+        assert "DB offline" in result["error"]
+
+
+# =============================================================================
+# get_context Tool
+# =============================================================================
+
+
+class TestGetContext:
+    """Tests for the get_context tool."""
+
+    @pytest.mark.asyncio
+    async def test_no_llmcore(self, initialized_plugin):
+        """Returns error when llmcore is not configured."""
+        initialized_plugin._llmcore = None
+        initialized_plugin._semantiscan_available = True
+        initialized_plugin._query_pipeline = MagicMock()
+
+        result = await initialized_plugin.get_context(query="how does auth work?")
+        assert result["status"] == "error"
+        assert "LLMCore" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_get_context_success(self, initialized_plugin):
+        """get_context returns LLM-generated answer."""
+        mock_pipeline = MagicMock()
+        mock_pipeline.run.return_value = {
+            "answer": "Auth uses JWT tokens.",
+            "sources": ["auth.py"],
+        }
+
+        initialized_plugin._query_pipeline = mock_pipeline
+        initialized_plugin._semantiscan_available = True
+        initialized_plugin._llmcore = MagicMock()
+
+        result = await initialized_plugin.get_context(query="how does auth work?")
+        assert result["status"] == "success"
+        assert result["answer"] == "Auth uses JWT tokens."
+
+
+# =============================================================================
+# index_code Tool
+# =============================================================================
+
+
+class TestIndexCode:
+    """Tests for the index_code tool."""
+
+    @pytest.mark.asyncio
+    async def test_directory_not_found(self, initialized_plugin):
+        """Returns error for non-existent directory."""
+        initialized_plugin._semantiscan_available = True
+        initialized_plugin._ingest_pipeline = MagicMock()
+
+        result = await initialized_plugin.index_code(target_path="/nonexistent/path/12345")
+        assert result["status"] == "error"
+        assert "not found" in result["error"].lower()
+
+    @pytest.mark.asyncio
+    async def test_index_success(self, initialized_plugin, tmp_path):
+        """Successful indexing returns stats."""
+        mock_pipeline = MagicMock()
+        mock_pipeline.run.return_value = {
+            "files_processed": 42,
+            "chunks_stored": 128,
+        }
+
+        initialized_plugin._ingest_pipeline = mock_pipeline
+        initialized_plugin._semantiscan_available = True
+
+        result = await initialized_plugin.index_code(target_path=str(tmp_path))
+        assert result["status"] == "success"
+        assert result["files_processed"] == 42
