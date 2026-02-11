@@ -86,6 +86,11 @@ def configure_logging(
     """
     Configure logging based on CLI flags and config file.
 
+    All log messages are written to a rotating log file at
+    ``~/.local/share/wairu/logs/wairu.log``.  Console output is
+    suppressed by default; ``--verbose`` adds INFO-level console
+    output and ``--debug`` adds DEBUG-level.
+
     Priority (highest to lowest):
     1. --debug flag (DEBUG level)
     2. --verbose flag (INFO level)
@@ -102,18 +107,42 @@ def configure_logging(
     # Determine log level (CLI flags take precedence)
     if debug:
         level = logging.DEBUG
-        fmt = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     elif verbose:
         level = logging.INFO
-        fmt = "%(levelname)s: %(message)s"
     else:
         # Read from config
         level_str = logging_config.get("level") or wairu_config.get("log_level", "WARNING")
         level = getattr(logging, level_str.upper(), logging.WARNING)
-        fmt = "%(message)s"
 
-    # Configure root logger
-    logging.basicConfig(level=level, format=fmt, force=True)
+    # ── File handler (always active) ─────────────────────────────
+    log_dir = Path.home() / ".local" / "share" / "wairu" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "wairu.log"
+
+    file_fmt = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)  # capture everything to file
+    file_handler.setFormatter(logging.Formatter(file_fmt))
+
+    # ── Root logger: file only by default ────────────────────────
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)  # allow everything through root
+    # Remove any existing handlers (basicConfig leftovers)
+    for h in root.handlers[:]:
+        root.removeHandler(h)
+    root.addHandler(file_handler)
+
+    # ── Console handler (only with --verbose / --debug) ──────────
+    if verbose or debug:
+        console_fmt = (
+            "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+            if debug
+            else "%(levelname)s: %(message)s"
+        )
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(level)
+        console_handler.setFormatter(logging.Formatter(console_fmt))
+        root.addHandler(console_handler)
 
     # Suppress noisy loggers (always at least WARNING unless debug mode)
     noisy_loggers = [

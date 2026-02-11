@@ -680,6 +680,35 @@ class TestIterationRecord:
         record = IterationRecord.from_result(result, solver_action="replan")
         assert record.solver_action == "replan"
 
+    def test_from_result_captures_tools_executed(self):
+        from wairu.sessions.export import IterationRecord
+
+        tools = [
+            {
+                "tool_name": "run_command",
+                "call_id": "call_1",
+                "success": True,
+                "result": "file1.py\nfile2.py\n",
+            },
+        ]
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "Listed files.",
+            "tools_executed": tools,
+        }
+        record = IterationRecord.from_result(result)
+        assert len(record.tools_executed) == 1
+        assert record.tools_executed[0]["tool_name"] == "run_command"
+        assert record.tools_executed[0]["result"] == "file1.py\nfile2.py\n"
+
+    def test_from_result_tools_executed_defaults_empty(self):
+        from wairu.sessions.export import IterationRecord
+
+        result = {"iteration": 1, "phase": "think"}
+        record = IterationRecord.from_result(result)
+        assert record.tools_executed == []
+
 
 class TestSessionTranscript:
     """Test SessionTranscript data structure."""
@@ -870,6 +899,120 @@ class TestSessionExporter:
         json_str = exporter.export_transcript(t, ExportFormat.JSON)
         data = json.loads(json_str)
         assert data["iterations"] == []
+
+    def test_markdown_includes_tool_output(self):
+        from wairu.sessions.export import (
+            ExportFormat,
+            IterationRecord,
+            SessionExporter,
+            SessionTranscript,
+        )
+
+        t = SessionTranscript(session_id="tool-test", goal="List files")
+        t.add_iteration(
+            IterationRecord(
+                iteration=1,
+                phase="act",
+                response="I ran ls.",
+                tools_executed=[
+                    {
+                        "tool_name": "run_command",
+                        "success": True,
+                        "result": "file1.py\nfile2.py\n",
+                    },
+                ],
+            )
+        )
+        exporter = SessionExporter()
+        md = exporter.export_transcript(t, ExportFormat.MARKDOWN)
+
+        assert "Tool: `run_command`" in md
+        assert "file1.py" in md
+        assert "file2.py" in md
+
+    def test_markdown_includes_tool_error(self):
+        from wairu.sessions.export import (
+            ExportFormat,
+            IterationRecord,
+            SessionExporter,
+            SessionTranscript,
+        )
+
+        t = SessionTranscript(session_id="err-test", goal="test")
+        t.add_iteration(
+            IterationRecord(
+                iteration=1,
+                phase="act",
+                response="Tool failed.",
+                tools_executed=[
+                    {
+                        "tool_name": "run_command",
+                        "success": False,
+                        "result": None,
+                        "error": "Permission denied",
+                    },
+                ],
+            )
+        )
+        exporter = SessionExporter()
+        md = exporter.export_transcript(t, ExportFormat.MARKDOWN)
+
+        assert "✗ Tool: `run_command`" in md
+        assert "Permission denied" in md
+
+    def test_text_includes_tool_output(self):
+        from wairu.sessions.export import (
+            ExportFormat,
+            IterationRecord,
+            SessionExporter,
+            SessionTranscript,
+        )
+
+        t = SessionTranscript(session_id="txt-tool", goal="test")
+        t.add_iteration(
+            IterationRecord(
+                iteration=1,
+                phase="act",
+                response="Ran command.",
+                tools_executed=[
+                    {
+                        "tool_name": "run_command",
+                        "success": True,
+                        "result": "total 8\ndrwxr-xr-x 2 user user 4096",
+                    },
+                ],
+            )
+        )
+        exporter = SessionExporter()
+        text = exporter.export_transcript(t, ExportFormat.TEXT)
+
+        assert "[OK] run_command" in text
+        assert "total 8" in text
+
+    def test_json_includes_tools_executed(self):
+        from wairu.sessions.export import (
+            ExportFormat,
+            IterationRecord,
+            SessionExporter,
+            SessionTranscript,
+        )
+
+        t = SessionTranscript(session_id="json-tool", goal="test")
+        t.add_iteration(
+            IterationRecord(
+                iteration=1,
+                phase="act",
+                tools_executed=[
+                    {"tool_name": "run_command", "success": True, "result": "ok"},
+                ],
+            )
+        )
+        exporter = SessionExporter()
+        json_str = exporter.export_transcript(t, ExportFormat.JSON)
+        data = json.loads(json_str)
+
+        assert len(data["iterations"][0]["tools_executed"]) == 1
+        assert data["iterations"][0]["tools_executed"][0]["tool_name"] == "run_command"
 
 
 class TestCreateTranscriptFromSession:

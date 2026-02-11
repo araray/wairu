@@ -56,6 +56,7 @@ class IterationRecord:
         solver_action: Solver decision action if a solver was active.
         solver_reason: Solver decision reason.
         timestamp: When this iteration occurred.
+        tools_executed: List of tool execution results (name, args, output).
     """
 
     iteration: int
@@ -69,6 +70,7 @@ class IterationRecord:
     solver_action: str = ""
     solver_reason: str = ""
     timestamp: Optional[str] = None
+    tools_executed: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_result(cls, result: dict[str, Any], **overrides: Any) -> "IterationRecord":
@@ -90,6 +92,7 @@ class IterationRecord:
             goal_complete=result.get("goal_complete", False),
             needs_escalation=result.get("needs_escalation", False),
             escalation_message=result.get("escalation_message", ""),
+            tools_executed=result.get("tools_executed") or [],
             timestamp=datetime.now(timezone.utc).isoformat(),
             **overrides,
         )
@@ -271,6 +274,28 @@ class SessionExporter:
                 lines.append("```")
                 lines.append("")
 
+            if rec.tools_executed:
+                for tool_rec in rec.tools_executed:
+                    tool_name = tool_rec.get("tool_name", "unknown")
+                    success = tool_rec.get("success", False)
+                    result_val = tool_rec.get("result")
+                    error = tool_rec.get("error")
+                    status = "✓" if success else "✗"
+                    lines.append(f"#### {status} Tool: `{tool_name}`")
+                    lines.append("")
+                    if success and result_val is not None:
+                        result_str = (
+                            result_val
+                            if isinstance(result_val, str)
+                            else json.dumps(result_val, indent=2, default=str)
+                        )
+                        lines.append("```")
+                        lines.append(result_str.strip())
+                        lines.append("```")
+                    elif error:
+                        lines.append(f"> **Error:** {error}")
+                    lines.append("")
+
             if rec.needs_escalation and rec.escalation_message:
                 lines.append(f"> **Escalation:** {rec.escalation_message}")
                 lines.append("")
@@ -312,6 +337,18 @@ class SessionExporter:
                 lines.append(rec.response.strip())
             else:
                 lines.append("(no response)")
+            for tool_rec in rec.tools_executed:
+                tool_name = tool_rec.get("tool_name", "unknown")
+                success = tool_rec.get("success", False)
+                result_val = tool_rec.get("result")
+                error = tool_rec.get("error")
+                tag = "OK" if success else "FAIL"
+                lines.append(f"  [{tag}] {tool_name}")
+                if success and result_val is not None:
+                    out = result_val if isinstance(result_val, str) else str(result_val)
+                    lines.append(out.strip())
+                elif error:
+                    lines.append(f"  ERROR: {error}")
             if rec.needs_escalation:
                 lines.append(f"ESCALATION: {rec.escalation_message}")
             if rec.goal_complete:

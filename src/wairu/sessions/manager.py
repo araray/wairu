@@ -827,6 +827,18 @@ class AutonomousSession:
                         ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
                     )
                     exec_result = await execute_tool(tool_def, call["arguments"])
+                    if exec_result.get("success"):
+                        logger.info(
+                            "Tool %s result:\n%s",
+                            call["name"],
+                            exec_result.get("result", ""),
+                        )
+                    else:
+                        logger.warning(
+                            "Tool %s failed: %s",
+                            call["name"],
+                            exec_result.get("error", "unknown error"),
+                        )
                     round_results.append(
                         {
                             "tool_name": call["name"],

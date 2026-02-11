@@ -301,7 +301,13 @@ async def _run_autonomous(
                                 result["goal_complete"] = True
                                 console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
                                 break
-                            elif post_decision.action == SolverAction.ABORT:
+
+                            # Solver did NOT accept completion — clear the
+                            # flag so the fallback check below doesn't
+                            # short-circuit the loop.
+                            result["goal_complete"] = False
+
+                            if post_decision.action == SolverAction.ABORT:
                                 progress.update(task, advance=1)
                                 console.print(
                                     f"\n[red]✗ Solver abort: {post_decision.reason}[/red]"
