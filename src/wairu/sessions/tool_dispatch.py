@@ -264,8 +264,9 @@ def format_tool_results_as_message(
     """Format tool execution results into a user-message string.
 
     This is used to feed tool results back to the LLM as a follow-up
-    message when the LLM session management doesn't natively support
-    the ``tool`` role.
+    message.  The format is optimised for clarity with small models:
+    structured plain text rather than nested JSON, with stdout/stderr
+    extracted and presented verbatim for command results.
 
     Args:
         tool_results: List of dicts, each with ``tool_name``,
@@ -275,7 +276,7 @@ def format_tool_results_as_message(
     Returns:
         Formatted string describing all tool results.
     """
-    parts: list[str] = ["Tool execution results:\n"]
+    parts: list[str] = []
 
     for tr in tool_results:
         tool_name = tr.get("tool_name", "unknown")
@@ -284,27 +285,82 @@ def format_tool_results_as_message(
         error = tr.get("error")
 
         if success:
-            # Serialise the result for the LLM
-            if isinstance(result, dict):
-                result_str = json.dumps(result, indent=2, default=str)
-            elif isinstance(result, (list, tuple)):
-                result_str = json.dumps(result, indent=2, default=str)
-            else:
-                result_str = str(result)
-            parts.append(f"[{tool_name}] SUCCESS:\n{result_str}")
+            parts.append(f"=== {tool_name} executed successfully ===")
+            result_str = _format_result_value(tool_name, result)
+            parts.append(result_str)
+            parts.append(f"=== end of {tool_name} output ===")
         else:
-            parts.append(f"[{tool_name}] ERROR: {error or 'unknown error'}")
+            parts.append(f"=== {tool_name} FAILED ===")
+            parts.append(f"Error: {error or 'unknown error'}")
+            parts.append(f"=== end of {tool_name} output ===")
 
         parts.append("")  # blank line separator
 
     parts.append(
-        "Analyze the results above and continue working toward the goal. "
-        "If you need to use more tools, describe which tool to call. "
+        "Analyze the tool output above and continue working toward the goal. "
+        "If you need to use more tools, call the appropriate tool. "
         "If the goal is complete, say GOAL_COMPLETE. "
         "If you need human input, say NEEDS_ESCALATION: <reason>."
     )
 
     return "\n".join(parts)
+
+
+def _format_result_value(tool_name: str, result: Any) -> str:
+    """Format a single tool result for LLM consumption.
+
+    For command-like results (dicts with ``stdout``/``stderr``),
+    extracts and presents the output as plain text.  For other
+    results, serialises to compact JSON.
+
+    Args:
+        tool_name: Name of the tool that produced the result.
+        result: The raw result value from the tool handler.
+
+    Returns:
+        Human-readable string representation.
+    """
+    if isinstance(result, dict):
+        # Command-like results: extract stdout/stderr directly
+        if "stdout" in result or "stderr" in result:
+            lines: list[str] = []
+            returncode = result.get("returncode", None)
+            if returncode is not None:
+                lines.append(f"Exit code: {returncode}")
+
+            stdout = result.get("stdout", "")
+            if stdout and stdout.strip():
+                lines.append("--- stdout ---")
+                lines.append(stdout.rstrip())
+            else:
+                lines.append("(no stdout output)")
+
+            stderr = result.get("stderr", "")
+            if stderr and stderr.strip():
+                lines.append("--- stderr ---")
+                lines.append(stderr.rstrip())
+
+            if result.get("timed_out"):
+                lines.append("WARNING: Command timed out")
+
+            return "\n".join(lines)
+
+        # File-like results: extract content directly
+        if "content" in result and isinstance(result["content"], str):
+            lines = []
+            if "size" in result:
+                lines.append(f"File size: {result['size']} bytes")
+            lines.append("--- content ---")
+            lines.append(result["content"].rstrip())
+            return "\n".join(lines)
+
+        # Generic dict result: compact JSON
+        return json.dumps(result, indent=2, default=str)
+
+    if isinstance(result, (list, tuple)):
+        return json.dumps(result, indent=2, default=str)
+
+    return str(result) if result is not None else "(no output)"
 
 
 __all__ = [

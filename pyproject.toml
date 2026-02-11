@@ -87,9 +87,10 @@ select = ["E", "W", "F", "I", "C", "B", "A", "RUF", "ASYNC"]
 ignore = ["E501", "B008", "C901"]
 
 [tool.pytest.ini_options]
+minversion = "7.0"
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-v --tb=short"
+addopts = "--tb=short"
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::PendingDeprecationWarning",

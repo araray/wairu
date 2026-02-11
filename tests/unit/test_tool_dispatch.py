@@ -473,7 +473,7 @@ class TestFormatToolResultsAsMessage:
             }
         ]
         msg = format_tool_results_as_message(results)
-        assert "[run_command] SUCCESS:" in msg
+        assert "=== run_command executed successfully ===" in msg
         assert "file.txt" in msg
         assert "GOAL_COMPLETE" in msg  # continuation prompt
 
@@ -488,7 +488,7 @@ class TestFormatToolResultsAsMessage:
             }
         ]
         msg = format_tool_results_as_message(results)
-        assert "[write_file] ERROR:" in msg
+        assert "=== write_file FAILED ===" in msg
         assert "Permission denied" in msg
 
     def test_mixed_results(self):
@@ -497,8 +497,8 @@ class TestFormatToolResultsAsMessage:
             {"tool_name": "b", "success": False, "error": "fail"},
         ]
         msg = format_tool_results_as_message(results)
-        assert "[a] SUCCESS:" in msg
-        assert "[b] ERROR:" in msg
+        assert "=== a executed successfully ===" in msg
+        assert "=== b FAILED ===" in msg
 
     def test_dict_result_is_json_serialized(self):
         results = [

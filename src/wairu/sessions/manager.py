@@ -848,7 +848,17 @@ class AutonomousSession:
                     )
                     break
 
-                # Feed results back to the LLM
+                # Feed results back to the LLM.
+                # IMPORTANT: Do NOT pass tools= here.  The model already
+                # made a native tool call in this round; we're feeding
+                # the execution result back as a user-role message.  If
+                # we pass tools= again, the model stays in "tool-calling
+                # mode" and may ignore the result text (protocol expects
+                # tool-role messages that llmcore doesn't yet support).
+                # Omitting tools= forces the model to process the result
+                # as regular text and produce a text response.  If the
+                # model needs more tools, it says so in text, and the
+                # next outer iteration handles it.
                 results_msg = format_tool_results_as_message(round_results)
                 response = await self._llmcore.chat(
                     message=results_msg,
@@ -858,7 +868,6 @@ class AutonomousSession:
                     model_name=self.model,
                     enable_rag=False,
                     save_session=True,
-                    tools=llmcore_tools,
                 )
                 response_text = str(response) if response else ""
 
