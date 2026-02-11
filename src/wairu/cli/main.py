@@ -146,6 +146,7 @@ def configure_logging(
 
     # Suppress noisy loggers (always at least WARNING unless debug mode)
     noisy_loggers = [
+        "asyncio",
         "wairu",
         "wairu.sessions",
         "wairu.sessions.manager",
@@ -167,6 +168,8 @@ def configure_logging(
         "aiosqlite",
         "chromadb",
         "urllib3",
+        "confy",
+        "confy.loader",
     ]
 
     min_level = logging.DEBUG if debug else max(level, logging.WARNING)
