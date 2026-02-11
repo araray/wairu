@@ -321,7 +321,17 @@ class TestToolDispatchLoop:
 
     @pytest.mark.asyncio
     async def test_requires_approval_granted(self):
-        """Tool with requires_approval=True executes when escalation approves."""
+        """Tool with requires_approval=True executes when pre-approved.
+
+        The non-blocking approval flow works as follows:
+        1. First iteration: tool is denied, ``pending_tool_approval``
+           is surfaced in the result so the UI can prompt the user.
+        2. UI calls ``session.approve_tool("run_command")``.
+        3. Next iteration: tool is in the whitelist → executes.
+
+        This test simulates step 2→3 by pre-approving the tool before
+        the iteration runs.
+        """
         handler = AsyncMock(return_value="deleted file")
         tool = ToolDefinition(
             name="run_command",
@@ -337,10 +347,13 @@ class TestToolDispatchLoop:
         )
 
         escalation = AsyncMock()
-        escalation.escalate = AsyncMock(return_value="esc_123")  # returns escalation_id
+        escalation.escalate = AsyncMock(return_value="esc_123")
 
         session = _build_session(llm, [tool], escalation_manager=escalation)
         session._iteration = 1
+
+        # Simulate the UI having approved the tool after a prior denial
+        session.approve_tool("run_command")
 
         result = await session._run_llmcore_iteration()
 

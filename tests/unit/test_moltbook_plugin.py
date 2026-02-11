@@ -14,12 +14,44 @@ Covers:
 from __future__ import annotations
 
 import sys
+import types
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
+
+# ---------------------------------------------------------------------------
+# Ensure ``from llmcore.autonomous.heartbeat import HeartbeatTask`` succeeds
+# even when the full llmcore import chain has missing optional dependencies.
+# The moltbook plugin catches ImportError and returns [] from
+# get_heartbeat_tasks(); this stub prevents that false-negative in tests.
+# ---------------------------------------------------------------------------
+try:
+    from llmcore.autonomous.heartbeat import HeartbeatTask as _HBT  # noqa: F401
+except ImportError:
+
+    @dataclass
+    class _HeartbeatTaskStub:  # type: ignore[no-redef]
+        name: str
+        callback: Callable[[], Awaitable[Any]]
+        interval: timedelta
+        description: str = ""
+        enabled: bool = True
+
+    _hb_mod = types.ModuleType("llmcore.autonomous.heartbeat")
+    _hb_mod.HeartbeatTask = _HeartbeatTaskStub  # type: ignore[attr-defined]
+
+    # Walk up the dotted path so ``from llmcore.autonomous.heartbeat import …``
+    # resolves without triggering the heavy llmcore __init__.py.
+    for _key in ("llmcore", "llmcore.autonomous"):
+        sys.modules.setdefault(_key, types.ModuleType(_key))
+    sys.modules.setdefault("llmcore.autonomous.heartbeat", _hb_mod)
 
 from wairu_plugin_moltbook import MoltbookPlugin, RateLimitError
 
