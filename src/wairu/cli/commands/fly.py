@@ -18,6 +18,7 @@ Features:
 
 import asyncio
 import logging
+import re
 import signal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +33,21 @@ from wairu.tui.components import display_error
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+# ── Think-block stripping ─────────────────────────────────────
+# Reasoning models (Qwen, DeepSeek-R1, etc.) wrap internal
+# chain-of-thought in <think>…</think> tags.  This is useful for
+# debugging but should not be shown in the user-facing Panel.
+_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Remove ``<think>…</think>`` blocks from model output.
+
+    Returns the remaining text stripped of leading/trailing whitespace.
+    If the entire response is a think block, returns an empty string.
+    """
+    return _THINK_RE.sub("", text).strip()
 
 
 def fly_command(
@@ -252,6 +268,23 @@ async def _run_autonomous(
                         pricing_available = False
                     iteration_results.append(result)
 
+                    # Display the LLM's response BEFORE the solver hook.
+                    # The solver may return COMPLETE/ABORT which breaks
+                    # out of the loop — if we display after the hook,
+                    # the user never sees the response from the iteration
+                    # that finished the goal.
+                    response_text = result.get("response", "")
+                    display_text = _strip_think_blocks(response_text)
+                    if display_text:
+                        progress.print(
+                            Panel(
+                                display_text,
+                                title=f"[bold]Iteration {iteration}[/bold]",
+                                border_style="blue",
+                            )
+                        )
+                        last_response = display_text
+
                     # --- Solver post-iteration hook ---
                     if solver is not None and solver_state is not None:
                         try:
@@ -306,22 +339,6 @@ async def _run_autonomous(
                     resource_warning = result.get("resource_warning")
                     if resource_warning:
                         progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
-
-                    # Display the LLM's response if available.
-                    # Use progress.print() so output is safely interleaved
-                    # with the live progress display.  The previous
-                    # stop() → console.print() → start() approach caused
-                    # the Panel to be trampled by the next Progress redraw.
-                    response_text = result.get("response", "")
-                    if response_text:
-                        progress.print(
-                            Panel(
-                                response_text.strip(),
-                                title=f"[bold]Iteration {iteration}[/bold]",
-                                border_style="blue",
-                            )
-                        )
-                        last_response = response_text
 
                     # Check if goal is complete
                     if result.get("goal_complete", False):
