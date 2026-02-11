@@ -419,6 +419,62 @@ class TestProactiveSolver:
         assert len(status["plan_detail"]) == 2
         assert status["replan_count"] == 0
 
+    async def test_goal_complete_overridden_at_low_plan_progress(self, solver):
+        """goal_complete at 0% plan progress is overridden to continue."""
+        state = await solver.prepare("test")  # Default 4-step plan
+        result = {"iteration": 1, "goal_complete": True, "response": "done"}
+        decision = await solver.after_iteration(state, 1, result)
+        # 0% < 25% threshold → override
+        assert decision.action.value == "continue"
+        assert "Premature" in decision.reason
+        # Current step should have been advanced
+        assert state.plan[0].status == "done"
+        assert state.plan[1].status == "active"
+        # Corrective augmentation should warn the model
+        assert "GOAL_COMPLETE" in decision.prompt_augmentation
+        assert "plan" in decision.prompt_augmentation.lower()
+
+    async def test_goal_complete_accepted_at_sufficient_progress(self, solver):
+        """goal_complete is accepted when plan progress meets threshold."""
+        state = await solver.prepare("test", context={"plan": ["A", "B"]})
+        # Advance step A → done (50% > 25% threshold)
+        state.advance_step("A done")
+        result = {"iteration": 2, "goal_complete": True, "response": "all done"}
+        decision = await solver.after_iteration(state, 2, result)
+        assert decision.action.value == "complete"
+
+    async def test_goal_complete_accepted_with_custom_threshold(self):
+        """Custom min_plan_progress_for_complete is respected."""
+        from wairu.solvers.proactive import ProactiveSolver
+
+        # Set threshold to 0 — always trust model
+        solver = ProactiveSolver(config={"min_plan_progress_for_complete": 0.0})
+        state = await solver.prepare("test")
+        result = {"iteration": 1, "goal_complete": True, "response": "done"}
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "complete"
+
+    async def test_goal_complete_override_advances_step(self, solver):
+        """When goal_complete is overridden, current step is still marked done."""
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C", "D"]})
+        assert state.plan_progress == 0.0
+        result = {"iteration": 1, "goal_complete": True, "response": "Step A result"}
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
+        assert state.plan[0].status == "done"
+        assert state.plan[0].result_summary == "Step A result"
+        assert state.plan_progress == pytest.approx(0.25)
+
+    async def test_goal_complete_accepted_marks_step_done(self, solver):
+        """When goal_complete is accepted, active step is marked done."""
+        state = await solver.prepare("test", context={"plan": ["A", "B"]})
+        state.advance_step("A done")  # 50% progress
+        result = {"iteration": 2, "goal_complete": True, "response": "B done too"}
+        decision = await solver.after_iteration(state, 2, result)
+        assert decision.action.value == "complete"
+        # Step B should be marked done
+        assert state.plan[1].status == "done"
+
 
 # =========================================================================
 # HybridSolver Tests
@@ -516,10 +572,22 @@ class TestHybridSolver:
         assert "proactive_replans" in status
 
     async def test_goal_complete_works(self, solver):
-        state = await solver.prepare("test")
+        """goal_complete is accepted when plan is sufficiently progressed."""
+        state = await solver.prepare("test", context={"plan": ["A", "B"]})
+        # Advance step A → done, step B → active (50% progress)
+        state.advance_step("A done")
+        result = {"iteration": 2, "goal_complete": True, "response": "done"}
+        d = await solver.after_iteration(state, 2, result)
+        assert d.action.value == "complete"
+
+    async def test_goal_complete_overridden_at_low_progress(self, solver):
+        """goal_complete is overridden when plan progress is below threshold."""
+        state = await solver.prepare("test")  # Default 4-step plan, 0% progress
         result = {"iteration": 1, "goal_complete": True, "response": "done"}
         d = await solver.after_iteration(state, 1, result)
-        assert d.action.value == "complete"
+        # Should NOT complete — plan is at 0%
+        assert d.action.value == "continue"
+        assert "Premature" in d.reason or "override" in d.reason.lower()
 
 
 # =========================================================================

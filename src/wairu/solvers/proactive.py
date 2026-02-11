@@ -20,6 +20,11 @@ Configuration keys:
       is unavailable.
     - ``completion_keywords`` (list[str]): Response keywords signalling
       goal completion.
+    - ``min_plan_progress_for_complete`` (float, default 0.25): Minimum
+      plan progress fraction (0.0–1.0) before the solver trusts a
+      ``goal_complete`` signal from the model.  Below this threshold,
+      the solver overrides the signal, marks the step done, and
+      continues with corrective prompt augmentation.
 """
 
 from __future__ import annotations
@@ -176,9 +181,70 @@ class ProactiveSolver(SolverStrategy):
         response_text = result.get("response") or ""
         max_failures = self._config.get("max_consecutive_failures", 2)
         max_replans = self._config.get("max_replans", 3)
+        min_progress = self._config.get("min_plan_progress_for_complete", 0.25)
 
-        # 1. Explicit completion
+        # 1. Explicit completion — validate against plan progress
         if result.get("goal_complete", False):
+            progress = state.plan_progress
+
+            if state.plan and progress < min_progress:
+                # The model claims completion but the plan barely started.
+                # Override: mark current step done, inject corrective
+                # augmentation, and continue.  Small/weak models
+                # frequently short-circuit with premature GOAL_COMPLETE.
+                logger.warning(
+                    "ProactiveSolver: model claimed GOAL_COMPLETE at %.0f%% "
+                    "plan progress (threshold: %.0f%%) — overriding to continue",
+                    progress * 100,
+                    min_progress * 100,
+                )
+                state.failure_count = 0
+                summary = response_text[:200] if response_text else "completed"
+                next_step = state.advance_step(result_summary=summary)
+
+                corrective = (
+                    "IMPORTANT: Your previous response indicated GOAL_COMPLETE, "
+                    "but the plan is only {progress:.0f}% done. "
+                    "Do NOT declare GOAL_COMPLETE until all plan steps are "
+                    "finished and verified.\n".format(progress=progress * 100)
+                )
+                if next_step:
+                    corrective += (
+                        f"Next step ({next_step.index + 1}/{len(state.plan)}): "
+                        f"{next_step.description}\n"
+                        "Focus on completing this step now."
+                    )
+                else:
+                    # Plan was very short and we just advanced past it.
+                    # Allow completion after all.
+                    decision = SolverDecision(
+                        action=SolverAction.COMPLETE,
+                        reason="Goal marked complete — plan exhausted after override",
+                        confidence=0.8,
+                    )
+                    state.last_action = decision.action
+                    state.history.append((iteration, decision))
+                    return decision
+
+                decision = SolverDecision(
+                    action=SolverAction.CONTINUE,
+                    reason=(
+                        f"Premature GOAL_COMPLETE overridden at {progress * 100:.0f}% plan progress"
+                    ),
+                    confidence=0.7,
+                    prompt_augmentation=corrective,
+                )
+                state.last_action = decision.action
+                state.history.append((iteration, decision))
+                return decision
+
+            # Plan progress is sufficient — accept the completion.
+            # Mark the current step done so plan_progress reflects reality.
+            if state.active_step is not None:
+                state.advance_step(
+                    result_summary=response_text[:200] if response_text else "completed",
+                )
+
             decision = SolverDecision(
                 action=SolverAction.COMPLETE,
                 reason="Goal marked complete",

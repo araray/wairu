@@ -13,6 +13,7 @@ Manages session lifecycle for both interactive and autonomous modes:
 
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +28,12 @@ from wairu.sessions.tool_dispatch import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Reasoning models (Qwen3, DeepSeek-R1, etc.) wrap chain-of-thought
+# inside <think>…</think> tags.  These must be stripped before checking
+# for control signals (GOAL_COMPLETE, NEEDS_ESCALATION) to avoid
+# false positives from the model's internal reasoning mentioning them.
+_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 
 
 class SessionManager:
@@ -896,12 +903,16 @@ class AutonomousSession:
 
             self._total_cost += cost
 
-            # Check for completion/escalation signals in response
-            goal_complete = "GOAL_COMPLETE" in response_text.upper()
-            needs_escalation = "NEEDS_ESCALATION" in response_text.upper()
+            # Check for completion/escalation signals in response.
+            # Strip <think>…</think> blocks first so that reasoning
+            # model chain-of-thought mentioning "GOAL_COMPLETE" or
+            # "NEEDS_ESCALATION" does not trigger false positives.
+            signal_text = _THINK_RE.sub("", response_text).strip()
+            goal_complete = "GOAL_COMPLETE" in signal_text.upper()
+            needs_escalation = "NEEDS_ESCALATION" in signal_text.upper()
             escalation_msg = ""
             if needs_escalation:
-                parts = response_text.split("NEEDS_ESCALATION:", 1)
+                parts = signal_text.split("NEEDS_ESCALATION:", 1)
                 if len(parts) > 1:
                     escalation_msg = parts[1].strip()
 
@@ -1032,9 +1043,14 @@ class AutonomousSession:
         """
         static_prompt = (
             "You are an autonomous AI agent executing a goal. "
-            "Analyze the goal, reason about the next step, and provide your "
-            "assessment. If you believe the goal is complete, say 'GOAL_COMPLETE'. "
-            "If you need human input, say 'NEEDS_ESCALATION: <reason>'."
+            "Analyze the goal, reason about the next step, and take action.\n\n"
+            "RULES:\n"
+            "- Work through each plan step before moving on.\n"
+            "- Only say 'GOAL_COMPLETE' when ALL plan steps have been executed "
+            "and verified. Do NOT declare completion prematurely.\n"
+            "- If you need human input, say 'NEEDS_ESCALATION: <reason>'.\n"
+            "- If tools are available, invoke them — do not just describe "
+            "what you would do."
         )
 
         prompt = static_prompt
