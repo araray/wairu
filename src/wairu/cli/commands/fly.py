@@ -180,6 +180,9 @@ async def _run_autonomous(
         last_response = ""
         pricing_available = True  # assume true until proven otherwise
         iteration_results: list[dict] = []  # collected for transcript export
+        # Augmentation injected after tool approval — tells the LLM to
+        # retry the tool that was previously pending.  Consumed once.
+        _tool_retry_augmentation = ""
 
         try:
             with Progress(
@@ -227,6 +230,16 @@ async def _run_autonomous(
                                 break
                         except Exception as e:
                             logger.debug(f"Solver before_iteration failed (non-fatal): {e}")
+
+                    # Prepend tool-retry augmentation if tools were just
+                    # approved — ensures the LLM knows to re-call the tool.
+                    if _tool_retry_augmentation:
+                        prompt_augmentation = (
+                            _tool_retry_augmentation + "\n\n" + prompt_augmentation
+                            if prompt_augmentation
+                            else _tool_retry_augmentation
+                        )
+                        _tool_retry_augmentation = ""
 
                     # Run one iteration
                     result = await session.run_iteration(
@@ -329,6 +342,24 @@ async def _run_autonomous(
                                 handle_signal,
                                 session=session,
                             )
+                            # If tools were just approved, build a retry
+                            # augmentation so the LLM knows they're available.
+                            pending = result.get("pending_tool_approval")
+                            if pending and session is not None:
+                                approved = [
+                                    pa["tool_name"]
+                                    for pa in pending
+                                    if pa["tool_name"] in session._approved_tools
+                                ]
+                                if approved:
+                                    _tool_retry_augmentation = (
+                                        "IMPORTANT: The following tools have been "
+                                        "approved and are now available for use: "
+                                        + ", ".join(approved)
+                                        + ". Call the appropriate tool to proceed "
+                                        "with the goal. Do NOT merely describe "
+                                        "what you would do — invoke the tool."
+                                    )
                         finally:
                             progress.start()
         finally:

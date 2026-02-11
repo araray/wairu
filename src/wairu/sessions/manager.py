@@ -829,6 +829,25 @@ class AutonomousSession:
                     )
                     tools_executed.append(round_results[-1])
 
+                # If ALL tool calls in this round were denied pending
+                # approval (and none actually executed), break out of the
+                # tool loop WITHOUT feeding the denial errors back to the
+                # LLM.  Feeding denial errors poisons the session history
+                # — the model learns "tools get denied" and stops trying,
+                # repeating NEEDS_ESCALATION in plain text forever.
+                #
+                # The pending_approvals list is surfaced to the fly-loop
+                # UI, which prompts the user and calls approve_tool().
+                # On the next iteration the tool is whitelisted and the
+                # LLM (seeing no denial in history) will call it again.
+                any_succeeded = any(r.get("success") for r in round_results)
+                if not any_succeeded and pending_approvals:
+                    logger.info(
+                        "All tool calls pending approval — skipping "
+                        "feedback to avoid session-history poisoning"
+                    )
+                    break
+
                 # Feed results back to the LLM
                 results_msg = format_tool_results_as_message(round_results)
                 response = await self._llmcore.chat(
