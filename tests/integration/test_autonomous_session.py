@@ -148,9 +148,9 @@ class TestStubIteration:
         assert result["phase"] == "stub"
 
     async def test_stub_returns_no_response(self, auto_session):
-        """Stub iteration has no LLM response."""
+        """Stub iteration has no LLM response (empty string, not None)."""
         result = await auto_session.run_iteration()
-        assert result["response"] is None
+        assert result["response"] == ""
 
     async def test_stub_returns_zero_cost(self, auto_session):
         """Stub iteration has zero cost."""
@@ -426,12 +426,10 @@ class TestIterationErrorHandling:
         assert result["phase"] == "error"
         assert result["needs_escalation"] is True
         assert "Connection refused" in result["escalation_message"]
-        assert result["response"] is None
+        assert result["response"] == ""
         assert result["cost"] == 0.0
 
 
-# ---------------------------------------------------------------------------
-# Plan generation
 # ---------------------------------------------------------------------------
 
 
