@@ -1059,10 +1059,25 @@ class AutonomousSession:
             "RULES:\n"
             "- Work through each plan step before moving on.\n"
             "- Only say 'GOAL_COMPLETE' when ALL plan steps have been executed "
-            "and verified. Do NOT declare completion prematurely.\n"
+            "and verified AND you have provided a concrete answer or result. "
+            "Do NOT declare completion prematurely.\n"
             "- If you need human input, say 'NEEDS_ESCALATION: <reason>'.\n"
             "- If tools are available, invoke them — do not just describe "
-            "what you would do."
+            "what you would do.\n\n"
+            "RESOURCEFULNESS:\n"
+            "- The 'run_command' tool gives you full shell access. Use it "
+            "creatively: curl/wget for HTTP requests, python3 for scripts, "
+            "pip install for packages, etc.\n"
+            "- If the task requires information from the internet, use "
+            "curl to query public APIs or fetch web pages.\n"
+            "- If no specialized tool exists for a task, write and run a "
+            "script via run_command.\n\n"
+            "COMPLETION:\n"
+            "- When you have the answer, present it clearly and concisely "
+            "to the user, then say GOAL_COMPLETE.\n"
+            "- If you genuinely cannot accomplish the goal after exhausting "
+            "available approaches, explain what you tried, why it failed, "
+            "and say GOAL_COMPLETE with your best available answer."
         )
 
         prompt = static_prompt
@@ -1122,8 +1137,16 @@ class AutonomousSession:
             try:
                 response = await self._llmcore.chat(
                     message=(
-                        f"Create a concise 3-5 step plan for this goal:\n\n"
+                        f"Create a concise 3-7 step action plan for this goal:\n\n"
                         f"Goal: {self.goal}\n\n"
+                        f"You have these capabilities:\n"
+                        f"- run_command: execute shell commands (curl, wget, python3, etc.)\n"
+                        f"- read_file / write_file: file system access\n"
+                        f"- analyze_code: code analysis\n\n"
+                        f"Each step must be a specific, actionable task — not a generic "
+                        f"placeholder like 'analyze goal' or 'verify results'.\n"
+                        f"For information retrieval tasks, include steps for fetching data "
+                        f"(e.g., 'Use curl to query weather API for Porto Alegre').\n\n"
                         f"Respond with numbered steps only, one per line."
                     ),
                     session_id=f"plan-{self.session_id}",
@@ -1151,12 +1174,24 @@ class AutonomousSession:
             except Exception as e:
                 logger.warning(f"LLM plan generation failed: {e}")
 
-        # Fallback: generic plan
+        # Fallback: generic plan with enough steps to prevent premature
+        # completion.  The verification round mechanism in the proactive
+        # solver provides additional safety, but a better fallback plan
+        # gives the model more room to work.
         return [
-            {"description": "Analyze goal and decompose into sub-tasks"},
-            {"description": "Execute sub-tasks in order"},
-            {"description": "Verify results and iterate if needed"},
-            {"description": "Report completion or escalate issues"},
+            {
+                "description": "Analyze the goal and determine what information or actions are needed"
+            },
+            {"description": "Identify available tools and determine the best approach"},
+            {
+                "description": "Execute the primary action (fetch data, run command, write code, etc.)"
+            },
+            {"description": "Process and interpret the results"},
+            {"description": "If results are incomplete, try an alternative approach"},
+            {"description": "Formulate a clear, complete answer for the user"},
+            {
+                "description": "Verify the answer addresses the original goal and report GOAL_COMPLETE"
+            },
         ]
 
     def get_goal_status(self) -> Optional[dict]:

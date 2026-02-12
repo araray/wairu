@@ -366,12 +366,52 @@ class TestProactiveSolver:
         assert state.plan[0].status == "done"
         assert state.plan[1].status == "active"
 
-    async def test_after_iteration_plan_exhausted_completes(self, solver):
+    async def test_after_iteration_plan_exhausted_enters_verification(self, solver):
+        """Plan exhaustion triggers verification, not immediate completion."""
         state = await solver.prepare("test", context={"plan": ["A"]})
         result = {"iteration": 1, "phase": "think", "response": "done"}
 
         decision = await solver.after_iteration(state, 1, result)
-        assert decision.action.value == "complete"
+        # Should enter verification mode, not complete
+        assert decision.action.value == "continue"
+        assert "verification" in decision.reason.lower()
+        assert "GOAL_COMPLETE" in decision.prompt_augmentation
+
+    async def test_verification_rounds_then_completes(self, solver):
+        """After max verification rounds, solver accepts completion."""
+        state = await solver.prepare("test", context={"plan": ["A"]})
+        # Exhaust the plan
+        result = {"iteration": 1, "phase": "think", "response": "step done"}
+        d1 = await solver.after_iteration(state, 1, result)
+        assert d1.action.value == "continue"  # verification round 1
+
+        # Second iteration without GOAL_COMPLETE
+        result2 = {"iteration": 2, "phase": "think", "response": "still working"}
+        d2 = await solver.after_iteration(state, 2, result2)
+        assert d2.action.value == "continue"  # verification round 2
+
+        # Third iteration — max_verification_rounds (2) exhausted
+        result3 = {"iteration": 3, "phase": "think", "response": "no goal complete signal"}
+        d3 = await solver.after_iteration(state, 3, result3)
+        assert d3.action.value == "complete"  # finally completes
+
+    async def test_goal_complete_during_verification_accepted(self, solver):
+        """GOAL_COMPLETE during verification rounds is accepted normally."""
+        state = await solver.prepare("test", context={"plan": ["A"]})
+        # Exhaust the plan
+        result = {"iteration": 1, "phase": "think", "response": "step done"}
+        d1 = await solver.after_iteration(state, 1, result)
+        assert d1.action.value == "continue"  # verification round
+
+        # Model says GOAL_COMPLETE during verification
+        result2 = {
+            "iteration": 2,
+            "phase": "think",
+            "response": "Here is the answer. GOAL_COMPLETE",
+            "goal_complete": True,
+        }
+        d2 = await solver.after_iteration(state, 2, result2)
+        assert d2.action.value == "complete"
 
     async def test_after_iteration_errors_trigger_replan(self, solver):
         state = await solver.prepare("test", context={"plan": ["A", "B"]})

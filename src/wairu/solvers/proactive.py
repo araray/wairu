@@ -315,10 +315,48 @@ class ProactiveSolver(SolverStrategy):
         next_step = state.advance_step(result_summary=summary)
 
         if next_step is None:
-            # Plan exhausted — check if goal is done
+            # Plan exhausted — but the model hasn't said GOAL_COMPLETE.
+            # Give it a verification iteration to produce a real answer
+            # or explicitly signal completion.  This prevents premature
+            # completion when generic plan steps get exhausted by
+            # exploratory iterations that don't address the goal.
+            verification_round = state.extra.get("plan_verification_round", 0)
+            max_verification = self._config.get("max_verification_rounds", 2)
+
+            if verification_round < max_verification:
+                state.extra["plan_verification_round"] = verification_round + 1
+                logger.info(
+                    "ProactiveSolver: plan exhausted without GOAL_COMPLETE — "
+                    "verification round %d/%d",
+                    verification_round + 1,
+                    max_verification,
+                )
+                decision = SolverDecision(
+                    action=SolverAction.CONTINUE,
+                    reason=(
+                        f"Plan steps exhausted — verification round "
+                        f"{verification_round + 1}/{max_verification}"
+                    ),
+                    confidence=0.7,
+                    prompt_augmentation=(
+                        "IMPORTANT: All plan steps have been executed, but the "
+                        "goal has NOT been verified as complete.\n"
+                        "You MUST now provide a concrete answer or result for "
+                        "the original goal. If you have the answer, present it "
+                        "clearly and say GOAL_COMPLETE. If you cannot fulfill "
+                        "the goal with available tools, explain what you tried, "
+                        "why it failed, and say GOAL_COMPLETE with your best "
+                        "available answer."
+                    ),
+                )
+                state.last_action = decision.action
+                state.history.append((iteration, decision))
+                return decision
+
+            # Max verification rounds exhausted — accept completion
             decision = SolverDecision(
                 action=SolverAction.COMPLETE,
-                reason="All plan steps completed",
+                reason="All plan steps completed (verification exhausted)",
                 confidence=0.85,
                 prompt_augmentation=(
                     "All planned steps are complete. Verify the overall goal is achieved."
