@@ -273,7 +273,7 @@ async def _run_autonomous(
                     # out of the loop — if we display after the hook,
                     # the user never sees the response from the iteration
                     # that finished the goal.
-                    response_text = result.get("response", "")
+                    response_text = result.get("response") or ""
                     display_text = _strip_think_blocks(response_text)
                     if display_text:
                         progress.print(

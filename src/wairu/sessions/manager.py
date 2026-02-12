@@ -590,7 +590,7 @@ class AutonomousSession:
             result = {
                 "iteration": self._iteration,
                 "phase": "stub",
-                "response": None,
+                "response": "",
                 "goal_complete": self._iteration >= self.max_iterations,
                 "needs_escalation": False,
                 "cost": 0.0,
@@ -630,7 +630,7 @@ class AutonomousSession:
 
     async def _post_iteration(self, result: dict) -> None:
         """Post-iteration bookkeeping: update goals, recent context, resources."""
-        response_text = result.get("response", "")
+        response_text = result.get("response") or ""
 
         # Feed into recent context source
         if self._recent_source is not None and response_text:
@@ -960,7 +960,7 @@ class AutonomousSession:
             return {
                 "iteration": self._iteration,
                 "phase": "error",
-                "response": None,
+                "response": "",
                 "goal_complete": False,
                 "needs_escalation": True,
                 "escalation_message": f"LLM call failed: {e}",
