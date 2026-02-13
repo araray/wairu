@@ -27,6 +27,54 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 
+def _load_effective_config(config_path: Optional[Path]) -> dict:
+    """Load effective configuration using the full resolution chain.
+
+    Resolution order (later wins):
+      1. Package default config
+      2. User config
+      3. CLI-specified config
+    """
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib  # type: ignore[import-not-found]
+        except ImportError:
+            return {}
+
+    def _read(path: Optional[Path]) -> dict:
+        if not path or not path.exists():
+            return {}
+        try:
+            with open(path, "rb") as f:
+                return tomllib.load(f)
+        except Exception:
+            return {}
+
+    def _merge(base: dict, override: dict) -> dict:
+        result = dict(base)
+        for key, value in override.items():
+            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+                result[key] = _merge(result[key], value)
+            else:
+                result[key] = value
+        return result
+
+    try:
+        from wairu.config import get_default_config_path, get_user_config_path
+
+        effective = _read(get_default_config_path())
+        effective = _merge(effective, _read(get_user_config_path()))
+    except Exception:
+        effective = {}
+
+    if config_path:
+        effective = _merge(effective, _read(config_path))
+
+    return effective
+
+
 def status_command(
     config: Optional[Path] = None,
     verbose: bool = False,
@@ -40,14 +88,17 @@ def status_command(
     """
     console.print("\n[bold blue]Wairu System Status[/bold blue]\n")
 
+    # Load effective configuration for status display
+    effective_config = _load_effective_config(config)
+
     # Basic info
     _display_basic_info()
 
     # Configuration status
-    _display_config_status(config)
+    _display_config_status(config, effective_config)
 
     # Provider status
-    _display_provider_status(verbose)
+    _display_provider_status(verbose, effective_config)
 
     # Storage status
     _display_storage_status(verbose)
@@ -82,7 +133,7 @@ def _display_basic_info() -> None:
     console.print()
 
 
-def _display_config_status(config_path: Optional[Path]) -> None:
+def _display_config_status(config_path: Optional[Path], effective_config: dict) -> None:
     """Display configuration status."""
     table = Table(title="Configuration", box=None)
     table.add_column("Setting", style="cyan")
@@ -112,6 +163,24 @@ def _display_config_status(config_path: Optional[Path]) -> None:
         else:
             table.add_row("Config file", "[yellow]Using defaults[/yellow]")
 
+    # Active provider/model from effective config
+    wairu_cfg = effective_config.get("wairu", {})
+    llmcore_cfg = effective_config.get("llmcore", {})
+
+    active_provider = (
+        wairu_cfg.get("default_provider")
+        or llmcore_cfg.get("default_provider")
+        or "[dim]not set[/dim]"
+    )
+    active_model = (
+        wairu_cfg.get("default_model")
+        or llmcore_cfg.get("default_model")
+        or "[dim]provider default[/dim]"
+    )
+
+    table.add_row("Default provider", active_provider)
+    table.add_row("Default model", active_model if active_model else "[dim]provider default[/dim]")
+
     # Environment overrides
     import os
 
@@ -125,7 +194,7 @@ def _display_config_status(config_path: Optional[Path]) -> None:
     console.print()
 
 
-def _display_provider_status(verbose: bool) -> None:
+def _display_provider_status(verbose: bool, effective_config: dict) -> None:
     """Display LLM provider status."""
     table = Table(title="LLM Providers", box=None)
     table.add_column("Provider", style="cyan")
@@ -133,16 +202,26 @@ def _display_provider_status(verbose: bool) -> None:
     if verbose:
         table.add_column("Details", style="dim")
 
+    # Determine active provider from config
+    wairu_cfg = effective_config.get("wairu", {})
+    llmcore_cfg = effective_config.get("llmcore", {})
+    active_provider = (
+        wairu_cfg.get("default_provider") or llmcore_cfg.get("default_provider") or ""
+    ).lower()
+
     providers = [
-        ("Anthropic", "ANTHROPIC_API_KEY"),
-        ("OpenAI", "OPENAI_API_KEY"),
-        ("Google", "GOOGLE_API_KEY"),
-        ("Ollama", None),  # Ollama doesn't require API key
+        ("Anthropic", "anthropic", "ANTHROPIC_API_KEY"),
+        ("OpenAI", "openai", "OPENAI_API_KEY"),
+        ("Google", "google", "GOOGLE_API_KEY"),
+        ("Ollama", "ollama", None),  # Ollama doesn't require API key
     ]
 
     import os
 
-    for name, env_var in providers:
+    for display_name, provider_key, env_var in providers:
+        is_active = provider_key == active_provider
+        name_label = f"[bold]{display_name}[/bold] ★" if is_active else display_name
+
         if env_var:
             has_key = bool(os.environ.get(env_var))
             status = "✓ Configured" if has_key else "[dim]Not configured[/dim]"
@@ -153,9 +232,9 @@ def _display_provider_status(verbose: bool) -> None:
             details = "Local" if verbose else ""
 
         if verbose:
-            table.add_row(name, status, details)
+            table.add_row(name_label, status, details)
         else:
-            table.add_row(name, status)
+            table.add_row(name_label, status)
 
     console.print(table)
     console.print()

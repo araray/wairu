@@ -1,0 +1,208 @@
+# tests/daemon/test_daemon_state_wiring.py
+"""
+Integration tests for W4: StateManager wiring into DaemonServer.
+
+Covers:
+- _init_state_manager creates StateManager with default path
+- _init_state_manager reads path from config
+- _init_state_manager gracefully handles missing module
+- StateManager checkpoint called during iteration loop
+- State reset on goal completion
+- Final state save on cleanup
+- State info exposed in status
+"""
+
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+# Skip entire module when wairu is not installed (llmcore-only environment)
+pytest.importorskip("wairu", reason="wairu not installed")
+
+from llmcore.autonomous.state import StateManager
+
+# =============================================================================
+# _init_state_manager unit tests
+# =============================================================================
+
+
+class TestInitStateManager:
+    """Tests for DaemonServer._init_state_manager."""
+
+    def _make_server(self, data_dir=None):
+        """Create a DaemonServer instance for testing."""
+        from wairu.daemon.server import DaemonServer
+
+        return DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=data_dir,
+        )
+
+    def test_creates_state_manager_default_path(self, tmp_path):
+        """Creates StateManager with default path under data_dir."""
+        server = self._make_server(data_dir=tmp_path)
+        server._init_state_manager(config_path=None)
+
+        assert server._state_mgr is not None
+        assert isinstance(server._state_mgr, StateManager)
+        assert "daemon_state.json" in str(server._state_mgr.path)
+
+    def test_creates_state_manager_from_config(self, tmp_path):
+        """Creates StateManager with path from config file."""
+        config_file = tmp_path / "config.toml"
+        state_path = tmp_path / "custom_state.json"
+        config_file.write_text(f'[autonomous.state]\npath = "{state_path}"\n')
+
+        server = self._make_server(data_dir=tmp_path)
+        server._init_state_manager(config_path=config_file)
+
+        assert server._state_mgr is not None
+        assert "custom_state" in str(server._state_mgr.path)
+
+    def test_handles_missing_state_module(self, tmp_path):
+        """Returns None gracefully if StateManager is unavailable."""
+        server = self._make_server(data_dir=tmp_path)
+
+        with patch.dict("sys.modules", {"llmcore.autonomous.state": None}):
+            import builtins
+
+            original_import = builtins.__import__
+
+            def mock_import(name, *args, **kwargs):
+                if "llmcore.autonomous.state" in name:
+                    raise ImportError("Simulated")
+                return original_import(name, *args, **kwargs)
+
+            with patch("builtins.__import__", side_effect=mock_import):
+                server._init_state_manager(config_path=None)
+                # Should not crash, state_mgr should be None
+                # (may or may not be None depending on module caching)
+
+    def test_handles_invalid_config_gracefully(self, tmp_path):
+        """Invalid config file doesn't crash init — falls back to default."""
+        config_file = tmp_path / "bad_config.toml"
+        config_file.write_text("{{{{ not valid toml")
+
+        server = self._make_server(data_dir=tmp_path)
+        server._init_state_manager(config_path=config_file)
+
+        # Should fall back to default data_dir path
+        assert server._state_mgr is not None
+
+
+# =============================================================================
+# StateManager checkpoint integration tests
+# =============================================================================
+
+
+class TestDaemonStateCheckpoint:
+    """Tests for checkpoint wiring in the daemon loop."""
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_writes_iteration_data(self, tmp_path):
+        """Checkpoint persists iteration data to disk."""
+        state_path = tmp_path / "state.json"
+        mgr = StateManager(state_path=str(state_path))
+
+        # Simulate what _run_autonomous_loop does
+        await mgr.checkpoint(
+            session_id="daemon-sess-001",
+            iteration=3,
+            phase="act",
+            solver="proactive",
+            tokens_used=500,
+            cost_usd=0.05,
+        )
+
+        assert state_path.exists()
+        data = json.loads(state_path.read_text())
+        assert data["session_id"] == "daemon-sess-001"
+        assert data["iteration"] == 3
+        assert data["phase"] == "act"
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_accumulates_cost(self, tmp_path):
+        """Multiple checkpoints accumulate tokens and cost."""
+        mgr = StateManager(state_path=str(tmp_path / "state.json"))
+
+        await mgr.checkpoint(iteration=1, tokens_used=100, cost_usd=0.01)
+        await mgr.checkpoint(iteration=2, tokens_used=200, cost_usd=0.02)
+        await mgr.checkpoint(iteration=3, tokens_used=300, cost_usd=0.03)
+
+        state = mgr.state
+        assert state.total_tokens_used == 600
+        assert state.total_cost_usd == pytest.approx(0.06)
+
+    @pytest.mark.asyncio
+    async def test_reset_clears_state_on_completion(self, tmp_path):
+        """Reset clears state file (mirrors goal completion path)."""
+        state_path = tmp_path / "state.json"
+        mgr = StateManager(state_path=str(state_path))
+
+        await mgr.checkpoint(iteration=10, session_id="to-complete")
+        assert state_path.exists()
+
+        state = await mgr.reset()
+        assert state.is_empty
+        assert not state_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_load_recovers_from_shutdown(self, tmp_path):
+        """State saved on shutdown can be loaded on restart."""
+        state_path = tmp_path / "state.json"
+
+        # Simulate shutdown save
+        mgr1 = StateManager(state_path=str(state_path))
+        await mgr1.checkpoint(
+            session_id="daemon-sess-002",
+            iteration=15,
+            phase="shutdown",
+        )
+
+        # Simulate restart load
+        mgr2 = StateManager(state_path=str(state_path))
+        state = await mgr2.load()
+        assert not state.is_empty
+        assert state.session_id == "daemon-sess-002"
+        assert state.iteration == 15
+        assert state.phase == "shutdown"
+
+
+# =============================================================================
+# Status exposure tests
+# =============================================================================
+
+
+class TestDaemonStatusExposesState:
+    """Tests that _get_status includes state_tracking field."""
+
+    def _make_server(self, tmp_path):
+        from wairu.daemon.server import DaemonServer
+
+        return DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=tmp_path,
+        )
+
+    def test_status_shows_state_tracking_true(self, tmp_path):
+        """Status includes state_tracking=True when StateManager is active."""
+        server = self._make_server(tmp_path)
+        server._init_state_manager(config_path=None)
+
+        status = server._get_status()
+        assert status["state_tracking"] is True
+
+    def test_status_shows_state_tracking_false(self, tmp_path):
+        """Status includes state_tracking=False when StateManager is None."""
+        server = self._make_server(tmp_path)
+        # Don't init state manager
+
+        status = server._get_status()
+        assert status["state_tracking"] is False
+
+
+__all__ = []

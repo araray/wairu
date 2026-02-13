@@ -132,6 +132,7 @@ async def _run_autonomous(
     session_manager = SessionManager(config_path=config)
     session = None
     heartbeat = None
+    state_mgr = None
 
     try:
         # Create autonomous session
@@ -159,6 +160,19 @@ async def _run_autonomous(
                     f"[dim]Heartbeat started with {len(task_names)} task(s): "
                     f"{', '.join(task_names)}[/dim]"
                 )
+
+        # Initialize state manager for checkpointing/recovery
+        state_mgr = _create_state_manager(config_path=config)
+        if state_mgr is not None:
+            try:
+                prev_state = await state_mgr.load()
+                if not prev_state.is_empty:
+                    console.print(
+                        f"[dim]Resuming from iteration {prev_state.iteration}, "
+                        f"phase: {prev_state.phase or 'unknown'}[/dim]"
+                    )
+            except Exception as exc:
+                logger.debug("State load failed (non-fatal): %s", exc)
 
         # Set up signal handlers for graceful shutdown.
         # Save originals so we can restore after the loop — otherwise
@@ -358,9 +372,35 @@ async def _run_autonomous(
                     if resource_warning:
                         progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
 
+                    # Checkpoint state for recovery
+                    if state_mgr is not None:
+                        try:
+                            session_id = getattr(session, "session_id", None)
+                            await state_mgr.checkpoint(
+                                session_id=session_id,
+                                iteration=iteration,
+                                phase=result.get("phase", "unknown"),
+                                solver=solver.mode.value if solver else None,
+                                goal_snapshot={
+                                    "description": goal[:200],
+                                    "status": result.get("goal_status", "in_progress"),
+                                },
+                                tokens_used=result.get("tokens_used", 0),
+                                cost_usd=result.get("cost", 0.0),
+                                error=result.get("phase") == "error",
+                            )
+                        except Exception as exc:
+                            logger.debug("State checkpoint failed (non-fatal): %s", exc)
+
                     # Check if goal is complete
                     if result.get("goal_complete", False):
                         console.print("\n[green]✓ Goal completed![/green]")
+                        # Reset state on successful completion
+                        if state_mgr is not None:
+                            try:
+                                await state_mgr.reset()
+                            except Exception as exc:
+                                logger.debug("State reset failed (non-fatal): %s", exc)
                         break
 
                     # Check if escalation needed
@@ -692,6 +732,49 @@ def _create_heartbeat(
         return None
     except Exception as e:
         logger.debug("Heartbeat creation failed (non-fatal): %s", e)
+        return None
+
+
+def _create_state_manager(
+    config_path: Optional[Path] = None,
+) -> Any:
+    """Create a StateManager for checkpoint/recovery.
+
+    Reads the state file path from ``[autonomous.state].path`` in
+    the TOML config.  Falls back to
+    ``~/.local/share/wairu/state/fly_state.json`` if not configured.
+
+    Returns ``None`` if the state module is unavailable.
+
+    Args:
+        config_path: Optional path to TOML config file.
+
+    Returns:
+        Configured StateManager, or None.
+    """
+    try:
+        from llmcore.autonomous.state import StateManager
+
+        # Try to read state path from config
+        state_path = None
+        try:
+            cfg = _load_early_config(config_path)
+            state_path = cfg.get("autonomous", {}).get("state", {}).get("path")
+        except Exception:
+            pass
+
+        if state_path is None:
+            state_dir = Path.home() / ".local" / "share" / "wairu" / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            state_path = str(state_dir / "fly_state.json")
+
+        return StateManager(state_path=state_path)
+
+    except ImportError:
+        logger.debug("StateManager not available (llmcore.autonomous.state)")
+        return None
+    except Exception as e:
+        logger.debug("StateManager creation failed (non-fatal): %s", e)
         return None
 
 

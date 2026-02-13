@@ -95,6 +95,9 @@ class DaemonServer:
         self._total_cost = 0.0
         self._last_response = ""
 
+        # StateManager for fine-grained iteration-level state (W4)
+        self._state_mgr: Any = None
+
     @property
     def is_running(self) -> bool:
         """Whether the daemon is currently running."""
@@ -151,6 +154,20 @@ class DaemonServer:
                     "Heartbeat started with %d task(s)",
                     len(self._heartbeat._tasks),
                 )
+
+            # Initialize state manager for iteration-level checkpointing (W4)
+            self._init_state_manager(config_path)
+            if self._state_mgr is not None:
+                try:
+                    prev_state = await self._state_mgr.load()
+                    if not prev_state.is_empty:
+                        logger.info(
+                            "Resuming from iteration %d, phase: %s",
+                            prev_state.iteration,
+                            prev_state.phase or "unknown",
+                        )
+                except Exception as exc:
+                    logger.debug("State load failed (non-fatal): %s", exc)
 
             # Run IPC server and autonomous loop concurrently
             logger.info(
@@ -257,6 +274,38 @@ class DaemonServer:
         except Exception as e:
             logger.debug("Heartbeat init failed (non-fatal): %s", e)
 
+    def _init_state_manager(self, config_path: Path | None = None) -> None:
+        """Initialize a StateManager for iteration-level checkpointing.
+
+        Reads the state file path from ``[autonomous.state].path`` in config,
+        falling back to ``<data_dir>/daemon_state.json``.  Non-fatal — if
+        the StateManager module is unavailable, ``self._state_mgr`` stays None.
+        """
+        try:
+            from llmcore.autonomous.state import StateManager
+
+            # Determine state path from config
+            state_path: str | None = None
+            if config_path is not None and config_path.exists():
+                try:
+                    import toml
+
+                    cfg = toml.load(config_path)
+                    state_path = cfg.get("autonomous", {}).get("state", {}).get("path")
+                except Exception:
+                    pass
+
+            if not state_path:
+                state_path = str(self._data_dir / "daemon_state.json")
+
+            self._state_mgr = StateManager(state_path=state_path)
+            logger.debug("StateManager initialized at %s", state_path)
+
+        except ImportError:
+            logger.debug("StateManager not available — iteration state disabled")
+        except Exception as e:
+            logger.debug("StateManager init failed (non-fatal): %s", e)
+
     async def _run_autonomous_loop(self) -> None:
         """Run the autonomous iteration loop until completion or shutdown."""
         if not self._session:
@@ -294,7 +343,23 @@ class DaemonServer:
                 result.get("cost", 0.0),
             )
 
-            # Checkpoint periodically
+            # StateManager checkpoint (fine-grained, every iteration)
+            if self._state_mgr is not None:
+                try:
+                    session_id = getattr(self._session, "session_id", None)
+                    await self._state_mgr.checkpoint(
+                        session_id=session_id,
+                        iteration=self._iteration_count,
+                        phase=result.get("phase", "unknown"),
+                        solver=result.get("solver"),
+                        tokens_used=result.get("tokens", 0),
+                        cost_usd=result.get("cost", 0.0),
+                        error=result.get("error", False),
+                    )
+                except Exception as e:
+                    logger.debug("State checkpoint failed (non-fatal): %s", e)
+
+            # Checkpoint periodically (session-level, via RecoveryManager)
             if self._iteration_count % self.checkpoint_interval == 0:
                 await self._save_checkpoint()
 
@@ -302,6 +367,12 @@ class DaemonServer:
             if result.get("goal_complete", False):
                 logger.info("Goal completed after %d iterations", self._iteration_count)
                 await self._save_checkpoint(status="completed")
+                # Reset iteration-level state on successful completion
+                if self._state_mgr is not None:
+                    try:
+                        await self._state_mgr.reset()
+                    except Exception as e:
+                        logger.debug("State reset failed (non-fatal): %s", e)
                 break
 
             # Check if escalation needed (log it; daemon can't prompt interactively)
@@ -461,6 +532,7 @@ class DaemonServer:
             "uptime_seconds": uptime,
             "heartbeat_running": self._heartbeat is not None and self._heartbeat.is_running,
             "heartbeat_tasks": (len(self._heartbeat._tasks) if self._heartbeat is not None else 0),
+            "state_tracking": self._state_mgr is not None,
             "last_response_preview": (self._last_response[:200] + "...")
             if len(self._last_response) > 200
             else self._last_response,
@@ -539,6 +611,19 @@ class DaemonServer:
             except Exception as e:
                 logger.debug("Heartbeat stop error: %s", e)
             self._heartbeat = None
+
+        # Save final state (preserve for recovery on non-complete shutdown)
+        if self._state_mgr is not None:
+            try:
+                session_id = getattr(self._session, "session_id", None)
+                await self._state_mgr.checkpoint(
+                    session_id=session_id,
+                    iteration=self._iteration_count,
+                    phase="shutdown",
+                )
+            except Exception as e:
+                logger.debug("Final state save error: %s", e)
+            self._state_mgr = None
 
         # Close session
         if self._session:

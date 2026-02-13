@@ -35,11 +35,9 @@ def _load_config_early(config_path: Optional[Path]) -> dict[str, Any]:
     Load configuration file early for logging setup and banner display.
 
     This is a lightweight config load before full LLMCore initialization.
-    Only used as fallback when early_config is not passed.
+    Only used as fallback when early_config is not passed from main.py.
+    Uses the same resolution chain: package default → user → CLI config.
     """
-    if not config_path or not config_path.exists():
-        return {}
-
     try:
         import tomllib
     except ImportError:
@@ -48,11 +46,36 @@ def _load_config_early(config_path: Optional[Path]) -> dict[str, Any]:
         except ImportError:
             return {}
 
+    def _read(path: Optional[Path]) -> dict[str, Any]:
+        if not path or not path.exists():
+            return {}
+        try:
+            with open(path, "rb") as f:
+                return tomllib.load(f)
+        except Exception:
+            return {}
+
+    def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+        result = dict(base)
+        for key, value in override.items():
+            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+                result[key] = _merge(result[key], value)
+            else:
+                result[key] = value
+        return result
+
     try:
-        with open(config_path, "rb") as f:
-            return tomllib.load(f)
+        from wairu.config import get_default_config_path, get_user_config_path
+
+        effective = _read(get_default_config_path())
+        effective = _merge(effective, _read(get_user_config_path()))
     except Exception:
-        return {}
+        effective = {}
+
+    if config_path:
+        effective = _merge(effective, _read(config_path))
+
+    return effective
 
 
 def run_command(

@@ -56,13 +56,15 @@ def version_callback(value: bool) -> None:
 
 def _load_toml_config(config_path: Optional[Path]) -> dict[str, Any]:
     """
-    Load TOML config file.
+    Load effective TOML configuration by merging the full resolution chain.
 
-    Returns empty dict if path is None, doesn't exist, or fails to load.
+    Resolution order (later wins):
+      1. Package default config  (get_default_config_path())
+      2. User config             (get_user_config_path())
+      3. CLI-specified config     (config_path argument)
+
+    Returns empty dict only when no config files exist at all.
     """
-    if not config_path or not config_path.exists():
-        return {}
-
     try:
         import tomllib
     except ImportError:
@@ -71,11 +73,37 @@ def _load_toml_config(config_path: Optional[Path]) -> dict[str, Any]:
         except ImportError:
             return {}
 
+    def _read(path: Optional[Path]) -> dict[str, Any]:
+        if not path or not path.exists():
+            return {}
+        try:
+            with open(path, "rb") as f:
+                return tomllib.load(f)
+        except Exception:
+            return {}
+
+    def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+        result = dict(base)
+        for key, value in override.items():
+            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+                result[key] = _merge(result[key], value)
+            else:
+                result[key] = value
+        return result
+
+    # Load each layer in resolution order
     try:
-        with open(config_path, "rb") as f:
-            return tomllib.load(f)
+        from wairu.config import get_default_config_path, get_user_config_path
+
+        effective = _read(get_default_config_path())
+        effective = _merge(effective, _read(get_user_config_path()))
     except Exception:
-        return {}
+        effective = {}
+
+    if config_path:
+        effective = _merge(effective, _read(config_path))
+
+    return effective
 
 
 def configure_logging(
