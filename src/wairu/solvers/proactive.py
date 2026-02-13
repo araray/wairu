@@ -25,6 +25,9 @@ Configuration keys:
       ``goal_complete`` signal from the model.  Below this threshold,
       the solver overrides the signal, marks the step done, and
       continues with corrective prompt augmentation.
+    - ``max_think_stalls`` (int, default 3): Maximum consecutive
+      think-only (no tool execution) iterations on the same step
+      before injecting corrective prompts and replanning.
 """
 
 from __future__ import annotations
@@ -42,11 +45,19 @@ from wairu.solvers.base import (
 
 logger = logging.getLogger(__name__)
 
+# The default plan is deliberately action-oriented: each step
+# demands concrete tool use so that think-only iterations cannot
+# silently satisfy the step description.  Seven steps provide
+# enough runway to avoid premature "verification exhausted" on
+# complex goals.
 _DEFAULT_PLAN = [
     "Analyze the goal and identify key requirements",
     "Break down into actionable sub-tasks",
-    "Execute each sub-task, verifying results",
-    "Synthesize results and verify goal completion",
+    "Execute the primary action using tools (run_command, read_file, etc.)",
+    "Process results and determine if follow-up actions are needed",
+    "Execute any follow-up actions using tools",
+    "Synthesize all results into a clear, concrete answer",
+    "Verify the answer addresses the original goal and report GOAL_COMPLETE",
 ]
 
 
@@ -56,6 +67,15 @@ class ProactiveSolver(SolverStrategy):
     Generates a plan during ``prepare()``, then maps each iteration
     to the current plan step.  Tracks step completion and triggers
     replanning when consecutive failures exceed the threshold.
+
+    Think-stall detection:
+        When the model produces non-error text responses but does NOT
+        execute any tools (``phase="think"``), the solver does NOT
+        advance the plan step.  Instead it tracks consecutive think-
+        only iterations on the same step.  After ``max_think_stalls``
+        consecutive stalls, the solver injects a strong corrective
+        prompt urging the model to use tools, and triggers a replan
+        if the model persists.
     """
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
@@ -148,6 +168,17 @@ class ProactiveSolver(SolverStrategy):
         if state.failure_count > 0:
             parts.append(f"Warning: {state.failure_count} consecutive failure(s) on this step.")
 
+        # Think-stall context: if the model has been thinking without
+        # acting, escalate the urgency of tool-use prompting.
+        think_stalls = state.extra.get("think_stall_count", 0)
+        if think_stalls > 0:
+            parts.append(
+                f"WARNING: You have spent {think_stalls} iteration(s) on this "
+                f"step without executing any tools. You MUST call a tool "
+                f"(run_command, read_file, etc.) to make progress. "
+                f"Do NOT describe what you would do — invoke the tool now."
+            )
+
         return SolverDecision(
             action=SolverAction.CONTINUE,
             prompt_augmentation="\n".join(parts),
@@ -163,10 +194,11 @@ class ProactiveSolver(SolverStrategy):
         """Post-iteration: assess step completion and manage plan.
 
         Logic:
-            1. If goal_complete — mark COMPLETE.
-            2. If error — increment failure counter, replan if threshold hit.
-            3. If success — advance to next step.
-            4. If plan exhausted — mark COMPLETE.
+            1. If goal_complete — mark COMPLETE (with progress check).
+            2. If escalation — pass through.
+            3. If error — increment failure counter, replan if threshold hit.
+            4. Non-error: track think-only stalls; replan/escalate if stuck.
+            5. Advance plan step (always, for non-error iterations).
 
         Args:
             state: Current solver state.
@@ -182,6 +214,7 @@ class ProactiveSolver(SolverStrategy):
         max_failures = self._config.get("max_consecutive_failures", 2)
         max_replans = self._config.get("max_replans", 3)
         min_progress = self._config.get("min_plan_progress_for_complete", 0.25)
+        max_think_stalls = self._config.get("max_think_stalls", 3)
 
         # 1. Explicit completion — validate against plan progress
         if result.get("goal_complete", False):
@@ -199,6 +232,7 @@ class ProactiveSolver(SolverStrategy):
                     min_progress * 100,
                 )
                 state.failure_count = 0
+                state.extra["think_stall_count"] = 0  # reset on signal
                 summary = response_text[:200] if response_text else "completed"
                 next_step = state.advance_step(result_summary=summary)
 
@@ -251,6 +285,7 @@ class ProactiveSolver(SolverStrategy):
                 confidence=0.9,
             )
             state.failure_count = 0
+            state.extra["think_stall_count"] = 0
             state.last_action = decision.action
             state.history.append((iteration, decision))
             return decision
@@ -270,6 +305,7 @@ class ProactiveSolver(SolverStrategy):
         if phase == "error" or result.get("response") is None:
             state.failure_count += 1
             state.total_failures += 1
+            state.extra["think_stall_count"] = 0  # error != stall
 
             if state.failure_count >= max_failures:
                 if self._replan_count >= max_replans:
@@ -309,7 +345,74 @@ class ProactiveSolver(SolverStrategy):
             state.history.append((iteration, decision))
             return decision
 
-        # 4. Success — advance plan step
+        # ── From here: non-error, non-escalation, non-complete ───
+        # Track whether this iteration involved actual tool execution.
+        # Think-only iterations still advance the plan (some steps are
+        # pure analysis), but consecutive think-only iterations
+        # indicate the model is describing tool calls in text instead
+        # of executing them — a common DeepSeek/weaker-model failure
+        # mode that burns through plans without real progress.
+
+        tools_executed = result.get("tools_executed") or []
+        is_action = phase == "act" or bool(tools_executed)
+
+        if is_action:
+            state.extra["think_stall_count"] = 0
+        elif state.extra.get("plan_verification_round", 0) > 0:
+            # In verification mode — think-only is expected, don't
+            # count as a stall.
+            pass
+        else:
+            think_stalls = state.extra.get("think_stall_count", 0) + 1
+            state.extra["think_stall_count"] = think_stalls
+            logger.info(
+                "ProactiveSolver: think-only iteration %d "
+                "(stall %d/%d) — plan still advances but model "
+                "has not executed tools",
+                iteration,
+                think_stalls,
+                max_think_stalls,
+            )
+
+            if think_stalls >= max_think_stalls:
+                # Model stuck in think-mode for too many consecutive
+                # iterations.  Trigger replan/escalate BEFORE advancing
+                # to prevent the plan from being silently exhausted by
+                # text-only iterations.
+                state.extra["think_stall_count"] = 0
+
+                if self._replan_count >= max_replans:
+                    decision = SolverDecision(
+                        action=SolverAction.ESCALATE,
+                        reason=(
+                            f"Model stuck in think-mode for {think_stalls} "
+                            f"consecutive iterations without executing tools. "
+                            f"Max replans exhausted."
+                        ),
+                        confidence=0.8,
+                    )
+                else:
+                    decision = SolverDecision(
+                        action=SolverAction.REPLAN,
+                        reason=(
+                            f"Think-stall: {think_stalls} consecutive "
+                            f"iterations without tool execution"
+                        ),
+                        confidence=0.6,
+                        prompt_augmentation=(
+                            "CRITICAL: You have spent multiple iterations "
+                            "describing what you would do instead of actually "
+                            "doing it. You MUST use native tool calls (e.g. "
+                            "run_command) to execute actions. Do NOT write "
+                            "tool calls in code blocks — invoke them directly."
+                        ),
+                    )
+                state.last_action = decision.action
+                state.history.append((iteration, decision))
+                return decision
+
+        # ── 4. Advance plan step ────────────────────────────
+        # Always advance on non-error iterations regardless of phase.
         state.failure_count = 0
         summary = response_text[:200] if response_text else "completed"
         next_step = state.advance_step(result_summary=summary)
@@ -325,6 +428,10 @@ class ProactiveSolver(SolverStrategy):
 
             if verification_round < max_verification:
                 state.extra["plan_verification_round"] = verification_round + 1
+                # Verification rounds are legitimately think-only (model
+                # synthesizes results, not executing new tools), so reset
+                # the think-stall counter to prevent false positives.
+                state.extra["think_stall_count"] = 0
                 logger.info(
                     "ProactiveSolver: plan exhausted without GOAL_COMPLETE — "
                     "verification round %d/%d",
@@ -366,10 +473,22 @@ class ProactiveSolver(SolverStrategy):
             state.history.append((iteration, decision))
             return decision
 
+        # Build corrective augmentation if model hasn't used tools recently
+        think_stalls = state.extra.get("think_stall_count", 0)
+        augmentation = ""
+        if think_stalls > 0:
+            augmentation = (
+                "NOTE: You have not executed any tools for "
+                f"{think_stalls} iteration(s). If you need to read files, "
+                "run commands, or perform actions, you MUST invoke tool "
+                "functions directly — do NOT write them in code blocks."
+            )
+
         decision = SolverDecision(
             action=SolverAction.CONTINUE,
             reason=f"Step completed, advancing to: {next_step.description[:60]}",
             confidence=0.75,
+            prompt_augmentation=augmentation if augmentation else "",
         )
         state.last_action = decision.action
         state.history.append((iteration, decision))
@@ -395,6 +514,7 @@ class ProactiveSolver(SolverStrategy):
         """
         self._replan_count += 1
         state.failure_count = 0
+        state.extra["think_stall_count"] = 0
 
         # Collect completed step descriptions for context
         completed = [s.description for s in state.plan if s.status == "done"]

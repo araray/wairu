@@ -526,6 +526,10 @@ async def _handle_escalation(
     :meth:`session.approve_tool` so the LLM can retry on the next
     iteration.
 
+    For non-tool escalations, displays the escalation message with
+    context about what step is active, the iteration number, and
+    what the solver is asking for.
+
     Temporarily restores the original SIGINT handler so that Ctrl+C
     raises KeyboardInterrupt and breaks out of the blocking input() call,
     rather than being swallowed by the custom graceful-shutdown handler.
@@ -534,9 +538,23 @@ async def _handle_escalation(
     is_tool_approval = bool(pending and session is not None)
 
     console.print("\n[yellow]⚠ Human input required[/yellow]")
+
+    # Build an informative escalation message.  For non-tool cases,
+    # augment the message with iteration/goal context so the user
+    # can make an informed decision.
+    escalation_msg = result.get("escalation_message", "Decision needed")
+    if not is_tool_approval:
+        iteration = result.get("iteration", "?")
+        response_excerpt = (result.get("response") or "")[:300].strip()
+        context_parts = [escalation_msg]
+        if response_excerpt:
+            context_parts.append(f"\nLast response excerpt:\n  {response_excerpt}")
+        context_parts.append(f"\n[dim]Iteration: {iteration}[/dim]")
+        escalation_msg = "\n".join(context_parts)
+
     console.print(
         Panel(
-            result.get("escalation_message", "Decision needed"),
+            escalation_msg,
             title="Tool Approval" if is_tool_approval else "Escalation",
             border_style="yellow",
         )

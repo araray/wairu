@@ -323,7 +323,7 @@ class TestProactiveSolver:
     async def test_prepare_default_plan(self, solver):
         state = await solver.prepare("Build feature")
         assert state.goal == "Build feature"
-        assert len(state.plan) == 4  # Default plan has 4 steps
+        assert len(state.plan) == 7  # Default plan has 7 action-oriented steps
         assert state.plan[0].status == "active"
 
     async def test_prepare_with_context_plan(self, solver):
@@ -514,6 +514,106 @@ class TestProactiveSolver:
         assert decision.action.value == "complete"
         # Step B should be marked done
         assert state.plan[1].status == "done"
+
+    # ── Think-stall detection tests ──────────────────────────────
+
+    async def test_think_stall_counter_increments(self, solver):
+        """Consecutive think-only iterations increment stall counter."""
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C", "D", "E"]})
+        result = {"iteration": 1, "phase": "think", "response": "analyzing"}
+        await solver.after_iteration(state, 1, result)
+        assert state.extra.get("think_stall_count", 0) == 1
+
+        result2 = {"iteration": 2, "phase": "think", "response": "still analyzing"}
+        await solver.after_iteration(state, 2, result2)
+        assert state.extra.get("think_stall_count", 0) == 2
+
+    async def test_think_stall_resets_on_tool_use(self, solver):
+        """Tool execution (phase=act) resets think-stall counter."""
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C", "D", "E"]})
+        # Two think-only iterations
+        for i in range(1, 3):
+            await solver.after_iteration(state, i, {"phase": "think", "response": f"think {i}"})
+        assert state.extra.get("think_stall_count", 0) == 2
+
+        # Tool execution resets counter
+        await solver.after_iteration(
+            state, 3, {"phase": "act", "response": "ran tool", "tools_executed": ["run_command"]}
+        )
+        assert state.extra.get("think_stall_count", 0) == 0
+
+    async def test_think_stall_triggers_replan(self):
+        """After max_think_stalls consecutive think-only iterations, replan is triggered."""
+        from wairu.solvers.proactive import ProactiveSolver
+
+        solver = ProactiveSolver(config={"max_think_stalls": 2})
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C", "D"]})
+
+        # Two think-only iterations → hits threshold
+        await solver.after_iteration(state, 1, {"phase": "think", "response": "t1"})
+        d = await solver.after_iteration(state, 2, {"phase": "think", "response": "t2"})
+        assert d.action.value == "replan"
+        assert "think-stall" in d.reason.lower() or "think" in d.reason.lower()
+        assert state.extra.get("think_stall_count", 0) == 0  # reset after replan
+
+    async def test_think_stall_escalates_after_max_replans(self):
+        """When replans are exhausted, think-stall triggers escalation."""
+        from wairu.solvers.proactive import ProactiveSolver
+
+        solver = ProactiveSolver(config={"max_think_stalls": 2, "max_replans": 1})
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C", "D"]})
+
+        # First round: 2 stalls → replan
+        await solver.after_iteration(state, 1, {"phase": "think", "response": "t1"})
+        d = await solver.after_iteration(state, 2, {"phase": "think", "response": "t2"})
+        assert d.action.value == "replan"
+        await solver.on_replan(state, "stalled")
+
+        # Second round: 2 more stalls → escalate (max_replans=1 exhausted)
+        await solver.after_iteration(state, 3, {"phase": "think", "response": "t3"})
+        d = await solver.after_iteration(state, 4, {"phase": "think", "response": "t4"})
+        assert d.action.value == "escalate"
+
+    async def test_think_stall_not_counted_during_verification(self, solver):
+        """Verification rounds are legitimately think-only and don't trigger stalls."""
+        state = await solver.prepare("test", context={"plan": ["A"]})
+
+        # Exhaust the plan (iteration 1 advances past only step)
+        result = {"iteration": 1, "phase": "think", "response": "step done"}
+        d1 = await solver.after_iteration(state, 1, result)
+        assert d1.action.value == "continue"
+        assert "verification" in d1.reason.lower()
+        # Stall counter should be reset when entering verification
+        assert state.extra.get("think_stall_count", 0) == 0
+
+        # Second verification round — still think-only, should NOT count as stall
+        result2 = {"iteration": 2, "phase": "think", "response": "still working"}
+        d2 = await solver.after_iteration(state, 2, result2)
+        assert d2.action.value == "continue"
+        assert state.extra.get("think_stall_count", 0) == 0
+
+        # Third iteration — verification exhausted → completes normally
+        result3 = {"iteration": 3, "phase": "think", "response": "no goal complete"}
+        d3 = await solver.after_iteration(state, 3, result3)
+        assert d3.action.value == "complete"
+
+    async def test_think_stall_corrective_prompt_in_before_iteration(self, solver):
+        """before_iteration injects a warning when think_stall_count > 0."""
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C"]})
+        state.extra["think_stall_count"] = 2
+        decision = await solver.before_iteration(state, 3)
+        assert "without executing any tools" in decision.prompt_augmentation
+        assert "MUST call a tool" in decision.prompt_augmentation
+
+    async def test_think_stall_plan_still_advances(self, solver):
+        """Think-only iterations still advance the plan (backward compat)."""
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C"]})
+        result = {"iteration": 1, "phase": "think", "response": "analysis done"}
+        await solver.after_iteration(state, 1, result)
+        assert state.plan[0].status == "done"
+        assert state.plan[1].status == "active"
+        # But stall counter is tracking
+        assert state.extra.get("think_stall_count", 0) == 1
 
 
 # =========================================================================
