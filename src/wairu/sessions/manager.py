@@ -1230,6 +1230,31 @@ class AutonomousSession:
         except Exception:
             return []
 
+    def get_plugin_heartbeat_tasks(self) -> list:
+        """Collect heartbeat tasks from all enabled plugins.
+
+        Iterates enabled plugins and calls ``get_heartbeat_tasks()`` on
+        each, returning a flat list of
+        :class:`~llmcore.autonomous.heartbeat.HeartbeatTask` objects.
+
+        Returns:
+            List of HeartbeatTask objects, or empty list.
+        """
+        if self._plugin_registry is None:
+            return []
+        tasks: list = []
+        try:
+            for plugin in self._plugin_registry.get_enabled():
+                try:
+                    plugin_tasks = plugin.get_heartbeat_tasks()
+                    if plugin_tasks:
+                        tasks.extend(plugin_tasks)
+                except Exception as e:
+                    logger.debug("Plugin %s heartbeat tasks failed: %s", plugin.name, e)
+        except Exception:
+            pass
+        return tasks
+
     def approve_tool(self, tool_name: str) -> None:
         """Grant pre-approval for a tool that requires HITL confirmation.
 

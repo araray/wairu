@@ -84,6 +84,7 @@ class DaemonServer:
         # Runtime state
         self._session: Any = None  # AutonomousSession
         self._session_manager: Any = None  # SessionManager
+        self._heartbeat: Any = None  # HeartbeatManager (optional)
         self._ipc_server: asyncio.AbstractServer | None = None
         self._shutdown_event = asyncio.Event()
         self._paused = False
@@ -142,6 +143,15 @@ class DaemonServer:
                 config_path=config_path,
             )
 
+            # Initialize heartbeat for plugin background tasks
+            self._init_heartbeat(config_path)
+            if self._heartbeat is not None:
+                await self._heartbeat.start()
+                logger.info(
+                    "Heartbeat started with %d task(s)",
+                    len(self._heartbeat._tasks),
+                )
+
             # Run IPC server and autonomous loop concurrently
             logger.info(
                 "Daemon started — goal=%r socket=%s pid=%d",
@@ -187,6 +197,65 @@ class DaemonServer:
             max_iterations=max_iterations,
             max_cost_usd=max_cost_usd,
         )
+
+    def _init_heartbeat(self, config_path: Path | None = None) -> None:
+        """Initialize a HeartbeatManager with plugin tasks.
+
+        Creates a HeartbeatManager from config and registers heartbeat
+        tasks from all enabled plugins.  Non-fatal — if the heartbeat
+        system is unavailable or has no tasks, ``self._heartbeat``
+        remains ``None``.
+        """
+        if self._session is None:
+            return
+
+        try:
+            from llmcore.autonomous import HeartbeatManager
+
+            # Load heartbeat config
+            heartbeat_config = None
+            try:
+                from llmcore.config.autonomous_config import HeartbeatConfig
+
+                cfg: dict = {}
+                if config_path is not None and config_path.exists():
+                    import toml
+
+                    cfg = toml.load(config_path)
+
+                hb_section = cfg.get("autonomous", {}).get("heartbeat", {})
+                heartbeat_config = (
+                    HeartbeatConfig(**hb_section) if hb_section else HeartbeatConfig()
+                )
+            except Exception:
+                heartbeat_config = None
+
+            if heartbeat_config is not None and not getattr(heartbeat_config, "enabled", True):
+                return
+
+            manager = (
+                HeartbeatManager.from_config(heartbeat_config)
+                if heartbeat_config is not None
+                else HeartbeatManager()
+            )
+
+            # Collect plugin heartbeat tasks
+            try:
+                plugin_tasks = self._session.get_plugin_heartbeat_tasks()
+                for task in plugin_tasks:
+                    manager.register(task)
+            except Exception as e:
+                logger.debug("Plugin heartbeat task collection failed: %s", e)
+
+            if manager._tasks:
+                self._heartbeat = manager
+            else:
+                logger.debug("No heartbeat tasks registered for daemon")
+
+        except ImportError:
+            logger.debug("HeartbeatManager not available")
+        except Exception as e:
+            logger.debug("Heartbeat init failed (non-fatal): %s", e)
 
     async def _run_autonomous_loop(self) -> None:
         """Run the autonomous iteration loop until completion or shutdown."""
@@ -390,6 +459,8 @@ class DaemonServer:
             "iteration": self._iteration_count,
             "total_cost": self._total_cost,
             "uptime_seconds": uptime,
+            "heartbeat_running": self._heartbeat is not None and self._heartbeat.is_running,
+            "heartbeat_tasks": (len(self._heartbeat._tasks) if self._heartbeat is not None else 0),
             "last_response_preview": (self._last_response[:200] + "...")
             if len(self._last_response) > 200
             else self._last_response,
@@ -460,6 +531,14 @@ class DaemonServer:
     async def _cleanup(self) -> None:
         """Clean up resources on shutdown."""
         logger.info("Cleaning up daemon resources")
+
+        # Stop heartbeat
+        if self._heartbeat is not None:
+            try:
+                await self._heartbeat.stop()
+            except Exception as e:
+                logger.debug("Heartbeat stop error: %s", e)
+            self._heartbeat = None
 
         # Close session
         if self._session:

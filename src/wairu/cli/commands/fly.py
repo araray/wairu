@@ -131,6 +131,7 @@ async def _run_autonomous(
     # Initialize session manager
     session_manager = SessionManager(config_path=config)
     session = None
+    heartbeat = None
 
     try:
         # Create autonomous session
@@ -147,6 +148,17 @@ async def _run_autonomous(
             # In dry run mode, just show the plan
             await _show_plan(session, goal)
             return
+
+        # Initialize heartbeat for periodic background tasks (plugin tasks, etc.)
+        heartbeat = _create_heartbeat(session, config)
+        if heartbeat is not None:
+            await heartbeat.start()
+            task_names = list(heartbeat._tasks.keys())
+            if task_names:
+                console.print(
+                    f"[dim]Heartbeat started with {len(task_names)} task(s): "
+                    f"{', '.join(task_names)}[/dim]"
+                )
 
         # Set up signal handlers for graceful shutdown.
         # Save originals so we can restore after the loop — otherwise
@@ -411,8 +423,12 @@ async def _run_autonomous(
         )
 
     finally:
-        # Cleanup: close autonomous session first (shuts down LLMCore
-        # connections), then the session manager
+        # Cleanup: stop heartbeat, close autonomous session, then session manager
+        if heartbeat is not None:
+            try:
+                await heartbeat.stop()
+            except Exception:
+                pass
         if session is not None:
             await session.close()
         await session_manager.close()
@@ -606,6 +622,77 @@ def _load_early_config(config_path: Optional[Path]) -> dict:
     except Exception:
         pass
     return {}
+
+
+def _create_heartbeat(
+    session: Any,
+    config_path: Optional[Path],
+) -> Any:
+    """Create and configure a HeartbeatManager with plugin tasks.
+
+    Attempts to load HeartbeatConfig from the llmcore config and create
+    a HeartbeatManager via ``from_config()``.  Plugin heartbeat tasks
+    from the session's plugin registry are registered automatically.
+
+    Returns ``None`` if the heartbeat system is unavailable, disabled,
+    or has no tasks to run.
+
+    Args:
+        session: The AutonomousSession (provides plugin heartbeat tasks).
+        config_path: Optional path to TOML config file.
+
+    Returns:
+        Configured HeartbeatManager, or None.
+    """
+    try:
+        from llmcore.autonomous import HeartbeatManager
+
+        # Try to load config for heartbeat settings
+        heartbeat_config = None
+        try:
+            from llmcore.config.autonomous_config import HeartbeatConfig
+
+            cfg = _load_early_config(config_path)
+            hb_section = cfg.get("autonomous", {}).get("heartbeat", {})
+            if hb_section:
+                heartbeat_config = HeartbeatConfig(**hb_section)
+            else:
+                heartbeat_config = HeartbeatConfig()
+        except Exception:
+            heartbeat_config = None
+
+        # Check if heartbeat is enabled
+        if heartbeat_config is not None and not getattr(heartbeat_config, "enabled", True):
+            logger.debug("Heartbeat disabled in config")
+            return None
+
+        # Create manager
+        if heartbeat_config is not None:
+            manager = HeartbeatManager.from_config(heartbeat_config)
+        else:
+            manager = HeartbeatManager()
+
+        # Collect heartbeat tasks from plugins
+        try:
+            plugin_tasks = session.get_plugin_heartbeat_tasks()
+            for task in plugin_tasks:
+                manager.register(task)
+        except Exception as e:
+            logger.debug("Plugin heartbeat task collection failed: %s", e)
+
+        # Only return the manager if there are tasks to run
+        if not manager._tasks:
+            logger.debug("No heartbeat tasks registered, skipping heartbeat")
+            return None
+
+        return manager
+
+    except ImportError:
+        logger.debug("HeartbeatManager not available (llmcore.autonomous)")
+        return None
+    except Exception as e:
+        logger.debug("Heartbeat creation failed (non-fatal): %s", e)
+        return None
 
 
 async def _export_transcript(
