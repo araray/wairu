@@ -250,11 +250,13 @@ class TestGoalCompletionStopsLoop:
                 dry_run=False,
             )
 
-        # The solver overrides the first goal_complete at 0% plan progress
-        # (below the 25% threshold), advancing one plan step and continuing.
-        # The next iteration's goal_complete succeeds at 25% progress.
-        # Total: 1 (no complete) + 1 (overridden) + 1 (accepted) = 3
-        assert call_count == 3
+        # The mock returns no "response" key, so the first non-complete
+        # iteration is treated as an error (no step advance).  Subsequent
+        # iterations send goal_complete=True, but the solver overrides it
+        # until plan progress reaches the 25% threshold.  With a 7-step
+        # default plan, two overrides are needed (0% → 14% → 29%):
+        #   1 (no complete, error) + 2 (overridden) + 1 (accepted) = 4
+        assert call_count == 4
 
     @pytest.mark.asyncio
     async def test_stops_on_max_iterations(self, mock_session, mock_session_manager):
@@ -327,10 +329,11 @@ class TestEscalationHandling:
                 dry_run=False,
             )
 
-        # Iteration 1: escalation (no complete). Iteration 2: goal_complete
-        # at 0% plan progress → solver overrides, advances one step.
-        # Iteration 3: goal_complete at 25% → accepted.
-        assert call_count == 3
+        # Iteration 1: escalation (no advance). Iterations 2-3:
+        # goal_complete overridden at 0% and 14% (7-step plan needs
+        # 2 overrides to reach 25% threshold).
+        # Iteration 4: goal_complete at 29% → accepted.
+        assert call_count == 4
 
     @pytest.mark.asyncio
     async def test_escalation_user_declines(self, mock_session, mock_session_manager):
