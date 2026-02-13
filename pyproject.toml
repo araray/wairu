@@ -38,6 +38,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+rag = [
+    "semantiscan>=0.13.0",
+]
+rpi = [
+    "psutil>=5.9.0",
+]
+binary = [
+    "binfiddle>=0.1.0",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
@@ -46,20 +55,21 @@ dev = [
     "ruff>=0.1.0",
     "mypy>=1.0.0",
 ]
-
 test = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
     "pytest-mock>=3.10.0",
 ]
-
 all = [
-    "wairu[dev]",
+    "wairu[rag,rpi,binary,dev]",
 ]
 
 [project.scripts]
 wairu = "wairu.cli.main:main"
+
+[project.entry-points."wairu.plugins"]
+moltbook = "wairu_plugin_moltbook:MoltbookPlugin"
 
 [project.urls]
 Homepage = "https://github.com/araray/wairu"

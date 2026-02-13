@@ -1,0 +1,118 @@
+# wairu.service — systemd unit for the Wairu Autonomous Agent daemon
+#
+# This file runs wairu in daemon mode via its Unix-socket IPC interface.
+# It is designed for headless / Raspberry Pi deployments.
+#
+# INSTALLATION:
+#   1. Copy to systemd directory:
+#        sudo cp wairu.service /etc/systemd/system/
+#
+#   2. Create an override file for your goal and environment:
+#        sudo systemctl edit wairu
+#
+#      Then add:
+#        [Service]
+#        Environment=WAIRU_GOAL="Monitor codebase and fix issues"
+#        Environment=OPENAI_API_KEY=sk-...
+#
+#   3. Reload and enable:
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now wairu
+#
+# MANAGEMENT:
+#   sudo systemctl status wairu
+#   sudo systemctl stop wairu
+#   sudo systemctl restart wairu
+#   journalctl -u wairu -f        # live logs
+#   journalctl -u wairu --since today
+#
+# CUSTOMIZATION:
+#   The service reads environment from /etc/wairu/env if present.
+#   Override any [Service] directive via `systemctl edit wairu`.
+#
+
+[Unit]
+Description=Wairu Autonomous Agent Daemon
+Documentation=https://github.com/araray/wairu
+After=network-online.target
+Wants=network-online.target
+
+# Optional: wait for PostgreSQL if using postgres storage
+# After=postgresql.service
+
+[Service]
+Type=simple
+
+# --- User & Working Directory ---
+# Override these via `systemctl edit wairu` or a drop-in file.
+User=%i
+DynamicUser=no
+WorkingDirectory=~
+
+# --- Execution ---
+# The default goal is read from WAIRU_GOAL; override in env file or drop-in.
+ExecStart=/usr/bin/env wairu daemon start \
+    --goal "${WAIRU_GOAL}" \
+    --max-iterations ${WAIRU_MAX_ITERATIONS:-1000} \
+    --max-cost ${WAIRU_MAX_COST:-50.0}
+
+# --- Restart Policy ---
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=0
+
+# Exponential backoff via StartLimitInterval
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+# --- Resource Limits ---
+MemoryMax=6G
+MemoryHigh=4G
+CPUQuota=80%
+TasksMax=64
+
+# Prevent OOM-killer from targeting this service too aggressively
+OOMScoreAdjust=-100
+
+# --- Timeouts ---
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+# --- Logging ---
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wairu
+
+# --- Environment ---
+# Load API keys and configuration from an env file if present.
+EnvironmentFile=-/etc/wairu/env
+
+# Defaults (override in /etc/wairu/env or drop-in)
+Environment=WAIRU_GOAL="Default autonomous goal"
+Environment=WAIRU_MAX_ITERATIONS=1000
+Environment=WAIRU_MAX_COST=50.0
+Environment=WAIRU_DAEMON_SOCKET=/tmp/wairu.sock
+Environment=WAIRU_DAEMON_PID_FILE=/tmp/wairu.pid
+
+# --- Security Hardening ---
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+
+# Writable paths needed by wairu
+ReadWritePaths=/tmp
+ReadWritePaths=%h/.local/share/wairu
+ReadWritePaths=%h/.local/share/llmcore
+
+# If using Docker sandbox, allow access to docker socket
+# ReadWritePaths=/var/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target
