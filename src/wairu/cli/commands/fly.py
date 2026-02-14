@@ -167,9 +167,14 @@ async def _run_autonomous(
             try:
                 prev_state = await state_mgr.load()
                 if not prev_state.is_empty:
-                    console.print(
-                        f"[dim]Resuming from iteration {prev_state.iteration}, "
-                        f"phase: {prev_state.phase or 'unknown'}[/dim]"
+                    # NOTE: We load previous state for recovery metadata
+                    # but do NOT restore the iteration counter — each fly
+                    # invocation is a fresh run.  The state is informational
+                    # for logging and will be overwritten on first checkpoint.
+                    logger.info(
+                        "Previous autonomous state found: session=%s iter=%d (starting fresh run)",
+                        prev_state.session_id,
+                        prev_state.iteration,
                     )
             except Exception as exc:
                 logger.debug("State load failed (non-fatal): %s", exc)
@@ -371,6 +376,16 @@ async def _run_autonomous(
                     resource_warning = result.get("resource_warning")
                     if resource_warning:
                         progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
+                        # Apply actual backoff when throttling is active.
+                        # Progressive delay: starts at 5s, scales with iteration,
+                        # capped at 30s.  Prevents burning through token/cost
+                        # budgets without meaningful progress.
+                        if "Throttling" in resource_warning:
+                            backoff_secs = min(30, 5 * (1 + iteration // 10))
+                            progress.print(
+                                f"[dim]Backing off {backoff_secs}s due to resource pressure[/dim]"
+                            )
+                            await asyncio.sleep(backoff_secs)
 
                     # Checkpoint state for recovery
                     if state_mgr is not None:

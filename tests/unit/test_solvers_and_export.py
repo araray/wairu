@@ -359,7 +359,13 @@ class TestProactiveSolver:
 
     async def test_after_iteration_advances_plan(self, solver):
         state = await solver.prepare("test", context={"plan": ["A", "B"]})
-        result = {"iteration": 1, "phase": "think", "response": "Step A done"}
+        # Tool execution is required to advance plan steps
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "Step A done",
+            "tools_executed": [{"tool_name": "run_command"}],
+        }
 
         decision = await solver.after_iteration(state, 1, result)
         assert decision.action.value == "continue"
@@ -369,7 +375,13 @@ class TestProactiveSolver:
     async def test_after_iteration_plan_exhausted_enters_verification(self, solver):
         """Plan exhaustion triggers verification, not immediate completion."""
         state = await solver.prepare("test", context={"plan": ["A"]})
-        result = {"iteration": 1, "phase": "think", "response": "done"}
+        # Must use tool execution to actually exhaust the plan step
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "done",
+            "tools_executed": [{"tool_name": "run_command"}],
+        }
 
         decision = await solver.after_iteration(state, 1, result)
         # Should enter verification mode, not complete
@@ -380,8 +392,13 @@ class TestProactiveSolver:
     async def test_verification_rounds_then_completes(self, solver):
         """After max verification rounds, solver accepts completion."""
         state = await solver.prepare("test", context={"plan": ["A"]})
-        # Exhaust the plan
-        result = {"iteration": 1, "phase": "think", "response": "step done"}
+        # Exhaust the plan with tool execution
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "step done",
+            "tools_executed": [{"tool_name": "run_command"}],
+        }
         d1 = await solver.after_iteration(state, 1, result)
         assert d1.action.value == "continue"  # verification round 1
 
@@ -398,8 +415,13 @@ class TestProactiveSolver:
     async def test_goal_complete_during_verification_accepted(self, solver):
         """GOAL_COMPLETE during verification rounds is accepted normally."""
         state = await solver.prepare("test", context={"plan": ["A"]})
-        # Exhaust the plan
-        result = {"iteration": 1, "phase": "think", "response": "step done"}
+        # Exhaust the plan with tool execution
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "step done",
+            "tools_executed": [{"tool_name": "run_command"}],
+        }
         d1 = await solver.after_iteration(state, 1, result)
         assert d1.action.value == "continue"  # verification round
 
@@ -578,8 +600,13 @@ class TestProactiveSolver:
         """Verification rounds are legitimately think-only and don't trigger stalls."""
         state = await solver.prepare("test", context={"plan": ["A"]})
 
-        # Exhaust the plan (iteration 1 advances past only step)
-        result = {"iteration": 1, "phase": "think", "response": "step done"}
+        # Exhaust the plan with tool execution (iteration 1 advances past only step)
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "step done",
+            "tools_executed": [{"tool_name": "run_command"}],
+        }
         d1 = await solver.after_iteration(state, 1, result)
         assert d1.action.value == "continue"
         assert "verification" in d1.reason.lower()
@@ -605,15 +632,36 @@ class TestProactiveSolver:
         assert "without executing any tools" in decision.prompt_augmentation
         assert "MUST call a tool" in decision.prompt_augmentation
 
-    async def test_think_stall_plan_still_advances(self, solver):
-        """Think-only iterations still advance the plan (backward compat)."""
+    async def test_think_only_does_not_advance_plan(self, solver):
+        """Think-only iterations stay on the same plan step (no silent plan exhaustion)."""
         state = await solver.prepare("test", context={"plan": ["A", "B", "C"]})
         result = {"iteration": 1, "phase": "think", "response": "analysis done"}
-        await solver.after_iteration(state, 1, result)
+        decision = await solver.after_iteration(state, 1, result)
+
+        # Plan should NOT advance — step A remains active
+        assert state.plan[0].status == "active"
+        assert state.plan[1].status == "pending"
+        # Stall counter IS tracking
+        assert state.extra.get("think_stall_count", 0) == 1
+        # Decision should tell the model to use tools
+        assert decision.action.value == "continue"
+        assert "did NOT execute" in decision.prompt_augmentation
+
+    async def test_tool_execution_advances_plan(self, solver):
+        """Tool-execution iterations advance the plan step normally."""
+        state = await solver.prepare("test", context={"plan": ["A", "B", "C"]})
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "ran command",
+            "tools_executed": [{"tool_name": "run_command"}],
+        }
+        decision = await solver.after_iteration(state, 1, result)
+
+        # Plan SHOULD advance — step A done, step B active
         assert state.plan[0].status == "done"
         assert state.plan[1].status == "active"
-        # But stall counter is tracking
-        assert state.extra.get("think_stall_count", 0) == 1
+        assert state.extra.get("think_stall_count", 0) == 0
 
 
 # =========================================================================
@@ -646,7 +694,12 @@ class TestHybridSolver:
         from wairu.solvers.base import SolverMode
 
         state = await solver.prepare("test", context={"plan": ["A", "B"]})
-        result = {"iteration": 1, "phase": "think", "response": "done A"}
+        result = {
+            "iteration": 1,
+            "phase": "act",
+            "response": "done A",
+            "tools_executed": [{"tool_name": "run_command"}],
+        }
 
         d = await solver.after_iteration(state, 1, result)
         assert d.action.value in ("continue", "complete")

@@ -411,11 +411,44 @@ class ProactiveSolver(SolverStrategy):
                 state.history.append((iteration, decision))
                 return decision
 
-        # ── 4. Advance plan step ────────────────────────────
-        # Always advance on non-error iterations regardless of phase.
+        # ── 4. Conditionally advance plan step ────────────────
+        # Only advance when tools were executed (is_action=True).
+        # Think-only iterations stay on the current step and
+        # accumulate stalls — preventing the plan from being
+        # silently burned through by text-only iterations that
+        # describe tool calls instead of executing them.
         state.failure_count = 0
-        summary = response_text[:200] if response_text else "completed"
-        next_step = state.advance_step(result_summary=summary)
+
+        if not is_action:
+            # Think-only: do NOT advance the plan step.
+            # The think-stall counter (handled above) will trigger
+            # replan/escalation if this persists.
+            next_step = state.active_step  # stay on same step
+
+            if next_step is not None:
+                decision = SolverDecision(
+                    action=SolverAction.CONTINUE,
+                    reason=f"Think-only iteration — staying on step: {next_step.description[:60]}",
+                    confidence=0.7,
+                    prompt_augmentation=(
+                        "You described what you would do but did NOT execute "
+                        "any tools. The plan step has NOT advanced. You MUST "
+                        "invoke a tool (e.g. run_command, read_file) to make "
+                        "progress on this step."
+                    ),
+                )
+                state.last_action = decision.action
+                state.history.append((iteration, decision))
+                return decision
+
+            # Fall through: active_step is None means plan is empty
+            # or fully done — handle below in the plan-exhausted logic.
+            next_step = None
+
+        else:
+            # Tool execution occurred — advance the plan step.
+            summary = response_text[:200] if response_text else "completed"
+            next_step = state.advance_step(result_summary=summary)
 
         if next_step is None:
             # Plan exhausted — but the model hasn't said GOAL_COMPLETE.
