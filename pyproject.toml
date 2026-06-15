@@ -45,7 +45,7 @@ rpi = [
     "psutil>=5.9.0",
 ]
 binary = [
-    "binfiddle>=0.1.0",
+    #"binfiddle>=0.1.0",
 ]
 dev = [
     "pytest>=7.0.0",
