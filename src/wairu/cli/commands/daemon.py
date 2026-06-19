@@ -21,9 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
@@ -42,6 +41,7 @@ def daemon_command(
     goal: str | None = None,
     provider: str | None = None,
     model: str | None = None,
+    engine: str | None = None,
     max_iterations: int = 100,
     max_cost: float = 50.0,
     lines: int = 50,
@@ -56,6 +56,7 @@ def daemon_command(
         goal: Goal text (required for start/systemd).
         provider: LLM provider override.
         model: Model override.
+        engine: Autonomous execution engine override.
         max_iterations: Max iterations for the session.
         max_cost: Max cost in USD.
         lines: Number of log lines to show.
@@ -65,8 +66,10 @@ def daemon_command(
     """
     # Load daemon config from the wairu config
     daemon_cfg = (early_config or {}).get("wairu", {}).get("daemon", {})
+    autonomous_cfg = (early_config or {}).get("wairu", {}).get("autonomous", {})
     socket_path = daemon_cfg.get("socket_path", DEFAULT_SOCKET_PATH)
     pid_file = daemon_cfg.get("pid_file", DEFAULT_PID_FILE)
+    execution_engine = engine or autonomous_cfg.get("execution_engine", "lite")
 
     if action == "start":
         if not goal:
@@ -77,6 +80,7 @@ def daemon_command(
             goal=goal,
             provider=provider,
             model=model,
+            engine=execution_engine,
             max_iterations=max_iterations,
             max_cost=max_cost,
             socket_path=socket_path,
@@ -116,6 +120,7 @@ def _start_daemon(
     goal: str,
     provider: str | None,
     model: str | None,
+    engine: str,
     max_iterations: int,
     max_cost: float,
     socket_path: str,
@@ -149,6 +154,7 @@ def _start_daemon(
                 goal=goal,
                 provider=provider,
                 model=model,
+                execution_engine=engine,
                 max_iterations=max_iterations,
                 max_cost_usd=max_cost,
                 config_path=config_path,

@@ -30,7 +30,7 @@ import inspect
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ class ToolDefinition:
         handler: The bound method that executes the tool.
         requires_approval: Whether HITL approval is needed before execution.
         risk_level: Risk classification -- ``"low"``, ``"medium"``, or ``"high"``.
+        owasp: Optional OWASP category tags related to the tool's risk surface.
     """
 
     name: str
@@ -59,6 +60,7 @@ class ToolDefinition:
     handler: Callable[..., Any]
     requires_approval: bool = False
     risk_level: str = "low"
+    owasp: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -134,6 +136,7 @@ def tool(
     description: str,
     requires_approval: bool = False,
     risk_level: str = "low",
+    owasp: list[str] | None = None,
 ) -> Callable[..., Any]:
     """Decorator to mark a plugin method as an agent-callable tool.
 
@@ -146,6 +149,7 @@ def tool(
         description: Tool description shown to the agent.
         requires_approval: Whether HITL approval is needed.
         risk_level: Risk level -- ``"low"``, ``"medium"``, or ``"high"``.
+        owasp: Optional OWASP category tags related to the tool's risk surface.
 
     Example::
 
@@ -197,6 +201,7 @@ def tool(
             handler=func,
             requires_approval=requires_approval,
             risk_level=risk_level,
+            owasp=list(owasp or []),
         )
 
         @functools.wraps(func)
@@ -257,8 +262,8 @@ class WairuPlugin(ABC):
     description: str = "Base plugin"
     author: str = ""
     homepage: str = ""
-    dependencies: list[str] = []
-    tags: list[str] = []
+    dependencies: ClassVar[list[str]] = []
+    tags: ClassVar[list[str]] = []
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         """Initialise the plugin.
@@ -290,7 +295,7 @@ class WairuPlugin(ABC):
         Called before the plugin is unloaded.  Override to clean up
         resources (close connections, flush buffers, etc.).
         """
-        pass
+        return None
 
     async def on_session_start(self, session_id: str) -> None:
         """Called when an autonomous or interactive session starts.
@@ -298,7 +303,7 @@ class WairuPlugin(ABC):
         Args:
             session_id: The session identifier.
         """
-        pass
+        return None
 
     async def on_session_end(self, session_id: str) -> None:
         """Called when a session ends.
@@ -306,7 +311,7 @@ class WairuPlugin(ABC):
         Args:
             session_id: The session identifier.
         """
-        pass
+        return None
 
     async def on_message(self, message: str, session_id: str) -> str | None:
         """Called when a user message is received.

@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
 
@@ -45,7 +45,7 @@ class ShellPlugin(WairuPlugin):
     version = "1.0.0"
     description = "Shell commands and filesystem operations"
     author = "Wairu Team"
-    tags = ["shell", "filesystem", "builtin"]
+    tags: ClassVar[list[str]] = ["shell", "filesystem", "builtin"]
 
     async def initialize(self) -> None:
         """Read configuration and set up constraints."""
@@ -67,8 +67,17 @@ class ShellPlugin(WairuPlugin):
         description="Execute a shell command and return stdout/stderr",
         requires_approval=True,
         risk_level="high",
+        owasp=[
+            "A01:2021-Broken Access Control",
+            "A03:2021-Injection",
+            "A05:2021-Security Misconfiguration",
+        ],
     )
-    async def run_command(self, command: str, timeout: int = 0) -> dict[str, Any]:
+    async def run_command(
+        self,
+        command: str,
+        timeout: int = 0,  # noqa: ASYNC109 - timeout is part of the tool schema
+    ) -> dict[str, Any]:
         """Execute a shell command.
 
         Args:
@@ -141,6 +150,7 @@ class ShellPlugin(WairuPlugin):
         description="Read the contents of a file",
         requires_approval=False,
         risk_level="low",
+        owasp=["A01:2021-Broken Access Control"],
     )
     async def read_file(self, path: str) -> dict[str, Any]:
         """Read a file from the filesystem.
@@ -152,12 +162,12 @@ class ShellPlugin(WairuPlugin):
             Dict with ``content`` (str) and ``size`` (int), or ``error``.
         """
         try:
-            file_path = Path(path).expanduser().resolve()
+            file_path = Path(path).expanduser().resolve()  # noqa: ASYNC240
 
             # Directory restriction check
             if self.allowed_dirs:
                 allowed = any(
-                    str(file_path).startswith(str(Path(d).expanduser().resolve()))
+                    str(file_path).startswith(str(Path(d).expanduser().resolve()))  # noqa: ASYNC240
                     for d in self.allowed_dirs
                 )
                 if not allowed:
@@ -190,6 +200,10 @@ class ShellPlugin(WairuPlugin):
         description="Write content to a file (creates parent directories if needed)",
         requires_approval=True,
         risk_level="medium",
+        owasp=[
+            "A01:2021-Broken Access Control",
+            "A04:2021-Insecure Design",
+        ],
     )
     async def write_file(self, path: str, content: str) -> dict[str, Any]:
         """Write content to a file.
@@ -202,12 +216,12 @@ class ShellPlugin(WairuPlugin):
             Dict with ``written`` (bool) and ``size`` (int), or ``error``.
         """
         try:
-            file_path = Path(path).expanduser().resolve()
+            file_path = Path(path).expanduser().resolve()  # noqa: ASYNC240
 
             # Directory restriction check
             if self.allowed_dirs:
                 allowed = any(
-                    str(file_path).startswith(str(Path(d).expanduser().resolve()))
+                    str(file_path).startswith(str(Path(d).expanduser().resolve()))  # noqa: ASYNC240
                     for d in self.allowed_dirs
                 )
                 if not allowed:

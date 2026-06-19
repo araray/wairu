@@ -76,10 +76,20 @@ def __getattr__(name: str):
         }
         return _map[name]
 
+    if name in ("ControlSignal", "parse_control_signal", "strip_think_blocks"):
+        from wairu.sessions.signals import ControlSignal, parse_control_signal, strip_think_blocks
+
+        _map = {
+            "ControlSignal": ControlSignal,
+            "parse_control_signal": parse_control_signal,
+            "strip_think_blocks": strip_think_blocks,
+        }
+        return _map[name]
+
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = [
+__all__ = [  # noqa: RUF022 - keep grouped by sessions capability
     "SessionManager",
     # Recovery
     "RecoveryManager",
@@ -97,4 +107,8 @@ __all__ = [
     "find_tool_handler",
     "execute_tool",
     "format_tool_results_as_message",
+    # Signals
+    "ControlSignal",
+    "parse_control_signal",
+    "strip_think_blocks",
 ]

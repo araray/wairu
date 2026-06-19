@@ -356,6 +356,16 @@ def fly(
         "-m",
         help="Model to use",
     ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Execution engine: lite, darwin, or auto",
+    ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help="Resume from the previous autonomous checkpoint",
+    ),
     max_iterations: int = typer.Option(
         10,
         "--max-iterations",
@@ -399,6 +409,8 @@ def fly(
         config=config_path,
         provider=provider,
         model=model,
+        engine=engine,
+        resume=resume,
         max_iterations=max_iterations,
         max_hours=max_hours,
         max_cost=max_cost,
@@ -561,6 +573,11 @@ def daemon(
         "-m",
         help="Model override",
     ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Execution engine: lite, darwin, or auto",
+    ),
     max_iterations: int = typer.Option(
         100,
         "--max-iterations",
@@ -607,16 +624,19 @@ def daemon(
     from wairu.cli.commands.daemon import daemon_command
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
+    early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     daemon_command(
         action=action,
         goal=goal,
         config=config_path,
         provider=provider,
         model=model,
+        engine=engine,
         max_iterations=max_iterations,
         max_cost=max_cost,
         lines=lines,
         output=output,
+        early_config=early_config,
     )
 
 

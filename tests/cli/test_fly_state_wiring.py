@@ -12,7 +12,7 @@ Covers:
 - G10 wiring: Graceful degradation when llmcore.autonomous.state unavailable
 """
 
-from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -71,9 +71,43 @@ class TestCreateStateManager:
             return original_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=mock_import):
-            mgr = fn(config_path=None)
+            fn(config_path=None)
             # May or may not be None depending on module caching.
             # The key assertion is that it doesn't crash.
+
+
+class TestFlyCheckpointHelpers:
+    """Tests for fly checkpoint metadata helpers."""
+
+    def test_checkpoint_tokens_prefers_tokens_used(self):
+        from wairu.cli.commands.fly import _checkpoint_tokens
+
+        assert _checkpoint_tokens({"tokens_used": 12, "tokens": 99}) == 12
+
+    def test_checkpoint_tokens_falls_back_to_tokens(self):
+        from wairu.cli.commands.fly import _checkpoint_tokens
+
+        assert _checkpoint_tokens({"tokens": 99}) == 99
+
+    def test_checkpoint_extra_records_engine_and_darwin_metadata(self):
+        from wairu.cli.commands.fly import _checkpoint_extra
+
+        result = {
+            "engine": "darwin",
+            "darwin_iterations": 1,
+            "darwin_state": {"progress_estimate": 0.5},
+            "pending_tool_approval": [{"tool_name": "run_command"}],
+        }
+        session = SimpleNamespace(execution_engine="lite")
+
+        extra = _checkpoint_extra(result, session)
+
+        assert extra == {
+            "execution_engine": "darwin",
+            "darwin_iterations": 1,
+            "darwin_state": {"progress_estimate": 0.5},
+            "pending_tool_approval": [{"tool_name": "run_command"}],
+        }
 
 
 __all__ = []

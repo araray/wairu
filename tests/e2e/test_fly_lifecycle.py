@@ -10,7 +10,7 @@ Validates:
 
 import os
 import signal
-from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -24,6 +24,7 @@ def mock_session():
     session = MagicMock()
     session.session_id = "test-fly-session"
     session.goal = "Test goal"
+    session.execution_engine = "lite"
     session.close = AsyncMock()
     session.get_plan = AsyncMock(return_value=[{"description": "Step 1"}])
     session.run_iteration = AsyncMock(
@@ -67,6 +68,114 @@ class TestSessionCleanup:
 
         mock_session.close.assert_awaited_once()
         mock_session_manager.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_darwin_engine_skips_wairu_solver(self, mock_session, mock_session_manager):
+        """Darwin engine results are not overridden by the Wairu solver."""
+        mock_session.execution_engine = "darwin"
+        mock_session.run_iteration = AsyncMock(
+            return_value={
+                "iteration": 1,
+                "goal_complete": True,
+                "needs_escalation": False,
+                "cost": 0.0,
+                "phase": "darwin",
+                "response": "done",
+                "pricing_available": False,
+            }
+        )
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=5,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+                engine="darwin",
+            )
+
+        assert mock_session.run_iteration.await_count == 1
+        assert (
+            mock_session_manager.create_autonomous_session.call_args.kwargs["execution_engine"]
+            == "darwin"
+        )
+
+    @pytest.mark.asyncio
+    async def test_resume_restores_state_and_continues_from_checkpoint(
+        self,
+        mock_session,
+        mock_session_manager,
+    ):
+        """--resume restores session id, counters, engine, and Darwin state."""
+        mock_session.execution_engine = "darwin"
+        mock_session._iteration = 0
+        mock_session._total_cost = 0.0
+        mock_session._agent_state = None
+        mock_session.run_iteration = AsyncMock(
+            return_value={
+                "iteration": 3,
+                "goal_complete": True,
+                "needs_escalation": False,
+                "cost": 0.0,
+                "phase": "darwin",
+                "response": "done",
+                "pricing_available": False,
+                "engine": "darwin",
+            }
+        )
+        previous_state = SimpleNamespace(
+            is_empty=False,
+            session_id="resume-session",
+            iteration=2,
+            total_cost_usd=0.25,
+            extra={
+                "execution_engine": "darwin",
+                "darwin_state": {
+                    "resume_snapshot": {
+                        "schema_version": "llmcore.enhanced_agent_state.v1",
+                        "session_id": "fly-resume-session",
+                        "goal": "test",
+                        "plan": ["continue"],
+                        "plan_steps_status": ["pending"],
+                        "current_plan_step_index": 0,
+                    }
+                },
+            },
+        )
+        state_mgr = MagicMock()
+        state_mgr.load = AsyncMock(return_value=previous_state)
+        state_mgr.checkpoint = AsyncMock()
+        state_mgr.reset = AsyncMock()
+
+        with (
+            patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager),
+            patch("wairu.cli.commands.fly._create_state_manager", return_value=state_mgr),
+        ):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=3,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+                resume=True,
+            )
+
+        create_kwargs = mock_session_manager.create_autonomous_session.await_args.kwargs
+        assert create_kwargs["execution_engine"] == "darwin"
+        assert create_kwargs["session_id"] == "resume-session"
+        assert mock_session.session_id == "resume-session"
+        assert mock_session._iteration == 2
+        assert mock_session._total_cost == 0.25
+        assert mock_session._agent_state.session_id == "fly-resume-session"
+        state_mgr.checkpoint.assert_awaited_once()
+        assert state_mgr.checkpoint.await_args.kwargs["iteration"] == 3
 
     @pytest.mark.asyncio
     async def test_session_closed_on_dry_run(self, mock_session, mock_session_manager):

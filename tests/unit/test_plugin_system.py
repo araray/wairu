@@ -14,12 +14,10 @@ Tests cover:
 
 from __future__ import annotations
 
-import asyncio
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import ClassVar
 
 import pytest
 
@@ -45,7 +43,7 @@ class SamplePlugin(WairuPlugin):
     description = "A sample plugin"
     author = "Test"
     homepage = "https://example.com"
-    tags = ["test"]
+    tags: ClassVar[list[str]] = ["test"]
 
     async def initialize(self) -> None:
         self._initialized = True
@@ -207,7 +205,7 @@ class TestToolDecorator:
             i: int,
             f: float,
             b: bool,
-            l: list,
+            items: list,
             d: dict,
         ) -> None:
             pass
@@ -217,7 +215,7 @@ class TestToolDecorator:
         assert td.parameters["i"]["type"] == "integer"
         assert td.parameters["f"]["type"] == "number"
         assert td.parameters["b"]["type"] == "boolean"
-        assert td.parameters["l"]["type"] == "array"
+        assert td.parameters["items"]["type"] == "array"
         assert td.parameters["d"]["type"] == "object"
 
     def test_default_values(self):
@@ -743,7 +741,7 @@ class TestShellPlugin:
             path = os.path.join(tmpdir, "output.txt")
             result = await shell.write_file(path=path, content="test content")
             assert result["written"] is True
-            assert Path(path).read_text() == "test content"
+            assert Path(path).read_text() == "test content"  # noqa: ASYNC240
 
     @pytest.mark.asyncio
     async def test_write_file_creates_dirs(self, shell):
@@ -751,7 +749,7 @@ class TestShellPlugin:
             path = os.path.join(tmpdir, "sub", "dir", "file.txt")
             result = await shell.write_file(path=path, content="nested")
             assert result["written"] is True
-            assert Path(path).read_text() == "nested"
+            assert Path(path).read_text() == "nested"  # noqa: ASYNC240
 
     @pytest.mark.asyncio
     async def test_read_file_allowed_dirs(self):
@@ -784,12 +782,15 @@ class TestShellPlugin:
 
         assert tool_map["run_command"].requires_approval is True
         assert tool_map["run_command"].risk_level == "high"
+        assert "A03:2021-Injection" in tool_map["run_command"].owasp
 
         assert tool_map["read_file"].requires_approval is False
         assert tool_map["read_file"].risk_level == "low"
+        assert "A01:2021-Broken Access Control" in tool_map["read_file"].owasp
 
         assert tool_map["write_file"].requires_approval is True
         assert tool_map["write_file"].risk_level == "medium"
+        assert "A04:2021-Insecure Design" in tool_map["write_file"].owasp
 
     @pytest.mark.asyncio
     async def test_custom_config(self):

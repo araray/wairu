@@ -7,23 +7,17 @@ These verify that control signals inside reasoning model <think> tags
 do NOT trigger false-positive goal completion or escalation.
 """
 
-import re
-
-import pytest
-
-# Mirror the regex from manager.py so we test the same pattern
-_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+from wairu.sessions.signals import ControlSignal, parse_control_signal
 
 
 def _detect_signals(response_text: str) -> dict:
-    """Replicate the signal detection logic from manager.py."""
-    signal_text = _THINK_RE.sub("", response_text).strip()
-    goal_complete = "GOAL_COMPLETE" in signal_text.upper()
-    needs_escalation = "NEEDS_ESCALATION" in signal_text.upper()
+    """Compatibility wrapper around the real parser."""
+    signal = parse_control_signal(response_text)
     return {
-        "goal_complete": goal_complete,
-        "needs_escalation": needs_escalation,
-        "signal_text": signal_text,
+        "goal_complete": signal.goal_complete,
+        "needs_escalation": signal.needs_escalation,
+        "signal_text": signal.signal_text,
+        "escalation_message": signal.escalation_message,
     }
 
 
@@ -100,9 +94,24 @@ class TestThinkBlockSignalDetection:
         parts = signals["signal_text"].split("NEEDS_ESCALATION:", 1)
         assert len(parts) == 2
         assert "database" in parts[1]
+        assert "database" in signals["escalation_message"]
 
     def test_case_insensitive_after_strip(self):
         """Detection is case-insensitive on stripped text."""
         text = "<think>goal_complete inside</think>\ngoal_complete outside"
         signals = _detect_signals(text)
         assert signals["goal_complete"] is True
+
+    def test_signal_parser_returns_typed_output(self):
+        signal = parse_control_signal("Done. GOAL_COMPLETE")
+
+        assert isinstance(signal, ControlSignal)
+        assert signal.goal_complete is True
+        assert signal.needs_escalation is False
+
+    def test_marker_substrings_do_not_trigger(self):
+        """Markers must be standalone control tokens."""
+        signals = _detect_signals("This is NOT_GOAL_COMPLETE and NEEDS_ESCALATION_PENDING")
+
+        assert signals["goal_complete"] is False
+        assert signals["needs_escalation"] is False

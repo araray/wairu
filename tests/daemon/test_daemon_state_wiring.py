@@ -13,7 +13,6 @@ Covers:
 """
 
 import json
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -203,6 +202,76 @@ class TestDaemonStatusExposesState:
 
         status = server._get_status()
         assert status["state_tracking"] is False
+
+
+class TestDaemonExecutionEngineWiring:
+    """Tests daemon session creation passes execution engine."""
+
+    @pytest.mark.asyncio
+    async def test_init_session_passes_execution_engine(self, tmp_path):
+        from wairu.daemon.server import DaemonServer
+
+        server = DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=tmp_path,
+        )
+        mock_manager = MagicMock()
+        mock_manager.create_autonomous_session = AsyncMock(return_value=MagicMock())
+
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_manager):
+            await server._init_session(
+                goal="test goal",
+                provider=None,
+                model=None,
+                execution_engine="darwin",
+                max_iterations=3,
+                max_cost_usd=1.0,
+                config_path=None,
+            )
+
+        assert mock_manager.create_autonomous_session.await_args.kwargs["execution_engine"] == (
+            "darwin"
+        )
+
+
+class TestDaemonCheckpointHelpers:
+    """Tests for daemon checkpoint metadata helpers."""
+
+    def _make_server(self, tmp_path):
+        from wairu.daemon.server import DaemonServer
+
+        server = DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=tmp_path,
+        )
+        server._session = type("Session", (), {"execution_engine": "lite"})()
+        return server
+
+    def test_checkpoint_tokens_prefers_tokens_used(self, tmp_path):
+        server = self._make_server(tmp_path)
+
+        assert server._checkpoint_tokens({"tokens_used": 12, "tokens": 99}) == 12
+
+    def test_checkpoint_extra_records_engine_and_pending_approval(self, tmp_path):
+        server = self._make_server(tmp_path)
+
+        extra = server._checkpoint_extra(
+            {
+                "engine": "darwin",
+                "darwin_iterations": 1,
+                "darwin_state": {"progress_estimate": 0.5},
+                "pending_tool_approval": [{"tool_name": "danger_tool"}],
+            }
+        )
+
+        assert extra == {
+            "execution_engine": "darwin",
+            "darwin_iterations": 1,
+            "darwin_state": {"progress_estimate": 0.5},
+            "pending_tool_approval": [{"tool_name": "danger_tool"}],
+        }
 
 
 __all__ = []

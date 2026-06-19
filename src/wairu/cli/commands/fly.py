@@ -55,6 +55,8 @@ def fly_command(
     config: Optional[Path] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
+    engine: Optional[str] = None,
+    resume: bool = False,
     max_iterations: int = 10,
     max_hours: float = 24.0,
     max_cost: float = 10.0,
@@ -69,6 +71,8 @@ def fly_command(
         config: Path to configuration file
         provider: LLM provider override
         model: Model override
+        engine: Autonomous execution engine override ("lite", "darwin", or "auto")
+        resume: Restore previous autonomous state before running
         max_iterations: Maximum cognitive cycle iterations
         max_hours: Maximum runtime in hours
         max_cost: Maximum cost in USD
@@ -90,10 +94,13 @@ def fly_command(
                 config=config,
                 provider=provider,
                 model=model,
+                engine=engine,
+                resume=resume,
                 max_iterations=max_iterations,
                 max_hours=max_hours,
                 max_cost=max_cost,
                 dry_run=dry_run,
+                early_config=early_config,
             )
         )
     except KeyboardInterrupt:
@@ -113,6 +120,9 @@ async def _run_autonomous(
     max_hours: float,
     max_cost: float,
     dry_run: bool,
+    engine: Optional[str] = None,
+    resume: bool = False,
+    early_config: Optional[dict[str, Any]] = None,
 ) -> None:
     """
     Run autonomous operation.
@@ -132,7 +142,39 @@ async def _run_autonomous(
     session_manager = SessionManager(config_path=config)
     session = None
     heartbeat = None
-    state_mgr = None
+    state_mgr = _create_state_manager(config_path=config)
+    resume_state = None
+
+    if state_mgr is not None:
+        try:
+            prev_state = await state_mgr.load()
+            if not prev_state.is_empty:
+                if resume:
+                    resume_state = prev_state
+                    logger.info(
+                        "Resuming autonomous state: session=%s iter=%d",
+                        prev_state.session_id,
+                        prev_state.iteration,
+                    )
+                else:
+                    # Previous state is informational unless --resume is explicit.
+                    logger.info(
+                        "Previous autonomous state found: session=%s iter=%d (starting fresh run)",
+                        prev_state.session_id,
+                        prev_state.iteration,
+                    )
+        except Exception as exc:
+            logger.debug("State load failed (non-fatal): %s", exc)
+
+    execution_engine = _resolve_execution_engine(engine, early_config, config)
+    if resume_state is not None and not engine:
+        previous_engine = getattr(resume_state, "extra", {}).get("execution_engine")
+        if previous_engine:
+            execution_engine = previous_engine
+
+    resume_session_id = None
+    if resume_state is not None:
+        resume_session_id = getattr(resume_state, "session_id", "") or None
 
     try:
         # Create autonomous session
@@ -143,7 +185,11 @@ async def _run_autonomous(
             max_iterations=max_iterations,
             max_cost_usd=max_cost,
             deadline=deadline,
+            execution_engine=execution_engine,
+            session_id=resume_session_id,
         )
+        if resume_state is not None:
+            _restore_session_from_state(session, resume_state)
 
         if dry_run:
             # In dry run mode, just show the plan
@@ -160,24 +206,6 @@ async def _run_autonomous(
                     f"[dim]Heartbeat started with {len(task_names)} task(s): "
                     f"{', '.join(task_names)}[/dim]"
                 )
-
-        # Initialize state manager for checkpointing/recovery
-        state_mgr = _create_state_manager(config_path=config)
-        if state_mgr is not None:
-            try:
-                prev_state = await state_mgr.load()
-                if not prev_state.is_empty:
-                    # NOTE: We load previous state for recovery metadata
-                    # but do NOT restore the iteration counter — each fly
-                    # invocation is a fresh run.  The state is informational
-                    # for logging and will be overwritten on first checkpoint.
-                    logger.info(
-                        "Previous autonomous state found: session=%s iter=%d (starting fresh run)",
-                        prev_state.session_id,
-                        prev_state.iteration,
-                    )
-            except Exception as exc:
-                logger.debug("State load failed (non-fatal): %s", exc)
 
         # Set up signal handlers for graceful shutdown.
         # Save originals so we can restore after the loop — otherwise
@@ -202,28 +230,40 @@ async def _run_autonomous(
         signal.signal(signal.SIGINT, handle_signal)
         signal.signal(signal.SIGTERM, handle_signal)
 
-        # Initialize solver strategy
+        # Initialize solver strategy. Darwin owns its own planning/cognition,
+        # so do not wrap it with Wairu's solver post-hooks.
         solver = None
         solver_state = None
-        try:
-            from wairu.solvers import SolverAction, create_solver
-
-            strategy = "hybrid"
+        use_wairu_solver = getattr(session, "execution_engine", "lite") != "darwin"
+        if use_wairu_solver:
             try:
-                cfg = _load_early_config(config)
-                strategy = cfg.get("wairu", {}).get("solver", {}).get("default_strategy", "hybrid")
-            except Exception:
-                pass
+                from wairu.solvers import SolverAction, create_solver
 
-            solver = create_solver(strategy)
-            solver_state = await solver.prepare(goal)
-            console.print(f"[dim]Solver strategy: {solver.mode.value}[/dim]")
-        except Exception as e:
-            logger.debug(f"Solver init skipped (non-fatal): {e}")
+                strategy = "hybrid"
+                try:
+                    cfg = early_config if early_config is not None else _load_early_config(config)
+                    strategy = cfg.get("wairu", {}).get("solver", {}).get(
+                        "default_strategy",
+                        "hybrid",
+                    )
+                except Exception:
+                    pass
+
+                solver = create_solver(strategy)
+                solver_state = await solver.prepare(goal)
+                console.print(f"[dim]Solver strategy: {solver.mode.value}[/dim]")
+            except Exception as e:
+                logger.debug(f"Solver init skipped (non-fatal): {e}")
+        else:
+            console.print("[dim]Execution engine: darwin[/dim]")
 
         # Run the cognitive cycle
-        iteration = 0
-        total_cost = 0.0
+        iteration = int(getattr(resume_state, "iteration", 0) or 0) if resume_state else 0
+        total_cost = (
+            float(getattr(resume_state, "total_cost_usd", 0.0) or 0.0)
+            if resume_state
+            else 0.0
+        )
         last_response = ""
         pricing_available = True  # assume true until proven otherwise
         iteration_results: list[dict] = []  # collected for transcript export
@@ -400,7 +440,8 @@ async def _run_autonomous(
                                     "description": goal[:200],
                                     "status": result.get("goal_status", "in_progress"),
                                 },
-                                tokens_used=result.get("tokens_used", 0),
+                                extra=_checkpoint_extra(result, session),
+                                tokens_used=_checkpoint_tokens(result),
                                 cost_usd=result.get("cost", 0.0),
                                 error=result.get("phase") == "error",
                             )
@@ -507,6 +548,78 @@ def _display_constraints(
 
     console.print(table)
     console.print()
+
+
+def _resolve_execution_engine(
+    engine: Optional[str],
+    early_config: Optional[dict[str, Any]],
+    config_path: Optional[Path],
+) -> str:
+    """Resolve autonomous execution engine from CLI, loaded config, or file."""
+    if engine:
+        return engine
+
+    cfg = early_config if early_config is not None else _load_early_config(config_path)
+    wairu_cfg = cfg.get("wairu", {}) if isinstance(cfg, dict) else {}
+    autonomous_cfg = wairu_cfg.get("autonomous", {}) if isinstance(wairu_cfg, dict) else {}
+    return autonomous_cfg.get("execution_engine", "lite")
+
+
+def _checkpoint_tokens(result: dict[str, Any]) -> int:
+    """Return token usage from either Darwin or lite iteration results."""
+    return int(result.get("tokens_used", result.get("tokens", 0)) or 0)
+
+
+def _checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, Any]:
+    """Build JSON-safe extra checkpoint metadata for autonomous state."""
+    extra: dict[str, Any] = {
+        "execution_engine": result.get("engine") or getattr(session, "execution_engine", "lite"),
+    }
+    if "darwin_iterations" in result:
+        extra["darwin_iterations"] = result.get("darwin_iterations", 0)
+    if "darwin_state" in result:
+        extra["darwin_state"] = result.get("darwin_state") or {}
+    if "pending_tool_approval" in result:
+        extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
+    return extra
+
+
+def _restore_session_from_state(session: Any, state: Any) -> None:
+    """Restore Wairu and Darwin runtime fields from autonomous state."""
+    session_id = getattr(state, "session_id", None)
+    if session_id:
+        session.session_id = session_id
+
+    if hasattr(session, "_iteration"):
+        session._iteration = int(getattr(state, "iteration", 0) or 0)
+    if hasattr(session, "_total_cost"):
+        session._total_cost = float(getattr(state, "total_cost_usd", 0.0) or 0.0)
+
+    extra = getattr(state, "extra", None)
+    if not isinstance(extra, dict):
+        return
+
+    darwin_state = extra.get("darwin_state")
+    if not isinstance(darwin_state, dict):
+        return
+
+    resume_snapshot = darwin_state.get("resume_snapshot")
+    if not isinstance(resume_snapshot, dict) and darwin_state.get("schema_version"):
+        resume_snapshot = darwin_state
+    if not isinstance(resume_snapshot, dict):
+        return
+
+    try:
+        from llmcore.agents.cognitive import EnhancedAgentState
+
+        restored_state = EnhancedAgentState.from_resume_snapshot(resume_snapshot)
+    except Exception as exc:
+        logger.debug("Darwin agent state restore skipped: %s", exc)
+        return
+
+    if hasattr(session, "_agent_state"):
+        session._agent_state = restored_state
+    session._darwin_resume_snapshot = resume_snapshot
 
 
 async def _show_plan(session, goal: str) -> None:

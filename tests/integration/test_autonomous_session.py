@@ -16,11 +16,13 @@ Covers:
 - Resource cleanup in close()
 """
 
-from datetime import datetime, timezone
+import inspect
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from wairu.plugins.base import ToolDefinition
 from wairu.sessions.manager import AutonomousSession, SessionManager
 
 
@@ -61,6 +63,7 @@ class TestAutonomousSessionInit:
         assert auto_session._iteration == 0
         assert auto_session._total_cost == 0.0
         assert auto_session._llmcore is None
+        assert auto_session.execution_engine == "lite"
         assert auto_session._plan == []
 
     def test_stores_goal(self, auto_session):
@@ -76,6 +79,21 @@ class TestAutonomousSessionInit:
         """Provider and model are stored from constructor."""
         assert auto_session.provider == "ollama"
         assert auto_session.model == "qwen3:1.7b"
+
+    def test_invalid_execution_engine_rejected(self, mock_manager):
+        """Unknown execution engines fail at construction."""
+        with pytest.raises(ValueError, match="Unknown execution engine"):
+            AutonomousSession(
+                session_id="test-auto-001",
+                goal="test",
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_cost_usd=1.0,
+                deadline=None,
+                manager=mock_manager,
+                execution_engine="unknown",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +112,7 @@ class TestAutonomousSessionInitialize:
 
         # Patch the import to succeed
         with patch.dict("sys.modules", {"llmcore.api": MagicMock(LLMCore=mock_llmcore_cls)}):
-            with patch("wairu.sessions.manager.AutonomousSession.initialize") as orig:
+            with patch("wairu.sessions.manager.AutonomousSession.initialize"):
                 # Call the real initialize
                 pass
 
@@ -237,6 +255,649 @@ class TestLLMCoreIteration:
         session_with_llm._llmcore.chat = AsyncMock(return_value="Step 2")
         r2 = await session_with_llm.run_iteration()
         assert r2["iteration"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Darwin execution engine
+# ---------------------------------------------------------------------------
+
+
+class TestDarwinExecutionEngine:
+    """Test llmcore enhanced-agent execution path."""
+
+    class FakeDarwinToolManager:
+        """Minimal ToolManager surface used by Wairu's Darwin bridge."""
+
+        def __init__(self, implementations: dict[str, object]):
+            self._tool_definitions = []
+            self._implementation_map = {}
+            self._tool_metadata = {}
+            self._implementations = implementations
+
+        def is_tool_loaded(self, tool_name: str) -> bool:
+            return tool_name in self._implementation_map
+
+        async def execute_tool(self, name: str, arguments: dict) -> SimpleNamespace:
+            impl_key = self._implementation_map[name]
+            handler = self._implementations[impl_key]
+            try:
+                result = handler(**arguments)
+                if inspect.isawaitable(result):
+                    result = await result
+                return SimpleNamespace(is_error=False, content=str(result))
+            except Exception as e:
+                return SimpleNamespace(is_error=True, content=f"ERROR: {e}")
+
+    @staticmethod
+    def _patch_llmcore_tool_registry(implementations: dict[str, object]):
+        class FakeTool(SimpleNamespace):
+            def __init__(self, name: str, description: str, parameters: dict):
+                super().__init__(
+                    name=name,
+                    description=description,
+                    parameters=parameters,
+                )
+
+        fake_tools_module = SimpleNamespace(
+            register_implementations=lambda new: implementations.update(new)
+        )
+        fake_models_module = SimpleNamespace(Tool=FakeTool)
+        return patch.dict(
+            "sys.modules",
+            {
+                "llmcore.agents": SimpleNamespace(),
+                "llmcore.agents.tools": fake_tools_module,
+                "llmcore.models": fake_models_module,
+            },
+        )
+
+    @pytest.fixture
+    def darwin_session(self, mock_manager):
+        return AutonomousSession(
+            session_id="test-darwin-001",
+            goal="Use Darwin to complete the goal",
+            provider="ollama",
+            model="qwen3:1.7b",
+            max_iterations=5,
+            max_cost_usd=1.0,
+            deadline=None,
+            manager=mock_manager,
+            execution_engine="darwin",
+        )
+
+    async def test_init_darwin_manager_uses_llmcore_factory(self, darwin_session):
+        """Darwin manager is created from the LLMCore facade factory."""
+        manager = MagicMock()
+        llmcore = MagicMock()
+        llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+        darwin_session._llmcore = llmcore
+
+        await darwin_session._init_darwin_manager()
+
+        assert darwin_session.execution_engine == "darwin"
+        assert darwin_session._darwin_manager is manager
+        llmcore.create_enhanced_agent_manager.assert_called_once_with()
+
+    async def test_init_darwin_manager_passes_grimoire_prompt_registry(
+        self,
+        darwin_session,
+    ):
+        """Darwin receives the Grimoire prompt registry when one is available."""
+        manager = MagicMock()
+        prompt_registry = object()
+        llmcore = MagicMock()
+        llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+        darwin_session._llmcore = llmcore
+        darwin_session._grimoire_prompt_registry = prompt_registry
+
+        await darwin_session._init_darwin_manager()
+
+        assert darwin_session._darwin_manager is manager
+        llmcore.create_enhanced_agent_manager.assert_called_once_with(
+            prompt_registry=prompt_registry
+        )
+
+    async def test_init_darwin_manager_passes_memory_backend(self, darwin_session):
+        """Darwin receives the optional external memory backend."""
+        manager = MagicMock()
+        memory_backend = object()
+        llmcore = MagicMock()
+        llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+        darwin_session._llmcore = llmcore
+        darwin_session._memory_backend = memory_backend
+
+        await darwin_session._init_darwin_manager()
+
+        assert darwin_session._darwin_manager is manager
+        llmcore.create_enhanced_agent_manager.assert_called_once_with(
+            memory_backend=memory_backend
+        )
+
+    async def test_auto_engine_falls_back_to_lite_when_darwin_unavailable(self, mock_manager):
+        """Auto mode preserves startup by falling back to the lite loop."""
+        session = AutonomousSession(
+            session_id="test-auto-engine-001",
+            goal="test",
+            provider=None,
+            model=None,
+            max_iterations=1,
+            max_cost_usd=1.0,
+            deadline=None,
+            manager=mock_manager,
+            execution_engine="auto",
+        )
+        session._llmcore = SimpleNamespace()
+
+        await session._init_darwin_manager()
+
+        assert session.execution_engine == "lite"
+        assert session._darwin_manager is None
+        assert "create_enhanced_agent_manager" in session._darwin_unavailable_reason
+
+    async def test_explicit_darwin_returns_error_when_unavailable(self, darwin_session):
+        """Explicit Darwin does not silently degrade during an iteration."""
+        darwin_session._darwin_unavailable_reason = "Darwin unavailable for test"
+
+        result = await darwin_session.run_iteration()
+
+        assert result["phase"] == "error"
+        assert result["engine"] == "darwin"
+        assert result["needs_escalation"] is True
+        assert result["escalation_message"] == "Darwin unavailable for test"
+
+    async def test_darwin_iteration_calls_manager_run(self, darwin_session):
+        """Darwin iteration is bounded to one llmcore agent iteration."""
+        darwin_manager = AsyncMock()
+        darwin_manager.run = AsyncMock(
+            return_value=SimpleNamespace(
+                final_answer="done",
+                success=True,
+                iteration_count=1,
+                total_tokens=42,
+                error=None,
+            )
+        )
+        darwin_session._darwin_manager = darwin_manager
+
+        result = await darwin_session.run_iteration(prompt_augmentation="Focus on tests")
+
+        assert result["phase"] == "darwin"
+        assert result["response"] == "done"
+        assert result["goal_complete"] is True
+        assert result["tokens"] == 42
+        assert result["tokens_used"] == 42
+
+        darwin_manager.run.assert_awaited_once()
+        call_kwargs = darwin_manager.run.await_args.kwargs
+        assert call_kwargs["goal"] == darwin_session.goal
+        assert call_kwargs["context"] == "Focus on tests"
+        assert call_kwargs["max_iterations"] == 1
+        assert call_kwargs["provider_name"] == "ollama"
+        assert call_kwargs["model_name"] == "qwen3:1.7b"
+        assert call_kwargs["session_id"] == "fly-test-darwin-001"
+        assert call_kwargs["skip_goal_classification"] is True
+
+    async def test_darwin_iteration_includes_agent_state_snapshot(self, darwin_session):
+        """Darwin iteration result carries bounded state for checkpointing."""
+        agent_state = SimpleNamespace(
+            session_id="fly-test-darwin-001",
+            iteration_count=2,
+            progress_estimate=0.5,
+            is_finished=False,
+            current_plan_step_index=1,
+            plan=["inspect", "change", "verify"],
+            plan_steps_status=["completed", "pending", "pending"],
+            total_tokens_used=123,
+            total_tool_calls=2,
+            awaiting_human_approval=True,
+            pending_approval_prompt="Approve action?",
+            pending_tool_call=SimpleNamespace(name="run_command"),
+            final_answer=None,
+        )
+        darwin_session._darwin_manager = AsyncMock()
+        darwin_session._darwin_manager.run = AsyncMock(
+            return_value=SimpleNamespace(
+                final_answer="working",
+                success=False,
+                iteration_count=2,
+                total_tokens=123,
+                error=None,
+                agent_state=agent_state,
+            )
+        )
+
+        result = await darwin_session.run_iteration()
+
+        assert result["darwin_state"] == {
+            "session_id": "fly-test-darwin-001",
+            "iteration_count": 2,
+            "progress_estimate": 0.5,
+            "is_finished": False,
+            "current_plan_step_index": 1,
+            "current_plan_step": "change",
+            "plan": ["inspect", "change", "verify"],
+            "plan_steps_status": ["completed", "pending", "pending"],
+            "total_tokens_used": 123,
+            "total_tool_calls": 2,
+            "awaiting_human_approval": True,
+            "pending_approval_prompt": "Approve action?",
+            "pending_tool_name": "run_command",
+        }
+
+    async def test_darwin_iteration_persists_full_resume_snapshot(self, darwin_session):
+        """Darwin state includes llmcore's full resume snapshot when available."""
+        resume_snapshot = {
+            "schema_version": "llmcore.enhanced_agent_state.v1",
+            "session_id": "fly-test-darwin-001",
+            "goal": "test",
+            "metrics": {"iteration_count": 3},
+        }
+        agent_state = SimpleNamespace(
+            session_id="fly-test-darwin-001",
+            iteration_count=3,
+            progress_estimate=0.75,
+            is_finished=False,
+            current_plan_step_index=0,
+            plan=["verify"],
+            plan_steps_status=["pending"],
+            total_tokens_used=321,
+            total_tool_calls=1,
+            awaiting_human_approval=False,
+            to_resume_snapshot=lambda **kwargs: resume_snapshot,
+        )
+        darwin_session._darwin_manager = AsyncMock()
+        darwin_session._darwin_manager.run = AsyncMock(
+            return_value=SimpleNamespace(
+                final_answer="working",
+                success=False,
+                iteration_count=3,
+                total_tokens=321,
+                error=None,
+                agent_state=agent_state,
+            )
+        )
+
+        result = await darwin_session.run_iteration()
+
+        assert result["darwin_state"]["resume_snapshot"] == resume_snapshot
+        assert darwin_session._agent_state is agent_state
+
+    async def test_darwin_iteration_reuses_restored_agent_state(self, darwin_session):
+        """A restored llmcore state is passed into the next Darwin run."""
+        restored_state = SimpleNamespace(
+            session_id="fly-test-darwin-001",
+            iteration_count=2,
+            progress_estimate=0.5,
+            is_finished=False,
+            current_plan_step_index=0,
+            plan=[],
+            plan_steps_status=[],
+            total_tokens_used=0,
+            total_tool_calls=0,
+            awaiting_human_approval=False,
+        )
+        darwin_session._agent_state = restored_state
+        darwin_session._darwin_manager = AsyncMock()
+        darwin_session._darwin_manager.run = AsyncMock(
+            return_value=SimpleNamespace(
+                final_answer="working",
+                success=False,
+                iteration_count=3,
+                total_tokens=0,
+                error=None,
+                agent_state=restored_state,
+            )
+        )
+
+        await darwin_session.run_iteration()
+
+        assert (
+            darwin_session._darwin_manager.run.await_args.kwargs["agent_state"]
+            is restored_state
+        )
+
+    async def test_registers_plugin_tools_with_darwin_tool_manager(self, darwin_session):
+        """Wairu plugin tools are executable through Darwin's ToolManager."""
+        async def sample_tool(value: str) -> str:
+            return f"seen {value}"
+
+        tool_def = ToolDefinition(
+            name="sample_tool",
+            description="Sample tool",
+            parameters={"value": {"type": "string", "required": True}},
+            handler=sample_tool,
+        )
+        implementations = {}
+        tool_manager = self.FakeDarwinToolManager(implementations)
+        darwin_session._darwin_manager = SimpleNamespace(_tool_manager=tool_manager)
+        darwin_session._plugin_registry = SimpleNamespace(get_all_tools=lambda: [tool_def])
+
+        with self._patch_llmcore_tool_registry(implementations):
+            await darwin_session._register_darwin_plugin_tools()
+
+        assert darwin_session._darwin_registered_tool_count == 1
+        assert tool_manager.is_tool_loaded("sample_tool")
+        assert tool_manager._tool_metadata["sample_tool"] == {
+            "source": "wairu.plugin",
+            "requires_approval": False,
+            "risk_level": "low",
+        }
+
+        result = await tool_manager.execute_tool("sample_tool", {"value": "x"})
+        assert result.is_error is False
+        assert result.content == "seen x"
+
+    async def test_uses_public_runtime_tool_registration_when_available(self, darwin_session):
+        """Wairu uses llmcore's public runtime registration API when present."""
+        async def sample_tool(value: str) -> str:
+            return f"seen {value}"
+
+        tool_def = ToolDefinition(
+            name="sample_tool",
+            description="Sample tool",
+            parameters={"value": {"type": "string", "required": True}},
+            handler=sample_tool,
+        )
+
+        class PublicToolManager:
+            def __init__(self):
+                self.registered = []
+
+            def register_runtime_tool(self, tool, implementation_key, implementation, **kwargs):
+                self.registered.append((tool, implementation_key, implementation, kwargs))
+
+        implementations = {}
+        tool_manager = PublicToolManager()
+        darwin_session._darwin_manager = SimpleNamespace(_tool_manager=tool_manager)
+        darwin_session._plugin_registry = SimpleNamespace(get_all_tools=lambda: [tool_def])
+
+        with self._patch_llmcore_tool_registry(implementations):
+            await darwin_session._register_darwin_plugin_tools()
+
+        assert darwin_session._darwin_registered_tool_count == 1
+        assert len(tool_manager.registered) == 1
+        registered_tool, implementation_key, implementation, kwargs = tool_manager.registered[0]
+        assert registered_tool.name == "sample_tool"
+        assert kwargs["metadata"] == {
+            "source": "wairu.plugin",
+            "requires_approval": False,
+            "risk_level": "low",
+        }
+        assert implementation_key in implementations
+        assert implementations[implementation_key] is implementation
+
+    async def test_darwin_tool_handler_records_pending_approval(self, darwin_session):
+        """Approval-required Wairu tools surface through pending_tool_approval."""
+        async def danger_tool(path: str) -> str:
+            return f"deleted {path}"
+
+        tool_def = ToolDefinition(
+            name="danger_tool",
+            description="Danger tool",
+            parameters={"path": {"type": "string", "required": True}},
+            handler=danger_tool,
+            requires_approval=True,
+            risk_level="high",
+            owasp=["A03:2021-Injection"],
+        )
+        implementations = {}
+        tool_manager = self.FakeDarwinToolManager(implementations)
+        darwin_session._darwin_manager = SimpleNamespace(_tool_manager=tool_manager)
+        darwin_session._plugin_registry = SimpleNamespace(get_all_tools=lambda: [tool_def])
+
+        with self._patch_llmcore_tool_registry(implementations):
+            await darwin_session._register_darwin_plugin_tools()
+
+        blocked = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+        assert blocked.is_error is True
+        assert tool_manager._tool_metadata["danger_tool"]["owasp"] == ["A03:2021-Injection"]
+        assert darwin_session._darwin_pending_tool_approval == [
+            {
+                "tool_name": "danger_tool",
+                "arguments": {"path": "/tmp/file"},
+                "risk_level": "high",
+                "description": "Danger tool",
+            }
+        ]
+
+        darwin_session.approve_tool("danger_tool")
+        allowed = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+        assert allowed.is_error is False
+        assert allowed.content == "deleted /tmp/file"
+
+    async def test_darwin_iteration_surfaces_pending_approval(self, darwin_session):
+        """Pending approvals are copied into the Wairu iteration result."""
+        tool_def = ToolDefinition(
+            name="danger_tool",
+            description="Danger tool",
+            parameters={},
+            handler=AsyncMock(),
+            requires_approval=True,
+            risk_level="high",
+        )
+        darwin_session._darwin_manager = AsyncMock()
+
+        async def run_with_pending_approval(**kwargs):
+            darwin_session._add_darwin_pending_tool_approval(
+                tool_def,
+                {"path": "/tmp/file"},
+            )
+            return SimpleNamespace(
+                final_answer="approval needed",
+                success=False,
+                iteration_count=1,
+                total_tokens=7,
+                error=None,
+            )
+
+        darwin_session._darwin_manager.run = AsyncMock(side_effect=run_with_pending_approval)
+
+        result = await darwin_session.run_iteration()
+
+        assert result["phase"] == "darwin"
+        assert result["goal_complete"] is False
+        assert result["needs_escalation"] is True
+        assert result["pending_tool_approval"][0]["tool_name"] == "danger_tool"
+        assert "requests approval" in result["escalation_message"]
+
+    def test_init_grimoire_prompt_registry_uses_llmcore_adapter(self, darwin_session):
+        """Grimoire config is converted into llmcore's prompt registry adapter."""
+        target = SimpleNamespace()
+        created = []
+
+        class FakeAdapter:
+            def __init__(self, grimoire, **kwargs):
+                self.grimoire = grimoire
+                self.kwargs = kwargs
+                created.append(self)
+
+        llmcore_mod = ModuleType("llmcore")
+        llmcore_mod.__path__ = []
+        agents_mod = ModuleType("llmcore.agents")
+        agents_mod.__path__ = []
+        prompts_mod = ModuleType("llmcore.agents.prompts")
+        prompts_mod.GrimoirePromptRegistryAdapter = FakeAdapter
+
+        darwin_session._grimoire = target
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "llmcore": llmcore_mod,
+                "llmcore.agents": agents_mod,
+                "llmcore.agents.prompts": prompts_mod,
+            },
+        ):
+            darwin_session._init_grimoire_prompt_registry(
+                {
+                    "register_prompt_registry": True,
+                    "prompt_map": {"planning_prompt": "agent/planning"},
+                    "strict_prompts": False,
+                }
+            )
+
+        assert len(created) == 1
+        assert darwin_session._grimoire_prompt_registry is created[0]
+        assert created[0].grimoire is target
+        assert created[0].kwargs == {
+            "template_map": {"planning_prompt": "agent/planning"},
+            "strict": False,
+        }
+
+    async def test_init_semantiscan_memory_backend_uses_llmcore_facade(
+        self,
+        darwin_session,
+    ):
+        """SemantiscanAPI.from_llmcore() is adapted into Darwin memory backend."""
+        llmcore = SimpleNamespace(name="llmcore")
+        api_instance = SimpleNamespace(retrieve=AsyncMock())
+        api_calls = []
+        backend_calls = []
+
+        class FakeSemantiscanAPI:
+            @classmethod
+            def from_llmcore(cls, llmcore_instance, *, config=None):
+                api_calls.append((llmcore_instance, config))
+                return api_instance
+
+        class FakeSemantiscanMemoryBackend:
+            def __init__(self, **kwargs):
+                backend_calls.append(kwargs)
+
+        llmcore_mod = ModuleType("llmcore")
+        llmcore_mod.__path__ = []
+        memory_mod = ModuleType("llmcore.memory")
+        memory_mod.SemantiscanMemoryBackend = FakeSemantiscanMemoryBackend
+        semantiscan_mod = ModuleType("semantiscan")
+        semantiscan_mod.__path__ = []
+        api_mod = ModuleType("semantiscan.api")
+        api_mod.SemantiscanAPI = FakeSemantiscanAPI
+
+        darwin_session._llmcore = llmcore
+        darwin_session._runtime_config = {
+            "wairu": {
+                "semantiscan": {
+                    "enabled": True,
+                    "collection": "docs",
+                    "strategy": "sota",
+                    "top_k": 4,
+                    "filters": {"language": "python"},
+                    "retrieval_config": {"semantic_weight": 0.7},
+                    "rerank": True,
+                    "actor_id": "agent",
+                    "config": {"profile": "test"},
+                }
+            }
+        }
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "llmcore": llmcore_mod,
+                "llmcore.memory": memory_mod,
+                "semantiscan": semantiscan_mod,
+                "semantiscan.api": api_mod,
+            },
+        ):
+            await darwin_session._init_semantiscan_memory_backend()
+
+        assert api_calls == [(llmcore, {"profile": "test"})]
+        assert len(backend_calls) == 1
+        assert backend_calls[0]["retrieve_fn"] is api_instance.retrieve
+        assert backend_calls[0]["collection"] == "docs"
+        assert backend_calls[0]["strategy"] == "sota"
+        assert backend_calls[0]["default_kwargs"] == {
+            "filters": {"language": "python"},
+            "retrieval_config": {"semantic_weight": 0.7},
+            "actor_id": "agent",
+            "top_k": 4,
+            "rerank": True,
+        }
+        assert isinstance(darwin_session._memory_backend, FakeSemantiscanMemoryBackend)
+
+    async def test_registers_plugin_tools_with_grimoire_runtime(self, darwin_session):
+        """Wairu can register enabled plugin tools as Grimoire runtime runes."""
+        async def sample_tool(value: str) -> str:
+            return f"seen {value}"
+
+        tool_def = ToolDefinition(
+            name="sample_tool",
+            description="Sample tool",
+            parameters={"value": {"type": "string", "required": True}},
+            handler=sample_tool,
+        )
+        plugin = SimpleNamespace(
+            name="sample",
+            version="2.0.0",
+            get_tools=lambda: [tool_def],
+        )
+        target = SimpleNamespace()
+        registered = []
+
+        def fake_register_wairu_plugin_tools(grimoire, tools, **kwargs):
+            registered.append((grimoire, list(tools), kwargs))
+            return [SimpleNamespace(id="runtime/sample/sample_tool")]
+
+        grimoire_mod = ModuleType("grimoire")
+        grimoire_mod.__path__ = []
+        bind_mod = ModuleType("grimoire.bind")
+        bind_mod.__path__ = []
+        adapter_mod = ModuleType("grimoire.bind.wairu")
+        adapter_mod.register_wairu_plugin_tools = fake_register_wairu_plugin_tools
+
+        darwin_session._grimoire = target
+        darwin_session._plugin_registry = SimpleNamespace(get_enabled=lambda: [plugin])
+        darwin_session._runtime_config = {
+            "wairu": {
+                "grimoire": {
+                    "register_plugin_tools": True,
+                    "rune_id_prefix": "runtime",
+                    "tool_tags": ["test"],
+                    "overwrite_plugin_runes": False,
+                }
+            }
+        }
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "grimoire": grimoire_mod,
+                "grimoire.bind": bind_mod,
+                "grimoire.bind.wairu": adapter_mod,
+            },
+        ):
+            await darwin_session._register_grimoire_plugin_tools()
+
+        assert darwin_session._grimoire_registered_rune_count == 1
+        assert registered == [
+            (
+                target,
+                [tool_def],
+                {
+                    "plugin_name": "sample",
+                    "rune_id_prefix": "runtime",
+                    "version": "2.0.0",
+                    "tags": ["test"],
+                    "overwrite": False,
+                },
+            )
+        ]
+
+    async def test_goal_status_reports_grimoire_bridge(self, darwin_session):
+        """Goal status includes optional Grimoire bridge state."""
+        darwin_session._goal_manager = SimpleNamespace()
+        darwin_session._grimoire = SimpleNamespace()
+        darwin_session._grimoire_prompt_registry = SimpleNamespace()
+        darwin_session._grimoire_registered_rune_count = 3
+        darwin_session._memory_backend = SimpleNamespace()
+
+        status = darwin_session.get_goal_status()
+
+        assert status is not None
+        assert status["has_grimoire"] is True
+        assert status["has_grimoire_prompt_registry"] is True
+        assert status["grimoire_registered_rune_count"] == 3
+        assert status["has_semantiscan_memory_backend"] is True
 
 
 # ---------------------------------------------------------------------------

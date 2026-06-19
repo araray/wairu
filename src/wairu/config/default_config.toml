@@ -65,6 +65,12 @@ prompt_style = "full"
 # Autonomous Mode (wairu fly)
 # -----------------------------------------------------------------------------
 [wairu.autonomous]
+# Execution engine for wairu fly:
+#   "lite"   = current Wairu LLMCore.chat loop with Wairu solver
+#   "darwin" = llmcore enhanced agent manager
+#   "auto"   = try Darwin and fall back to lite when unavailable
+execution_engine = "lite"
+
 # Default maximum cognitive cycle iterations
 max_iterations = 10
 
@@ -85,6 +91,70 @@ checkpoint_interval = 5
 # auto_skip: Automatically skip decisions and continue
 # auto_abort: Abort on any escalation
 escalation_mode = "prompt"
+
+# -----------------------------------------------------------------------------
+# Optional Grimoire Live-Bind Integration
+# -----------------------------------------------------------------------------
+[wairu.grimoire]
+# Disabled by default. When enabled, Wairu loads a Grimoire repository and can
+# register enabled plugin tools as in-memory RuneSpec contracts for prompt/rune
+# introspection.
+enabled = false
+
+# Path to a Grimoire repository root containing grimoire.yaml.
+repo_path = ""
+
+# Convert enabled Wairu plugin tools into runtime Grimoire runes.
+register_plugin_tools = true
+
+# Use the loaded Grimoire repository as llmcore's prompt registry for Darwin.
+register_prompt_registry = true
+
+# Fail fast when a mapped Grimoire spell cannot be rendered.
+strict_prompts = true
+
+# Optional llmcore prompt-template overrides:
+#   prompt_map = { planning_prompt = "agent/planning" }
+prompt_map = {}
+
+# Prefix used for generated runtime rune IDs:
+#   <rune_id_prefix>/<plugin_name>/<tool_name>
+rune_id_prefix = "wairu/plugins"
+
+# Replace existing runtime runes with the same generated ID.
+overwrite_plugin_runes = true
+
+# Extra tags added to generated plugin runes.
+tool_tags = ["runtime"]
+
+# -----------------------------------------------------------------------------
+# Optional Semantiscan Memory Integration
+# -----------------------------------------------------------------------------
+[wairu.semantiscan]
+# Disabled by default. When enabled with the Darwin engine, Wairu builds a
+# SemantiscanAPI facade from the active LLMCore instance and passes it to Darwin
+# as an external memory backend. LLM calls must keep enable_rag=false because
+# semantiscan has already assembled retrieval context.
+enabled = false
+
+# Collection to retrieve from.
+collection = "default"
+
+# Retrieval strategy: "vector", "hybrid", "hyde", "multi_query", "sota", etc.
+strategy = "hybrid"
+
+# Default number of retrieval results for Darwin semantic context.
+top_k = 10
+
+# Optional semantiscan retrieve() settings.
+rerank = false
+rerank_model = ""
+as_of = ""
+actor_id = ""
+workspace = ""
+collections = []
+filters = {}
+retrieval_config = {}
 
 # -----------------------------------------------------------------------------
 # Daemon Mode (wairu daemon)

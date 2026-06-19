@@ -25,7 +25,6 @@ import asyncio
 import logging
 import os
 import signal
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -39,7 +38,6 @@ from wairu.daemon.ipc import (
 )
 from wairu.sessions.recovery import (
     RecoveryManager,
-    SessionCheckpoint,
     create_checkpoint_from_session,
 )
 
@@ -108,6 +106,7 @@ class DaemonServer:
         goal: str,
         provider: str | None = None,
         model: str | None = None,
+        execution_engine: str = "lite",
         max_iterations: int = 100,
         max_cost_usd: float = 50.0,
         config_path: Path | None = None,
@@ -121,6 +120,7 @@ class DaemonServer:
             goal: Primary goal for the autonomous session.
             provider: LLM provider override.
             model: Model override.
+            execution_engine: Autonomous execution engine.
             max_iterations: Maximum iterations for the session.
             max_cost_usd: Maximum cost limit.
             config_path: Optional config file path.
@@ -141,6 +141,7 @@ class DaemonServer:
                 goal=goal,
                 provider=provider,
                 model=model,
+                execution_engine=execution_engine,
                 max_iterations=max_iterations,
                 max_cost_usd=max_cost_usd,
                 config_path=config_path,
@@ -199,6 +200,7 @@ class DaemonServer:
         goal: str,
         provider: str | None,
         model: str | None,
+        execution_engine: str,
         max_iterations: int,
         max_cost_usd: float,
         config_path: Path | None,
@@ -211,6 +213,7 @@ class DaemonServer:
             goal=goal,
             provider=provider,
             model=model,
+            execution_engine=execution_engine,
             max_iterations=max_iterations,
             max_cost_usd=max_cost_usd,
         )
@@ -352,7 +355,8 @@ class DaemonServer:
                         iteration=self._iteration_count,
                         phase=result.get("phase", "unknown"),
                         solver=result.get("solver"),
-                        tokens_used=result.get("tokens", 0),
+                        extra=self._checkpoint_extra(result),
+                        tokens_used=self._checkpoint_tokens(result),
                         cost_usd=result.get("cost", 0.0),
                         error=result.get("error", False),
                     )
@@ -392,9 +396,8 @@ class DaemonServer:
     async def _run_ipc_server(self) -> None:
         """Run the Unix domain socket IPC server."""
         # Clean up stale socket
-        sock_path = Path(self.socket_path)
-        if sock_path.exists():
-            sock_path.unlink()
+        if await asyncio.to_thread(os.path.exists, self.socket_path):
+            await asyncio.to_thread(os.unlink, self.socket_path)
 
         self._ipc_server = await asyncio.start_unix_server(
             self._handle_ipc_client,
@@ -588,6 +591,24 @@ class DaemonServer:
         except Exception as e:
             logger.warning("Checkpoint save failed: %s", e)
 
+    def _checkpoint_tokens(self, result: dict[str, Any]) -> int:
+        """Return token usage from either Darwin or lite iteration results."""
+        return int(result.get("tokens_used", result.get("tokens", 0)) or 0)
+
+    def _checkpoint_extra(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Build JSON-safe extra checkpoint metadata for daemon state."""
+        extra: dict[str, Any] = {
+            "execution_engine": result.get("engine")
+            or getattr(self._session, "execution_engine", "lite"),
+        }
+        if "darwin_iterations" in result:
+            extra["darwin_iterations"] = result.get("darwin_iterations", 0)
+        if "darwin_state" in result:
+            extra["darwin_state"] = result.get("darwin_state") or {}
+        if "pending_tool_approval" in result:
+            extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
+        return extra
+
     def _signal_shutdown(self) -> None:
         """Handle SIGTERM/SIGINT by requesting graceful shutdown."""
         logger.info("Shutdown signal received")
@@ -649,18 +670,16 @@ class DaemonServer:
                 pass
 
         # Remove socket file
-        sock_path = Path(self.socket_path)
-        if sock_path.exists():
+        if await asyncio.to_thread(os.path.exists, self.socket_path):
             try:
-                sock_path.unlink()
+                await asyncio.to_thread(os.unlink, self.socket_path)
             except Exception:
                 pass
 
         # Remove PID file
-        pid_path = Path(self.pid_file)
-        if pid_path.exists():
+        if await asyncio.to_thread(os.path.exists, self.pid_file):
             try:
-                pid_path.unlink()
+                await asyncio.to_thread(os.unlink, self.pid_file)
             except Exception:
                 pass
 

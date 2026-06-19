@@ -11,14 +11,16 @@ Manages session lifecycle for both interactive and autonomous modes:
   ResourceMonitor, EscalationManager) integration
 """
 
+import inspect
 import json
 import logging
-import re
+import tomllib
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
     convert_tools_to_llmcore,
     execute_tool,
@@ -28,12 +30,19 @@ from wairu.sessions.tool_dispatch import (
 )
 
 logger = logging.getLogger(__name__)
+_EXECUTION_ENGINES = {"lite", "darwin", "auto"}
 
-# Reasoning models (Qwen3, DeepSeek-R1, etc.) wrap chain-of-thought
-# inside <think>…</think> tags.  These must be stripped before checking
-# for control signals (GOAL_COMPLETE, NEEDS_ESCALATION) to avoid
-# false positives from the model's internal reasoning mentioning them.
-_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+
+def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge TOML config dictionaries."""
+    merged = dict(base)
+    for key, value in override.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _merge_config(existing, value)
+        else:
+            merged[key] = value
+    return merged
 
 
 class SessionManager:
@@ -72,6 +81,8 @@ class SessionManager:
         max_iterations: int = 10,
         max_cost_usd: float = 10.0,
         deadline: Optional[datetime] = None,
+        execution_engine: str = "lite",
+        session_id: Optional[str] = None,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -83,11 +94,13 @@ class SessionManager:
             max_iterations: Maximum cognitive cycle iterations
             max_cost_usd: Maximum cost in USD
             deadline: Optional deadline datetime
+            execution_engine: Autonomous execution engine: "lite", "darwin", or "auto"
+            session_id: Optional existing session ID to resume
 
         Returns:
             AutonomousSession instance
         """
-        session_id = str(uuid.uuid4())[:8]
+        session_id = session_id or str(uuid.uuid4())[:8]
 
         session = AutonomousSession(
             session_id=session_id,
@@ -98,6 +111,7 @@ class SessionManager:
             max_cost_usd=max_cost_usd,
             deadline=deadline,
             manager=self,
+            execution_engine=execution_engine,
         )
 
         await session.initialize()
@@ -110,6 +124,7 @@ class SessionManager:
                 "goal": goal,
                 "provider": provider,
                 "model": model,
+                "execution_engine": session.execution_engine,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
         )
@@ -243,9 +258,7 @@ class SessionManager:
     ) -> None:
         """Save session metadata to file."""
         session_file = self._session_dir / f"{session_id}.json"
-
-        with open(session_file, "w") as f:
-            json.dump(metadata, f, indent=2)
+        session_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     async def _load_goals_from_file(self) -> list[dict]:
         """Load goals from file."""
@@ -253,8 +266,7 @@ class SessionManager:
             return []
 
         try:
-            with open(self._goals_file) as f:
-                data = json.load(f)
+            data = json.loads(self._goals_file.read_text(encoding="utf-8"))
             return data.get("goals", [])
         except Exception as e:
             logger.warning(f"Failed to load goals: {e}")
@@ -274,8 +286,10 @@ class SessionManager:
             }
         )
 
-        with open(self._goals_file, "w") as f:
-            json.dump({"goals": goals}, f, indent=2)
+        self._goals_file.write_text(
+            json.dumps({"goals": goals}, indent=2),
+            encoding="utf-8",
+        )
 
 
 class AutonomousSession:
@@ -309,6 +323,7 @@ class AutonomousSession:
         max_cost_usd: float,
         deadline: Optional[datetime],
         manager: "SessionManager",
+        execution_engine: str = "lite",
     ):
         self.session_id = session_id
         self.goal = goal
@@ -318,14 +333,26 @@ class AutonomousSession:
         self.max_cost_usd = max_cost_usd
         self.deadline = deadline
         self._manager = manager
+        self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
+        self._execution_engine = self._requested_execution_engine
 
         # Runtime state
         self._iteration = 0
         self._total_cost = 0.0
         self._llmcore: Optional[Any] = None
+        self._darwin_manager: Optional[Any] = None
+        self._darwin_unavailable_reason: Optional[str] = None
+        self._darwin_pending_tool_approval: list[dict[str, Any]] = []
+        self._darwin_registered_tool_count = 0
+        self._grimoire: Optional[Any] = None
+        self._grimoire_prompt_registry: Optional[Any] = None
+        self._grimoire_registered_rune_count = 0
+        self._semantiscan_api: Optional[Any] = None
+        self._memory_backend: Optional[Any] = None
         self._cognitive_cycle: Optional[Any] = None
         self._agent_state: Optional[Any] = None
         self._plan: list[str] = []
+        self._runtime_config: Optional[dict[str, Any]] = None
 
         # Autonomous infrastructure (all optional, initialised in initialize())
         self._goal_manager: Optional[Any] = None
@@ -339,6 +366,22 @@ class AutonomousSession:
         # Tool approval whitelist — populated by ``approve_tool()`` when
         # the user grants permission through the escalation UI.
         self._approved_tools: set[str] = set()
+
+    @staticmethod
+    def _normalize_execution_engine(engine: Optional[str]) -> str:
+        """Normalize and validate the autonomous execution engine."""
+        value = (engine or "lite").strip().lower()
+        if not value:
+            value = "lite"
+        if value not in _EXECUTION_ENGINES:
+            valid = ", ".join(sorted(_EXECUTION_ENGINES))
+            raise ValueError(f"Unknown execution engine '{engine}'. Valid engines: {valid}")
+        return value
+
+    @property
+    def execution_engine(self) -> str:
+        """Effective execution engine for this session."""
+        return self._execution_engine
 
     # ------------------------------------------------------------------
     # Initialisation
@@ -362,20 +405,40 @@ class AutonomousSession:
         # 1. Initialize LLMCore for actual LLM calls
         await self._init_llmcore()
 
-        # 2. Initialize GoalManager for goal decomposition + progress
+        # 2. Initialize optional Grimoire live-bind facade. This happens before
+        # Darwin manager construction so Grimoire can provide the prompt registry.
+        await self._init_grimoire()
+
+        # 3. Initialize optional Semantiscan memory backend before Darwin
+        # construction so PERCEIVE can retrieve external RAG context.
+        await self._init_semantiscan_memory_backend()
+
+        # 4. Initialize Darwin manager when requested. This must happen after
+        # LLMCore is available because the manager shares LLMCore's providers,
+        # storage, memory, tracing, prompts, and config.
+        await self._init_darwin_manager()
+
+        # 5. Initialize GoalManager for goal decomposition + progress
         await self._init_goal_manager()
 
-        # 3. Initialize ContextSynthesizer for multi-source context assembly
+        # 6. Initialize ContextSynthesizer for multi-source context assembly
         await self._init_context_synthesizer()
 
-        # 4. Initialize ResourceMonitor for constraint enforcement
+        # 7. Initialize ResourceMonitor for constraint enforcement
         await self._init_resource_monitor()
 
-        # 5. Initialize EscalationManager for human-decision routing
+        # 8. Initialize EscalationManager for human-decision routing
         await self._init_escalation_manager()
 
-        # 6. Initialize PluginRegistry for tool discovery
+        # 9. Initialize PluginRegistry for tool discovery
         await self._init_plugin_registry()
+
+        # 10. Bridge Wairu plugin tools into Darwin's ToolManager when both
+        # systems are available.
+        await self._register_darwin_plugin_tools()
+
+        # 11. Optionally register Wairu plugin tools as in-memory Grimoire runes.
+        await self._register_grimoire_plugin_tools()
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls."""
@@ -398,6 +461,50 @@ class AutonomousSession:
             logger.warning(f"llmcore not available for autonomous mode: {e}")
         except Exception as e:
             logger.warning(f"Failed to initialize LLMCore for autonomous mode: {e}")
+
+    async def _init_darwin_manager(self) -> None:
+        """Initialize llmcore's Darwin enhanced agent manager when requested."""
+        if self._requested_execution_engine == "lite":
+            self._execution_engine = "lite"
+            return
+
+        if self._llmcore is None:
+            reason = "LLMCore is unavailable"
+            self._set_darwin_unavailable(reason)
+            return
+
+        factory = getattr(self._llmcore, "create_enhanced_agent_manager", None)
+        if factory is None:
+            reason = "LLMCore does not expose create_enhanced_agent_manager()"
+            self._set_darwin_unavailable(reason)
+            return
+
+        try:
+            factory_kwargs = {}
+            if self._grimoire_prompt_registry is not None:
+                factory_kwargs["prompt_registry"] = self._grimoire_prompt_registry
+            if self._memory_backend is not None:
+                factory_kwargs["memory_backend"] = self._memory_backend
+            manager = factory(**factory_kwargs)
+            if inspect.isawaitable(manager):
+                manager = await manager
+            self._darwin_manager = manager
+            self._execution_engine = "darwin"
+            self._darwin_unavailable_reason = None
+            logger.info("Darwin execution engine initialized")
+        except Exception as e:
+            self._set_darwin_unavailable(f"Darwin manager initialization failed: {e}")
+
+    def _set_darwin_unavailable(self, reason: str) -> None:
+        """Record Darwin unavailability and apply auto-engine fallback."""
+        self._darwin_manager = None
+        self._darwin_unavailable_reason = reason
+        if self._requested_execution_engine == "auto":
+            self._execution_engine = "lite"
+            logger.info("Darwin unavailable, falling back to lite engine: %s", reason)
+        else:
+            self._execution_engine = "darwin"
+            logger.warning("Darwin execution engine unavailable: %s", reason)
 
     async def _init_goal_manager(self) -> None:
         """Initialize GoalManager for goal decomposition and tracking.
@@ -548,6 +655,363 @@ class AutonomousSession:
             logger.info(f"PluginRegistry init skipped: {e}")
             self._plugin_registry = None
 
+    def _load_runtime_config(self) -> dict[str, Any]:
+        """Load Wairu config from defaults plus the active user/config path."""
+        if self._runtime_config is not None:
+            return self._runtime_config
+
+        config: dict[str, Any] = {}
+        try:
+            from wairu.config import get_user_config_path, load_default_config
+
+            config = load_default_config()
+            config_path = self._manager.config_path or get_user_config_path()
+            if config_path and Path(config_path).exists():
+                with Path(config_path).open("rb") as file:
+                    config = _merge_config(config, tomllib.load(file))
+        except Exception as e:
+            logger.debug("Wairu config load skipped: %s", e)
+
+        self._runtime_config = config
+        return config
+
+    def _wairu_config_section(self, name: str) -> dict[str, Any]:
+        """Return a nested ``[wairu.<name>]`` config section."""
+        wairu_config = self._load_runtime_config().get("wairu", {})
+        if not isinstance(wairu_config, dict):
+            return {}
+        section = wairu_config.get(name, {})
+        return section if isinstance(section, dict) else {}
+
+    async def _init_grimoire(self) -> None:
+        """Initialize optional Grimoire live-bind integration."""
+        self._grimoire = None
+        self._grimoire_prompt_registry = None
+        section = self._wairu_config_section("grimoire")
+        if not bool(section.get("enabled", False)):
+            return
+
+        repo_path = str(section.get("repo_path") or "").strip()
+        if not repo_path:
+            logger.info("Grimoire integration enabled but wairu.grimoire.repo_path is empty")
+            return
+
+        try:
+            from grimoire import Grimoire
+
+            self._grimoire = Grimoire(Path(repo_path).expanduser())  # noqa: ASYNC240
+            self._init_grimoire_prompt_registry(section)
+            logger.info("Grimoire live-bind integration initialized: %s", repo_path)
+        except ImportError:
+            logger.info("Grimoire integration enabled but grimoire is not installed")
+        except Exception as e:
+            logger.warning("Grimoire integration initialization failed: %s", e)
+
+    def _init_grimoire_prompt_registry(self, section: dict[str, Any]) -> None:
+        """Create llmcore's optional Grimoire prompt registry adapter."""
+        if self._grimoire is None or section.get("register_prompt_registry", True) is False:
+            return
+
+        try:
+            from llmcore.agents.prompts import GrimoirePromptRegistryAdapter
+        except ImportError:
+            logger.info("llmcore Grimoire prompt adapter unavailable")
+            return
+
+        prompt_map = section.get("prompt_map", {})
+        if not isinstance(prompt_map, dict):
+            prompt_map = {}
+
+        try:
+            self._grimoire_prompt_registry = GrimoirePromptRegistryAdapter(
+                self._grimoire,
+                template_map={str(key): str(value) for key, value in prompt_map.items()},
+                strict=bool(section.get("strict_prompts", True)),
+            )
+            logger.info("Grimoire prompt registry adapter initialized")
+        except Exception as e:
+            logger.warning("Grimoire prompt registry initialization failed: %s", e)
+
+    async def _init_semantiscan_memory_backend(self) -> None:
+        """Initialize optional Semantiscan memory backend for Darwin PERCEIVE."""
+        self._semantiscan_api = None
+        self._memory_backend = None
+        section = self._wairu_config_section("semantiscan")
+        if not bool(section.get("enabled", False)):
+            return
+
+        if self._llmcore is None:
+            logger.info("Semantiscan memory integration enabled but LLMCore is unavailable")
+            return
+
+        collection = str(section.get("collection") or "default").strip() or "default"
+        strategy = str(section.get("strategy") or "hybrid").strip() or "hybrid"
+        default_kwargs = self._semantiscan_default_kwargs(section)
+
+        try:
+            from llmcore.memory import SemantiscanMemoryBackend
+            from semantiscan.api import SemantiscanAPI
+
+            api_config = section.get("config")
+            self._semantiscan_api = SemantiscanAPI.from_llmcore(
+                self._llmcore,
+                config=api_config if isinstance(api_config, dict) else None,
+            )
+            self._memory_backend = SemantiscanMemoryBackend(
+                retrieve_fn=self._semantiscan_api.retrieve,
+                collection=collection,
+                strategy=strategy,
+                default_kwargs=default_kwargs,
+            )
+            logger.info(
+                "Semantiscan memory backend initialized: collection=%s strategy=%s",
+                collection,
+                strategy,
+            )
+        except ImportError:
+            logger.info("Semantiscan memory integration enabled but semantiscan is not installed")
+        except Exception as e:
+            logger.warning("Semantiscan memory backend initialization failed: %s", e)
+
+    def _semantiscan_default_kwargs(self, section: dict[str, Any]) -> dict[str, Any]:
+        """Build semantiscan retrieve() defaults from Wairu config."""
+        defaults: dict[str, Any] = {}
+        for key in ("filters", "retrieval_config"):
+            value = section.get(key)
+            if isinstance(value, dict):
+                defaults[key] = value
+
+        for key in ("as_of", "actor_id", "workspace", "rerank_model"):
+            value = str(section.get(key) or "").strip()
+            if value:
+                defaults[key] = value
+
+        collections = section.get("collections")
+        if isinstance(collections, list):
+            defaults["collections"] = [str(item) for item in collections if str(item).strip()]
+
+        if "top_k" in section:
+            try:
+                defaults["top_k"] = max(1, int(section["top_k"]))
+            except (TypeError, ValueError):
+                pass
+        if "rerank" in section:
+            defaults["rerank"] = bool(section["rerank"])
+        return defaults
+
+    async def _register_darwin_plugin_tools(self) -> None:
+        """Register Wairu plugin tools with Darwin's llmcore ToolManager."""
+        self._darwin_registered_tool_count = 0
+        if self._darwin_manager is None or self._plugin_registry is None:
+            return
+
+        tool_manager = getattr(self._darwin_manager, "_tool_manager", None)
+        if tool_manager is None:
+            logger.debug("Darwin manager has no ToolManager; plugin tools not bridged")
+            return
+
+        try:
+            wairu_tools = self._plugin_registry.get_all_tools()
+            if not wairu_tools:
+                return
+
+            from llmcore.agents.tools import register_implementations
+
+            llmcore_tools = convert_tools_to_llmcore(wairu_tools)
+            implementations = {}
+            registrations = []
+
+            for wairu_tool, llmcore_tool in zip(wairu_tools, llmcore_tools, strict=False):
+                impl_key = (
+                    f"wairu.plugins.{self.session_id}."
+                    f"{wairu_tool.name}.{id(wairu_tool.handler)}"
+                )
+                implementation = self._make_darwin_tool_handler(wairu_tool)
+                metadata = self._darwin_tool_metadata(wairu_tool)
+                implementations[impl_key] = implementation
+                registrations.append((llmcore_tool, impl_key, implementation, metadata))
+
+            register_implementations(implementations)
+
+            registered = 0
+            for llmcore_tool, impl_key, implementation, metadata in registrations:
+                if self._upsert_darwin_tool(
+                    tool_manager,
+                    llmcore_tool,
+                    impl_key,
+                    implementation,
+                    metadata,
+                ):
+                    registered += 1
+
+            self._darwin_registered_tool_count = registered
+            logger.info("Bridged %d Wairu plugin tool(s) into Darwin", registered)
+        except Exception as e:
+            logger.warning("Darwin plugin tool bridge skipped: %s", e)
+
+    def _make_darwin_tool_handler(self, tool_def: Any) -> Any:
+        """Create a llmcore ToolManager implementation for a Wairu tool."""
+
+        async def handler(**arguments: Any) -> Any:
+            requires_approval = (
+                getattr(tool_def, "requires_approval", False)
+                and tool_def.name not in self._approved_tools
+            )
+            if requires_approval:
+                self._add_darwin_pending_tool_approval(tool_def, arguments)
+                raise PermissionError(
+                    f"Tool '{tool_def.name}' requires Wairu approval before execution"
+                )
+
+            result = await execute_tool(tool_def, arguments)
+            if result.get("success"):
+                return result.get("result")
+            raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
+
+        return handler
+
+    def _add_darwin_pending_tool_approval(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+    ) -> None:
+        """Track a Darwin tool call that needs Wairu approval UI handling."""
+        pending = {
+            "tool_name": tool_def.name,
+            "arguments": arguments,
+            "risk_level": getattr(tool_def, "risk_level", "unknown"),
+            "description": getattr(tool_def, "description", ""),
+        }
+
+        for existing in self._darwin_pending_tool_approval:
+            if (
+                existing.get("tool_name") == pending["tool_name"]
+                and existing.get("arguments") == pending["arguments"]
+            ):
+                return
+
+        self._darwin_pending_tool_approval.append(pending)
+
+    @staticmethod
+    def _darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
+        """Build host metadata for llmcore tool inventories."""
+        metadata = {
+            "source": "wairu.plugin",
+            "requires_approval": bool(getattr(tool_def, "requires_approval", False)),
+            "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
+        }
+        owasp = getattr(tool_def, "owasp", None)
+        if owasp:
+            metadata["owasp"] = [str(item) for item in owasp]
+        return metadata
+
+    @staticmethod
+    def _upsert_darwin_tool(
+        tool_manager: Any,
+        tool: Any,
+        implementation_key: str,
+        implementation: Any,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Insert or replace a tool definition in llmcore's ToolManager."""
+        register_runtime_tool = getattr(tool_manager, "register_runtime_tool", None)
+        if callable(register_runtime_tool):
+            try:
+                register_runtime_tool(
+                    tool,
+                    implementation_key,
+                    implementation,
+                    metadata=metadata,
+                )
+            except TypeError:
+                register_runtime_tool(tool, implementation_key, implementation)
+            return True
+
+        definitions = getattr(tool_manager, "_tool_definitions", None)
+        implementation_map = getattr(tool_manager, "_implementation_map", None)
+        if not isinstance(definitions, list) or not isinstance(implementation_map, dict):
+            return False
+
+        for index, existing in enumerate(definitions):
+            if getattr(existing, "name", None) == tool.name:
+                definitions[index] = tool
+                break
+        else:
+            definitions.append(tool)
+
+        implementation_map[tool.name] = implementation_key
+        metadata_map = getattr(tool_manager, "_tool_metadata", None)
+        if isinstance(metadata_map, dict):
+            if metadata:
+                metadata_map[tool.name] = dict(metadata)
+            else:
+                metadata_map.pop(tool.name, None)
+        return True
+
+    async def _register_grimoire_plugin_tools(self) -> None:
+        """Register Wairu plugin tools as runtime Grimoire rune contracts."""
+        self._grimoire_registered_rune_count = 0
+        if self._grimoire is None or self._plugin_registry is None:
+            return
+
+        section = self._wairu_config_section("grimoire")
+        if section.get("register_plugin_tools", True) is False:
+            return
+
+        try:
+            from grimoire.bind.wairu import register_wairu_plugin_tools
+        except ImportError:
+            logger.info("Grimoire Wairu adapter unavailable; plugin rune registration skipped")
+            return
+
+        rune_id_prefix = str(section.get("rune_id_prefix") or "wairu/plugins")
+        tags = [str(item) for item in section.get("tool_tags", []) or []]
+        overwrite = bool(section.get("overwrite_plugin_runes", True))
+        count = 0
+
+        get_enabled = getattr(self._plugin_registry, "get_enabled", None)
+        if callable(get_enabled):
+            plugins = list(get_enabled())
+            for plugin in plugins:
+                try:
+                    tools = plugin.get_tools()
+                    if not tools:
+                        continue
+                    runes = register_wairu_plugin_tools(
+                        self._grimoire,
+                        tools,
+                        plugin_name=str(getattr(plugin, "name", "wairu")),
+                        rune_id_prefix=rune_id_prefix,
+                        version=str(getattr(plugin, "version", "1.0.0")),
+                        tags=tags,
+                        overwrite=overwrite,
+                    )
+                    count += len(runes)
+                except Exception as e:
+                    logger.warning(
+                        "Grimoire rune registration failed for plugin %s: %s",
+                        getattr(plugin, "name", "unknown"),
+                        e,
+                    )
+        else:
+            try:
+                tools = self._plugin_registry.get_all_tools()
+                runes = register_wairu_plugin_tools(
+                    self._grimoire,
+                    tools,
+                    plugin_name="wairu",
+                    rune_id_prefix=rune_id_prefix,
+                    tags=tags,
+                    overwrite=overwrite,
+                )
+                count += len(runes)
+            except Exception as e:
+                logger.warning("Grimoire plugin rune registration skipped: %s", e)
+
+        self._grimoire_registered_rune_count = count
+        if count:
+            logger.info("Registered %d Wairu plugin rune(s) with Grimoire", count)
+
     # ------------------------------------------------------------------
     # Iteration loop
     # ------------------------------------------------------------------
@@ -579,8 +1043,11 @@ class AutonomousSession:
         # Resource check (non-blocking; warns but does not hard-block)
         resource_warning = await self._check_resources()
 
-        # Use LLMCore for real reasoning if available
-        if self._llmcore is not None:
+        if self._execution_engine == "darwin":
+            result = await self._run_darwin_iteration(
+                prompt_augmentation=prompt_augmentation,
+            )
+        elif self._llmcore is not None:
             result = await self._run_llmcore_iteration(
                 prompt_augmentation=prompt_augmentation,
             )
@@ -594,6 +1061,7 @@ class AutonomousSession:
                 "goal_complete": self._iteration >= self.max_iterations,
                 "needs_escalation": False,
                 "cost": 0.0,
+                "engine": "lite",
             }
 
         # Post-iteration bookkeeping
@@ -692,6 +1160,203 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"GoalManager update failed: {e}")
 
+    async def _run_darwin_iteration(self, prompt_augmentation: str = "") -> dict:
+        """Run one bounded Darwin iteration through llmcore's enhanced manager."""
+        if self._darwin_manager is None:
+            return self._darwin_unavailable_result()
+
+        try:
+            self._darwin_pending_tool_approval = []
+            run_kwargs: dict[str, Any] = {
+                "goal": self.goal,
+                "context": prompt_augmentation or None,
+                "max_iterations": 1,
+                "provider_name": self.provider,
+                "model_name": self.model,
+                "session_id": f"fly-{self.session_id}",
+                "skip_goal_classification": True,
+            }
+            if self._agent_state is not None:
+                run_kwargs["agent_state"] = self._agent_state
+
+            result = await self._darwin_manager.run(**run_kwargs)
+            result_agent_state = self._result_value(result, "agent_state", None)
+            if result_agent_state is not None:
+                self._agent_state = result_agent_state
+
+            response_text = self._result_value(result, "final_answer", "")
+            error = self._result_value(result, "error", None)
+            success = bool(self._result_value(result, "success", False))
+            tokens = int(self._result_value(result, "total_tokens", 0) or 0)
+            darwin_iterations = int(self._result_value(result, "iteration_count", 0) or 0)
+            darwin_state = self._darwin_agent_state_snapshot(result)
+
+            failed_with_error = bool(error and not success)
+            pending_approval = list(self._darwin_pending_tool_approval)
+            needs_escalation = failed_with_error or bool(pending_approval)
+            escalation_message = str(error or "") if failed_with_error else ""
+            if pending_approval and not escalation_message:
+                first = pending_approval[0]
+                escalation_message = (
+                    f"Tool '{first['tool_name']}' (risk={first['risk_level']}) "
+                    f"requests approval.\nArguments: {first['arguments']}"
+                )
+
+            result_dict = {
+                "iteration": self._iteration,
+                "phase": "error" if failed_with_error else "darwin",
+                "response": str(response_text or ""),
+                "goal_complete": success and not pending_approval,
+                "needs_escalation": needs_escalation,
+                "escalation_message": escalation_message,
+                "cost": 0.0,
+                "tokens": tokens,
+                "tokens_used": tokens,
+                "pricing_available": False,
+                "tools_executed": [],
+                "engine": "darwin",
+                "darwin_iterations": darwin_iterations,
+            }
+            if darwin_state:
+                result_dict["darwin_state"] = darwin_state
+            if pending_approval:
+                result_dict["pending_tool_approval"] = pending_approval
+            return result_dict
+        except Exception as e:
+            logger.exception("Darwin iteration failed")
+            return {
+                "iteration": self._iteration,
+                "phase": "error",
+                "response": "",
+                "goal_complete": False,
+                "needs_escalation": True,
+                "escalation_message": f"Darwin iteration failed: {e}",
+                "cost": 0.0,
+                "tokens": 0,
+                "tokens_used": 0,
+                "pricing_available": False,
+                "tools_executed": [],
+                "engine": "darwin",
+                "darwin_iterations": 0,
+            }
+
+    def _darwin_unavailable_result(self) -> dict:
+        """Build a standard iteration result for unavailable Darwin execution."""
+        message = self._darwin_unavailable_reason or "Darwin execution engine unavailable"
+        return {
+            "iteration": self._iteration,
+            "phase": "error",
+            "response": "",
+            "goal_complete": False,
+            "needs_escalation": True,
+            "escalation_message": message,
+            "cost": 0.0,
+            "tokens": 0,
+            "tokens_used": 0,
+            "pricing_available": False,
+            "tools_executed": [],
+            "engine": "darwin",
+            "darwin_iterations": 0,
+        }
+
+    @staticmethod
+    def _result_value(result: Any, key: str, default: Any = None) -> Any:
+        """Read an AgentResult attribute or equivalent dict key."""
+        if isinstance(result, dict):
+            return result.get(key, default)
+        return getattr(result, key, default)
+
+    def _darwin_agent_state_snapshot(self, result: Any) -> Optional[dict[str, Any]]:
+        """Extract bounded, JSON-safe state from a Darwin AgentResult."""
+        agent_state = self._result_value(result, "agent_state", None)
+        if agent_state is None:
+            return None
+
+        plan = self._bounded_string_list(getattr(agent_state, "plan", []), limit=20)
+        statuses = self._bounded_string_list(
+            getattr(agent_state, "plan_steps_status", []),
+            limit=20,
+            max_chars=80,
+        )
+        current_index = self._safe_int(getattr(agent_state, "current_plan_step_index", 0))
+        current_step = plan[current_index] if 0 <= current_index < len(plan) else ""
+
+        snapshot: dict[str, Any] = {
+            "session_id": str(getattr(agent_state, "session_id", "") or ""),
+            "iteration_count": self._safe_int(getattr(agent_state, "iteration_count", 0)),
+            "progress_estimate": self._safe_float(
+                getattr(agent_state, "progress_estimate", 0.0)
+            ),
+            "is_finished": bool(getattr(agent_state, "is_finished", False)),
+            "current_plan_step_index": current_index,
+            "current_plan_step": current_step,
+            "plan": plan,
+            "plan_steps_status": statuses,
+            "total_tokens_used": self._safe_int(getattr(agent_state, "total_tokens_used", 0)),
+            "total_tool_calls": self._safe_int(getattr(agent_state, "total_tool_calls", 0)),
+            "awaiting_human_approval": bool(
+                getattr(agent_state, "awaiting_human_approval", False)
+            ),
+        }
+
+        final_answer = getattr(agent_state, "final_answer", None)
+        if final_answer:
+            snapshot["final_answer"] = str(final_answer)[:2000]
+
+        pending_prompt = getattr(agent_state, "pending_approval_prompt", None)
+        if pending_prompt:
+            snapshot["pending_approval_prompt"] = str(pending_prompt)[:1000]
+
+        pending_tool_call = getattr(agent_state, "pending_tool_call", None)
+        if pending_tool_call is not None:
+            pending_name = self._result_value(pending_tool_call, "name", "")
+            if pending_name:
+                snapshot["pending_tool_name"] = str(pending_name)
+
+        to_resume_snapshot = getattr(agent_state, "to_resume_snapshot", None)
+        if callable(to_resume_snapshot):
+            try:
+                snapshot["resume_snapshot"] = to_resume_snapshot(
+                    max_iterations=5,
+                    max_string_chars=4000,
+                    max_observation_chars=2000,
+                )
+            except Exception as exc:
+                logger.debug("Darwin resume snapshot skipped: %s", exc)
+
+        return snapshot
+
+    @staticmethod
+    def _bounded_string_list(
+        values: Any,
+        *,
+        limit: int,
+        max_chars: int = 500,
+    ) -> list[str]:
+        """Convert an iterable into a bounded list of bounded strings."""
+        if not values:
+            return []
+        try:
+            return [str(value)[:max_chars] for value in list(values)[:limit]]
+        except TypeError:
+            return []
+
+    @staticmethod
+    def _safe_int(value: Any) -> int:
+        """Best-effort integer conversion for agent-state snapshots."""
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _safe_float(value: Any) -> float:
+        """Best-effort float conversion for agent-state snapshots."""
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     async def _run_llmcore_iteration(self, prompt_augmentation: str = "") -> dict:
         """Run a real cognitive iteration using LLMCore.chat().
 
@@ -772,7 +1437,12 @@ class AutonomousSession:
                         raw = self._llmcore.get_last_raw_response(f"fly-{self.session_id}")
                     except Exception:
                         raw = None
-                    # Guard against mock objects returning coroutines
+                    # Guard against mock objects returning awaitables.
+                    if raw is not None and inspect.isawaitable(raw):
+                        try:
+                            raw = await raw
+                        except Exception:
+                            raw = None
                     if raw is not None and not isinstance(raw, dict):
                         raw = None
                 tool_calls = extract_tool_calls(raw)
@@ -915,24 +1585,18 @@ class AutonomousSession:
 
             self._total_cost += cost
 
-            # Check for completion/escalation signals in response.
-            # Strip <think>…</think> blocks first so that reasoning
-            # model chain-of-thought mentioning "GOAL_COMPLETE" or
-            # "NEEDS_ESCALATION" does not trigger false positives.
-            signal_text = _THINK_RE.sub("", response_text).strip()
-            goal_complete = "GOAL_COMPLETE" in signal_text.upper()
-            needs_escalation = "NEEDS_ESCALATION" in signal_text.upper()
-            escalation_msg = ""
-            if needs_escalation:
-                parts = signal_text.split("NEEDS_ESCALATION:", 1)
-                if len(parts) > 1:
-                    escalation_msg = parts[1].strip()
+            # Check for completion/escalation signals in visible response
+            # text. The parser strips reasoning-model <think> blocks before
+            # matching legacy GOAL_COMPLETE / NEEDS_ESCALATION markers.
+            control_signal = parse_control_signal(response_text)
+            goal_complete = control_signal.goal_complete
+            needs_escalation = control_signal.needs_escalation
+            escalation_msg = control_signal.escalation_message
 
             # If any tool was denied pending approval, escalate so the
             # UI layer can prompt the user and call approve_tool().
             if pending_approvals:
                 needs_escalation = True
-                tool_names = ", ".join(pa["tool_name"] for pa in pending_approvals)
                 first = pending_approvals[0]
                 escalation_msg = (
                     f"Tool '{first['tool_name']}' (risk={first['risk_level']}) "
@@ -1209,6 +1873,14 @@ class AutonomousSession:
                 "goal": self.goal,
                 "iteration": self._iteration,
                 "total_cost": self._total_cost,
+                "execution_engine": self._execution_engine,
+                "requested_execution_engine": self._requested_execution_engine,
+                "has_darwin_manager": self._darwin_manager is not None,
+                "darwin_registered_tool_count": self._darwin_registered_tool_count,
+                "has_grimoire": self._grimoire is not None,
+                "has_grimoire_prompt_registry": self._grimoire_prompt_registry is not None,
+                "grimoire_registered_rune_count": self._grimoire_registered_rune_count,
+                "has_semantiscan_memory_backend": self._memory_backend is not None,
                 "has_synthesizer": self._context_synthesizer is not None,
                 "has_resource_monitor": self._resource_monitor is not None,
                 "has_escalation_manager": self._escalation_manager is not None,
@@ -1286,6 +1958,15 @@ class AutonomousSession:
                 logger.debug(f"Error shutting down PluginRegistry: {e}")
             self._plugin_registry = None
 
+        # Close Semantiscan facade
+        if self._semantiscan_api is not None:
+            try:
+                await self._semantiscan_api.close()
+            except Exception as e:
+                logger.debug(f"Error closing SemantiscanAPI (safe to ignore): {e}")
+            self._semantiscan_api = None
+            self._memory_backend = None
+
         # Close LLMCore
         if self._llmcore is not None:
             try:
@@ -1299,6 +1980,7 @@ class AutonomousSession:
         self._context_synthesizer = None
         self._recent_source = None
         self._escalation_manager = None
+        self._memory_backend = None
 
 
 __all__ = ["AutonomousSession", "SessionManager"]
