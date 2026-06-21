@@ -96,6 +96,10 @@ class PlanStep:
         result_summary: Brief summary of iteration result that addressed this step.
         started_at: When execution of this step began.
         completed_at: When execution of this step finished.
+        planned_input: Structured input specified by the plan before
+            dependency or environment resolution.
+        resolved_context: Actual execution context after any resolution.
+        output: Structured result summary for post-hoc trace debugging.
     """
 
     index: int
@@ -104,6 +108,9 @@ class PlanStep:
     result_summary: str = ""
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    planned_input: Optional[dict[str, Any]] = None
+    resolved_context: Optional[dict[str, Any]] = None
+    output: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -207,6 +214,54 @@ class SolverState:
             self.plan[0].status = "active"
             self.plan[0].started_at = datetime.now(timezone.utc)
             self.current_step_index = 0
+
+    def set_plan_typed(self, steps: list[dict[str, Any]]) -> None:
+        """Replace the plan with structured step specifications.
+
+        Each step mapping must contain ``description`` and may include
+        ``planned_input``, ``resolved_context``, or ``output``.  This is
+        additive to :meth:`set_plan`; existing callers that only have step
+        descriptions should keep using the string-based method.
+        """
+        self.plan = [
+            PlanStep(
+                index=i,
+                description=str(step["description"]),
+                planned_input=_optional_dict(step.get("planned_input")),
+                resolved_context=_optional_dict(step.get("resolved_context")),
+                output=_optional_dict(step.get("output")),
+            )
+            for i, step in enumerate(steps)
+        ]
+        self.current_step_index = -1
+
+        if self.plan:
+            self.plan[0].status = "active"
+            self.plan[0].started_at = datetime.now(timezone.utc)
+            self.current_step_index = 0
+
+    def record_step_execution(
+        self,
+        resolved_context: dict[str, Any] | None = None,
+        output: dict[str, Any] | None = None,
+    ) -> None:
+        """Attach execution trace data to the active plan step.
+
+        Values should be summary-level metadata, not raw file contents,
+        full prompts, secrets, or large tool outputs.
+        """
+        step = self.active_step
+        if step is None:
+            return
+        if resolved_context is not None:
+            step.resolved_context = resolved_context
+        if output is not None:
+            step.output = output
+
+
+def _optional_dict(value: Any) -> dict[str, Any] | None:
+    """Return a shallow dict copy for mapping-like trace values."""
+    return dict(value) if isinstance(value, dict) else None
 
 
 # ---------------------------------------------------------------------------
@@ -354,10 +409,10 @@ class SolverStrategy(ABC):
 
 
 __all__ = [
+    "PlanStep",
     "SolverAction",
     "SolverDecision",
     "SolverMode",
     "SolverState",
     "SolverStrategy",
-    "PlanStep",
 ]

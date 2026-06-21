@@ -14,8 +14,7 @@ Covers:
 """
 
 import json
-from datetime import datetime, timezone
-from pathlib import Path
+from dataclasses import asdict
 from unittest.mock import MagicMock
 
 import pytest
@@ -57,6 +56,61 @@ class TestSolverState:
         assert state.current_step_index == 0
         assert state.active_step is not None
         assert state.active_step.description == "Step A"
+        assert all(step.planned_input is None for step in state.plan)
+        assert all(step.resolved_context is None for step in state.plan)
+        assert all(step.output is None for step in state.plan)
+
+    def test_set_plan_typed(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan_typed(
+            [
+                {
+                    "description": "Read config",
+                    "planned_input": {
+                        "tool_name": "read_file",
+                        "path": "~/.wairu/config.toml",
+                    },
+                },
+                {"description": "Parse TOML"},
+            ]
+        )
+
+        assert len(state.plan) == 2
+        assert state.plan[0].status == "active"
+        assert state.plan[0].planned_input == {
+            "tool_name": "read_file",
+            "path": "~/.wairu/config.toml",
+        }
+        assert state.plan[1].planned_input is None
+        assert state.current_step_index == 0
+
+    def test_record_step_execution(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["A"])
+
+        state.record_step_execution(
+            resolved_context={"path": "/home/araray/.wairu/config.toml"},
+            output={"status": "ok", "bytes_read": 1523},
+        )
+
+        assert state.plan[0].resolved_context == {"path": "/home/araray/.wairu/config.toml"}
+        assert state.plan[0].output == {"status": "ok", "bytes_read": 1523}
+
+    def test_record_step_execution_without_active_step_is_noop(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+
+        state.record_step_execution(
+            resolved_context={"path": "/tmp/x"},
+            output={"status": "ok"},
+        )
+
+        assert state.plan == []
 
     def test_advance_step(self):
         from wairu.solvers.base import SolverState
@@ -135,6 +189,29 @@ class TestPlanStep:
         assert step.description == "Do something"
         assert step.status == "pending"
         assert step.result_summary == ""
+        assert step.planned_input is None
+        assert step.resolved_context is None
+        assert step.output is None
+
+    def test_trace_fields_are_json_serializable(self):
+        from wairu.solvers.base import PlanStep
+
+        step = PlanStep(
+            index=0,
+            description="Read config",
+            planned_input={"tool_name": "read_file", "path": "~/.wairu/config.toml"},
+            resolved_context={"path": "/home/araray/.wairu/config.toml"},
+            output={"status": "ok", "bytes_read": 1523},
+        )
+
+        payload = json.loads(json.dumps(asdict(step)))
+
+        assert payload["planned_input"] == {
+            "tool_name": "read_file",
+            "path": "~/.wairu/config.toml",
+        }
+        assert payload["resolved_context"] == {"path": "/home/araray/.wairu/config.toml"}
+        assert payload["output"] == {"status": "ok", "bytes_read": 1523}
 
 
 class TestSolverDecision:
@@ -332,6 +409,27 @@ class TestProactiveSolver:
         assert len(state.plan) == 2
         assert state.plan[0].description == "Step X"
 
+    async def test_prepare_with_typed_context_plan(self, solver):
+        context = {
+            "plan": [
+                {
+                    "description": "Read config",
+                    "planned_input": {"tool_name": "read_file", "path": "~/.wairu/config.toml"},
+                },
+                "Summarize findings",
+            ]
+        }
+
+        state = await solver.prepare("test", context=context)
+
+        assert state.plan[0].description == "Read config"
+        assert state.plan[0].planned_input == {
+            "tool_name": "read_file",
+            "path": "~/.wairu/config.toml",
+        }
+        assert state.plan[1].description == "Summarize findings"
+        assert state.plan[1].planned_input is None
+
     async def test_prepare_with_config_plan(self):
         from wairu.solvers.proactive import ProactiveSolver
 
@@ -370,6 +468,21 @@ class TestProactiveSolver:
         decision = await solver.after_iteration(state, 1, result)
         assert decision.action.value == "continue"
         assert state.plan[0].status == "done"
+        assert state.plan[0].resolved_context == {
+            "iteration": 1,
+            "phase": "act",
+            "step_index": 0,
+            "result_keys": ["iteration", "phase", "response", "tools_executed"],
+            "tools_executed_count": 1,
+        }
+        assert state.plan[0].output == {
+            "phase": "act",
+            "goal_complete": False,
+            "needs_escalation": False,
+            "has_response": True,
+            "tools_executed_count": 1,
+            "response_preview": "Step A done",
+        }
         assert state.plan[1].status == "active"
 
     async def test_after_iteration_plan_exhausted_enters_verification(self, solver):
@@ -656,7 +769,7 @@ class TestProactiveSolver:
             "response": "ran command",
             "tools_executed": [{"tool_name": "run_command"}],
         }
-        decision = await solver.after_iteration(state, 1, result)
+        await solver.after_iteration(state, 1, result)
 
         # Plan SHOULD advance — step A done, step B active
         assert state.plan[0].status == "done"
