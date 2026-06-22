@@ -25,6 +25,7 @@ import asyncio
 import logging
 import os
 import signal
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ from wairu.daemon.ipc import (
     Command,
     IPCRequest,
     IPCResponse,
+    activate_trace_context,
+    capture_trace_context,
     read_message,
     write_message,
 )
@@ -424,14 +427,18 @@ class DaemonServer:
         """Handle a single IPC client connection."""
         try:
             message = await read_message(reader)
+            activate_trace_context(message.trace_context)
 
-            if not isinstance(message, IPCRequest):
-                response = IPCResponse(
-                    id=message.id,
-                    error="Expected a request message",
-                )
-            else:
-                response = await self._handle_command(message)
+            with _ipc_dispatch_span(message):
+                if not isinstance(message, IPCRequest):
+                    response = IPCResponse(
+                        id=message.id,
+                        error="Expected a request message",
+                    )
+                else:
+                    response = await self._handle_command(message)
+
+                response.trace_context = capture_trace_context()
 
             await write_message(writer, response)
 
@@ -442,6 +449,7 @@ class DaemonServer:
             try:
                 error_resp = IPCResponse(
                     error=f"Internal error: {e}",
+                    trace_context=capture_trace_context(),
                 )
                 await write_message(writer, error_resp)
             except Exception:
@@ -684,6 +692,32 @@ class DaemonServer:
                 pass
 
         logger.info("Daemon stopped")
+
+
+def _ipc_dispatch_span(message: Any):
+    """Create a daemon IPC dispatch span when llmcore tracing is available."""
+    try:
+        from llmcore.tracing import create_span, get_tracer
+    except ImportError:
+        return nullcontext()
+
+    try:
+        raw_type = getattr(message, "type", "")
+        msg_type = getattr(raw_type, "value", str(raw_type))
+        command = str(getattr(message, "command", "") or "")
+        span_name = f"wairu.daemon.ipc.{command or msg_type or 'message'}"
+        return create_span(
+            get_tracer("wairu.daemon"),
+            span_name,
+            **{
+                "ipc.message_id": str(getattr(message, "id", "") or ""),
+                "ipc.message_type": msg_type,
+                "wairu.daemon.command": command,
+            },
+        )
+    except Exception as exc:
+        logger.debug("Failed to create daemon IPC span: %s", exc)
+        return nullcontext()
 
 
 def is_daemon_running(

@@ -12,9 +12,7 @@ import asyncio
 import json
 import os
 import struct
-import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -66,6 +64,19 @@ class TestIPCMessages:
         assert d["name"] == "iteration_complete"
         assert d["data"]["iter"] == 5
 
+    def test_trace_context_serializes_when_present(self):
+        """IPC messages include trace context only when a carrier is present."""
+        from wairu.daemon.ipc import IPCRequest
+
+        trace_context = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "tracestate": "vendor=value",
+        }
+        req = IPCRequest(id="abc", command="status", trace_context=trace_context)
+
+        assert req.to_dict()["trace_context"] == trace_context
+        assert "trace_context" not in IPCRequest(id="plain", command="status").to_dict()
+
     def test_message_to_bytes(self):
         """IPCMessage.to_bytes produces length-prefixed JSON."""
         from wairu.daemon.ipc import HEADER_FORMAT, HEADER_SIZE, IPCRequest
@@ -91,6 +102,42 @@ class TestIPCMessages:
         msg = parse_message({"type": "request", "id": "r1", "command": "stop", "params": {}})
         assert isinstance(msg, IPCRequest)
         assert msg.command == "stop"
+
+    def test_parse_message_preserves_trace_context(self):
+        """parse_message preserves the optional W3C trace carrier."""
+        from wairu.daemon.ipc import IPCRequest, parse_message
+
+        trace_context = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        }
+        msg = parse_message(
+            {
+                "type": "request",
+                "id": "r1",
+                "command": "status",
+                "params": {},
+                "trace_context": trace_context,
+            }
+        )
+
+        assert isinstance(msg, IPCRequest)
+        assert msg.trace_context == trace_context
+
+    def test_parse_message_drops_invalid_trace_context(self):
+        """Malformed trace carriers are ignored without rejecting the message."""
+        from wairu.daemon.ipc import parse_message
+
+        msg = parse_message(
+            {
+                "type": "request",
+                "id": "r1",
+                "command": "status",
+                "params": {},
+                "trace_context": "not-a-carrier",
+            }
+        )
+
+        assert msg.trace_context is None
 
     def test_parse_message_response(self):
         """parse_message returns IPCResponse for type=response."""
@@ -161,6 +208,37 @@ class TestIPCStreamIO:
         assert isinstance(msg, IPCRequest)
         assert msg.command == "status"
         assert msg.params == {"v": True}
+
+    @pytest.mark.asyncio
+    async def test_send_request_injects_trace_context(self):
+        """send_request injects the active trace carrier into outgoing requests."""
+        from wairu.daemon.ipc import IPCResponse, send_request
+
+        trace_context = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        }
+        reader = MagicMock()
+        writer = MagicMock()
+        writer.wait_closed = AsyncMock()
+        captured: dict[str, Any] = {}
+
+        async def fake_write(_writer, message):
+            captured["message"] = message
+
+        async def fake_read(_reader):
+            return IPCResponse(id=captured["message"].id, data={"pong": True})
+
+        with (
+            patch("asyncio.open_unix_connection", AsyncMock(return_value=(reader, writer))),
+            patch("wairu.daemon.ipc.capture_trace_context", return_value=trace_context),
+            patch("wairu.daemon.ipc.write_message", side_effect=fake_write),
+            patch("wairu.daemon.ipc.read_message", side_effect=fake_read),
+        ):
+            response = await send_request("/tmp/wairu.sock", "ping")
+
+        assert response.data == {"pong": True}
+        assert captured["message"].trace_context == trace_context
+        writer.close.assert_called_once()
 
 
 class TestCommand:
@@ -512,6 +590,39 @@ class TestDaemonServerCommandHandling:
         resp = await server._handle_command(req)
         assert resp.ok
         assert resp.data["goal_status"] == {"primary": "active"}
+
+    @pytest.mark.asyncio
+    async def test_ipc_client_handler_propagates_trace_context(self, server):
+        """Client handler activates inbound trace context and returns a carrier."""
+        from wairu.daemon.ipc import IPCRequest
+
+        inbound = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        }
+        outbound = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-1111111111111111-01",
+        }
+        request = IPCRequest(id="r1", command="ping", trace_context=inbound)
+        writer = MagicMock()
+        writer.wait_closed = AsyncMock()
+        responses: list[Any] = []
+
+        async def fake_write(_writer, response):
+            responses.append(response)
+
+        with (
+            patch("wairu.daemon.server.read_message", AsyncMock(return_value=request)),
+            patch("wairu.daemon.server.write_message", side_effect=fake_write),
+            patch("wairu.daemon.server.activate_trace_context") as activate,
+            patch("wairu.daemon.server.capture_trace_context", return_value=outbound),
+        ):
+            await server._handle_ipc_client(MagicMock(), writer)
+
+        activate.assert_called_once_with(inbound)
+        assert responses[0].id == "r1"
+        assert responses[0].data == {"pong": True}
+        assert responses[0].trace_context == outbound
+        writer.close.assert_called_once()
 
 
 class TestDaemonServerStatus:
