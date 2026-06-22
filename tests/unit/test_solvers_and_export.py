@@ -59,6 +59,7 @@ class TestSolverState:
         assert all(step.planned_input is None for step in state.plan)
         assert all(step.resolved_context is None for step in state.plan)
         assert all(step.output is None for step in state.plan)
+        assert all(step.kind == "generic" for step in state.plan)
 
     def test_set_plan_typed(self):
         from wairu.solvers.base import SolverState
@@ -68,6 +69,7 @@ class TestSolverState:
             [
                 {
                     "description": "Read config",
+                    "kind": "summarize",
                     "planned_input": {
                         "tool_name": "read_file",
                         "path": "~/.wairu/config.toml",
@@ -83,6 +85,8 @@ class TestSolverState:
             "tool_name": "read_file",
             "path": "~/.wairu/config.toml",
         }
+        assert state.plan[0].kind == "summarize"
+        assert state.plan[1].kind == "generic"
         assert state.plan[1].planned_input is None
         assert state.current_step_index == 0
 
@@ -192,6 +196,7 @@ class TestPlanStep:
         assert step.planned_input is None
         assert step.resolved_context is None
         assert step.output is None
+        assert step.kind == "generic"
 
     def test_trace_fields_are_json_serializable(self):
         from wairu.solvers.base import PlanStep
@@ -212,6 +217,89 @@ class TestPlanStep:
         }
         assert payload["resolved_context"] == {"path": "/home/araray/.wairu/config.toml"}
         assert payload["output"] == {"status": "ok", "bytes_read": 1523}
+
+
+class TestSummarizePlanSteps:
+    """Test objective-aware summarize step helpers."""
+
+    def test_make_summarize_step(self):
+        from wairu.solvers.base import make_summarize_step
+
+        step = make_summarize_step(
+            index=1,
+            source_ref="@last_observation",
+            summary_objective={"purpose": "enable next step", "max_tokens": 500},
+            strategy="extractive",
+            next_step_index=2,
+        )
+
+        assert step.index == 1
+        assert step.kind == "summarize"
+        assert step.status == "pending"
+        assert step.planned_input == {
+            "source_ref": "@last_observation",
+            "summary_objective": {"purpose": "enable next step", "max_tokens": 500},
+            "summarizer_strategy": "extractive",
+            "next_step_index": 2,
+        }
+
+    def test_maybe_insert_summarize_step_disabled_by_default(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["Read large file", "Analyze findings"])
+
+        inserted = state.maybe_insert_summarize_step(observation_tokens=50_000)
+
+        assert inserted is False
+        assert [step.kind for step in state.plan] == ["generic", "generic"]
+        assert state.current_step_index == 0
+
+    def test_maybe_insert_summarize_step_before_active_next_step(self):
+        from wairu.solvers.base import SolverState, SummarizePolicy
+
+        state = SolverState(goal="test")
+        state.set_plan(["Read large file", "Analyze findings"])
+        state.advance_step("read complete")
+
+        inserted = state.maybe_insert_summarize_step(
+            observation_tokens=50_000,
+            policy=SummarizePolicy(
+                enabled=True,
+                threshold_tokens=40_000,
+                summary_max_tokens=4_000,
+            ),
+        )
+
+        assert inserted is True
+        assert [step.index for step in state.plan] == [0, 1, 2]
+        assert state.plan[1].kind == "summarize"
+        assert state.plan[1].status == "active"
+        assert state.current_step_index == 1
+        assert state.plan[2].description == "Analyze findings"
+        assert state.plan[2].status == "pending"
+        assert state.plan[1].planned_input == {
+            "source_ref": "@last_observation",
+            "summary_objective": {
+                "purpose": "enable next step: Analyze findings",
+                "target_audience": "plan_step_2",
+                "max_tokens": 4_000,
+            },
+            "summarizer_strategy": "abstractive",
+            "next_step_index": 2,
+        }
+
+    def test_maybe_insert_summarize_step_avoids_duplicate_active_summary(self):
+        from wairu.solvers.base import SolverState, SummarizePolicy
+
+        policy = SummarizePolicy(enabled=True, threshold_tokens=40_000)
+        state = SolverState(goal="test")
+        state.set_plan(["Read large file", "Analyze findings"])
+        state.advance_step("read complete")
+
+        assert state.maybe_insert_summarize_step(50_000, policy) is True
+        assert state.maybe_insert_summarize_step(50_000, policy) is False
+        assert [step.kind for step in state.plan] == ["generic", "summarize", "generic"]
 
 
 class TestSolverDecision:
