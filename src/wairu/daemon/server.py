@@ -417,8 +417,9 @@ class DaemonServer:
     async def _run_ipc_server(self) -> None:
         """Run the Unix domain socket IPC server."""
         # Clean up stale socket
-        if await asyncio.to_thread(os.path.exists, self.socket_path):
-            await asyncio.to_thread(os.unlink, self.socket_path)
+        # Keep startup deterministic; executor-backed async file helpers can hang here.
+        if os.path.exists(self.socket_path):  # noqa: ASYNC240
+            os.unlink(self.socket_path)
 
         self._ipc_server = await asyncio.start_unix_server(
             self._handle_ipc_client,

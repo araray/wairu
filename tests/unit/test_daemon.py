@@ -286,6 +286,7 @@ class TestSessionCheckpoint:
         assert d["iteration"] == 5
         assert d["total_cost"] == 1.23
         assert d["status"] == "running"
+        assert d["extra"] == {}
 
     def test_from_dict_roundtrip(self):
         """from_dict(to_dict()) preserves all fields."""
@@ -304,6 +305,7 @@ class TestSessionCheckpoint:
             status="completed",
             goal_status={"primary": "done"},
             conversation_summary="All tests passed.",
+            extra={"execution_engine": "darwin", "approved_tools": ["run_command"]},
         )
         restored = SessionCheckpoint.from_dict(original.to_dict())
         assert restored.session_id == original.session_id
@@ -314,6 +316,22 @@ class TestSessionCheckpoint:
         assert restored.status == original.status
         assert restored.goal_status == original.goal_status
         assert restored.conversation_summary == original.conversation_summary
+        assert restored.extra == original.extra
+
+    def test_from_dict_accepts_legacy_checkpoint_without_extra(self):
+        """Older checkpoint files without extra metadata still load."""
+        from wairu.sessions.recovery import SessionCheckpoint
+
+        restored = SessionCheckpoint.from_dict(
+            {
+                "version": 1,
+                "session_id": "legacy",
+                "goal": "old checkpoint",
+            }
+        )
+
+        assert restored.session_id == "legacy"
+        assert restored.extra == {}
 
     def test_from_dict_unsupported_version(self):
         """from_dict raises ValueError for wrong version."""
@@ -455,6 +473,17 @@ class TestCreateCheckpointFromSession:
         session._model = "gpt-4o"
         session._max_iterations = 20
         session._max_cost_usd = 10.0
+        session.execution_engine = "darwin"
+        session._approved_tools = {"run_command"}
+        session._darwin_pending_tool_approval = [{"tool_name": "write_file"}]
+        session.get_darwin_state_snapshot = lambda: {
+            "session_id": "s99",
+            "resume_snapshot": {
+                "schema_version": "llmcore.enhanced_agent_state.v1",
+                "session_id": "s99",
+                "goal": "resume me",
+            },
+        }
         session.get_goal_status.return_value = {"primary": "active"}
 
         cp = create_checkpoint_from_session(session, status="running")
@@ -464,6 +493,10 @@ class TestCreateCheckpointFromSession:
         assert cp.total_cost == 2.5
         assert cp.status == "running"
         assert cp.goal_status == {"primary": "active"}
+        assert cp.extra["execution_engine"] == "darwin"
+        assert cp.extra["approved_tools"] == ["run_command"]
+        assert cp.extra["pending_tool_approval"] == [{"tool_name": "write_file"}]
+        assert cp.extra["darwin_state"]["resume_snapshot"]["goal"] == "resume me"
 
     def test_handles_missing_attributes(self):
         """Gracefully handles sessions missing optional attributes."""

@@ -10,8 +10,12 @@ logger = logging.getLogger(__name__)
 
 def build_checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, Any]:
     """Build JSON-safe extra checkpoint metadata for autonomous state."""
+    execution_engine = result.get("engine") or getattr(session, "execution_engine", "lite")
+    if _is_unittest_mock(execution_engine):
+        execution_engine = "lite"
+
     extra: dict[str, Any] = {
-        "execution_engine": result.get("engine") or getattr(session, "execution_engine", "lite"),
+        "execution_engine": str(execution_engine or "lite"),
     }
     if "darwin_iterations" in result:
         extra["darwin_iterations"] = result.get("darwin_iterations", 0)

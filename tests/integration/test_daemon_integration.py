@@ -9,9 +9,7 @@ Uses a real Unix domain socket with mock AutonomousSession.
 from __future__ import annotations
 
 import asyncio
-import os
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -238,6 +236,17 @@ class TestDaemonCheckpointing:
         mock_session._model = "mock-model"
         mock_session._max_iterations = 4
         mock_session._max_cost_usd = 10.0
+        mock_session.execution_engine = "darwin"
+        mock_session._approved_tools = {"run_command"}
+        mock_session._darwin_pending_tool_approval = [{"tool_name": "write_file"}]
+        mock_session.get_darwin_state_snapshot = lambda: {
+            "session_id": "cp_test",
+            "resume_snapshot": {
+                "schema_version": "llmcore.enhanced_agent_state.v1",
+                "session_id": "cp_test",
+                "goal": "checkpoint test",
+            },
+        }
         mock_session.get_goal_status.return_value = None
 
         # Each iteration returns a simple result
@@ -267,6 +276,10 @@ class TestDaemonCheckpointing:
         cp = await recovery.load_checkpoint("cp_test")
         assert cp is not None
         assert cp.status == "completed"
+        assert cp.extra["execution_engine"] == "darwin"
+        assert cp.extra["approved_tools"] == ["run_command"]
+        assert cp.extra["pending_tool_approval"] == [{"tool_name": "write_file"}]
+        assert cp.extra["darwin_state"]["resume_snapshot"]["goal"] == "checkpoint test"
 
 
 class TestDaemonRecovery:
