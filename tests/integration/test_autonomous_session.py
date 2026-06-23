@@ -585,7 +585,17 @@ class TestDarwinExecutionEngine:
                     top_score=0.9,
                     avg_score=0.8,
                     documents_used=["doc-a", "doc-b"],
-                    data={"collection": "docs"},
+                    data={
+                        "collection": "docs",
+                        "citations": [
+                            {
+                                "source": "src/auth.py",
+                                "chunk_id": "chunk-auth",
+                                "start_line": 7,
+                                "end_line": 11,
+                            }
+                        ],
+                    },
                 )
             )
             return SimpleNamespace(
@@ -619,7 +629,17 @@ class TestDarwinExecutionEngine:
                 "avg_score": 0.8,
                 "documents_used": ["doc-a", "doc-b"],
                 "tags": ["wairu", "darwin"],
-                "data": {"collection": "docs"},
+                "data": {
+                    "collection": "docs",
+                    "citations": [
+                        {
+                            "source": "src/auth.py",
+                            "chunk_id": "chunk-auth",
+                            "start_line": 7,
+                            "end_line": 11,
+                        }
+                    ],
+                },
             }
         ]
 
