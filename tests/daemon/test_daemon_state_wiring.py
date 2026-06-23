@@ -284,6 +284,37 @@ class TestDaemonStateRestore:
         assert server._session._total_cost == 0.33
         assert server._session._agent_state.session_id == "fly-resume-session"
 
+    def test_restore_session_from_recovery_checkpoint_uses_total_cost(self, tmp_path):
+        from types import SimpleNamespace
+
+        from wairu.daemon.server import DaemonServer
+
+        server = DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=tmp_path,
+        )
+        server._session = SimpleNamespace(
+            session_id="fresh-session",
+            _iteration=0,
+            _total_cost=0.0,
+            _agent_state=None,
+        )
+        state = SimpleNamespace(
+            session_id="recovery-session",
+            iteration=6,
+            total_cost=0.77,
+            extra={},
+        )
+
+        server._restore_session_from_state(state)
+
+        assert server._iteration_count == 6
+        assert server._total_cost == 0.77
+        assert server._session.session_id == "recovery-session"
+        assert server._session._iteration == 6
+        assert server._session._total_cost == 0.77
+
 
 class TestDaemonCheckpointHelpers:
     """Tests for daemon checkpoint metadata helpers."""

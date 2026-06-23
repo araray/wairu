@@ -324,11 +324,11 @@ class DaemonServer:
         if self._session is None:
             return
 
-        from wairu.sessions.state_restore import restore_session_from_state
+        from wairu.sessions.state_restore import restore_session_from_state, state_total_cost
 
         restore_session_from_state(self._session, state)
         self._iteration_count = int(getattr(state, "iteration", 0) or 0)
-        self._total_cost = float(getattr(state, "total_cost_usd", 0.0) or 0.0)
+        self._total_cost = state_total_cost(state)
 
     async def _run_autonomous_loop(self) -> None:
         """Run the autonomous iteration loop until completion or shutdown."""

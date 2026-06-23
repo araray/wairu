@@ -125,3 +125,27 @@ def test_restore_session_from_state_rehydrates_pending_darwin_action() -> None:
     assert session._agent_state.pending_validation is not None
     assert session._agent_state.pending_validation.proposed_action.id == "call-approve"
     assert session._darwin_resume_snapshot["pending_tool_call"]["name"] == "delete_file"
+
+
+def test_restore_session_from_recovery_checkpoint_uses_total_cost() -> None:
+    """RecoveryManager checkpoints store cost as total_cost, not total_cost_usd."""
+    from wairu.sessions.state_restore import restore_session_from_state
+
+    checkpoint = SimpleNamespace(
+        session_id="recovery-session",
+        iteration=3,
+        total_cost=0.55,
+        extra={},
+    )
+    session = SimpleNamespace(
+        session_id="old-session",
+        _iteration=0,
+        _total_cost=0.0,
+    )
+
+    restored = restore_session_from_state(session, checkpoint)
+
+    assert restored is False
+    assert session.session_id == "recovery-session"
+    assert session._iteration == 3
+    assert session._total_cost == 0.55

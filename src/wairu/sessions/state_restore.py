@@ -22,7 +22,7 @@ def restore_session_from_state(session: Any, state: Any) -> bool:
     if hasattr(session, "_iteration"):
         session._iteration = int(getattr(state, "iteration", 0) or 0)
     if hasattr(session, "_total_cost"):
-        session._total_cost = float(getattr(state, "total_cost_usd", 0.0) or 0.0)
+        session._total_cost = state_total_cost(state)
 
     extra = getattr(state, "extra", None)
     if not isinstance(extra, dict):
@@ -63,3 +63,11 @@ def restore_session_from_state(session: Any, state: Any) -> bool:
         session._agent_state = restored_state
     session._darwin_resume_snapshot = resume_snapshot
     return True
+
+
+def state_total_cost(state: Any) -> float:
+    """Return accumulated cost from StateManager or RecoveryManager state."""
+    value = getattr(state, "total_cost_usd", None)
+    if value is None:
+        value = getattr(state, "total_cost", 0.0)
+    return float(value or 0.0)
