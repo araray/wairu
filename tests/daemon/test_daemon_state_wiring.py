@@ -13,6 +13,7 @@ Covers:
 """
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -336,6 +337,59 @@ class TestDaemonCheckpointHelpers:
                 {"event_type": "context_failure", "error_type": "repeated_tool_failure"}
             ],
         }
+
+    def test_checkpoint_extra_uses_live_session_snapshot_and_approved_tools(self, tmp_path):
+        server = self._make_server(tmp_path)
+        server._session = SimpleNamespace(
+            execution_engine="darwin",
+            _approved_tools={"run_command", "write_file"},
+            _darwin_pending_tool_approval=[{"tool_name": "deploy"}],
+            get_darwin_state_snapshot=lambda: {
+                "session_id": "daemon-live",
+                "resume_snapshot": {
+                    "schema_version": "llmcore.enhanced_agent_state.v1",
+                    "session_id": "daemon-live",
+                    "goal": "keep daemon running",
+                },
+            },
+        )
+
+        extra = server._checkpoint_extra({})
+
+        assert extra["execution_engine"] == "darwin"
+        assert extra["approved_tools"] == ["run_command", "write_file"]
+        assert extra["pending_tool_approval"] == [{"tool_name": "deploy"}]
+        assert extra["darwin_state"]["resume_snapshot"]["goal"] == "keep daemon running"
+
+    @pytest.mark.asyncio
+    async def test_cleanup_shutdown_checkpoint_includes_live_session_state(self, tmp_path):
+        server = self._make_server(tmp_path)
+        server._iteration_count = 4
+        state_mgr = SimpleNamespace(checkpoint=AsyncMock())
+        server._state_mgr = state_mgr
+        server._session = SimpleNamespace(
+            session_id="daemon-session",
+            execution_engine="darwin",
+            close=AsyncMock(),
+            get_darwin_state_snapshot=lambda: {
+                "session_id": "daemon-live",
+                "resume_snapshot": {
+                    "schema_version": "llmcore.enhanced_agent_state.v1",
+                    "session_id": "daemon-live",
+                    "goal": "resume after shutdown",
+                },
+            },
+        )
+
+        await server._cleanup()
+
+        kwargs = state_mgr.checkpoint.await_args.kwargs
+        assert kwargs["session_id"] == "daemon-session"
+        assert kwargs["iteration"] == 4
+        assert kwargs["phase"] == "shutdown"
+        assert kwargs["extra"]["darwin_state"]["resume_snapshot"]["goal"] == (
+            "resume after shutdown"
+        )
 
 
 __all__ = []

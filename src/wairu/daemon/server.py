@@ -39,6 +39,7 @@ from wairu.daemon.ipc import (
     read_message,
     write_message,
 )
+from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.recovery import (
     RecoveryManager,
     create_checkpoint_from_session,
@@ -622,25 +623,7 @@ class DaemonServer:
 
     def _checkpoint_extra(self, result: dict[str, Any]) -> dict[str, Any]:
         """Build JSON-safe extra checkpoint metadata for daemon state."""
-        extra: dict[str, Any] = {
-            "execution_engine": result.get("engine")
-            or getattr(self._session, "execution_engine", "lite"),
-        }
-        if "darwin_iterations" in result:
-            extra["darwin_iterations"] = result.get("darwin_iterations", 0)
-        if "darwin_state" in result:
-            extra["darwin_state"] = result.get("darwin_state") or {}
-        if "darwin_iteration_summaries" in result:
-            extra["darwin_iteration_summaries"] = (
-                result.get("darwin_iteration_summaries") or []
-            )
-        if "pending_tool_approval" in result:
-            extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
-        if "darwin_observability_events" in result:
-            extra["darwin_observability_events"] = (
-                result.get("darwin_observability_events") or []
-            )
-        return extra
+        return build_checkpoint_extra(result, self._session)
 
     def _signal_shutdown(self) -> None:
         """Handle SIGTERM/SIGINT by requesting graceful shutdown."""
@@ -674,6 +657,7 @@ class DaemonServer:
                     session_id=session_id,
                     iteration=self._iteration_count,
                     phase="shutdown",
+                    extra=self._checkpoint_extra({}) if self._session is not None else None,
                 )
             except Exception as e:
                 logger.debug("Final state save error: %s", e)
@@ -703,16 +687,17 @@ class DaemonServer:
                 pass
 
         # Remove socket file
-        if await asyncio.to_thread(os.path.exists, self.socket_path):
+        # Keep shutdown deterministic; executor-backed async file helpers can hang here.
+        if os.path.exists(self.socket_path):  # noqa: ASYNC240
             try:
-                await asyncio.to_thread(os.unlink, self.socket_path)
+                os.unlink(self.socket_path)
             except Exception:
                 pass
 
         # Remove PID file
-        if await asyncio.to_thread(os.path.exists, self.pid_file):
+        if os.path.exists(self.pid_file):  # noqa: ASYNC240
             try:
-                await asyncio.to_thread(os.unlink, self.pid_file)
+                os.unlink(self.pid_file)
             except Exception:
                 pass
 
