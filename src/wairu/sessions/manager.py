@@ -814,12 +814,25 @@ class AutonomousSession:
                 self._llmcore,
                 config=api_config if isinstance(api_config, dict) else None,
             )
-            self._memory_backend = SemantiscanMemoryBackend(
-                retrieve_fn=self._semantiscan_api.retrieve,
-                collection=collection,
-                strategy=strategy,
-                default_kwargs=default_kwargs,
-            )
+            backend_kwargs = {
+                "retrieve_fn": self._semantiscan_api.retrieve,
+                "collection": collection,
+                "strategy": strategy,
+                "default_kwargs": default_kwargs,
+            }
+            consolidate_fn = getattr(self._semantiscan_api, "memory_consolidate", None)
+            if callable(consolidate_fn):
+                backend_kwargs["consolidate_fn"] = consolidate_fn
+            try:
+                self._memory_backend = SemantiscanMemoryBackend(**backend_kwargs)
+            except TypeError as exc:
+                if "consolidate_fn" not in backend_kwargs or not self._factory_rejected_keyword(
+                    exc,
+                    "consolidate_fn",
+                ):
+                    raise
+                backend_kwargs.pop("consolidate_fn", None)
+                self._memory_backend = SemantiscanMemoryBackend(**backend_kwargs)
             logger.info(
                 "Semantiscan memory backend initialized: collection=%s strategy=%s",
                 collection,

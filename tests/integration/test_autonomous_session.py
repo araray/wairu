@@ -956,7 +956,10 @@ class TestDarwinExecutionEngine:
     ):
         """SemantiscanAPI.from_llmcore() is adapted into Darwin memory backend."""
         llmcore = SimpleNamespace(name="llmcore")
-        api_instance = SimpleNamespace(retrieve=AsyncMock())
+        api_instance = SimpleNamespace(
+            retrieve=AsyncMock(),
+            memory_consolidate=AsyncMock(),
+        )
         api_calls = []
         backend_calls = []
 
@@ -1010,6 +1013,7 @@ class TestDarwinExecutionEngine:
         assert api_calls == [(llmcore, {"profile": "test"})]
         assert len(backend_calls) == 1
         assert backend_calls[0]["retrieve_fn"] is api_instance.retrieve
+        assert backend_calls[0]["consolidate_fn"] is api_instance.memory_consolidate
         assert backend_calls[0]["collection"] == "docs"
         assert backend_calls[0]["strategy"] == "sota"
         assert backend_calls[0]["default_kwargs"] == {
