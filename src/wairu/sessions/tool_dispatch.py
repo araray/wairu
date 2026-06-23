@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Callable, Coroutine, Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -58,40 +58,76 @@ def convert_tools_to_llmcore(
     llmcore_tools: list[Tool] = []
 
     for td in tool_definitions:
-        # Build JSON Schema "properties" from ToolDefinition.parameters
-        properties: dict[str, Any] = {}
-        required: list[str] = []
-
-        for param_name, param_info in td.parameters.items():
-            prop: dict[str, Any] = {
-                "type": param_info.get("type", "string"),
-            }
-            if "description" in param_info:
-                prop["description"] = param_info["description"]
-            if "default" in param_info:
-                prop["default"] = param_info["default"]
-
-            properties[param_name] = prop
-
-            if param_info.get("required", False):
-                required.append(param_name)
-
-        schema: dict[str, Any] = {
-            "type": "object",
-            "properties": properties,
-        }
-        if required:
-            schema["required"] = required
-
         llmcore_tools.append(
             Tool(
                 name=td.name,
                 description=td.description,
-                parameters=schema,
+                parameters=_parameters_to_json_schema(td.parameters),
             )
         )
 
     return llmcore_tools
+
+
+def _parameters_to_json_schema(parameters: Any) -> dict[str, Any]:
+    """Normalize Wairu tool parameters into an object JSON Schema."""
+    if not isinstance(parameters, dict):
+        return {"type": "object", "properties": {}}
+
+    if _is_object_schema(parameters):
+        schema = dict(parameters)
+        properties, required = _normalize_schema_properties(
+            schema.get("properties", {}),
+            schema.get("required", []),
+        )
+        schema["type"] = schema.get("type") or "object"
+        schema["properties"] = properties
+        if required:
+            schema["required"] = required
+        else:
+            schema.pop("required", None)
+        return schema
+
+    properties, required = _normalize_schema_properties(parameters, [])
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+    }
+    if required:
+        schema["required"] = required
+    return schema
+
+
+def _is_object_schema(parameters: dict[str, Any]) -> bool:
+    return parameters.get("type") == "object" and isinstance(parameters.get("properties"), dict)
+
+
+def _normalize_schema_properties(
+    raw_properties: Any,
+    raw_required: Any,
+) -> tuple[dict[str, Any], list[str]]:
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    if isinstance(raw_required, list):
+        required = [str(item) for item in raw_required]
+
+    if not isinstance(raw_properties, dict):
+        return properties, list(dict.fromkeys(required))
+
+    for param_name, param_info in raw_properties.items():
+        name = str(param_name)
+        if isinstance(param_info, dict):
+            prop = dict(param_info)
+        else:
+            prop = {"type": "string", "description": str(param_info)}
+
+        if "type" not in prop:
+            prop["type"] = "string"
+        if bool(prop.pop("required", False)):
+            required.append(name)
+        properties[name] = prop
+
+    return properties, list(dict.fromkeys(required))
 
 
 def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, Any]]:
