@@ -1008,6 +1008,125 @@ class TestDarwinExecutionEngine:
         assert "inspect_file" in think_prompt
         assert "calculate_sum" in think_prompt
 
+    async def test_darwin_run_uses_activity_protocol_for_wairu_plugin_tool(
+        self,
+        darwin_session,
+    ):
+        """Non-native-tool models can call Wairu plugin tools through XML fallback."""
+        from llmcore.api import LLMCore
+
+        provider_calls: list[dict[str, object]] = []
+
+        class FakeProvider:
+            default_model = "no-tools-model"
+
+            async def chat_completion(self, **kwargs):
+                provider_calls.append(kwargs)
+                if kwargs.get("tools") is not None:
+                    raise RuntimeError("Model no-tools-model does not support tools")
+
+                system_prompt = kwargs["context"][0].content
+                if "strategic planning agent" in system_prompt:
+                    return {
+                        "content": "1. Search code semantically\n2. Report findings",
+                        "usage": {"total_tokens": 5},
+                    }
+                if "native function calling is not available" in system_prompt:
+                    return {
+                        "content": """Use Wairu's search tool.
+
+<activity_request>
+    <activity>search_code</activity>
+    <parameters>
+        <query>Darwin memory</query>
+    </parameters>
+    <reasoning>Need semantic code matches.</reasoning>
+</activity_request>""",
+                        "usage": {"total_tokens": 9},
+                    }
+                if "safety validation agent" in system_prompt:
+                    return {
+                        "content": "APPROVED: yes\nCONFIDENCE: high\nCONCERNS: none\nSUGGESTIONS: none",
+                        "usage": {"total_tokens": 3},
+                    }
+                if "reflective AI agent" in system_prompt:
+                    return {
+                        "content": "PROGRESS: 0.8\nSTEP_COMPLETED: yes\nPLAN_NEEDS_UPDATE: no\nINSIGHTS: tool worked\nNEXT_FOCUS: report",
+                        "usage": {"total_tokens": 4},
+                    }
+                return {"content": "Final Answer: done", "usage": {"total_tokens": 1}}
+
+            def extract_response_content(self, response):
+                return response["content"]
+
+            def get_name(self):
+                return "fake"
+
+        class FakeProviderManager:
+            def __init__(self):
+                self.provider = FakeProvider()
+
+            def get_provider(self, _provider_name=None):
+                return self.provider
+
+            def get_default_provider_name(self):
+                return "fake"
+
+            def get_default_model(self):
+                return "no-tools-model"
+
+        async def search_code(query: str) -> str:
+            return f"found semantic matches for {query}"
+
+        search_tool = ToolDefinition(
+            name="search_code",
+            description="Search indexed code semantically",
+            parameters={"query": {"type": "string", "required": True}},
+            handler=search_code,
+        )
+
+        llmcore = LLMCore()
+        llmcore._provider_manager = FakeProviderManager()
+        llmcore._memory_manager = SimpleNamespace(
+            retrieve_relevant_context=AsyncMock(return_value=[]),
+            store_memory=AsyncMock(return_value=None),
+        )
+        llmcore._storage_manager = SimpleNamespace(
+            add_episode=AsyncMock(return_value=None),
+            get_episodes=AsyncMock(return_value=[]),
+        )
+        llmcore.config = SimpleNamespace(
+            get=lambda key, default=None: {
+                "capability_check": {"enabled": False},
+                "circuit_breaker": {"enabled": False},
+                "goals": {"classifier_enabled": False},
+                "tool_inventory": {"enabled": True},
+            }
+            if key == "agents"
+            else default
+        )
+
+        darwin_session.goal = "Search code for Darwin memory behavior"
+        darwin_session._llmcore = llmcore
+        darwin_session._plugin_registry = SimpleNamespace(get_all_tools=lambda: [search_tool])
+
+        await darwin_session._init_darwin_manager()
+        await darwin_session._register_darwin_plugin_tools()
+
+        result = await darwin_session.run_iteration()
+
+        activity_call = next(
+            call
+            for call in provider_calls
+            if call.get("tools") is None
+            and "native function calling is not available" in call["context"][0].content
+        )
+        assert "search_code" in activity_call["context"][1].content
+        assert result["phase"] == "darwin"
+        assert result["tools_executed"][0]["tool_name"] == "search_code"
+        assert result["tools_executed"][0]["success"] is True
+        assert "Darwin memory" in result["tools_executed"][0]["result"]
+
     async def test_darwin_tool_handler_records_pending_approval(self, darwin_session):
         """Approval-required Wairu tools surface through pending_tool_approval."""
         async def danger_tool(path: str) -> str:
