@@ -11,6 +11,7 @@ Manages session lifecycle for both interactive and autonomous modes:
   ResourceMonitor, EscalationManager) integration
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -1086,15 +1087,38 @@ class AutonomousSession:
             if not self._resource_monitor.can_proceed():
                 logger.warning("Resource constraints active — attempting to wait")
                 try:
-                    await self._resource_monitor.wait_for_resources(timeout=60)
+                    available = await self._resource_monitor.wait_for_resources(timeout=60)
                 except TimeoutError:
                     return "Resource constraints exceeded (CPU/memory/cost)"
+                if not available:
+                    return "Resource constraints exceeded (CPU/memory/cost)"
             if self._resource_monitor.should_throttle():
+                throttle_seconds = self._resource_throttle_wait_seconds()
+                if throttle_seconds > 0:
+                    logger.info(
+                        "Resource soft limit active — throttling for %.2fs",
+                        throttle_seconds,
+                    )
+                    await asyncio.sleep(throttle_seconds)
+                    return (
+                        "Throttling due to resource pressure "
+                        f"(waited {throttle_seconds:g}s)"
+                    )
                 return "Throttling due to resource pressure"
         except Exception as e:
             logger.debug(f"Resource check failed (non-fatal): {e}")
 
         return None
+
+    def _resource_throttle_wait_seconds(self) -> float:
+        """Return configured soft-throttle wait duration in seconds."""
+        autonomous = self._wairu_config_section("autonomous")
+        value = autonomous.get("resource_throttle_wait_seconds", 0.0)
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return min(max(seconds, 0.0), 300.0)
 
     async def _post_iteration(self, result: dict) -> None:
         """Post-iteration bookkeeping: update goals, recent context, resources."""

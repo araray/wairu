@@ -92,6 +92,10 @@ checkpoint_interval = 5
 # auto_abort: Abort on any escalation
 escalation_mode = "prompt"
 
+# Optional sleep before an iteration when ResourceMonitor reports soft pressure.
+# Set to 0.0 to only surface a warning without delaying the loop.
+resource_throttle_wait_seconds = 0.0
+
 # -----------------------------------------------------------------------------
 # Optional Grimoire Live-Bind Integration
 # -----------------------------------------------------------------------------
