@@ -135,6 +135,18 @@ overwrite_plugin_runes = true
 # Extra tags added to generated plugin runes.
 tool_tags = ["runtime"]
 
+# Ask Grimoire for intent-matched spells and Wairu-backed rune commands after
+# runtime plugin runes are registered. These are prompt/planning hints only;
+# Wairu plugin execution and HITL approval remain the action boundary.
+procedural_selection_enabled = true
+procedural_top_k = 5
+procedural_include_spells = true
+procedural_include_tools = true
+procedural_include_requires_approval = true
+procedural_max_tool_risk = ""
+procedural_tags = []
+procedural_prompt_context = true
+
 # -----------------------------------------------------------------------------
 # Optional Semantiscan Memory Integration
 # -----------------------------------------------------------------------------

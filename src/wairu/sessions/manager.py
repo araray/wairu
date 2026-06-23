@@ -357,6 +357,8 @@ class AutonomousSession:
         self._grimoire: Optional[Any] = None
         self._grimoire_prompt_registry: Optional[Any] = None
         self._grimoire_registered_rune_count = 0
+        self._grimoire_procedural_selector: Optional[Any] = None
+        self._grimoire_procedural_selection: Optional[Any] = None
         self._semantiscan_api: Optional[Any] = None
         self._memory_backend: Optional[Any] = None
         self._cognitive_cycle: Optional[Any] = None
@@ -449,6 +451,11 @@ class AutonomousSession:
 
         # 11. Optionally register Wairu plugin tools as in-memory Grimoire runes.
         await self._register_grimoire_plugin_tools()
+
+        # 12. Ask Grimoire for procedural spell/rune hints after runtime runes
+        # have been registered. Recommendations are prompt context only; Wairu
+        # plugin execution and approval remain the runtime boundary.
+        await self._refresh_grimoire_procedural_selection()
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls."""
@@ -1090,6 +1097,45 @@ class AutonomousSession:
         self._grimoire_registered_rune_count = count
         if count:
             logger.info("Registered %d Wairu plugin rune(s) with Grimoire", count)
+
+    async def _refresh_grimoire_procedural_selection(self) -> None:
+        """Refresh optional Grimoire procedural recommendations for this goal."""
+        self._grimoire_procedural_selector = None
+        self._grimoire_procedural_selection = None
+        if self._grimoire is None:
+            return
+
+        section = self._wairu_config_section("grimoire")
+        if section.get("procedural_selection_enabled", True) is False:
+            return
+
+        try:
+            from wairu.integrations.grimoire_procedural import (
+                GrimoireProceduralSelectionConfig,
+                GrimoireProceduralSelector,
+            )
+
+            config = GrimoireProceduralSelectionConfig.from_section(section)
+            selector = GrimoireProceduralSelector(
+                self._grimoire,
+                plugin_registry=self._plugin_registry,
+                config=config,
+            )
+            selection = await selector.select_for_goal(self.goal)
+        except Exception as e:
+            logger.warning("Grimoire procedural selection skipped: %s", e)
+            return
+
+        self._grimoire_procedural_selector = selector
+        self._grimoire_procedural_selection = selection
+        spell_count = len(getattr(selection, "spells", ()) or ())
+        tool_count = len(getattr(selection, "tools", ()) or ())
+        if spell_count or tool_count:
+            logger.info(
+                "Grimoire procedural selection found %d spell(s), %d tool(s)",
+                spell_count,
+                tool_count,
+            )
 
     # ------------------------------------------------------------------
     # Iteration loop
@@ -2062,7 +2108,32 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"Failed to append plugin tools to prompt: {e}")
 
+        grimoire_context = self._format_grimoire_procedural_prompt_context()
+        if grimoire_context:
+            prompt += f"\n\n{grimoire_context}"
+
         return prompt
+
+    def _format_grimoire_procedural_prompt_context(self) -> str:
+        """Format optional Grimoire procedural hints for the system prompt."""
+        selector = self._grimoire_procedural_selector
+        selection = self._grimoire_procedural_selection
+        if selector is None or selection is None:
+            return ""
+
+        config = getattr(selector, "config", None)
+        if config is not None and not bool(getattr(config, "prompt_context", True)):
+            return ""
+
+        formatter = getattr(selector, "format_prompt_context", None)
+        if not callable(formatter):
+            return ""
+
+        try:
+            return str(formatter(selection) or "")
+        except Exception as e:
+            logger.debug("Failed to format Grimoire procedural context: %s", e)
+            return ""
 
     # ------------------------------------------------------------------
     # Plan, status & cleanup
@@ -2159,6 +2230,15 @@ class AutonomousSession:
                 "has_grimoire": self._grimoire is not None,
                 "has_grimoire_prompt_registry": self._grimoire_prompt_registry is not None,
                 "grimoire_registered_rune_count": self._grimoire_registered_rune_count,
+                "has_grimoire_procedural_selection": (
+                    self._grimoire_procedural_selection is not None
+                ),
+                "grimoire_procedural_spell_count": len(
+                    getattr(self._grimoire_procedural_selection, "spells", ()) or ()
+                ),
+                "grimoire_procedural_tool_count": len(
+                    getattr(self._grimoire_procedural_selection, "tools", ()) or ()
+                ),
                 "has_semantiscan_memory_backend": self._memory_backend is not None,
                 "has_synthesizer": self._context_synthesizer is not None,
                 "has_resource_monitor": self._resource_monitor is not None,

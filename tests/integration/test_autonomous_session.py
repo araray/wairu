@@ -1474,12 +1474,96 @@ class TestDarwinExecutionEngine:
             )
         ]
 
+    async def test_refreshes_grimoire_procedural_selection(self, darwin_session):
+        """Wairu asks Grimoire for procedural hints without bypassing plugin tools."""
+        async def read_file(path: str) -> str:
+            return path
+
+        tool_def = ToolDefinition(
+            name="read_file",
+            description="Read a file",
+            parameters={"path": {"type": "string", "required": True}},
+            handler=read_file,
+        )
+
+        class FakeGrimoire:
+            async def find_by_intent(self, query, **kwargs):
+                assert query == darwin_session.goal
+                assert kwargs["top_k"] == 1
+                return [
+                    SimpleNamespace(
+                        spell=SimpleNamespace(
+                            id="engineering/root_cause",
+                            name="Root Cause",
+                            version="1.0.0",
+                            description="Analyze a bug",
+                            tags=[],
+                            suggests_runes=[],
+                            required_variables=lambda: {},
+                        ),
+                        score=0.8,
+                        highlight="Root cause analysis",
+                    )
+                ]
+
+            async def find_tools_by_intent(self, query, **kwargs):
+                assert query == darwin_session.goal
+                assert kwargs["top_k"] == 3
+                return [
+                    SimpleNamespace(
+                        rune=SimpleNamespace(
+                            id="wairu/plugins/shell/read_file",
+                            name="shell.read_file",
+                            description="Read a file",
+                            tags=["runtime"],
+                            risk_level=SimpleNamespace(value="low"),
+                            permissions=[],
+                            requires_approval=False,
+                            mappings={"wairu.tool": "read_file"},
+                        ),
+                        command=SimpleNamespace(
+                            name="read_file",
+                            summary="Read project files",
+                            risk_level=None,
+                            requires_approval=False,
+                            execution_target="local",
+                        ),
+                        score=0.9,
+                        highlight="Read files before changing code",
+                    )
+                ]
+
+        darwin_session._grimoire = FakeGrimoire()
+        darwin_session._plugin_registry = SimpleNamespace(get_all_tools=lambda: [tool_def])
+        darwin_session._runtime_config = {
+            "wairu": {
+                "grimoire": {
+                    "procedural_top_k": 1,
+                    "procedural_prompt_context": True,
+                }
+            }
+        }
+
+        await darwin_session._refresh_grimoire_procedural_selection()
+
+        selection = darwin_session._grimoire_procedural_selection
+        assert len(selection.spells) == 1
+        assert len(selection.tools) == 1
+        assert selection.tools[0].tool_name == "read_file"
+        prompt_context = darwin_session._format_grimoire_procedural_prompt_context()
+        assert "engineering/root_cause" in prompt_context
+        assert "read_file via wairu/plugins/shell/read_file::read_file" in prompt_context
+
     async def test_goal_status_reports_grimoire_bridge(self, darwin_session):
         """Goal status includes optional Grimoire bridge state."""
         darwin_session._goal_manager = SimpleNamespace()
         darwin_session._grimoire = SimpleNamespace()
         darwin_session._grimoire_prompt_registry = SimpleNamespace()
         darwin_session._grimoire_registered_rune_count = 3
+        darwin_session._grimoire_procedural_selection = SimpleNamespace(
+            spells=[SimpleNamespace()],
+            tools=[SimpleNamespace(), SimpleNamespace()],
+        )
         darwin_session._memory_backend = SimpleNamespace()
 
         status = darwin_session.get_goal_status()
@@ -1488,6 +1572,9 @@ class TestDarwinExecutionEngine:
         assert status["has_grimoire"] is True
         assert status["has_grimoire_prompt_registry"] is True
         assert status["grimoire_registered_rune_count"] == 3
+        assert status["has_grimoire_procedural_selection"] is True
+        assert status["grimoire_procedural_spell_count"] == 1
+        assert status["grimoire_procedural_tool_count"] == 2
         assert status["has_semantiscan_memory_backend"] is True
 
 

@@ -240,6 +240,18 @@ class TestConfigContent:
         assert inventory["max_description_chars"] == 180
         assert inventory["include_parameters"] is False
 
+    def test_config_exposes_grimoire_procedural_selection(self):
+        """Default config keeps Grimoire procedural selection as prompt hints."""
+        config = load_default_config()
+
+        grimoire = config.get("wairu", {}).get("grimoire", {})
+
+        assert grimoire["procedural_selection_enabled"] is True
+        assert grimoire["procedural_top_k"] == 5
+        assert grimoire["procedural_include_spells"] is True
+        assert grimoire["procedural_include_tools"] is True
+        assert grimoire["procedural_prompt_context"] is True
+
 
 class TestConfigValidation:
     """Test configuration validation and parsing."""
