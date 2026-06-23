@@ -385,6 +385,21 @@ class TestReactiveSolver:
 
         decision = await solver.after_iteration(state, 1, result)
         assert decision.action.value == "complete"
+        assert "Parsed GOAL_COMPLETE" in decision.reason
+
+    async def test_after_iteration_ignores_completion_signal_inside_think(self, solver):
+        state = await solver.prepare("test")
+        result = {
+            "iteration": 1,
+            "response": (
+                "<think>I should say GOAL_COMPLETE when done, but I am not done.</think>\n"
+                "Still inspecting files."
+            ),
+            "phase": "think",
+        }
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
 
     async def test_after_iteration_escalation_flag(self, solver):
         state = await solver.prepare("test")
@@ -400,10 +415,36 @@ class TestReactiveSolver:
 
     async def test_after_iteration_escalation_keyword(self, solver):
         state = await solver.prepare("test")
-        result = {"iteration": 1, "response": "I NEEDS_ESCALATION for this", "phase": "think"}
+        result = {"iteration": 1, "response": "I NEEDS_ESCALATION: for this", "phase": "think"}
 
         decision = await solver.after_iteration(state, 1, result)
         assert decision.action.value == "escalate"
+        assert decision.reason == "for this"
+
+    async def test_after_iteration_ignores_escalation_signal_inside_think(self, solver):
+        state = await solver.prepare("test")
+        result = {
+            "iteration": 1,
+            "response": (
+                "<think>If blocked, I should say NEEDS_ESCALATION.</think>\n"
+                "Trying the next command."
+            ),
+            "phase": "think",
+        }
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
+
+    async def test_after_iteration_marker_substrings_do_not_trigger(self, solver):
+        state = await solver.prepare("test")
+        result = {
+            "iteration": 1,
+            "response": "This is NOT_GOAL_COMPLETE and NEEDS_ESCALATION_PENDING",
+            "phase": "think",
+        }
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
 
     async def test_after_iteration_error_tracking(self, solver):
         state = await solver.prepare("test")
@@ -1508,16 +1549,16 @@ class TestSolverExportIntegration:
 
 
 __all__ = [
-    "TestSolverState",
-    "TestPlanStep",
-    "TestSolverDecision",
-    "TestReactiveSolver",
-    "TestProactiveSolver",
-    "TestHybridSolver",
     "TestCreateSolver",
-    "TestIterationRecord",
-    "TestSessionTranscript",
-    "TestSessionExporter",
     "TestCreateTranscriptFromSession",
+    "TestHybridSolver",
+    "TestIterationRecord",
+    "TestPlanStep",
+    "TestProactiveSolver",
+    "TestReactiveSolver",
+    "TestSessionExporter",
+    "TestSessionTranscript",
+    "TestSolverDecision",
     "TestSolverExportIntegration",
+    "TestSolverState",
 ]
