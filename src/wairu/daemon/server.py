@@ -165,6 +165,7 @@ class DaemonServer:
                 try:
                     prev_state = await self._state_mgr.load()
                     if not prev_state.is_empty:
+                        self._restore_session_from_state(prev_state)
                         logger.info(
                             "Resuming from iteration %d, phase: %s",
                             prev_state.iteration,
@@ -311,6 +312,17 @@ class DaemonServer:
             logger.debug("StateManager not available — iteration state disabled")
         except Exception as e:
             logger.debug("StateManager init failed (non-fatal): %s", e)
+
+    def _restore_session_from_state(self, state: Any) -> None:
+        """Apply persisted autonomous state to the live session and daemon counters."""
+        if self._session is None:
+            return
+
+        from wairu.sessions.state_restore import restore_session_from_state
+
+        restore_session_from_state(self._session, state)
+        self._iteration_count = int(getattr(state, "iteration", 0) or 0)
+        self._total_cost = float(getattr(state, "total_cost_usd", 0.0) or 0.0)
 
     async def _run_autonomous_loop(self) -> None:
         """Run the autonomous iteration loop until completion or shutdown."""

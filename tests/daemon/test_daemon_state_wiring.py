@@ -235,6 +235,53 @@ class TestDaemonExecutionEngineWiring:
         )
 
 
+class TestDaemonStateRestore:
+    """Tests daemon resume applies loaded StateManager data."""
+
+    def test_restore_session_from_state_updates_session_and_loop_metrics(self, tmp_path):
+        from types import SimpleNamespace
+
+        from wairu.daemon.server import DaemonServer
+
+        server = DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=tmp_path,
+        )
+        server._session = SimpleNamespace(
+            session_id="fresh-session",
+            _iteration=0,
+            _total_cost=0.0,
+            _agent_state=None,
+        )
+        state = SimpleNamespace(
+            session_id="resume-session",
+            iteration=4,
+            total_cost_usd=0.33,
+            extra={
+                "darwin_state": {
+                    "resume_snapshot": {
+                        "schema_version": "llmcore.enhanced_agent_state.v1",
+                        "session_id": "fly-resume-session",
+                        "goal": "continue daemon work",
+                        "plan": ["continue"],
+                        "plan_steps_status": ["pending"],
+                        "current_plan_step_index": 0,
+                    }
+                }
+            },
+        )
+
+        server._restore_session_from_state(state)
+
+        assert server._iteration_count == 4
+        assert server._total_cost == 0.33
+        assert server._session.session_id == "resume-session"
+        assert server._session._iteration == 4
+        assert server._session._total_cost == 0.33
+        assert server._session._agent_state.session_id == "fly-resume-session"
+
+
 class TestDaemonCheckpointHelpers:
     """Tests for daemon checkpoint metadata helpers."""
 

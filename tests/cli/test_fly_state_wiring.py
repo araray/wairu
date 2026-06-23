@@ -116,4 +116,69 @@ class TestFlyCheckpointHelpers:
         }
 
 
+class TestSessionStateRestore:
+    """Tests shared autonomous state restoration used by fly and daemon."""
+
+    def test_restores_wairu_counters_and_darwin_agent_state(self):
+        from wairu.sessions.state_restore import restore_session_from_state
+
+        session = SimpleNamespace(
+            session_id="fresh-session",
+            _iteration=0,
+            _total_cost=0.0,
+            _agent_state=None,
+        )
+        state = SimpleNamespace(
+            session_id="resume-session",
+            iteration=7,
+            total_cost_usd=0.42,
+            extra={
+                "darwin_state": {
+                    "resume_snapshot": {
+                        "schema_version": "llmcore.enhanced_agent_state.v1",
+                        "session_id": "fly-resume-session",
+                        "goal": "continue work",
+                        "plan": ["inspect", "edit"],
+                        "plan_steps_status": ["completed", "pending"],
+                        "current_plan_step_index": 1,
+                        "metrics": {
+                            "iteration_count": 6,
+                            "total_tokens_used": 123,
+                            "total_tool_calls": 2,
+                        },
+                    }
+                }
+            },
+        )
+
+        restored = restore_session_from_state(session, state)
+
+        assert restored is True
+        assert session.session_id == "resume-session"
+        assert session._iteration == 7
+        assert session._total_cost == 0.42
+        assert session._agent_state.session_id == "fly-resume-session"
+        assert session._agent_state.plan == ["inspect", "edit"]
+        assert session._agent_state.current_plan_step_index == 1
+        assert session._agent_state.total_tokens_used == 123
+
+    def test_restores_wairu_counters_without_darwin_snapshot(self):
+        from wairu.sessions.state_restore import restore_session_from_state
+
+        session = SimpleNamespace(session_id="fresh", _iteration=0, _total_cost=0.0)
+        state = SimpleNamespace(
+            session_id="resume-session",
+            iteration=3,
+            total_cost_usd=0.11,
+            extra={},
+        )
+
+        restored = restore_session_from_state(session, state)
+
+        assert restored is False
+        assert session.session_id == "resume-session"
+        assert session._iteration == 3
+        assert session._total_cost == 0.11
+
+
 __all__ = []

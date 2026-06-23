@@ -588,40 +588,9 @@ def _checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, Any]:
 
 def _restore_session_from_state(session: Any, state: Any) -> None:
     """Restore Wairu and Darwin runtime fields from autonomous state."""
-    session_id = getattr(state, "session_id", None)
-    if session_id:
-        session.session_id = session_id
+    from wairu.sessions.state_restore import restore_session_from_state
 
-    if hasattr(session, "_iteration"):
-        session._iteration = int(getattr(state, "iteration", 0) or 0)
-    if hasattr(session, "_total_cost"):
-        session._total_cost = float(getattr(state, "total_cost_usd", 0.0) or 0.0)
-
-    extra = getattr(state, "extra", None)
-    if not isinstance(extra, dict):
-        return
-
-    darwin_state = extra.get("darwin_state")
-    if not isinstance(darwin_state, dict):
-        return
-
-    resume_snapshot = darwin_state.get("resume_snapshot")
-    if not isinstance(resume_snapshot, dict) and darwin_state.get("schema_version"):
-        resume_snapshot = darwin_state
-    if not isinstance(resume_snapshot, dict):
-        return
-
-    try:
-        from llmcore.agents.cognitive import EnhancedAgentState
-
-        restored_state = EnhancedAgentState.from_resume_snapshot(resume_snapshot)
-    except Exception as exc:
-        logger.debug("Darwin agent state restore skipped: %s", exc)
-        return
-
-    if hasattr(session, "_agent_state"):
-        session._agent_state = restored_state
-    session._darwin_resume_snapshot = resume_snapshot
+    restore_session_from_state(session, state)
 
 
 async def _show_plan(session, goal: str) -> None:
