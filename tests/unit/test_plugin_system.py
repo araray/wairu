@@ -246,6 +246,22 @@ class TestToolDecorator:
         assert td.requires_approval is True
         assert td.risk_level == "high"
 
+    def test_runtime_metadata(self):
+        @tool(
+            description="Read config",
+            permissions=["read_fs"],
+            execution_target="local",
+            tags=["config", "safe-read"],
+        )
+        async def read_config(self, path: str) -> str:
+            return path
+
+        td = read_config._tool_definition
+
+        assert td.permissions == ["read_fs"]
+        assert td.execution_target == "local"
+        assert td.tags == ["config", "safe-read"]
+
     def test_unannotated_defaults_to_string(self):
         @tool(description="No annotation")
         async def no_ann(self, x) -> None:

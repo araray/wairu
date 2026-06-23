@@ -989,6 +989,15 @@ class AutonomousSession:
         owasp = getattr(tool_def, "owasp", None)
         if owasp:
             metadata["owasp"] = [str(item) for item in owasp]
+        permissions = getattr(tool_def, "permissions", None)
+        if permissions:
+            metadata["permissions"] = [str(item) for item in permissions]
+        execution_target = getattr(tool_def, "execution_target", None)
+        if execution_target:
+            metadata["execution_target"] = str(execution_target)
+        tags = getattr(tool_def, "tags", None)
+        if tags:
+            metadata["tags"] = [str(item) for item in tags]
         return metadata
 
     @staticmethod

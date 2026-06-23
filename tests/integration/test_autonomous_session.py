@@ -1140,6 +1140,9 @@ class TestDarwinExecutionEngine:
             requires_approval=True,
             risk_level="high",
             owasp=["A03:2021-Injection"],
+            permissions=["write_fs"],
+            execution_target="local",
+            tags=["filesystem"],
         )
         implementations = {}
         tool_manager = self.FakeDarwinToolManager(implementations)
@@ -1152,6 +1155,9 @@ class TestDarwinExecutionEngine:
         blocked = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
         assert blocked.is_error is True
         assert tool_manager._tool_metadata["danger_tool"]["owasp"] == ["A03:2021-Injection"]
+        assert tool_manager._tool_metadata["danger_tool"]["permissions"] == ["write_fs"]
+        assert tool_manager._tool_metadata["danger_tool"]["execution_target"] == "local"
+        assert tool_manager._tool_metadata["danger_tool"]["tags"] == ["filesystem"]
         assert darwin_session._darwin_pending_tool_approval == [
             {
                 "tool_name": "danger_tool",

@@ -52,6 +52,10 @@ class ToolDefinition:
         requires_approval: Whether HITL approval is needed before execution.
         risk_level: Risk classification -- ``"low"``, ``"medium"``, or ``"high"``.
         owasp: Optional OWASP category tags related to the tool's risk surface.
+        permissions: Semantic capability permissions such as ``"read_fs"``.
+        execution_target: Optional execution locality hint such as ``"local"``
+            or ``"remote"``.
+        tags: Additional tool-level discovery tags.
     """
 
     name: str
@@ -61,6 +65,9 @@ class ToolDefinition:
     requires_approval: bool = False
     risk_level: str = "low"
     owasp: list[str] = field(default_factory=list)
+    permissions: list[str] = field(default_factory=list)
+    execution_target: str | None = None
+    tags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -137,6 +144,9 @@ def tool(
     requires_approval: bool = False,
     risk_level: str = "low",
     owasp: list[str] | None = None,
+    permissions: list[str] | None = None,
+    execution_target: str | None = None,
+    tags: list[str] | None = None,
 ) -> Callable[..., Any]:
     """Decorator to mark a plugin method as an agent-callable tool.
 
@@ -150,6 +160,10 @@ def tool(
         requires_approval: Whether HITL approval is needed.
         risk_level: Risk level -- ``"low"``, ``"medium"``, or ``"high"``.
         owasp: Optional OWASP category tags related to the tool's risk surface.
+        permissions: Semantic capability permissions such as ``"read_fs"``.
+        execution_target: Optional execution locality hint such as ``"local"``
+            or ``"remote"``.
+        tags: Additional tool-level discovery tags.
 
     Example::
 
@@ -202,6 +216,9 @@ def tool(
             requires_approval=requires_approval,
             risk_level=risk_level,
             owasp=list(owasp or []),
+            permissions=list(permissions or []),
+            execution_target=execution_target,
+            tags=list(tags or []),
         )
 
         @functools.wraps(func)
