@@ -903,6 +903,111 @@ class TestDarwinExecutionEngine:
         assert implementation_key in implementations
         assert implementations[implementation_key] is implementation
 
+    async def test_darwin_run_uses_llmcore_tool_inventory_schema_cap(self, darwin_session):
+        """Real llmcore Darwin runs cap native schemas while prompt inventory stays broad."""
+        from llmcore.api import LLMCore
+
+        provider_calls: list[dict[str, object]] = []
+
+        class FakeProvider:
+            default_model = "fake-model"
+
+            async def chat_completion(self, **kwargs):
+                provider_calls.append(kwargs)
+                if kwargs.get("tools") is not None:
+                    return {
+                        "content": "Thought: enough context.\nFinal Answer: inspected.",
+                        "usage": {"total_tokens": 7},
+                    }
+                return {
+                    "content": "1. Inspect the target file path\n2. Report findings",
+                    "usage": {"total_tokens": 5},
+                }
+
+            def extract_response_content(self, response):
+                return response["content"]
+
+            def get_name(self):
+                return "fake"
+
+        class FakeProviderManager:
+            def __init__(self):
+                self.provider = FakeProvider()
+
+            def get_provider(self, _provider_name=None):
+                return self.provider
+
+            def get_default_provider_name(self):
+                return "fake"
+
+            def get_default_model(self):
+                return "fake-model"
+
+        async def inspect_file(path: str) -> str:
+            return f"inspected {path}"
+
+        async def calculate_sum(expression: str) -> str:
+            return expression
+
+        inspect_tool = ToolDefinition(
+            name="inspect_file",
+            description="Inspect file contents and metadata by path",
+            parameters={"path": {"type": "string", "required": True}},
+            handler=inspect_file,
+        )
+        calculate_tool = ToolDefinition(
+            name="calculate_sum",
+            description="Add numbers together from an expression",
+            parameters={"expression": {"type": "string", "required": True}},
+            handler=calculate_sum,
+        )
+
+        llmcore = LLMCore()
+        llmcore._provider_manager = FakeProviderManager()
+        llmcore._memory_manager = SimpleNamespace(
+            retrieve_relevant_context=AsyncMock(return_value=[]),
+            store_memory=AsyncMock(return_value=None),
+        )
+        llmcore._storage_manager = SimpleNamespace(
+            add_episode=AsyncMock(return_value=None),
+            get_episodes=AsyncMock(return_value=[]),
+        )
+        llmcore.config = SimpleNamespace(
+            get=lambda key, default=None: {
+                "capability_check": {"enabled": False},
+                "circuit_breaker": {"enabled": False},
+                "goals": {"classifier_enabled": False},
+                "tool_inventory": {
+                    "enabled": True,
+                    "max_description_chars": 120,
+                    "max_native_tool_schemas": 1,
+                },
+            }
+            if key == "agents"
+            else default
+        )
+
+        darwin_session.goal = "Inspect file contents and report findings"
+        darwin_session._llmcore = llmcore
+        darwin_session._plugin_registry = SimpleNamespace(
+            get_all_tools=lambda: [calculate_tool, inspect_tool]
+        )
+
+        await darwin_session._init_darwin_manager()
+        await darwin_session._register_darwin_plugin_tools()
+
+        result = await darwin_session.run_iteration()
+
+        think_call = next(call for call in provider_calls if call.get("tools") is not None)
+        native_tools = think_call["tools"]
+        think_prompt = think_call["context"][1].content
+        assert result["phase"] == "darwin"
+        assert result["response"] == "inspected."
+        assert len(native_tools) == 1
+        assert native_tools[0].name == "inspect_file"
+        assert "inspect_file" in think_prompt
+        assert "calculate_sum" in think_prompt
+
     async def test_darwin_tool_handler_records_pending_approval(self, darwin_session):
         """Approval-required Wairu tools surface through pending_tool_approval."""
         async def danger_tool(path: str) -> str:
