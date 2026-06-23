@@ -336,7 +336,9 @@ class TestDarwinExecutionEngine:
 
         assert darwin_session.execution_engine == "darwin"
         assert darwin_session._darwin_manager is manager
-        llmcore.create_enhanced_agent_manager.assert_called_once_with()
+        llmcore.create_enhanced_agent_manager.assert_called_once()
+        call_kwargs = llmcore.create_enhanced_agent_manager.call_args.kwargs
+        assert call_kwargs["observability"].enabled is True
 
     async def test_init_darwin_manager_passes_grimoire_prompt_registry(
         self,
@@ -353,9 +355,10 @@ class TestDarwinExecutionEngine:
         await darwin_session._init_darwin_manager()
 
         assert darwin_session._darwin_manager is manager
-        llmcore.create_enhanced_agent_manager.assert_called_once_with(
-            prompt_registry=prompt_registry
-        )
+        llmcore.create_enhanced_agent_manager.assert_called_once()
+        call_kwargs = llmcore.create_enhanced_agent_manager.call_args.kwargs
+        assert call_kwargs["prompt_registry"] is prompt_registry
+        assert call_kwargs["observability"].enabled is True
 
     async def test_init_darwin_manager_passes_memory_backend(self, darwin_session):
         """Darwin receives the optional external memory backend."""
@@ -369,9 +372,32 @@ class TestDarwinExecutionEngine:
         await darwin_session._init_darwin_manager()
 
         assert darwin_session._darwin_manager is manager
-        llmcore.create_enhanced_agent_manager.assert_called_once_with(
-            memory_backend=memory_backend
-        )
+        llmcore.create_enhanced_agent_manager.assert_called_once()
+        call_kwargs = llmcore.create_enhanced_agent_manager.call_args.kwargs
+        assert call_kwargs["memory_backend"] is memory_backend
+        assert call_kwargs["observability"].enabled is True
+
+    async def test_init_darwin_manager_retries_without_observability_for_old_factory(
+        self,
+        darwin_session,
+    ):
+        """Older llmcore facades still work when they reject observability."""
+        manager = MagicMock()
+
+        def factory(**kwargs):
+            if "observability" in kwargs:
+                raise TypeError("got an unexpected keyword argument 'observability'")
+            return manager
+
+        llmcore = MagicMock()
+        llmcore.create_enhanced_agent_manager = MagicMock(side_effect=factory)
+        darwin_session._llmcore = llmcore
+
+        await darwin_session._init_darwin_manager()
+
+        assert darwin_session._darwin_manager is manager
+        assert llmcore.create_enhanced_agent_manager.call_count == 2
+        assert darwin_session._darwin_observability is None
 
     async def test_auto_engine_falls_back_to_lite_when_darwin_unavailable(self, mock_manager):
         """Auto mode preserves startup by falling back to the lite loop."""
@@ -436,6 +462,78 @@ class TestDarwinExecutionEngine:
         assert call_kwargs["model_name"] == "qwen3:1.7b"
         assert call_kwargs["session_id"] == "fly-test-darwin-001"
         assert call_kwargs["skip_goal_classification"] is True
+
+    async def test_darwin_iteration_exports_context_failure_events(self, darwin_session):
+        """llmcore context diagnostics are surfaced through Wairu results."""
+        from llmcore.agents.observability import (
+            ErrorEventType,
+            EventSeverity,
+            create_error_event,
+        )
+
+        observability = darwin_session._ensure_darwin_observability()
+
+        async def run_with_context_failure(**_kwargs):
+            await observability.logger.log(
+                create_error_event(
+                    session_id="fly-test-darwin-001",
+                    event_type=ErrorEventType.CONTEXT_FAILURE,
+                    error_type="repeated_tool_failure",
+                    error_message="Tool failed repeatedly",
+                    severity=EventSeverity.WARNING,
+                    iteration=3,
+                    recoverable=True,
+                    tags=["context_failure", "repeated_tool_failure"],
+                    data={
+                        "failure_type": "repeated_tool_failure",
+                        "details": {
+                            "tool_name": "run_command",
+                            "consecutive_failures": 3,
+                        },
+                    },
+                )
+            )
+            return SimpleNamespace(
+                final_answer="still working",
+                success=False,
+                iteration_count=1,
+                total_tokens=12,
+                error=None,
+            )
+
+        darwin_session._darwin_manager = AsyncMock()
+        darwin_session._darwin_manager.run = AsyncMock(side_effect=run_with_context_failure)
+
+        result = await darwin_session.run_iteration()
+
+        assert result["darwin_observability_events"] == [
+            {
+                "event_id": result["darwin_observability_events"][0]["event_id"],
+                "timestamp": result["darwin_observability_events"][0]["timestamp"],
+                "session_id": "fly-test-darwin-001",
+                "execution_id": result["darwin_observability_events"][0]["execution_id"],
+                "category": "error",
+                "event_type": "context_failure",
+                "severity": "warning",
+                "iteration": 3,
+                "error_type": "repeated_tool_failure",
+                "recoverable": True,
+                "error_message": "Tool failed repeatedly",
+                "tags": [
+                    "context_failure",
+                    "repeated_tool_failure",
+                    "wairu",
+                    "darwin",
+                ],
+                "data": {
+                    "failure_type": "repeated_tool_failure",
+                    "details": {
+                        "tool_name": "run_command",
+                        "consecutive_failures": 3,
+                    },
+                },
+            }
+        ]
 
     async def test_darwin_iteration_maps_iteration_summaries_to_tools_executed(
         self,

@@ -345,6 +345,9 @@ class AutonomousSession:
         self._darwin_unavailable_reason: Optional[str] = None
         self._darwin_pending_tool_approval: list[dict[str, Any]] = []
         self._darwin_registered_tool_count = 0
+        self._darwin_observability: Optional[Any] = None
+        self._darwin_observability_sink: Optional[Any] = None
+        self._darwin_observability_cursor = 0
         self._grimoire: Optional[Any] = None
         self._grimoire_prompt_registry: Optional[Any] = None
         self._grimoire_registered_rune_count = 0
@@ -486,7 +489,23 @@ class AutonomousSession:
                 factory_kwargs["prompt_registry"] = self._grimoire_prompt_registry
             if self._memory_backend is not None:
                 factory_kwargs["memory_backend"] = self._memory_backend
-            manager = factory(**factory_kwargs)
+            observability = self._ensure_darwin_observability()
+            if observability is not None:
+                factory_kwargs["observability"] = observability
+            try:
+                manager = factory(**factory_kwargs)
+            except TypeError as exc:
+                if not self._factory_rejected_keyword(exc, "observability"):
+                    raise
+                logger.debug(
+                    "Darwin manager factory rejected observability; retrying without it: %s",
+                    exc,
+                )
+                factory_kwargs.pop("observability", None)
+                self._darwin_observability = None
+                self._darwin_observability_sink = None
+                self._darwin_observability_cursor = 0
+                manager = factory(**factory_kwargs)
             if inspect.isawaitable(manager):
                 manager = await manager
             self._darwin_manager = manager
@@ -495,6 +514,43 @@ class AutonomousSession:
             logger.info("Darwin execution engine initialized")
         except Exception as e:
             self._set_darwin_unavailable(f"Darwin manager initialization failed: {e}")
+
+    def _ensure_darwin_observability(self) -> Optional[Any]:
+        """Create a llmcore observability bridge for Darwin runs."""
+        if self._darwin_observability is not None:
+            return self._darwin_observability
+
+        try:
+            from llmcore.agents.observability import EventLogger, InMemorySink
+            from llmcore.agents.observability_factory import ObservabilityComponents
+        except Exception as exc:
+            logger.debug("llmcore observability unavailable for Darwin bridge: %s", exc)
+            return None
+
+        sink = InMemorySink(max_events=200)
+        event_logger = EventLogger(
+            session_id=f"fly-{self.session_id}",
+            sinks=[sink],
+            default_tags=["wairu", "darwin"],
+        )
+        self._darwin_observability_sink = sink
+        self._darwin_observability_cursor = 0
+        self._darwin_observability = ObservabilityComponents(
+            enabled=True,
+            logger=event_logger,
+            config={"source": "wairu.darwin"},
+        )
+        return self._darwin_observability
+
+    @staticmethod
+    def _factory_rejected_keyword(exc: TypeError, keyword: str) -> bool:
+        """Return whether a factory TypeError means an unsupported keyword."""
+        message = str(exc)
+        return keyword in message and (
+            "unexpected keyword" in message
+            or "got an unexpected" in message
+            or "invalid keyword" in message
+        )
 
     def _set_darwin_unavailable(self, reason: str) -> None:
         """Record Darwin unavailability and apply auto-engine fallback."""
@@ -1216,6 +1272,7 @@ class AutonomousSession:
             iteration_summaries = self._darwin_iteration_summaries(result)
             tools_executed = self._darwin_tools_executed(iteration_summaries)
             darwin_state = self._darwin_agent_state_snapshot(result)
+            observability_events = self._darwin_observability_events()
 
             failed_with_error = bool(error and not success)
             pending_approval = list(self._darwin_pending_tool_approval)
@@ -1249,6 +1306,8 @@ class AutonomousSession:
                 result_dict["darwin_state"] = darwin_state
             if pending_approval:
                 result_dict["pending_tool_approval"] = pending_approval
+            if observability_events:
+                result_dict["darwin_observability_events"] = observability_events
             return result_dict
         except Exception as e:
             logger.exception("Darwin iteration failed")
@@ -1311,6 +1370,99 @@ class AutonomousSession:
         if not isinstance(summaries, list):
             return []
         return [summary for summary in summaries if isinstance(summary, dict)]
+
+    def _darwin_observability_events(self) -> list[dict[str, Any]]:
+        """Return new bounded llmcore diagnostics emitted during the last run."""
+        sink = self._darwin_observability_sink
+        if sink is None:
+            return []
+
+        try:
+            events = sink.get_events()
+        except Exception as exc:
+            logger.debug("Darwin observability events unavailable: %s", exc)
+            return []
+
+        new_events = events[self._darwin_observability_cursor :]
+        self._darwin_observability_cursor = len(events)
+
+        summaries: list[dict[str, Any]] = []
+        for event in new_events:
+            summary = self._darwin_observability_event_summary(event)
+            if summary is not None:
+                summaries.append(summary)
+        return summaries
+
+    def _darwin_observability_event_summary(
+        self,
+        event: Any,
+    ) -> Optional[dict[str, Any]]:
+        """Convert an llmcore event to Wairu's bounded checkpoint shape."""
+        try:
+            data = event.to_dict() if callable(getattr(event, "to_dict", None)) else {}
+        except Exception as exc:
+            logger.debug("Darwin observability event serialization failed: %s", exc)
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        if data.get("event_type") != "context_failure":
+            return None
+
+        summary: dict[str, Any] = {}
+        for key in (
+            "event_id",
+            "timestamp",
+            "session_id",
+            "execution_id",
+            "category",
+            "event_type",
+            "severity",
+            "iteration",
+            "phase",
+            "error_type",
+            "recoverable",
+        ):
+            if data.get(key) is not None:
+                summary[key] = data[key]
+
+        error_message = data.get("error_message")
+        if error_message:
+            summary["error_message"] = str(error_message)[:1000]
+
+        tags = data.get("tags")
+        if isinstance(tags, list):
+            summary["tags"] = [str(tag)[:80] for tag in tags[:20]]
+
+        payload = data.get("data")
+        if isinstance(payload, dict):
+            summary["data"] = self._bounded_observability_payload(payload)
+
+        return summary
+
+    @classmethod
+    def _bounded_observability_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        """Bound nested llmcore diagnostic data before checkpointing."""
+        return {
+            str(key)[:80]: cls._bounded_observability_value(value)
+            for key, value in list(payload.items())[:20]
+        }
+
+    @classmethod
+    def _bounded_observability_value(cls, value: Any) -> Any:
+        """Convert diagnostic payload values to bounded JSON-safe values."""
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, str):
+            return value[:1000]
+        if isinstance(value, dict):
+            return {
+                str(key)[:80]: cls._bounded_observability_value(item)
+                for key, item in list(value.items())[:20]
+            }
+        if isinstance(value, list):
+            return [cls._bounded_observability_value(item) for item in value[:20]]
+        return str(value)[:1000]
 
     def _darwin_tools_executed(
         self,
@@ -1966,6 +2118,7 @@ class AutonomousSession:
                 "requested_execution_engine": self._requested_execution_engine,
                 "has_darwin_manager": self._darwin_manager is not None,
                 "darwin_registered_tool_count": self._darwin_registered_tool_count,
+                "has_darwin_observability": self._darwin_observability is not None,
                 "has_grimoire": self._grimoire is not None,
                 "has_grimoire_prompt_registry": self._grimoire_prompt_registry is not None,
                 "grimoire_registered_rune_count": self._grimoire_registered_rune_count,
@@ -2055,6 +2208,16 @@ class AutonomousSession:
                 logger.debug(f"Error closing SemantiscanAPI (safe to ignore): {e}")
             self._semantiscan_api = None
             self._memory_backend = None
+
+        # Close Darwin observability bridge before closing shared LLMCore.
+        if self._darwin_observability is not None:
+            try:
+                await self._darwin_observability.close()
+            except Exception as e:
+                logger.debug(f"Error closing Darwin observability (safe to ignore): {e}")
+            self._darwin_observability = None
+            self._darwin_observability_sink = None
+            self._darwin_observability_cursor = 0
 
         # Close LLMCore
         if self._llmcore is not None:

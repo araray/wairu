@@ -313,6 +313,12 @@ class TestDaemonCheckpointHelpers:
                     {"iteration_number": 1, "phase_tokens": {"think": 12}}
                 ],
                 "pending_tool_approval": [{"tool_name": "danger_tool"}],
+                "darwin_observability_events": [
+                    {
+                        "event_type": "context_failure",
+                        "error_type": "repeated_tool_failure",
+                    }
+                ],
             }
         )
 
@@ -324,6 +330,9 @@ class TestDaemonCheckpointHelpers:
                 {"iteration_number": 1, "phase_tokens": {"think": 12}}
             ],
             "pending_tool_approval": [{"tool_name": "danger_tool"}],
+            "darwin_observability_events": [
+                {"event_type": "context_failure", "error_type": "repeated_tool_failure"}
+            ],
         }
 
 

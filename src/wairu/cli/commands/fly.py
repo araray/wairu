@@ -583,6 +583,10 @@ def _checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, Any]:
         extra["darwin_iteration_summaries"] = result.get("darwin_iteration_summaries") or []
     if "pending_tool_approval" in result:
         extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
+    if "darwin_observability_events" in result:
+        extra["darwin_observability_events"] = (
+            result.get("darwin_observability_events") or []
+        )
     return extra
 
 

@@ -100,6 +100,9 @@ class TestFlyCheckpointHelpers:
                 {"iteration_number": 1, "phase_tokens": {"think": 12}}
             ],
             "pending_tool_approval": [{"tool_name": "run_command"}],
+            "darwin_observability_events": [
+                {"event_type": "context_failure", "error_type": "repeated_tool_failure"}
+            ],
         }
         session = SimpleNamespace(execution_engine="lite")
 
@@ -113,6 +116,9 @@ class TestFlyCheckpointHelpers:
                 {"iteration_number": 1, "phase_tokens": {"think": 12}}
             ],
             "pending_tool_approval": [{"tool_name": "run_command"}],
+            "darwin_observability_events": [
+                {"event_type": "context_failure", "error_type": "repeated_tool_failure"}
+            ],
         }
 
 

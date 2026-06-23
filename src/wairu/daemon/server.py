@@ -631,6 +631,10 @@ class DaemonServer:
             )
         if "pending_tool_approval" in result:
             extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
+        if "darwin_observability_events" in result:
+            extra["darwin_observability_events"] = (
+                result.get("darwin_observability_events") or []
+            )
         return extra
 
     def _signal_shutdown(self) -> None:
