@@ -2307,6 +2307,12 @@ class AutonomousSession:
         self._approved_tools.add(tool_name)
         logger.info("Tool '%s' pre-approved for this session", tool_name)
 
+    def get_darwin_state_snapshot(self) -> Optional[dict[str, Any]]:
+        """Return the latest JSON-safe Darwin state snapshot for persistence."""
+        if self._agent_state is None:
+            return None
+        return self._darwin_agent_state_snapshot({"agent_state": self._agent_state})
+
     async def close(self) -> None:
         """Clean up all resources."""
         # Stop ResourceMonitor background task

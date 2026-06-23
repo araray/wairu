@@ -215,7 +215,10 @@ class TestSessionCleanup:
         assert mock_session._iteration == 2
         assert mock_session._total_cost == 0.25
         assert mock_session._agent_state.session_id == "fly-resume-session"
-        state_mgr.checkpoint.assert_awaited_once()
+        checkpoint_phases = [
+            call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list
+        ]
+        assert checkpoint_phases == ["resumed", "iteration_start", "darwin"]
         assert state_mgr.checkpoint.await_args.kwargs["iteration"] == 3
 
     @pytest.mark.asyncio
