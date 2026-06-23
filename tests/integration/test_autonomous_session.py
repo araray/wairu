@@ -437,6 +437,53 @@ class TestDarwinExecutionEngine:
         assert call_kwargs["session_id"] == "fly-test-darwin-001"
         assert call_kwargs["skip_goal_classification"] is True
 
+    async def test_darwin_iteration_maps_iteration_summaries_to_tools_executed(
+        self,
+        darwin_session,
+    ):
+        """Darwin tool summaries are exposed through Wairu's export shape."""
+        darwin_session._darwin_manager = AsyncMock()
+        darwin_session._darwin_manager.run = AsyncMock(
+            return_value=SimpleNamespace(
+                final_answer="inspected",
+                success=False,
+                iteration_count=1,
+                total_tokens=17,
+                error=None,
+                iteration_summaries=[
+                    {
+                        "iteration_number": 3,
+                        "action": {
+                            "name": "inspect_file",
+                            "arguments": {"path": "/tmp/data.txt"},
+                        },
+                        "tool_result": {
+                            "content": "file contents",
+                            "truncated": False,
+                            "is_error": False,
+                            "execution_success": True,
+                            "execution_time_ms": 12.5,
+                        },
+                    }
+                ],
+            )
+        )
+
+        result = await darwin_session.run_iteration()
+
+        assert result["tools_executed"] == [
+            {
+                "tool_name": "inspect_file",
+                "arguments": {"path": "/tmp/data.txt"},
+                "success": True,
+                "result": "file contents",
+                "truncated": False,
+                "execution_time_ms": 12.5,
+                "iteration": 3,
+            }
+        ]
+        assert result["darwin_iteration_summaries"][0]["action"]["name"] == "inspect_file"
+
     async def test_darwin_iteration_includes_agent_state_snapshot(self, darwin_session):
         """Darwin iteration result carries bounded state for checkpointing."""
         agent_state = SimpleNamespace(

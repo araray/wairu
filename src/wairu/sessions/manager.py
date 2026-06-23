@@ -1189,6 +1189,8 @@ class AutonomousSession:
             success = bool(self._result_value(result, "success", False))
             tokens = int(self._result_value(result, "total_tokens", 0) or 0)
             darwin_iterations = int(self._result_value(result, "iteration_count", 0) or 0)
+            iteration_summaries = self._darwin_iteration_summaries(result)
+            tools_executed = self._darwin_tools_executed(iteration_summaries)
             darwin_state = self._darwin_agent_state_snapshot(result)
 
             failed_with_error = bool(error and not success)
@@ -1213,10 +1215,12 @@ class AutonomousSession:
                 "tokens": tokens,
                 "tokens_used": tokens,
                 "pricing_available": False,
-                "tools_executed": [],
+                "tools_executed": tools_executed,
                 "engine": "darwin",
                 "darwin_iterations": darwin_iterations,
             }
+            if iteration_summaries:
+                result_dict["darwin_iteration_summaries"] = iteration_summaries
             if darwin_state:
                 result_dict["darwin_state"] = darwin_state
             if pending_approval:
@@ -1265,6 +1269,67 @@ class AutonomousSession:
         if isinstance(result, dict):
             return result.get(key, default)
         return getattr(result, key, default)
+
+    def _darwin_iteration_summaries(self, result: Any) -> list[dict[str, Any]]:
+        """Read bounded Darwin iteration summaries from an AgentResult."""
+        summaries = self._result_value(result, "iteration_summaries", None)
+        if summaries is None:
+            to_dict = getattr(result, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    data = to_dict()
+                except Exception as exc:
+                    logger.debug("Darwin result to_dict() failed: %s", exc)
+                else:
+                    if isinstance(data, dict):
+                        summaries = data.get("iteration_summaries")
+
+        if not isinstance(summaries, list):
+            return []
+        return [summary for summary in summaries if isinstance(summary, dict)]
+
+    def _darwin_tools_executed(
+        self,
+        iteration_summaries: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Convert Darwin iteration summaries to Wairu tool-execution records."""
+        tools_executed: list[dict[str, Any]] = []
+        for summary in iteration_summaries:
+            action = summary.get("action")
+            tool_result = summary.get("tool_result")
+            if not isinstance(action, dict) or not isinstance(tool_result, dict):
+                continue
+
+            tool_name = str(action.get("name") or "").strip()
+            if not tool_name:
+                continue
+
+            arguments = action.get("arguments")
+            is_error = bool(tool_result.get("is_error", False))
+            record: dict[str, Any] = {
+                "tool_name": tool_name,
+                "arguments": arguments if isinstance(arguments, dict) else {},
+                "success": bool(tool_result.get("execution_success", not is_error))
+                and not is_error,
+            }
+
+            content = str(tool_result.get("content") or "")
+            if is_error:
+                record["error"] = content
+            else:
+                record["result"] = content
+
+            if "truncated" in tool_result:
+                record["truncated"] = bool(tool_result["truncated"])
+            if "execution_time_ms" in tool_result:
+                record["execution_time_ms"] = self._safe_float(
+                    tool_result.get("execution_time_ms"),
+                )
+            if "iteration_number" in summary:
+                record["iteration"] = self._safe_int(summary.get("iteration_number"))
+
+            tools_executed.append(record)
+        return tools_executed
 
     def _darwin_agent_state_snapshot(self, result: Any) -> Optional[dict[str, Any]]:
         """Extract bounded, JSON-safe state from a Darwin AgentResult."""
