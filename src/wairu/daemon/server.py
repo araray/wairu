@@ -613,6 +613,10 @@ class DaemonServer:
             extra["darwin_iterations"] = result.get("darwin_iterations", 0)
         if "darwin_state" in result:
             extra["darwin_state"] = result.get("darwin_state") or {}
+        if "darwin_iteration_summaries" in result:
+            extra["darwin_iteration_summaries"] = (
+                result.get("darwin_iteration_summaries") or []
+            )
         if "pending_tool_approval" in result:
             extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
         return extra

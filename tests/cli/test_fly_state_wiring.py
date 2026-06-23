@@ -96,6 +96,9 @@ class TestFlyCheckpointHelpers:
             "engine": "darwin",
             "darwin_iterations": 1,
             "darwin_state": {"progress_estimate": 0.5},
+            "darwin_iteration_summaries": [
+                {"iteration_number": 1, "phase_tokens": {"think": 12}}
+            ],
             "pending_tool_approval": [{"tool_name": "run_command"}],
         }
         session = SimpleNamespace(execution_engine="lite")
@@ -106,6 +109,9 @@ class TestFlyCheckpointHelpers:
             "execution_engine": "darwin",
             "darwin_iterations": 1,
             "darwin_state": {"progress_estimate": 0.5},
+            "darwin_iteration_summaries": [
+                {"iteration_number": 1, "phase_tokens": {"think": 12}}
+            ],
             "pending_tool_approval": [{"tool_name": "run_command"}],
         }
 
