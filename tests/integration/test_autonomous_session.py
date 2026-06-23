@@ -1072,6 +1072,92 @@ class TestDarwinExecutionEngine:
         }
         assert isinstance(darwin_session._memory_backend, FakeSemantiscanMemoryBackend)
 
+    async def test_semantiscan_memory_backend_cross_repo_smoke(
+        self,
+        darwin_session,
+        monkeypatch,
+    ):
+        """Wairu wires the real llmcore memory adapter to semantiscan's facade."""
+        from llmcore.memory import SemantiscanMemoryBackend
+        from semantiscan.api import SemantiscanAPI
+        from semantiscan.models.queries import Citation
+
+        llmcore = SimpleNamespace(name="llmcore")
+        api_calls = []
+
+        class FakeSemantiscanFacade:
+            def __init__(self):
+                self.retrieve_calls = []
+
+            async def retrieve(self, query: str, **kwargs):
+                self.retrieve_calls.append((query, kwargs))
+                return SimpleNamespace(
+                    strategy="sota",
+                    metadata={"retrieval_confidence": 0.94},
+                    results=[
+                        SimpleNamespace(
+                            chunk_id="chunk-raw",
+                            content="def authenticate(): pass",
+                            score=0.91,
+                            citation=Citation(
+                                source="src/auth.py",
+                                start_line=7,
+                                end_line=11,
+                                chunk_id="chunk-auth",
+                                chunk_pid="pid:chunk-auth",
+                                chunk_entity_id="entity-auth",
+                            ),
+                            metadata={"file_path": "legacy.py"},
+                        )
+                    ],
+                )
+
+            async def memory_consolidate(self):
+                return {"run_id": "memory-run", "items_scanned": 1}
+
+        facade = FakeSemantiscanFacade()
+
+        def fake_from_llmcore(cls, llmcore_instance, *, config=None):
+            api_calls.append((cls, llmcore_instance, config))
+            return facade
+
+        monkeypatch.setattr(
+            SemantiscanAPI,
+            "from_llmcore",
+            classmethod(fake_from_llmcore),
+        )
+
+        darwin_session._llmcore = llmcore
+        darwin_session._runtime_config = {
+            "wairu": {
+                "semantiscan": {
+                    "enabled": True,
+                    "collection": "docs",
+                    "strategy": "sota",
+                    "top_k": 2,
+                    "config": {"profile": "smoke"},
+                }
+            }
+        }
+
+        await darwin_session._init_semantiscan_memory_backend()
+
+        assert api_calls == [(SemantiscanAPI, llmcore, {"profile": "smoke"})]
+        assert isinstance(darwin_session._memory_backend, SemantiscanMemoryBackend)
+
+        records = await darwin_session._memory_backend.retrieve("how does auth work?")
+
+        assert facade.retrieve_calls[0] == (
+            "how does auth work?",
+            {"top_k": 2, "collection": "docs", "strategy": "sota"},
+        )
+        assert records[0].source == "src/auth.py"
+        assert records[0].metadata["retrieval_batch"] == {"retrieval_confidence": 0.94}
+        assert records[0].citations[0].chunk_id == "chunk-auth"
+        assert records[0].citations[0].path == "src/auth.py"
+        assert records[0].citations[0].metastore_pid == "pid:chunk-auth"
+        assert records[0].citations[0].metastore_entity_id == "entity-auth"
+
     async def test_registers_plugin_tools_with_grimoire_runtime(self, darwin_session):
         """Wairu can register enabled plugin tools as Grimoire runtime runes."""
         async def sample_tool(value: str) -> str:
