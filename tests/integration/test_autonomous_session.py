@@ -535,6 +535,67 @@ class TestDarwinExecutionEngine:
             }
         ]
 
+    async def test_darwin_iteration_exports_rag_observability_events(self, darwin_session):
+        """llmcore semantic retrieval events are surfaced through Wairu results."""
+        from llmcore.agents.observability import (
+            EventSeverity,
+            RAGEvent,
+            RAGEventType,
+        )
+
+        observability = darwin_session._ensure_darwin_observability()
+
+        async def run_with_rag_event(**_kwargs):
+            await observability.logger.log(
+                RAGEvent(
+                    session_id="fly-test-darwin-001",
+                    event_type=RAGEventType.DOCUMENTS_RETRIEVED,
+                    severity=EventSeverity.INFO,
+                    query="adapter",
+                    query_type="semantic",
+                    source="semantic",
+                    num_results=2,
+                    top_score=0.9,
+                    avg_score=0.8,
+                    documents_used=["doc-a", "doc-b"],
+                    data={"collection": "docs"},
+                )
+            )
+            return SimpleNamespace(
+                final_answer="retrieved",
+                success=False,
+                iteration_count=1,
+                total_tokens=12,
+                error=None,
+            )
+
+        darwin_session._darwin_manager = AsyncMock()
+        darwin_session._darwin_manager.run = AsyncMock(side_effect=run_with_rag_event)
+
+        result = await darwin_session.run_iteration()
+
+        assert result["darwin_observability_events"] == [
+            {
+                "event_id": result["darwin_observability_events"][0]["event_id"],
+                "timestamp": result["darwin_observability_events"][0]["timestamp"],
+                "session_id": "fly-test-darwin-001",
+                "execution_id": result["darwin_observability_events"][0]["execution_id"],
+                "category": "rag",
+                "event_type": "documents_retrieved",
+                "severity": "info",
+                "query": "adapter",
+                "query_type": "semantic",
+                "source": "semantic",
+                "num_results": 2,
+                "results_truncated": False,
+                "top_score": 0.9,
+                "avg_score": 0.8,
+                "documents_used": ["doc-a", "doc-b"],
+                "tags": ["wairu", "darwin"],
+                "data": {"collection": "docs"},
+            }
+        ]
+
     async def test_darwin_iteration_maps_iteration_summaries_to_tools_executed(
         self,
         darwin_session,

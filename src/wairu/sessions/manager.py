@@ -1406,7 +1406,7 @@ class AutonomousSession:
 
         if not isinstance(data, dict):
             return None
-        if data.get("event_type") != "context_failure":
+        if data.get("event_type") != "context_failure" and data.get("category") != "rag":
             return None
 
         summary: dict[str, Any] = {}
@@ -1422,6 +1422,15 @@ class AutonomousSession:
             "phase",
             "error_type",
             "recoverable",
+            "query",
+            "query_type",
+            "source",
+            "source_id",
+            "num_results",
+            "results_truncated",
+            "top_score",
+            "avg_score",
+            "threshold_score",
         ):
             if data.get(key) is not None:
                 summary[key] = data[key]
@@ -1433,6 +1442,12 @@ class AutonomousSession:
         tags = data.get("tags")
         if isinstance(tags, list):
             summary["tags"] = [str(tag)[:80] for tag in tags[:20]]
+
+        documents_used = data.get("documents_used")
+        if isinstance(documents_used, list):
+            summary["documents_used"] = [
+                str(document)[:200] for document in documents_used[:20]
+            ]
 
         payload = data.get("data")
         if isinstance(payload, dict):
