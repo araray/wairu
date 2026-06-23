@@ -1406,6 +1406,115 @@ class TestDarwinExecutionEngine:
         assert records[0].citations[0].metastore_pid == "pid:chunk-auth"
         assert records[0].citations[0].metastore_entity_id == "entity-auth"
 
+    async def test_wairu_darwin_semantiscan_memory_editable_smoke(
+        self,
+        darwin_session,
+        monkeypatch,
+    ):
+        """Wairu Darwin consumes real Semantiscan retrieval through llmcore memory."""
+        from llmcore.api import LLMCore
+        from semantiscan.adapters.standalone import InMemoryVectorStore, SimpleEmbedder
+        from semantiscan.api import SemantiscanAPI
+
+        collection = "wairu-darwin-memory-smoke"
+        document = (
+            "wairu auth memory sentinel: validate the operator token before "
+            "restoring daemon session state."
+        )
+
+        storage = InMemoryVectorStore()
+        embedder = SimpleEmbedder(dim=32)
+        await storage.create_collection(collection)
+        embeddings = await embedder.embed([document])
+        await storage.add(
+            collection,
+            ids=["chunk-auth-memory"],
+            embeddings=embeddings,
+            documents=[document],
+            metadatas=[
+                {
+                    "file_path": "src/auth.py",
+                    "start_line": 11,
+                    "end_line": 13,
+                    "language": "python",
+                    "chunk_pid": "pid:chunk-auth-memory",
+                    "chunk_entity_id": "entity:auth-memory",
+                }
+            ],
+        )
+
+        semantiscan_api = SemantiscanAPI(storage=storage, embedder=embedder)
+        from_llmcore_calls = []
+
+        def fake_from_llmcore(cls, llmcore_instance, *, config=None):
+            from_llmcore_calls.append((cls, llmcore_instance, config))
+            return semantiscan_api
+
+        monkeypatch.setattr(
+            SemantiscanAPI,
+            "from_llmcore",
+            classmethod(fake_from_llmcore),
+        )
+
+        llmcore = LLMCore()
+        llmcore._provider_manager = MagicMock()
+        llmcore._memory_manager = MagicMock()
+        llmcore._storage_manager = MagicMock()
+        llmcore._memory_manager.retrieve_relevant_context = AsyncMock(return_value=[])
+        llmcore._memory_manager.store_memory = AsyncMock(return_value=None)
+        llmcore._storage_manager.add_episode = AsyncMock(return_value=None)
+        llmcore._storage_manager.get_episodes = AsyncMock(return_value=[])
+        llmcore.config = SimpleNamespace(
+            get=lambda key, default=None: {
+                "capability_check": {"enabled": False},
+                "circuit_breaker": {"enabled": False},
+                "goals": {"classifier_enabled": False},
+                "tool_inventory": {"enabled": False},
+            }
+            if key == "agents"
+            else default
+        )
+
+        darwin_session._llmcore = llmcore
+        darwin_session._runtime_config = {
+            "wairu": {
+                "semantiscan": {
+                    "enabled": True,
+                    "collection": collection,
+                    "strategy": "vector",
+                    "top_k": 1,
+                    "config": {"profile": "editable-smoke"},
+                }
+            }
+        }
+
+        await darwin_session._init_semantiscan_memory_backend()
+        await darwin_session._init_darwin_manager()
+
+        assert from_llmcore_calls == [
+            (SemantiscanAPI, llmcore, {"profile": "editable-smoke"})
+        ]
+        assert darwin_session._memory_backend is not None
+        assert darwin_session._darwin_manager is not None
+        assert (
+            darwin_session._darwin_manager.memory_integrator.memory_backend
+            is darwin_session._memory_backend
+        )
+
+        synthesizer = darwin_session._darwin_manager.single_agent.cognitive_cycle.context_synthesizer
+        context = await synthesizer.synthesize(
+            current_task=SimpleNamespace(description="How should auth memory be restored?")
+        )
+
+        assert "wairu auth memory sentinel" in context.content
+        assert "src/auth.py" in context.content
+        records = await darwin_session._memory_backend.retrieve(
+            "How should auth memory be restored?",
+            top_k=1,
+        )
+        assert records[0].citations[0].metastore_pid == "pid:chunk-auth-memory"
+        assert records[0].citations[0].metastore_entity_id == "entity:auth-memory"
+
     async def test_registers_plugin_tools_with_grimoire_runtime(self, darwin_session):
         """Wairu can register enabled plugin tools as Grimoire runtime runes."""
         async def sample_tool(value: str) -> str:
