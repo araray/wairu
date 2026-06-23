@@ -408,6 +408,21 @@ max_calls_per_turn = 10
 # Require approval for certain tools
 approval_required = []  # List of tool names requiring approval
 
+# llmcore Darwin agent settings. This top-level section is consumed by
+# llmcore.config.agents_config when Wairu passes this config file to LLMCore.
+[agents.tool_inventory]
+# Give Darwin compact tool summaries in prompts instead of full schemas.
+enabled = true
+
+# Maximum description length per inventory entry.
+max_description_chars = 180
+
+# Keep full parameter schemas out of textual inventory by default.
+include_parameters = false
+
+# Uncomment to cap the number of full provider-native schemas sent per THINK call.
+# max_native_tool_schemas = 32
+
 # -----------------------------------------------------------------------------
 # Logging Configuration
 # -----------------------------------------------------------------------------

@@ -230,6 +230,16 @@ class TestConfigContent:
         assert "logging" in config
         assert "level" in config["logging"]
 
+    def test_config_exposes_llmcore_tool_inventory(self):
+        """Default config exposes llmcore Darwin tool-inventory controls."""
+        config = load_default_config()
+
+        inventory = config.get("agents", {}).get("tool_inventory", {})
+
+        assert inventory["enabled"] is True
+        assert inventory["max_description_chars"] == 180
+        assert inventory["include_parameters"] is False
+
 
 class TestConfigValidation:
     """Test configuration validation and parsing."""

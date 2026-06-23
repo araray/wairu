@@ -147,6 +147,30 @@ class TestAutonomousSessionInitialize:
         assert overrides["llmcore.provider_warm_up_enabled"] is True
         assert overrides["llmcore.embedding_warm_up_enabled"] is True
 
+    @pytest.mark.asyncio
+    async def test_init_llmcore_passes_active_config_path(self, mock_manager, tmp_path):
+        """Wairu passes its active config file to llmcore for agent settings."""
+        config_path = tmp_path / "wairu.toml"
+        mock_manager.config_path = config_path
+        session = AutonomousSession(
+            session_id="test-auto-config",
+            goal="test",
+            provider=None,
+            model=None,
+            max_iterations=1,
+            max_cost_usd=1.0,
+            deadline=None,
+            manager=mock_manager,
+            execution_engine="darwin",
+        )
+        mock_llmcore_cls = MagicMock()
+        mock_llmcore_cls.create = AsyncMock(return_value=AsyncMock())
+
+        with patch.dict("sys.modules", {"llmcore.api": SimpleNamespace(LLMCore=mock_llmcore_cls)}):
+            await session._init_llmcore()
+
+        assert mock_llmcore_cls.create.await_args.kwargs["config_file_path"] == str(config_path)
+
     async def test_initialize_handles_import_error(self, auto_session):
         """initialize() gracefully handles missing llmcore."""
         with patch("builtins.__import__", side_effect=ImportError("no llmcore")):
