@@ -1515,6 +1515,141 @@ class TestDarwinExecutionEngine:
         assert records[0].citations[0].metastore_pid == "pid:chunk-auth-memory"
         assert records[0].citations[0].metastore_entity_id == "entity:auth-memory"
 
+    async def test_wairu_darwin_semantiscan_grimoire_combined_smoke(
+        self,
+        darwin_session,
+        monkeypatch,
+        tmp_path,
+    ):
+        """Combined editable smoke for Darwin memory plus Grimoire procedural hints."""
+        from grimoire import Grimoire
+        from llmcore.api import LLMCore
+        from semantiscan.adapters.standalone import InMemoryVectorStore, SimpleEmbedder
+        from semantiscan.api import SemantiscanAPI
+
+        async def read_file(path: str) -> str:
+            return path
+
+        tool_def = ToolDefinition(
+            name="read_file",
+            description="Read project files for auth memory sentinel investigation",
+            parameters={"path": {"type": "string", "required": True}},
+            handler=read_file,
+        )
+        plugin = SimpleNamespace(
+            name="shell",
+            version="1.0.0",
+            get_tools=lambda: [tool_def],
+        )
+
+        grimoire_root = tmp_path / "grimoire"
+        grimoire_root.mkdir()
+        grimoire = Grimoire(grimoire_root)
+
+        collection = "wairu-combined-smoke"
+        document = (
+            "combined smoke memory sentinel: restore auth context before "
+            "calling read_file on daemon state."
+        )
+        storage = InMemoryVectorStore()
+        embedder = SimpleEmbedder(dim=32)
+        await storage.create_collection(collection)
+        await storage.add(
+            collection,
+            ids=["chunk-combined-memory"],
+            embeddings=await embedder.embed([document]),
+            documents=[document],
+            metadatas=[
+                {
+                    "file_path": "src/daemon/state.py",
+                    "start_line": 21,
+                    "end_line": 24,
+                    "chunk_pid": "pid:chunk-combined-memory",
+                    "chunk_entity_id": "entity:combined-memory",
+                }
+            ],
+        )
+        semantiscan_api = SemantiscanAPI(storage=storage, embedder=embedder)
+
+        def fake_from_llmcore(cls, llmcore_instance, *, config=None):
+            assert config == {"profile": "combined-smoke"}
+            return semantiscan_api
+
+        monkeypatch.setattr(
+            SemantiscanAPI,
+            "from_llmcore",
+            classmethod(fake_from_llmcore),
+        )
+
+        llmcore = LLMCore()
+        llmcore._provider_manager = MagicMock()
+        llmcore._memory_manager = MagicMock()
+        llmcore._storage_manager = MagicMock()
+        llmcore._memory_manager.retrieve_relevant_context = AsyncMock(return_value=[])
+        llmcore._memory_manager.store_memory = AsyncMock(return_value=None)
+        llmcore._storage_manager.add_episode = AsyncMock(return_value=None)
+        llmcore._storage_manager.get_episodes = AsyncMock(return_value=[])
+        llmcore.config = SimpleNamespace(
+            get=lambda key, default=None: {
+                "capability_check": {"enabled": False},
+                "circuit_breaker": {"enabled": False},
+                "goals": {"classifier_enabled": False},
+                "tool_inventory": {"enabled": False},
+            }
+            if key == "agents"
+            else default
+        )
+
+        darwin_session.goal = "restore auth memory sentinel and read project files"
+        darwin_session._llmcore = llmcore
+        darwin_session._grimoire = grimoire
+        darwin_session._plugin_registry = SimpleNamespace(
+            get_enabled=lambda: [plugin],
+            get_all_tools=lambda: [tool_def],
+        )
+        darwin_session._runtime_config = {
+            "wairu": {
+                "semantiscan": {
+                    "enabled": True,
+                    "collection": collection,
+                    "strategy": "vector",
+                    "top_k": 1,
+                    "config": {"profile": "combined-smoke"},
+                },
+                "grimoire": {
+                    "enabled": True,
+                    "register_plugin_tools": True,
+                    "rune_id_prefix": "wairu/plugins",
+                    "tool_tags": ["runtime"],
+                    "procedural_top_k": 2,
+                    "procedural_prompt_context": True,
+                },
+            }
+        }
+
+        await darwin_session._init_semantiscan_memory_backend()
+        await darwin_session._init_darwin_manager()
+        await darwin_session._register_grimoire_plugin_tools()
+        await darwin_session._refresh_grimoire_procedural_selection()
+
+        selection = darwin_session._grimoire_procedural_selection
+        assert selection is not None
+        assert [tool.tool_name for tool in selection.tools] == ["read_file"]
+        assert darwin_session._grimoire_registered_rune_count == 1
+
+        context = await (
+            darwin_session._darwin_manager.single_agent.cognitive_cycle.context_synthesizer
+        ).synthesize(
+            current_task=SimpleNamespace(description="restore auth memory sentinel")
+        )
+        system_prompt = await darwin_session._build_system_prompt()
+
+        assert "combined smoke memory sentinel" in context.content
+        assert "src/daemon/state.py" in context.content
+        assert "Grimoire Procedural Hints" in system_prompt
+        assert "read_file via wairu/plugins/shell/read_file::read_file" in system_prompt
+        assert "execute actions through the available Wairu tools" in system_prompt
+
     async def test_registers_plugin_tools_with_grimoire_runtime(self, darwin_session):
         """Wairu can register enabled plugin tools as Grimoire runtime runes."""
         async def sample_tool(value: str) -> str:
