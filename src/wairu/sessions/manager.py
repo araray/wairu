@@ -84,6 +84,7 @@ class SessionManager:
         deadline: Optional[datetime] = None,
         execution_engine: str = "lite",
         session_id: Optional[str] = None,
+        warm_up: bool = False,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -97,6 +98,7 @@ class SessionManager:
             deadline: Optional deadline datetime
             execution_engine: Autonomous execution engine: "lite", "darwin", or "auto"
             session_id: Optional existing session ID to resume
+            warm_up: Enable llmcore provider and embedding warm-up during startup
 
         Returns:
             AutonomousSession instance
@@ -113,6 +115,7 @@ class SessionManager:
             deadline=deadline,
             manager=self,
             execution_engine=execution_engine,
+            warm_up=warm_up,
         )
 
         await session.initialize()
@@ -126,6 +129,7 @@ class SessionManager:
                 "provider": provider,
                 "model": model,
                 "execution_engine": session.execution_engine,
+                "warm_up": bool(warm_up),
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
         )
@@ -325,6 +329,7 @@ class AutonomousSession:
         deadline: Optional[datetime],
         manager: "SessionManager",
         execution_engine: str = "lite",
+        warm_up: bool = False,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -336,6 +341,7 @@ class AutonomousSession:
         self._manager = manager
         self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
         self._execution_engine = self._requested_execution_engine
+        self.warm_up = bool(warm_up)
 
         # Runtime state
         self._iteration = 0
@@ -454,6 +460,9 @@ class AutonomousSession:
                 config_overrides["llmcore.default_provider"] = self.provider
             if self.model:
                 config_overrides["llmcore.default_model"] = self.model
+            if self.warm_up:
+                config_overrides["llmcore.provider_warm_up_enabled"] = True
+                config_overrides["llmcore.embedding_warm_up_enabled"] = True
 
             config_path = str(self._manager.config_path) if self._manager.config_path else None
             self._llmcore = await LLMCore.create(

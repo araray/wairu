@@ -105,6 +105,47 @@ class TestSessionCleanup:
         )
 
     @pytest.mark.asyncio
+    async def test_warm_up_config_passed_to_session(self, mock_session, mock_session_manager):
+        """Config-driven warm-up is passed into autonomous session creation."""
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+                early_config={"wairu": {"autonomous": {"warm_up": True}}},
+            )
+
+        assert mock_session_manager.create_autonomous_session.call_args.kwargs["warm_up"] is True
+
+    @pytest.mark.asyncio
+    async def test_warm_up_cli_override_can_disable_config(
+        self,
+        mock_session,
+        mock_session_manager,
+    ):
+        """Explicit --no-warm-up wins over warm_up=true in config."""
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+                warm_up=False,
+                early_config={"wairu": {"autonomous": {"warm_up": True}}},
+            )
+
+        assert mock_session_manager.create_autonomous_session.call_args.kwargs["warm_up"] is False
+
+    @pytest.mark.asyncio
     async def test_resume_restores_state_and_continues_from_checkpoint(
         self,
         mock_session,

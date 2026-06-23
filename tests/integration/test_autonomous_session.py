@@ -64,6 +64,7 @@ class TestAutonomousSessionInit:
         assert auto_session._total_cost == 0.0
         assert auto_session._llmcore is None
         assert auto_session.execution_engine == "lite"
+        assert auto_session.warm_up is False
         assert auto_session._plan == []
 
     def test_stores_goal(self, auto_session):
@@ -119,6 +120,32 @@ class TestAutonomousSessionInitialize:
         # For this test, directly simulate the initialization effect
         auto_session._llmcore = mock_instance
         assert auto_session._llmcore is not None
+
+    @pytest.mark.asyncio
+    async def test_warm_up_sets_llmcore_lifecycle_overrides(self, mock_manager):
+        """warm_up=True is translated to llmcore lifecycle config overrides."""
+        session = AutonomousSession(
+            session_id="test-auto-warm",
+            goal="test",
+            provider="ollama",
+            model="qwen3:1.7b",
+            max_iterations=1,
+            max_cost_usd=1.0,
+            deadline=None,
+            manager=mock_manager,
+            warm_up=True,
+        )
+        mock_llmcore_cls = MagicMock()
+        mock_llmcore_cls.create = AsyncMock(return_value=AsyncMock())
+
+        with patch.dict("sys.modules", {"llmcore.api": SimpleNamespace(LLMCore=mock_llmcore_cls)}):
+            await session._init_llmcore()
+
+        overrides = mock_llmcore_cls.create.await_args.kwargs["config_overrides"]
+        assert overrides["llmcore.default_provider"] == "ollama"
+        assert overrides["llmcore.default_model"] == "qwen3:1.7b"
+        assert overrides["llmcore.provider_warm_up_enabled"] is True
+        assert overrides["llmcore.embedding_warm_up_enabled"] is True
 
     async def test_initialize_handles_import_error(self, auto_session):
         """initialize() gracefully handles missing llmcore."""

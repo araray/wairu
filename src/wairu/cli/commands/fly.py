@@ -57,6 +57,7 @@ def fly_command(
     model: Optional[str] = None,
     engine: Optional[str] = None,
     resume: bool = False,
+    warm_up: Optional[bool] = None,
     max_iterations: int = 10,
     max_hours: float = 24.0,
     max_cost: float = 10.0,
@@ -73,6 +74,7 @@ def fly_command(
         model: Model override
         engine: Autonomous execution engine override ("lite", "darwin", or "auto")
         resume: Restore previous autonomous state before running
+        warm_up: Eagerly warm llmcore providers and embeddings before first use
         max_iterations: Maximum cognitive cycle iterations
         max_hours: Maximum runtime in hours
         max_cost: Maximum cost in USD
@@ -96,6 +98,7 @@ def fly_command(
                 model=model,
                 engine=engine,
                 resume=resume,
+                warm_up=warm_up,
                 max_iterations=max_iterations,
                 max_hours=max_hours,
                 max_cost=max_cost,
@@ -122,6 +125,7 @@ async def _run_autonomous(
     dry_run: bool,
     engine: Optional[str] = None,
     resume: bool = False,
+    warm_up: Optional[bool] = None,
     early_config: Optional[dict[str, Any]] = None,
 ) -> None:
     """
@@ -167,6 +171,7 @@ async def _run_autonomous(
             logger.debug("State load failed (non-fatal): %s", exc)
 
     execution_engine = _resolve_execution_engine(engine, early_config, config)
+    warm_up_enabled = _resolve_warm_up(warm_up, early_config, config)
     if resume_state is not None and not engine:
         previous_engine = getattr(resume_state, "extra", {}).get("execution_engine")
         if previous_engine:
@@ -187,6 +192,7 @@ async def _run_autonomous(
             deadline=deadline,
             execution_engine=execution_engine,
             session_id=resume_session_id,
+            warm_up=warm_up_enabled,
         )
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
@@ -563,6 +569,21 @@ def _resolve_execution_engine(
     wairu_cfg = cfg.get("wairu", {}) if isinstance(cfg, dict) else {}
     autonomous_cfg = wairu_cfg.get("autonomous", {}) if isinstance(wairu_cfg, dict) else {}
     return autonomous_cfg.get("execution_engine", "lite")
+
+
+def _resolve_warm_up(
+    warm_up: Optional[bool],
+    early_config: Optional[dict[str, Any]],
+    config_path: Optional[Path],
+) -> bool:
+    """Resolve autonomous warm-up from CLI, loaded config, or file."""
+    if warm_up is not None:
+        return bool(warm_up)
+
+    cfg = early_config if early_config is not None else _load_early_config(config_path)
+    wairu_cfg = cfg.get("wairu", {}) if isinstance(cfg, dict) else {}
+    autonomous_cfg = wairu_cfg.get("autonomous", {}) if isinstance(wairu_cfg, dict) else {}
+    return bool(autonomous_cfg.get("warm_up", False))
 
 
 def _checkpoint_tokens(result: dict[str, Any]) -> int:

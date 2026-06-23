@@ -888,6 +888,13 @@ class TestSystemdGeneration:
         assert "WAIRU_CONFIG=/etc/wairu/config.toml" in content
         assert "--config /etc/wairu/config.toml" in content
 
+    def test_generate_warm_up_flag(self):
+        """Warm-up appears in ExecStart when explicitly enabled."""
+        from wairu.daemon.systemd import generate_unit_file
+
+        content = generate_unit_file(goal="Test", warm_up=True)
+        assert "--warm-up" in content
+
     def test_write_unit_file(self, tmp_path):
         """write_unit_file creates the file on disk."""
         from wairu.daemon.systemd import write_unit_file

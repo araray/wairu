@@ -228,11 +228,13 @@ class TestDaemonExecutionEngineWiring:
                 max_iterations=3,
                 max_cost_usd=1.0,
                 config_path=None,
+                warm_up=True,
             )
 
         assert mock_manager.create_autonomous_session.await_args.kwargs["execution_engine"] == (
             "darwin"
         )
+        assert mock_manager.create_autonomous_session.await_args.kwargs["warm_up"] is True
 
 
 class TestDaemonStateRestore:

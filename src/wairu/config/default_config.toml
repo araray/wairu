@@ -71,6 +71,10 @@ prompt_style = "full"
 #   "auto"   = try Darwin and fall back to lite when unavailable
 execution_engine = "lite"
 
+# Eagerly initialize llmcore providers and embedding models before first use.
+# Disabled by default because some providers contact local or remote services.
+warm_up = false
+
 # Default maximum cognitive cycle iterations
 max_iterations = 10
 

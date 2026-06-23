@@ -366,6 +366,11 @@ def fly(
         "--resume",
         help="Resume from the previous autonomous checkpoint",
     ),
+    warm_up: Optional[bool] = typer.Option(
+        None,
+        "--warm-up/--no-warm-up",
+        help="Eagerly warm llmcore providers and embeddings before first use",
+    ),
     max_iterations: int = typer.Option(
         10,
         "--max-iterations",
@@ -411,6 +416,7 @@ def fly(
         model=model,
         engine=engine,
         resume=resume,
+        warm_up=warm_up,
         max_iterations=max_iterations,
         max_hours=max_hours,
         max_cost=max_cost,
@@ -578,6 +584,11 @@ def daemon(
         "--engine",
         help="Execution engine: lite, darwin, or auto",
     ),
+    warm_up: Optional[bool] = typer.Option(
+        None,
+        "--warm-up/--no-warm-up",
+        help="Eagerly warm llmcore providers and embeddings before first use",
+    ),
     max_iterations: int = typer.Option(
         100,
         "--max-iterations",
@@ -632,6 +643,7 @@ def daemon(
         provider=provider,
         model=model,
         engine=engine,
+        warm_up=warm_up,
         max_iterations=max_iterations,
         max_cost=max_cost,
         lines=lines,

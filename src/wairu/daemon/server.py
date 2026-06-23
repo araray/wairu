@@ -113,6 +113,7 @@ class DaemonServer:
         max_iterations: int = 100,
         max_cost_usd: float = 50.0,
         config_path: Path | None = None,
+        warm_up: bool = False,
     ) -> None:
         """Start the daemon with a goal.
 
@@ -127,6 +128,7 @@ class DaemonServer:
             max_iterations: Maximum iterations for the session.
             max_cost_usd: Maximum cost limit.
             config_path: Optional config file path.
+            warm_up: Enable llmcore provider and embedding warm-up during startup.
         """
         self._started_at = datetime.now(timezone.utc)
 
@@ -148,6 +150,7 @@ class DaemonServer:
                 max_iterations=max_iterations,
                 max_cost_usd=max_cost_usd,
                 config_path=config_path,
+                warm_up=warm_up,
             )
 
             # Initialize heartbeat for plugin background tasks
@@ -208,6 +211,7 @@ class DaemonServer:
         max_iterations: int,
         max_cost_usd: float,
         config_path: Path | None,
+        warm_up: bool = False,
     ) -> None:
         """Initialize the AutonomousSession."""
         from wairu.sessions.manager import SessionManager
@@ -220,6 +224,7 @@ class DaemonServer:
             execution_engine=execution_engine,
             max_iterations=max_iterations,
             max_cost_usd=max_cost_usd,
+            warm_up=warm_up,
         )
 
     def _init_heartbeat(self, config_path: Path | None = None) -> None:

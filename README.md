@@ -115,6 +115,8 @@ model = "claude-sonnet-4-20250514"
 tui_enabled = true
 
 [wairu.autonomous]
+execution_engine = "lite"
+warm_up = false
 max_iterations = 10
 max_cost_usd = 10.0
 max_hours = 24.0
