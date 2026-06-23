@@ -5,6 +5,67 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 
+def test_restore_session_from_state_preserves_darwin_history_and_counter() -> None:
+    """Wairu resumes llmcore's logical iteration count and prompt history."""
+    from llmcore.agents.cognitive import EnhancedAgentState
+    from llmcore.agents.cognitive.models import (
+        ActOutput,
+        CycleIteration,
+        ObserveOutput,
+        ThinkOutput,
+    )
+    from llmcore.models import ToolCall, ToolResult
+
+    from wairu.sessions.state_restore import restore_session_from_state
+
+    tool_call = ToolCall(id="call-1", name="inspect_file", arguments={"path": "src/app.py"})
+    original_state = EnhancedAgentState(
+        goal="Continue implementation",
+        session_id="darwin-session-history",
+    )
+    iteration = CycleIteration(iteration_number=1)
+    iteration.think_output = ThinkOutput(
+        thought="Inspect the file first",
+        proposed_action=tool_call,
+    )
+    iteration.act_output = ActOutput(
+        tool_result=ToolResult(tool_call_id="call-1", content="file contents"),
+        success=True,
+        execution_time_ms=3.5,
+    )
+    iteration.observe_output = ObserveOutput(observation="found the state restore hook")
+    iteration.mark_completed(success=True)
+    original_state.add_iteration(iteration)
+    original_state.mark_context_compressed(
+        reason="history_budget",
+        tokens_before=2000,
+        tokens_after=800,
+    )
+
+    checkpoint = SimpleNamespace(
+        session_id="wairu-session-history",
+        iteration=1,
+        total_cost_usd=0.10,
+        extra={"darwin_state": {"resume_snapshot": original_state.to_resume_snapshot()}},
+    )
+    session = SimpleNamespace(
+        session_id="old-session",
+        _iteration=0,
+        _total_cost=0.0,
+        _agent_state=None,
+    )
+
+    restored = restore_session_from_state(session, checkpoint)
+
+    assert restored is True
+    assert session._agent_state.iteration_count == 1
+    assert session._agent_state.should_compress_context(min_iterations_between=2) is False
+    summaries = session._agent_state.recent_history_summaries()
+    assert summaries[0]["action"]["name"] == "inspect_file"
+    assert summaries[0]["observation"]["content"] == "found the state restore hook"
+    assert session._darwin_resume_snapshot["metrics"]["iteration_count"] == 1
+
+
 def test_restore_session_from_state_rehydrates_pending_darwin_action() -> None:
     """Wairu preserves llmcore's pending action state across checkpoints."""
     from llmcore.agents.cognitive import EnhancedAgentState
