@@ -9,6 +9,7 @@ Supports exporting:
     - Autonomous session transcripts (iteration history).
     - Session checkpoints (from RecoveryManager).
     - Solver state and plan details.
+    - P-01 federated event envelopes in JSON transcript data.
 
 Usage::
 
@@ -117,6 +118,7 @@ class SessionTranscript:
         final_status: How the session ended (completed, aborted, etc.).
         solver_mode: Active solver mode (if any).
         solver_status: Final solver status dict.
+        federated_events: P-01 event envelopes derived from iteration results.
     """
 
     session_id: str
@@ -133,6 +135,7 @@ class SessionTranscript:
     final_status: str = ""
     solver_mode: str = ""
     solver_status: dict[str, Any] = field(default_factory=dict)
+    federated_events: list[dict[str, Any]] = field(default_factory=list)
 
     def add_iteration(self, record: IterationRecord) -> None:
         """Append an iteration record and update totals.
@@ -390,8 +393,31 @@ def create_transcript_from_session(
         for result in iterations:
             record = IterationRecord.from_result(result)
             transcript.add_iteration(record)
+            transcript.federated_events.extend(
+                _federated_events_for_iteration(result, transcript.session_id)
+            )
 
     return transcript
+
+
+def _federated_events_for_iteration(
+    result: dict[str, Any],
+    session_id: str,
+) -> list[dict[str, Any]]:
+    """Return P-01 envelopes for a transcript iteration result."""
+    try:
+        from wairu.federation import federate_session_result
+
+        events = federate_session_result(
+            result,
+            session_id=session_id,
+            execution_id=result.get("execution_id"),
+            correlation_id=result.get("correlation_id"),
+        )
+        return [event.to_dict() for event in events]
+    except Exception as exc:
+        logger.debug("Federated transcript event export skipped: %s", exc)
+        return []
 
 
 __all__ = [

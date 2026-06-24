@@ -1223,6 +1223,23 @@ class TestSessionExporter:
         assert data["session_id"] == "abc-123"
         assert data["goal"] == "Fix all failing tests"
         assert len(data["iterations"]) == 2
+        assert data["federated_events"] == []
+
+    def test_export_json_includes_federated_events(self, transcript):
+        from wairu.sessions.export import ExportFormat, SessionExporter
+
+        transcript.federated_events = [
+            {
+                "event_type": "session.iteration_completed",
+                "source_system": "wairu",
+            }
+        ]
+        exporter = SessionExporter()
+        json_str = exporter.export_transcript(transcript, ExportFormat.JSON)
+
+        data = json.loads(json_str)
+        assert data["federated_events"][0]["event_type"] == "session.iteration_completed"
+        assert data["federated_events"][0]["source_system"] == "wairu"
 
     def test_export_text(self, transcript):
         from wairu.sessions.export import ExportFormat, SessionExporter
@@ -1491,6 +1508,53 @@ class TestCreateTranscriptFromSession:
         assert len(transcript.iterations) == 2
         assert transcript.total_cost == pytest.approx(0.03)
         assert transcript.total_tokens == 130
+
+    def test_with_iterations_populates_federated_events(self):
+        from wairu.sessions.export import create_transcript_from_session
+
+        session = MagicMock()
+        session.session_id = "test"
+        session.goal = "test"
+        session.provider = None
+        session.model = None
+        session.max_iterations = 5
+        session.max_cost_usd = 1.0
+
+        iterations = [
+            {
+                "iteration": 1,
+                "phase": "think",
+                "response": "working",
+                "cost": 0.01,
+                "tokens": 50,
+                "execution_id": "exec-1",
+                "correlation_id": "corr-1",
+                "darwin_observability_events": [
+                    {
+                        "event_id": "darwin-1",
+                        "event_type": "context_failure",
+                        "category": "rag",
+                        "severity": "warning",
+                        "iteration": 1,
+                        "phase": "retrieve",
+                        "data": {"error_type": "retrieval_empty"},
+                    }
+                ],
+            }
+        ]
+
+        transcript = create_transcript_from_session(session, iterations=iterations)
+
+        assert len(transcript.federated_events) == 2
+        session_event, darwin_event = transcript.federated_events
+        assert session_event["source_system"] == "wairu"
+        assert session_event["event_type"] == "session.iteration_completed"
+        assert session_event["session_id"] == "test"
+        assert session_event["execution_id"] == "exec-1"
+        assert session_event["correlation_id"] == "corr-1"
+        assert session_event["payload"]["tokens"] == 50
+        assert darwin_event["event_type"] == "context_failure"
+        assert darwin_event["payload"]["error_type"] == "retrieval_empty"
 
     def test_handles_missing_attributes(self):
         from wairu.sessions.export import create_transcript_from_session
