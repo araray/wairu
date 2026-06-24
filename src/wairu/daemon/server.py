@@ -528,6 +528,9 @@ class DaemonServer:
             elif cmd == Command.METRICS.value:
                 return IPCResponse(id=request.id, data=self._get_metrics())
 
+            elif cmd == Command.DIAGNOSTICS.value:
+                return IPCResponse(id=request.id, data=self._get_diagnostics(request))
+
             elif cmd == Command.LOGS.value:
                 n = request.params.get("lines", 50)
                 logs = self._read_logs(n)
@@ -581,6 +584,29 @@ class DaemonServer:
                 status["plugin_tools_count"] = 0
 
         return status
+
+    def _get_diagnostics(self, request: IPCRequest | None = None) -> dict[str, Any]:
+        """Build daemon diagnostics with federated P-01 event output."""
+
+        status = self._get_status()
+        federated_events: list[dict[str, Any]] = []
+        try:
+            from wairu.federation import federate_daemon_status
+
+            event = federate_daemon_status(
+                status,
+                correlation_id=request.id if request else None,
+                trace_context=request.trace_context if request else None,
+            )
+            federated_events.append(event.to_dict())
+        except Exception as exc:
+            logger.debug("Daemon diagnostics federation skipped: %s", exc)
+
+        return {
+            "schema": "wairu.daemon.diagnostics.v1",
+            "status": status,
+            "federated_events": federated_events,
+        }
 
     def _read_logs(self, lines: int = 50) -> list[str]:
         """Read the last N lines of the log file.

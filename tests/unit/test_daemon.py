@@ -256,6 +256,7 @@ class TestCommand:
         assert Command.LOGS.value == "logs"
         assert Command.METRICS.value == "metrics"
         assert Command.GOAL_STATUS.value == "goal_status"
+        assert Command.DIAGNOSTICS.value == "diagnostics"
 
 
 # ============================================================================
@@ -602,6 +603,30 @@ class TestDaemonServerCommandHandling:
         assert "checkpoint_interval" in resp.data
 
     @pytest.mark.asyncio
+    async def test_handle_diagnostics_returns_federated_status_event(self, server):
+        """Diagnostics command returns status plus federated events."""
+        from wairu.daemon.ipc import IPCRequest
+
+        trace_context = {
+            "traceparent": "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01",
+        }
+        req = IPCRequest(id="diag-1", command="diagnostics", trace_context=trace_context)
+        resp = await server._handle_command(req)
+
+        assert resp.ok
+        assert resp.data["schema"] == "wairu.daemon.diagnostics.v1"
+        assert "running" in resp.data["status"]
+        assert len(resp.data["federated_events"]) == 1
+
+        event = resp.data["federated_events"][0]
+        assert event["source_system"] == "wairu"
+        assert event["source_component"] == "daemon.server"
+        assert event["category"] == "daemon"
+        assert event["event_type"].startswith("daemon.status.")
+        assert event["correlation_id"] == "diag-1"
+        assert event["trace_id"] == "0123456789abcdef0123456789abcdef"
+
+    @pytest.mark.asyncio
     async def test_handle_goal_status_no_session(self, server):
         """Goal status without session returns null."""
         from wairu.daemon.ipc import IPCRequest
@@ -835,6 +860,24 @@ class TestDaemonClient:
         client = DaemonClient(socket_path="/tmp/test.sock")
         logs = await client.logs(lines=2)
         assert logs == ["line1", "line2"]
+
+    @pytest.mark.asyncio
+    async def test_diagnostics(self, mock_send_request):
+        """diagnostics() returns the diagnostics payload."""
+        from wairu.daemon.client import DaemonClient
+        from wairu.daemon.ipc import IPCResponse
+
+        payload = {
+            "schema": "wairu.daemon.diagnostics.v1",
+            "status": {"running": True},
+            "federated_events": [{"event_type": "daemon.status.running"}],
+        }
+        mock_send_request.return_value = IPCResponse(data=payload)
+        client = DaemonClient(socket_path="/tmp/test.sock")
+
+        diagnostics = await client.diagnostics()
+
+        assert diagnostics == payload
 
     @pytest.mark.asyncio
     async def test_error_response_raises(self, mock_send_request):

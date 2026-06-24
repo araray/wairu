@@ -121,6 +121,16 @@ class DaemonClient:
         resp = await self._send(Command.METRICS.value)
         return resp.data
 
+    async def diagnostics(self) -> dict[str, Any]:
+        """Get daemon diagnostics with federated event output.
+
+        Returns:
+            Diagnostics dictionary containing daemon status and
+            P-01-compatible federated events.
+        """
+        resp = await self._send(Command.DIAGNOSTICS.value)
+        return resp.data
+
     async def logs(self, lines: int = 50) -> list[str]:
         """Get recent daemon log lines.
 

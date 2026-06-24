@@ -58,6 +58,7 @@ class Command(str, Enum):
     GOAL_STATUS = "goal_status"
     METRICS = "metrics"
     LOGS = "logs"
+    DIAGNOSTICS = "diagnostics"
     PING = "ping"
 
 
@@ -252,7 +253,7 @@ async def send_request(
     socket_path: str,
     command: str,
     params: dict[str, Any] | None = None,
-    timeout: float = 10.0,
+    timeout: float = 10.0,  # noqa: ASYNC109 - public IPC API uses timeout naming.
 ) -> IPCResponse:
     """Send a request to the daemon and return the response.
 
