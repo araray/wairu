@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from llmcore.tokens import count_tokens
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -656,8 +657,29 @@ def _resolve_warm_up(
 
 
 def _checkpoint_tokens(result: dict[str, Any]) -> int:
-    """Return token usage from either Darwin or lite iteration results."""
-    return int(result.get("tokens_used", result.get("tokens", 0)) or 0)
+    """Return usage tokens, falling back to LLMCore response-token estimation."""
+    for key in ("tokens_used", "tokens"):
+        if key in result and result[key] is not None:
+            value = _int_or_zero(result[key])
+            if value > 0:
+                return value
+    response = result.get("response")
+    if response:
+        return count_tokens(str(response), model=_string_or_none(result.get("model")))
+    return 0
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _string_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value)
 
 
 async def _checkpoint_autonomous_state(

@@ -15,7 +15,7 @@ Covers:
 
 import json
 from dataclasses import asdict
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -1508,6 +1508,28 @@ class TestCreateTranscriptFromSession:
         assert len(transcript.iterations) == 2
         assert transcript.total_cost == pytest.approx(0.03)
         assert transcript.total_tokens == 130
+
+    def test_with_iterations_estimates_missing_tokens_with_session_model(self):
+        from wairu.sessions.export import create_transcript_from_session
+
+        session = MagicMock()
+        session.session_id = "test"
+        session.goal = "test"
+        session.provider = "openai"
+        session.model = "gpt-4o"
+        session.max_iterations = 5
+        session.max_cost_usd = 1.0
+
+        iterations = [
+            {"iteration": 1, "phase": "think", "response": "working", "cost": 0.01},
+        ]
+
+        with patch("wairu.sessions.export.count_tokens", return_value=9) as mock_count:
+            transcript = create_transcript_from_session(session, iterations=iterations)
+
+        assert transcript.iterations[0].tokens == 9
+        assert transcript.total_tokens == 9
+        mock_count.assert_called_once_with("working", model="gpt-4o")
 
     def test_with_iterations_populates_federated_events(self):
         from wairu.sessions.export import create_transcript_from_session

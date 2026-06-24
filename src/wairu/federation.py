@@ -18,6 +18,7 @@ from llmcore.observability.federation import (
     federate_wairu_ipc_message,
     trace_ids_from_context,
 )
+from llmcore.tokens import count_tokens
 
 
 def federate_ipc_message(
@@ -312,19 +313,38 @@ def _payload_from(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _iteration_payload(result: dict[str, Any]) -> dict[str, Any]:
+    tokens, token_source = _iteration_token_metadata(result)
     payload: dict[str, Any] = {
         "cost": _coerce_float(result.get("cost")),
-        "tokens": _coerce_int(result.get("tokens_used", result.get("tokens"))),
+        "tokens": tokens,
+        "token_count_source": token_source,
         "goal_complete": bool(result.get("goal_complete")),
         "needs_escalation": bool(result.get("needs_escalation")),
         "escalation_message": _string_value(result.get("escalation_message")) or "",
         "solver": _json_safe(result.get("solver")),
         "tools_executed": _json_safe(result.get("tools_executed") or []),
     }
+    if token_source == "llmcore.count_tokens.response":
+        payload["response_tokens_estimate"] = tokens
     response = result.get("response")
     if response:
         payload["response_preview"] = str(response)[:1000]
     return payload
+
+
+def _iteration_token_metadata(result: dict[str, Any]) -> tuple[int | None, str]:
+    usage_tokens = _coerce_int(_first_present(result, "tokens_used", "tokens"))
+    if usage_tokens and usage_tokens > 0:
+        return usage_tokens, "usage"
+
+    response = result.get("response")
+    if response:
+        return (
+            count_tokens(str(response), model=_string_value(result.get("model"))),
+            "llmcore.count_tokens.response",
+        )
+
+    return usage_tokens, "missing"
 
 
 def _json_safe(value: Any) -> Any:

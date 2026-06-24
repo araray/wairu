@@ -89,6 +89,15 @@ class TestFlyCheckpointHelpers:
 
         assert _checkpoint_tokens({"tokens": 99}) == 99
 
+    def test_checkpoint_tokens_estimates_response_when_usage_missing(self):
+        from wairu.cli.commands.fly import _checkpoint_tokens
+
+        with patch("wairu.cli.commands.fly.count_tokens", return_value=7) as mock_count:
+            result = _checkpoint_tokens({"response": "visible answer", "model": "gpt-4o"})
+
+        assert result == 7
+        mock_count.assert_called_once_with("visible answer", model="gpt-4o")
+
     def test_checkpoint_extra_records_engine_and_darwin_metadata(self):
         from wairu.cli.commands.fly import _checkpoint_extra
 

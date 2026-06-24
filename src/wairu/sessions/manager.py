@@ -1196,6 +1196,8 @@ class AutonomousSession:
                 "needs_escalation": False,
                 "cost": 0.0,
                 "engine": "lite",
+                "provider": self.provider,
+                "model": self.model,
             }
 
         # Post-iteration bookkeeping
@@ -1375,6 +1377,8 @@ class AutonomousSession:
                 "pricing_available": False,
                 "tools_executed": tools_executed,
                 "engine": "darwin",
+                "provider": self.provider,
+                "model": self.model,
                 "darwin_iterations": darwin_iterations,
             }
             if iteration_summaries:
@@ -1401,6 +1405,8 @@ class AutonomousSession:
                 "pricing_available": False,
                 "tools_executed": [],
                 "engine": "darwin",
+                "provider": self.provider,
+                "model": self.model,
                 "darwin_iterations": 0,
             }
 
@@ -1420,6 +1426,8 @@ class AutonomousSession:
             "pricing_available": False,
             "tools_executed": [],
             "engine": "darwin",
+            "provider": self.provider,
+            "model": self.model,
             "darwin_iterations": 0,
         }
 
@@ -1945,8 +1953,11 @@ class AutonomousSession:
                 "escalation_message": escalation_msg,
                 "cost": cost,
                 "tokens": total_tokens,
+                "tokens_used": total_tokens,
                 "pricing_available": pricing_available,
                 "tools_executed": tools_executed,
+                "provider": self.provider,
+                "model": self.model,
             }
             if pending_approvals:
                 result_dict["pending_tool_approval"] = pending_approvals
@@ -1963,6 +1974,9 @@ class AutonomousSession:
                 "escalation_message": f"LLM call failed: {e}",
                 "cost": 0.0,
                 "tokens": 0,
+                "tokens_used": 0,
+                "provider": self.provider,
+                "model": self.model,
             }
 
     async def _request_tool_approval(

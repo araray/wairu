@@ -30,6 +30,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
+from llmcore.tokens import count_tokens
+
 logger = logging.getLogger(__name__)
 
 
@@ -84,19 +86,21 @@ class IterationRecord:
         Returns:
             IterationRecord.
         """
-        return cls(
-            iteration=result.get("iteration", 0),
-            phase=result.get("phase", ""),
-            response=result.get("response"),
-            cost=result.get("cost", 0.0),
-            tokens=result.get("tokens", 0),
-            goal_complete=result.get("goal_complete", False),
-            needs_escalation=result.get("needs_escalation", False),
-            escalation_message=result.get("escalation_message", ""),
-            tools_executed=result.get("tools_executed") or [],
-            timestamp=datetime.now(timezone.utc).isoformat(),
-            **overrides,
-        )
+        tokens = overrides["tokens"] if "tokens" in overrides else _iteration_token_count(result)
+        values = {
+            "iteration": result.get("iteration", 0),
+            "phase": result.get("phase", ""),
+            "response": result.get("response"),
+            "cost": result.get("cost", 0.0),
+            "tokens": tokens,
+            "goal_complete": result.get("goal_complete", False),
+            "needs_escalation": result.get("needs_escalation", False),
+            "escalation_message": result.get("escalation_message", ""),
+            "tools_executed": result.get("tools_executed") or [],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        values.update(overrides)
+        return cls(**values)
 
 
 @dataclass
@@ -391,7 +395,10 @@ def create_transcript_from_session(
 
     if iterations:
         for result in iterations:
-            record = IterationRecord.from_result(result)
+            record = IterationRecord.from_result(
+                result,
+                tokens=_iteration_token_count(result, model=transcript.model or None),
+            )
             transcript.add_iteration(record)
             transcript.federated_events.extend(
                 _federated_events_for_iteration(result, transcript.session_id)
@@ -418,6 +425,37 @@ def _federated_events_for_iteration(
     except Exception as exc:
         logger.debug("Federated transcript event export skipped: %s", exc)
         return []
+
+
+def _iteration_token_count(result: dict[str, Any], model: str | None = None) -> int:
+    """Return usage tokens, falling back to LLMCore response-token estimation."""
+    usage_tokens = _usage_token_count(result)
+    if usage_tokens > 0:
+        return usage_tokens
+    response = result.get("response")
+    if response:
+        return count_tokens(str(response), model=model or _string_value(result.get("model")))
+    return usage_tokens
+
+
+def _usage_token_count(result: dict[str, Any]) -> int:
+    for key in ("tokens_used", "tokens"):
+        if key in result and result[key] is not None:
+            return _int_or_zero(result[key])
+    return 0
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _string_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value)
 
 
 __all__ = [

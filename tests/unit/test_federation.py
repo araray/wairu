@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 from wairu.daemon.ipc import IPCRequest
 from wairu.federation import (
@@ -212,7 +213,25 @@ def test_federate_session_result_includes_iteration_and_darwin_events() -> None:
     assert events[0].event_type == "session.iteration_completed"
     assert events[0].severity == "warning"
     assert events[0].payload["tokens"] == 123
+    assert events[0].payload["token_count_source"] == "usage"
     assert events[0].payload["response_preview"] == "Finished a useful step"
     assert events[1].event_id == "evt-rag-1"
     assert events[1].source_component == "darwin.observability"
     assert events[1].correlation_id == "corr-result"
+
+
+def test_federate_session_result_estimates_response_tokens_when_usage_missing() -> None:
+    result = {
+        "iteration": 4,
+        "phase": "think",
+        "response": "Finished a useful step",
+        "model": "gpt-4o",
+    }
+
+    with patch("wairu.federation.count_tokens", return_value=5) as mock_count:
+        events = federate_session_result(result, session_id="sess-result")
+
+    assert events[0].payload["tokens"] == 5
+    assert events[0].payload["response_tokens_estimate"] == 5
+    assert events[0].payload["token_count_source"] == "llmcore.count_tokens.response"
+    mock_count.assert_called_once_with("Finished a useful step", model="gpt-4o")
