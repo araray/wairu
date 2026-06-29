@@ -71,6 +71,10 @@ prompt_style = "full"
 #   "auto"   = try Darwin and fall back to lite when unavailable
 execution_engine = "lite"
 
+# Eagerly initialize llmcore providers and embedding models before first use.
+# Disabled by default because some providers contact local or remote services.
+warm_up = false
+
 # Default maximum cognitive cycle iterations
 max_iterations = 10
 
@@ -91,6 +95,10 @@ checkpoint_interval = 5
 # auto_skip: Automatically skip decisions and continue
 # auto_abort: Abort on any escalation
 escalation_mode = "prompt"
+
+# Optional sleep before an iteration when ResourceMonitor reports soft pressure.
+# Set to 0.0 to only surface a warning without delaying the loop.
+resource_throttle_wait_seconds = 0.0
 
 # -----------------------------------------------------------------------------
 # Optional Grimoire Live-Bind Integration
@@ -126,6 +134,18 @@ overwrite_plugin_runes = true
 
 # Extra tags added to generated plugin runes.
 tool_tags = ["runtime"]
+
+# Ask Grimoire for intent-matched spells and Wairu-backed rune commands after
+# runtime plugin runes are registered. These are prompt/planning hints only;
+# Wairu plugin execution and HITL approval remain the action boundary.
+procedural_selection_enabled = true
+procedural_top_k = 5
+procedural_include_spells = true
+procedural_include_tools = true
+procedural_include_requires_approval = true
+procedural_max_tool_risk = ""
+procedural_tags = []
+procedural_prompt_context = true
 
 # -----------------------------------------------------------------------------
 # Optional Semantiscan Memory Integration
@@ -399,6 +419,21 @@ max_calls_per_turn = 10
 
 # Require approval for certain tools
 approval_required = []  # List of tool names requiring approval
+
+# llmcore Darwin agent settings. This top-level section is consumed by
+# llmcore.config.agents_config when Wairu passes this config file to LLMCore.
+[agents.tool_inventory]
+# Give Darwin compact tool summaries in prompts instead of full schemas.
+enabled = true
+
+# Maximum description length per inventory entry.
+max_description_chars = 180
+
+# Keep full parameter schemas out of textual inventory by default.
+include_parameters = false
+
+# Uncomment to cap the number of full provider-native schemas sent per THINK call.
+# max_native_tool_schemas = 32
 
 # -----------------------------------------------------------------------------
 # Logging Configuration

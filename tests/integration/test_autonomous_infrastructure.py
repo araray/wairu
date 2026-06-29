@@ -24,7 +24,7 @@ Test categories:
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -326,6 +326,24 @@ class TestResourceChecking:
         assert "Throttling" in result
 
     @pytest.mark.asyncio
+    async def test_throttle_waits_when_configured(self, session):
+        """Configured soft throttle performs a real async backoff."""
+        monitor = MagicMock()
+        monitor.can_proceed.return_value = True
+        monitor.should_throttle.return_value = True
+        session._resource_monitor = monitor
+        session._runtime_config = {
+            "wairu": {"autonomous": {"resource_throttle_wait_seconds": 0.25}}
+        }
+
+        with patch("wairu.sessions.manager.asyncio.sleep", new=AsyncMock()) as sleep:
+            result = await session._check_resources()
+
+        sleep.assert_awaited_once_with(0.25)
+        assert result is not None
+        assert "waited 0.25s" in result
+
+    @pytest.mark.asyncio
     async def test_cannot_proceed_waits_then_warns(self, session):
         """Warning after wait_for_resources timeout."""
         monitor = MagicMock()
@@ -334,6 +352,19 @@ class TestResourceChecking:
         session._resource_monitor = monitor
 
         result = await session._check_resources()
+        assert result is not None
+        assert "exceeded" in result
+
+    @pytest.mark.asyncio
+    async def test_cannot_proceed_false_wait_result_warns(self, session):
+        """False wait_for_resources result is treated as constrained."""
+        monitor = MagicMock()
+        monitor.can_proceed.return_value = False
+        monitor.wait_for_resources = AsyncMock(return_value=False)
+        session._resource_monitor = monitor
+
+        result = await session._check_resources()
+
         assert result is not None
         assert "exceeded" in result
 
@@ -779,16 +810,16 @@ class TestFullInitialize:
     async def test_initialize_partial_failure(self, session):
         """If one init fails, others should still proceed."""
         with (
-            patch.object(session, "_init_llmcore", new_callable=AsyncMock) as m_llm,
+            patch.object(session, "_init_llmcore", new_callable=AsyncMock),
             patch.object(
                 session,
                 "_init_goal_manager",
                 new_callable=AsyncMock,
                 side_effect=Exception("goal init failed"),
-            ) as m_gm,
-            patch.object(session, "_init_context_synthesizer", new_callable=AsyncMock) as m_cs,
-            patch.object(session, "_init_resource_monitor", new_callable=AsyncMock) as m_rm,
-            patch.object(session, "_init_escalation_manager", new_callable=AsyncMock) as m_em,
+            ),
+            patch.object(session, "_init_context_synthesizer", new_callable=AsyncMock),
+            patch.object(session, "_init_resource_monitor", new_callable=AsyncMock),
+            patch.object(session, "_init_escalation_manager", new_callable=AsyncMock),
         ):
             # _init_goal_manager raises, but it's caught inside initialize()
             # because each init is called independently. Actually, looking at
@@ -820,9 +851,6 @@ class TestFlyDisplayCompletion:
 
     def test_display_completion_with_goal_status(self):
         """Should display infrastructure info when goal_status provided."""
-        from io import StringIO
-        from unittest.mock import patch as mpatch
-
         from wairu.cli.commands.fly import _display_completion
 
         # Just verify it doesn't crash with the new parameter

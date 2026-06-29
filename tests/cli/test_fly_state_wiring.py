@@ -13,7 +13,7 @@ Covers:
 """
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -89,6 +89,15 @@ class TestFlyCheckpointHelpers:
 
         assert _checkpoint_tokens({"tokens": 99}) == 99
 
+    def test_checkpoint_tokens_estimates_response_when_usage_missing(self):
+        from wairu.cli.commands.fly import _checkpoint_tokens
+
+        with patch("wairu.cli.commands.fly.count_tokens", return_value=7) as mock_count:
+            result = _checkpoint_tokens({"response": "visible answer", "model": "gpt-4o"})
+
+        assert result == 7
+        mock_count.assert_called_once_with("visible answer", model="gpt-4o")
+
     def test_checkpoint_extra_records_engine_and_darwin_metadata(self):
         from wairu.cli.commands.fly import _checkpoint_extra
 
@@ -96,7 +105,13 @@ class TestFlyCheckpointHelpers:
             "engine": "darwin",
             "darwin_iterations": 1,
             "darwin_state": {"progress_estimate": 0.5},
+            "darwin_iteration_summaries": [
+                {"iteration_number": 1, "phase_tokens": {"think": 12}}
+            ],
             "pending_tool_approval": [{"tool_name": "run_command"}],
+            "darwin_observability_events": [
+                {"event_type": "context_failure", "error_type": "repeated_tool_failure"}
+            ],
         }
         session = SimpleNamespace(execution_engine="lite")
 
@@ -106,8 +121,149 @@ class TestFlyCheckpointHelpers:
             "execution_engine": "darwin",
             "darwin_iterations": 1,
             "darwin_state": {"progress_estimate": 0.5},
+            "darwin_iteration_summaries": [
+                {"iteration_number": 1, "phase_tokens": {"think": 12}}
+            ],
             "pending_tool_approval": [{"tool_name": "run_command"}],
+            "darwin_observability_events": [
+                {"event_type": "context_failure", "error_type": "repeated_tool_failure"}
+            ],
         }
+
+    def test_checkpoint_extra_uses_live_session_snapshot_and_approved_tools(self):
+        from wairu.cli.commands.fly import _checkpoint_extra
+
+        session = SimpleNamespace(
+            execution_engine="darwin",
+            _approved_tools={"run_command", "write_file"},
+            _darwin_pending_tool_approval=[{"tool_name": "deploy"}],
+            get_darwin_state_snapshot=lambda: {
+                "session_id": "fly-live",
+                "resume_snapshot": {
+                    "schema_version": "llmcore.enhanced_agent_state.v1",
+                    "session_id": "fly-live",
+                    "goal": "keep working",
+                },
+            },
+        )
+
+        extra = _checkpoint_extra({}, session)
+
+        assert extra["execution_engine"] == "darwin"
+        assert extra["approved_tools"] == ["run_command", "write_file"]
+        assert extra["pending_tool_approval"] == [{"tool_name": "deploy"}]
+        assert extra["darwin_state"]["resume_snapshot"]["goal"] == "keep working"
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_autonomous_state_records_phase_and_stop_reason(self):
+        from wairu.cli.commands.fly import _checkpoint_autonomous_state
+
+        state_mgr = SimpleNamespace(checkpoint=AsyncMock())
+        session = SimpleNamespace(
+            session_id="session-1",
+            execution_engine="darwin",
+            _approved_tools=set(),
+        )
+
+        await _checkpoint_autonomous_state(
+            state_mgr,
+            session=session,
+            iteration=4,
+            phase="stopped",
+            goal="finish docs",
+            solver=None,
+            result={"phase": "darwin"},
+            stop_reason="max_iterations",
+        )
+
+        state_mgr.checkpoint.assert_awaited_once()
+        kwargs = state_mgr.checkpoint.await_args.kwargs
+        assert kwargs["session_id"] == "session-1"
+        assert kwargs["iteration"] == 4
+        assert kwargs["phase"] == "stopped"
+        assert kwargs["goal_snapshot"] == {
+            "description": "finish docs",
+            "status": "in_progress",
+        }
+        assert kwargs["extra"]["checkpoint_phase"] == "stopped"
+        assert kwargs["extra"]["stop_reason"] == "max_iterations"
+
+
+class TestSessionStateRestore:
+    """Tests shared autonomous state restoration used by fly and daemon."""
+
+    def test_restores_wairu_counters_and_darwin_agent_state(self):
+        from wairu.sessions.state_restore import restore_session_from_state
+
+        session = SimpleNamespace(
+            session_id="fresh-session",
+            _iteration=0,
+            _total_cost=0.0,
+            _agent_state=None,
+            _approved_tools=set(),
+            _darwin_pending_tool_approval=[],
+        )
+        state = SimpleNamespace(
+            session_id="resume-session",
+            iteration=7,
+            total_cost_usd=0.42,
+            extra={
+                "approved_tools": ["run_command"],
+                "pending_tool_approval": [{"tool_name": "write_file"}],
+                "darwin_state": {
+                    "resume_snapshot": {
+                        "schema_version": "llmcore.enhanced_agent_state.v1",
+                        "session_id": "fly-resume-session",
+                        "goal": "continue work",
+                        "plan": ["inspect", "edit"],
+                        "plan_steps_status": ["completed", "pending"],
+                        "current_plan_step_index": 1,
+                        "metrics": {
+                            "iteration_count": 6,
+                            "total_tokens_used": 123,
+                            "total_tool_calls": 2,
+                        },
+                    }
+                }
+            },
+        )
+
+        restored = restore_session_from_state(session, state)
+
+        assert restored is True
+        assert session.session_id == "resume-session"
+        assert session._iteration == 7
+        assert session._total_cost == 0.42
+        assert session._agent_state.session_id == "fly-resume-session"
+        assert session._agent_state.plan == ["inspect", "edit"]
+        assert session._agent_state.current_plan_step_index == 1
+        assert session._agent_state.total_tokens_used == 123
+        assert session._approved_tools == {"run_command"}
+        assert session._darwin_pending_tool_approval == [{"tool_name": "write_file"}]
+
+    def test_restores_wairu_counters_without_darwin_snapshot(self):
+        from wairu.sessions.state_restore import restore_session_from_state
+
+        session = SimpleNamespace(
+            session_id="fresh",
+            _iteration=0,
+            _total_cost=0.0,
+            _approved_tools=set(),
+        )
+        state = SimpleNamespace(
+            session_id="resume-session",
+            iteration=3,
+            total_cost_usd=0.11,
+            extra={"approved_tools": ["run_command"]},
+        )
+
+        restored = restore_session_from_state(session, state)
+
+        assert restored is False
+        assert session.session_id == "resume-session"
+        assert session._iteration == 3
+        assert session._total_cost == 0.11
+        assert session._approved_tools == {"run_command"}
 
 
 __all__ = []

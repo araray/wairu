@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -208,6 +208,39 @@ class TestSearchCode:
         assert result["results"][0]["language"] == "python"
 
     @pytest.mark.asyncio
+    async def test_search_preserves_citations(self, initialized_plugin):
+        """search_code surfaces semantiscan typed citation payloads."""
+        citation = {
+            "source": "src/auth.py",
+            "source_file": "src/auth.py",
+            "start_line": 7,
+            "end_line": 11,
+            "chunk_pid": "pid:chunk-auth",
+            "chunk_entity_id": "entity-auth",
+        }
+
+        class Chunk:
+            content = "def authenticate(): pass"
+            file_path = "src/auth.py"
+            score = 0.91
+            start_line = 7
+            end_line = 11
+
+            def __init__(self):
+                self.citation = citation
+
+        mock_pipeline = MagicMock()
+        mock_pipeline.retrieve.return_value = [Chunk()]
+
+        initialized_plugin._query_pipeline = mock_pipeline
+        initialized_plugin._semantiscan_available = True
+
+        result = await initialized_plugin.search_code(query="auth")
+
+        assert result["status"] == "success"
+        assert result["results"][0]["citation"] == citation
+
+    @pytest.mark.asyncio
     async def test_search_exception_handled(self, initialized_plugin):
         """Pipeline exceptions produce error dict, not crash."""
         mock_pipeline = MagicMock()
@@ -256,6 +289,65 @@ class TestGetContext:
         result = await initialized_plugin.get_context(query="how does auth work?")
         assert result["status"] == "success"
         assert result["answer"] == "Auth uses JWT tokens."
+
+    @pytest.mark.asyncio
+    async def test_get_context_serializes_object_result(self, initialized_plugin):
+        """get_context accepts object-style semantiscan QueryResult responses."""
+
+        class QueryResult:
+            def to_dict(self):
+                return {
+                    "answer": "Auth uses JWT tokens.",
+                    "sources": [
+                        {
+                            "source_file": "src/auth.py",
+                            "citation": {
+                                "source": "src/auth.py",
+                                "start_line": 7,
+                                "end_line": 11,
+                            },
+                        }
+                    ],
+                }
+
+        mock_pipeline = MagicMock()
+        mock_pipeline.run.return_value = QueryResult()
+
+        initialized_plugin._query_pipeline = mock_pipeline
+        initialized_plugin._semantiscan_available = True
+        initialized_plugin._llmcore = MagicMock()
+
+        result = await initialized_plugin.get_context(query="how does auth work?")
+
+        assert result["status"] == "success"
+        assert result["sources"][0]["citation"] == {
+            "source": "src/auth.py",
+            "start_line": 7,
+            "end_line": 11,
+        }
+
+    @pytest.mark.asyncio
+    async def test_get_context_omits_top_k_for_legacy_query_pipeline(self, initialized_plugin):
+        """Current semantiscan QueryPipeline.run() does not accept top_k."""
+
+        class LegacyPipeline:
+            def __init__(self):
+                self.calls = []
+
+            def run(self, query):
+                self.calls.append({"query": query})
+                return {"answer": "legacy answer"}
+
+        pipeline = LegacyPipeline()
+        initialized_plugin._query_pipeline = pipeline
+        initialized_plugin._semantiscan_available = True
+        initialized_plugin._llmcore = MagicMock()
+
+        result = await initialized_plugin.get_context(query="how does auth work?", top_k=3)
+
+        assert result["status"] == "success"
+        assert result["answer"] == "legacy answer"
+        assert pipeline.calls == [{"query": "how does auth work?"}]
 
 
 # =============================================================================

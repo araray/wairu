@@ -107,19 +107,22 @@ class ProactiveSolver(SolverStrategy):
         self._state = SolverState(goal=goal)
         self._replan_count = 0
 
-        # Use plan from context, config, or default
-        plan_descriptions: list[str] = []
+        # Use plan from context, config, or default.
+        plan_steps: list[Any] = []
         if context and "plan" in context:
-            plan_descriptions = list(context["plan"])
+            plan_steps = list(context["plan"])
         elif "default_plan" in self._config:
-            plan_descriptions = list(self._config["default_plan"])
+            plan_steps = list(self._config["default_plan"])
         else:
-            plan_descriptions = list(_DEFAULT_PLAN)
+            plan_steps = list(_DEFAULT_PLAN)
 
-        self._state.set_plan(plan_descriptions)
+        if _has_typed_plan_steps(plan_steps):
+            self._state.set_plan_typed(_coerce_plan_steps(plan_steps))
+        else:
+            self._state.set_plan([str(step) for step in plan_steps])
         logger.debug(
             "ProactiveSolver prepared with %d-step plan for goal: %s",
-            len(plan_descriptions),
+            len(plan_steps),
             goal[:60],
         )
         return self._state
@@ -215,6 +218,11 @@ class ProactiveSolver(SolverStrategy):
         max_replans = self._config.get("max_replans", 3)
         min_progress = self._config.get("min_plan_progress_for_complete", 0.25)
         max_think_stalls = self._config.get("max_think_stalls", 3)
+
+        state.record_step_execution(
+            resolved_context=_trace_resolved_context(state, iteration, result),
+            output=_trace_output(result),
+        )
 
         # 1. Explicit completion — validate against plan progress
         if result.get("goal_complete", False):
@@ -338,7 +346,7 @@ class ProactiveSolver(SolverStrategy):
                 reason=f"Step error (failure streak: {state.failure_count})",
                 confidence=0.6,
                 prompt_augmentation=(
-                    f"Previous attempt failed. Retry the current step with a different approach."
+                    "Previous attempt failed. Retry the current step with a different approach."
                 ),
             )
             state.last_action = decision.action
@@ -549,8 +557,6 @@ class ProactiveSolver(SolverStrategy):
         state.failure_count = 0
         state.extra["think_stall_count"] = 0
 
-        # Collect completed step descriptions for context
-        completed = [s.description for s in state.plan if s.status == "done"]
         remaining_original = [
             s.description for s in state.plan if s.status in ("pending", "failed")
         ]
@@ -594,3 +600,55 @@ class ProactiveSolver(SolverStrategy):
 
 
 __all__ = ["ProactiveSolver"]
+
+
+def _has_typed_plan_steps(plan_steps: list[Any]) -> bool:
+    """Return True when at least one plan step carries structured data."""
+    return any(isinstance(step, dict) for step in plan_steps)
+
+
+def _coerce_plan_steps(plan_steps: list[Any]) -> list[dict[str, Any]]:
+    """Normalize mixed string/dict plan steps for ``set_plan_typed``."""
+    normalized: list[dict[str, Any]] = []
+    for step in plan_steps:
+        if isinstance(step, dict):
+            if "description" not in step:
+                raise ValueError("Typed plan step requires a 'description' field")
+            normalized.append(dict(step))
+        else:
+            normalized.append({"description": str(step)})
+    return normalized
+
+
+def _trace_resolved_context(
+    state: SolverState,
+    iteration: int,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Build bounded context metadata for the active step trace."""
+    tools_executed = result.get("tools_executed") or []
+    return {
+        "iteration": iteration,
+        "phase": result.get("phase", ""),
+        "step_index": state.active_step.index if state.active_step else None,
+        "result_keys": sorted(str(key) for key in result),
+        "tools_executed_count": len(tools_executed) if isinstance(tools_executed, list) else 0,
+    }
+
+
+def _trace_output(result: dict[str, Any]) -> dict[str, Any]:
+    """Build bounded output metadata for the active step trace."""
+    response = result.get("response")
+    tools_executed = result.get("tools_executed") or []
+    output: dict[str, Any] = {
+        "phase": result.get("phase", ""),
+        "goal_complete": bool(result.get("goal_complete", False)),
+        "needs_escalation": bool(result.get("needs_escalation", False)),
+        "has_response": response is not None,
+        "tools_executed_count": len(tools_executed) if isinstance(tools_executed, list) else 0,
+    }
+    if isinstance(response, str) and response:
+        output["response_preview"] = response[:200]
+    if "error" in result:
+        output["error"] = str(result["error"])[:200]
+    return output

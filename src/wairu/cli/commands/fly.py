@@ -24,11 +24,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from llmcore.tokens import count_tokens
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 from rich.table import Table
 
+from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.tui.components import display_error
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,7 @@ def fly_command(
     model: Optional[str] = None,
     engine: Optional[str] = None,
     resume: bool = False,
+    warm_up: Optional[bool] = None,
     max_iterations: int = 10,
     max_hours: float = 24.0,
     max_cost: float = 10.0,
@@ -73,6 +76,7 @@ def fly_command(
         model: Model override
         engine: Autonomous execution engine override ("lite", "darwin", or "auto")
         resume: Restore previous autonomous state before running
+        warm_up: Eagerly warm llmcore providers and embeddings before first use
         max_iterations: Maximum cognitive cycle iterations
         max_hours: Maximum runtime in hours
         max_cost: Maximum cost in USD
@@ -96,6 +100,7 @@ def fly_command(
                 model=model,
                 engine=engine,
                 resume=resume,
+                warm_up=warm_up,
                 max_iterations=max_iterations,
                 max_hours=max_hours,
                 max_cost=max_cost,
@@ -122,6 +127,7 @@ async def _run_autonomous(
     dry_run: bool,
     engine: Optional[str] = None,
     resume: bool = False,
+    warm_up: Optional[bool] = None,
     early_config: Optional[dict[str, Any]] = None,
 ) -> None:
     """
@@ -167,6 +173,7 @@ async def _run_autonomous(
             logger.debug("State load failed (non-fatal): %s", exc)
 
     execution_engine = _resolve_execution_engine(engine, early_config, config)
+    warm_up_enabled = _resolve_warm_up(warm_up, early_config, config)
     if resume_state is not None and not engine:
         previous_engine = getattr(resume_state, "extra", {}).get("execution_engine")
         if previous_engine:
@@ -187,6 +194,7 @@ async def _run_autonomous(
             deadline=deadline,
             execution_engine=execution_engine,
             session_id=resume_session_id,
+            warm_up=warm_up_enabled,
         )
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
@@ -270,6 +278,18 @@ async def _run_autonomous(
         # Augmentation injected after tool approval — tells the LLM to
         # retry the tool that was previously pending.  Consumed once.
         _tool_retry_augmentation = ""
+        stop_reason: str | None = None
+
+        if state_mgr is not None:
+            await _checkpoint_autonomous_state(
+                state_mgr,
+                session=session,
+                iteration=iteration,
+                phase="resumed" if resume_state is not None else "initialized",
+                goal=goal,
+                solver=solver,
+                result=None,
+            )
 
         try:
             with Progress(
@@ -287,13 +307,26 @@ async def _run_autonomous(
                 while iteration < max_iterations and not shutdown_requested:
                     # Check deadline
                     if datetime.now(timezone.utc) >= deadline:
+                        stop_reason = "deadline"
                         console.print("[yellow]Deadline reached[/yellow]")
                         break
 
                     # Check cost
                     if total_cost >= max_cost:
+                        stop_reason = "cost_limit"
                         console.print("[yellow]Cost limit reached[/yellow]")
                         break
+
+                    if state_mgr is not None:
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase="iteration_start",
+                            goal=goal,
+                            solver=solver,
+                            result=None,
+                        )
 
                     # --- Solver pre-iteration hook ---
                     prompt_augmentation = ""
@@ -306,11 +339,21 @@ async def _run_autonomous(
                             prompt_augmentation = pre_decision.prompt_augmentation or ""
                             # Handle pre-iteration abort/complete signals
                             if pre_decision.action == SolverAction.COMPLETE:
+                                stop_reason = "goal_complete"
                                 console.print(
                                     f"\n[green]✓ Solver: goal complete — {pre_decision.reason}[/green]"
                                 )
+                                if state_mgr is not None:
+                                    try:
+                                        await state_mgr.reset()
+                                    except Exception as exc:
+                                        logger.debug(
+                                            "State reset failed (non-fatal): %s",
+                                            exc,
+                                        )
                                 break
                             if pre_decision.action == SolverAction.ABORT:
+                                stop_reason = "solver_abort"
                                 console.print(
                                     f"\n[red]✗ Solver abort — {pre_decision.reason}[/red]"
                                 )
@@ -370,7 +413,16 @@ async def _run_autonomous(
                             if post_decision.action == SolverAction.COMPLETE:
                                 progress.update(task, advance=1)
                                 result["goal_complete"] = True
+                                stop_reason = "goal_complete"
                                 console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
+                                if state_mgr is not None:
+                                    try:
+                                        await state_mgr.reset()
+                                    except Exception as exc:
+                                        logger.debug(
+                                            "State reset failed (non-fatal): %s",
+                                            exc,
+                                        )
                                 break
 
                             # Solver did NOT accept completion — clear the
@@ -380,6 +432,7 @@ async def _run_autonomous(
 
                             if post_decision.action == SolverAction.ABORT:
                                 progress.update(task, advance=1)
+                                stop_reason = "solver_abort"
                                 console.print(
                                     f"\n[red]✗ Solver abort: {post_decision.reason}[/red]"
                                 )
@@ -429,27 +482,22 @@ async def _run_autonomous(
 
                     # Checkpoint state for recovery
                     if state_mgr is not None:
-                        try:
-                            session_id = getattr(session, "session_id", None)
-                            await state_mgr.checkpoint(
-                                session_id=session_id,
-                                iteration=iteration,
-                                phase=result.get("phase", "unknown"),
-                                solver=solver.mode.value if solver else None,
-                                goal_snapshot={
-                                    "description": goal[:200],
-                                    "status": result.get("goal_status", "in_progress"),
-                                },
-                                extra=_checkpoint_extra(result, session),
-                                tokens_used=_checkpoint_tokens(result),
-                                cost_usd=result.get("cost", 0.0),
-                                error=result.get("phase") == "error",
-                            )
-                        except Exception as exc:
-                            logger.debug("State checkpoint failed (non-fatal): %s", exc)
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase=result.get("phase", "unknown"),
+                            goal=goal,
+                            solver=solver,
+                            result=result,
+                            tokens_used=_checkpoint_tokens(result),
+                            cost_usd=result.get("cost", 0.0),
+                            error=result.get("phase") == "error",
+                        )
 
                     # Check if goal is complete
                     if result.get("goal_complete", False):
+                        stop_reason = "goal_complete"
                         console.print("\n[green]✓ Goal completed![/green]")
                         # Reset state on successful completion
                         if state_mgr is not None:
@@ -491,8 +539,36 @@ async def _run_autonomous(
                                         "with the goal. Do NOT merely describe "
                                         "what you would do — invoke the tool."
                                     )
+                            if state_mgr is not None:
+                                await _checkpoint_autonomous_state(
+                                    state_mgr,
+                                    session=session,
+                                    iteration=iteration,
+                                    phase="approval_resolved",
+                                    goal=goal,
+                                    solver=solver,
+                                    result=result,
+                                )
                         finally:
                             progress.start()
+
+                if stop_reason is None:
+                    if shutdown_requested:
+                        stop_reason = "shutdown_requested"
+                    elif iteration >= max_iterations:
+                        stop_reason = "max_iterations"
+
+                if state_mgr is not None and stop_reason != "goal_complete":
+                    await _checkpoint_autonomous_state(
+                        state_mgr,
+                        session=session,
+                        iteration=iteration,
+                        phase="stopped",
+                        goal=goal,
+                        solver=solver,
+                        result=iteration_results[-1] if iteration_results else None,
+                        stop_reason=stop_reason,
+                    )
         finally:
             # Restore signal handlers so Ctrl+C works normally again
             signal.signal(signal.SIGINT, original_sigint)
@@ -565,61 +641,97 @@ def _resolve_execution_engine(
     return autonomous_cfg.get("execution_engine", "lite")
 
 
+def _resolve_warm_up(
+    warm_up: Optional[bool],
+    early_config: Optional[dict[str, Any]],
+    config_path: Optional[Path],
+) -> bool:
+    """Resolve autonomous warm-up from CLI, loaded config, or file."""
+    if warm_up is not None:
+        return bool(warm_up)
+
+    cfg = early_config if early_config is not None else _load_early_config(config_path)
+    wairu_cfg = cfg.get("wairu", {}) if isinstance(cfg, dict) else {}
+    autonomous_cfg = wairu_cfg.get("autonomous", {}) if isinstance(wairu_cfg, dict) else {}
+    return bool(autonomous_cfg.get("warm_up", False))
+
+
 def _checkpoint_tokens(result: dict[str, Any]) -> int:
-    """Return token usage from either Darwin or lite iteration results."""
-    return int(result.get("tokens_used", result.get("tokens", 0)) or 0)
+    """Return usage tokens, falling back to LLMCore response-token estimation."""
+    for key in ("tokens_used", "tokens"):
+        if key in result and result[key] is not None:
+            value = _int_or_zero(result[key])
+            if value > 0:
+                return value
+    response = result.get("response")
+    if response:
+        return count_tokens(str(response), model=_string_or_none(result.get("model")))
+    return 0
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _string_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value)
+
+
+async def _checkpoint_autonomous_state(
+    state_mgr: Any,
+    *,
+    session: Any,
+    iteration: int,
+    phase: str,
+    goal: str,
+    solver: Optional[Any],
+    result: Optional[dict[str, Any]] = None,
+    tokens_used: int = 0,
+    cost_usd: float = 0.0,
+    error: bool = False,
+    stop_reason: Optional[str] = None,
+) -> None:
+    """Persist one best-effort autonomous state checkpoint."""
+    try:
+        result_data = result or {}
+        extra = _checkpoint_extra(result_data, session)
+        extra["checkpoint_phase"] = phase
+        if stop_reason:
+            extra["stop_reason"] = stop_reason
+
+        await state_mgr.checkpoint(
+            session_id=getattr(session, "session_id", None),
+            iteration=iteration,
+            phase=phase,
+            solver=solver.mode.value if solver else None,
+            goal_snapshot={
+                "description": goal[:200],
+                "status": result_data.get("goal_status", "in_progress"),
+            },
+            extra=extra,
+            tokens_used=tokens_used,
+            cost_usd=cost_usd,
+            error=error,
+        )
+    except Exception as exc:
+        logger.debug("State checkpoint failed (non-fatal): %s", exc)
 
 
 def _checkpoint_extra(result: dict[str, Any], session: Any) -> dict[str, Any]:
     """Build JSON-safe extra checkpoint metadata for autonomous state."""
-    extra: dict[str, Any] = {
-        "execution_engine": result.get("engine") or getattr(session, "execution_engine", "lite"),
-    }
-    if "darwin_iterations" in result:
-        extra["darwin_iterations"] = result.get("darwin_iterations", 0)
-    if "darwin_state" in result:
-        extra["darwin_state"] = result.get("darwin_state") or {}
-    if "pending_tool_approval" in result:
-        extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
-    return extra
+    return build_checkpoint_extra(result, session)
 
 
 def _restore_session_from_state(session: Any, state: Any) -> None:
     """Restore Wairu and Darwin runtime fields from autonomous state."""
-    session_id = getattr(state, "session_id", None)
-    if session_id:
-        session.session_id = session_id
+    from wairu.sessions.state_restore import restore_session_from_state
 
-    if hasattr(session, "_iteration"):
-        session._iteration = int(getattr(state, "iteration", 0) or 0)
-    if hasattr(session, "_total_cost"):
-        session._total_cost = float(getattr(state, "total_cost_usd", 0.0) or 0.0)
-
-    extra = getattr(state, "extra", None)
-    if not isinstance(extra, dict):
-        return
-
-    darwin_state = extra.get("darwin_state")
-    if not isinstance(darwin_state, dict):
-        return
-
-    resume_snapshot = darwin_state.get("resume_snapshot")
-    if not isinstance(resume_snapshot, dict) and darwin_state.get("schema_version"):
-        resume_snapshot = darwin_state
-    if not isinstance(resume_snapshot, dict):
-        return
-
-    try:
-        from llmcore.agents.cognitive import EnhancedAgentState
-
-        restored_state = EnhancedAgentState.from_resume_snapshot(resume_snapshot)
-    except Exception as exc:
-        logger.debug("Darwin agent state restore skipped: %s", exc)
-        return
-
-    if hasattr(session, "_agent_state"):
-        session._agent_state = restored_state
-    session._darwin_resume_snapshot = resume_snapshot
+    restore_session_from_state(session, state)
 
 
 async def _show_plan(session, goal: str) -> None:

@@ -13,6 +13,7 @@ Covers:
 """
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -228,11 +229,91 @@ class TestDaemonExecutionEngineWiring:
                 max_iterations=3,
                 max_cost_usd=1.0,
                 config_path=None,
+                warm_up=True,
             )
 
         assert mock_manager.create_autonomous_session.await_args.kwargs["execution_engine"] == (
             "darwin"
         )
+        assert mock_manager.create_autonomous_session.await_args.kwargs["warm_up"] is True
+
+
+class TestDaemonStateRestore:
+    """Tests daemon resume applies loaded StateManager data."""
+
+    def test_restore_session_from_state_updates_session_and_loop_metrics(self, tmp_path):
+        from types import SimpleNamespace
+
+        from wairu.daemon.server import DaemonServer
+
+        server = DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=tmp_path,
+        )
+        server._session = SimpleNamespace(
+            session_id="fresh-session",
+            _iteration=0,
+            _total_cost=0.0,
+            _agent_state=None,
+        )
+        state = SimpleNamespace(
+            session_id="resume-session",
+            iteration=4,
+            total_cost_usd=0.33,
+            extra={
+                "darwin_state": {
+                    "resume_snapshot": {
+                        "schema_version": "llmcore.enhanced_agent_state.v1",
+                        "session_id": "fly-resume-session",
+                        "goal": "continue daemon work",
+                        "plan": ["continue"],
+                        "plan_steps_status": ["pending"],
+                        "current_plan_step_index": 0,
+                    }
+                }
+            },
+        )
+
+        server._restore_session_from_state(state)
+
+        assert server._iteration_count == 4
+        assert server._total_cost == 0.33
+        assert server._session.session_id == "resume-session"
+        assert server._session._iteration == 4
+        assert server._session._total_cost == 0.33
+        assert server._session._agent_state.session_id == "fly-resume-session"
+
+    def test_restore_session_from_recovery_checkpoint_uses_total_cost(self, tmp_path):
+        from types import SimpleNamespace
+
+        from wairu.daemon.server import DaemonServer
+
+        server = DaemonServer(
+            socket_path="/tmp/test-wairu.sock",
+            pid_file="/tmp/test-wairu.pid",
+            data_dir=tmp_path,
+        )
+        server._session = SimpleNamespace(
+            session_id="fresh-session",
+            _iteration=0,
+            _total_cost=0.0,
+            _agent_state=None,
+        )
+        state = SimpleNamespace(
+            session_id="recovery-session",
+            iteration=6,
+            total_cost=0.77,
+            extra={},
+        )
+
+        server._restore_session_from_state(state)
+
+        assert server._iteration_count == 6
+        assert server._total_cost == 0.77
+        assert server._session.session_id == "recovery-session"
+        assert server._session._iteration == 6
+        assert server._session._total_cost == 0.77
 
 
 class TestDaemonCheckpointHelpers:
@@ -262,7 +343,16 @@ class TestDaemonCheckpointHelpers:
                 "engine": "darwin",
                 "darwin_iterations": 1,
                 "darwin_state": {"progress_estimate": 0.5},
+                "darwin_iteration_summaries": [
+                    {"iteration_number": 1, "phase_tokens": {"think": 12}}
+                ],
                 "pending_tool_approval": [{"tool_name": "danger_tool"}],
+                "darwin_observability_events": [
+                    {
+                        "event_type": "context_failure",
+                        "error_type": "repeated_tool_failure",
+                    }
+                ],
             }
         )
 
@@ -270,8 +360,67 @@ class TestDaemonCheckpointHelpers:
             "execution_engine": "darwin",
             "darwin_iterations": 1,
             "darwin_state": {"progress_estimate": 0.5},
+            "darwin_iteration_summaries": [
+                {"iteration_number": 1, "phase_tokens": {"think": 12}}
+            ],
             "pending_tool_approval": [{"tool_name": "danger_tool"}],
+            "darwin_observability_events": [
+                {"event_type": "context_failure", "error_type": "repeated_tool_failure"}
+            ],
         }
+
+    def test_checkpoint_extra_uses_live_session_snapshot_and_approved_tools(self, tmp_path):
+        server = self._make_server(tmp_path)
+        server._session = SimpleNamespace(
+            execution_engine="darwin",
+            _approved_tools={"run_command", "write_file"},
+            _darwin_pending_tool_approval=[{"tool_name": "deploy"}],
+            get_darwin_state_snapshot=lambda: {
+                "session_id": "daemon-live",
+                "resume_snapshot": {
+                    "schema_version": "llmcore.enhanced_agent_state.v1",
+                    "session_id": "daemon-live",
+                    "goal": "keep daemon running",
+                },
+            },
+        )
+
+        extra = server._checkpoint_extra({})
+
+        assert extra["execution_engine"] == "darwin"
+        assert extra["approved_tools"] == ["run_command", "write_file"]
+        assert extra["pending_tool_approval"] == [{"tool_name": "deploy"}]
+        assert extra["darwin_state"]["resume_snapshot"]["goal"] == "keep daemon running"
+
+    @pytest.mark.asyncio
+    async def test_cleanup_shutdown_checkpoint_includes_live_session_state(self, tmp_path):
+        server = self._make_server(tmp_path)
+        server._iteration_count = 4
+        state_mgr = SimpleNamespace(checkpoint=AsyncMock())
+        server._state_mgr = state_mgr
+        server._session = SimpleNamespace(
+            session_id="daemon-session",
+            execution_engine="darwin",
+            close=AsyncMock(),
+            get_darwin_state_snapshot=lambda: {
+                "session_id": "daemon-live",
+                "resume_snapshot": {
+                    "schema_version": "llmcore.enhanced_agent_state.v1",
+                    "session_id": "daemon-live",
+                    "goal": "resume after shutdown",
+                },
+            },
+        )
+
+        await server._cleanup()
+
+        kwargs = state_mgr.checkpoint.await_args.kwargs
+        assert kwargs["session_id"] == "daemon-session"
+        assert kwargs["iteration"] == 4
+        assert kwargs["phase"] == "shutdown"
+        assert kwargs["extra"]["darwin_state"]["resume_snapshot"]["goal"] == (
+            "resume after shutdown"
+        )
 
 
 __all__ = []

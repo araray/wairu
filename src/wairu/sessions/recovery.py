@@ -22,7 +22,8 @@ Checkpoint format:
         "checkpoint_at": "ISO8601",
         "status": "running" | "paused" | "completed" | "failed",
         "goal_status": {...} | null,
-        "conversation_summary": "..."
+        "conversation_summary": "...",
+        "extra": {...}
     }
 """
 
@@ -33,6 +34,8 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,7 @@ class SessionCheckpoint:
         status: Current session status.
         goal_status: Optional goal manager state snapshot.
         conversation_summary: Brief summary of conversation so far.
+        extra: Optional metadata for durable resume and diagnostics.
     """
 
     def __init__(
@@ -76,6 +80,7 @@ class SessionCheckpoint:
         status: str = "running",
         goal_status: dict[str, Any] | None = None,
         conversation_summary: str = "",
+        extra: dict[str, Any] | None = None,
     ) -> None:
         self.session_id = session_id
         self.goal = goal
@@ -91,6 +96,7 @@ class SessionCheckpoint:
         self.status = status
         self.goal_status = goal_status
         self.conversation_summary = conversation_summary
+        self.extra = dict(extra or {})
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize checkpoint to a dictionary."""
@@ -110,6 +116,7 @@ class SessionCheckpoint:
             "status": self.status,
             "goal_status": self.goal_status,
             "conversation_summary": self.conversation_summary,
+            "extra": self.extra,
         }
 
     @classmethod
@@ -145,6 +152,7 @@ class SessionCheckpoint:
             status=data.get("status", "running"),
             goal_status=data.get("goal_status"),
             conversation_summary=data.get("conversation_summary", ""),
+            extra=data.get("extra") if isinstance(data.get("extra"), dict) else {},
         )
 
 
@@ -320,6 +328,7 @@ def create_checkpoint_from_session(
         max_cost_usd=getattr(session, "_max_cost_usd", 10.0),
         status=status,
         goal_status=goal_status,
+        extra=build_checkpoint_extra({}, session),
     )
 
 

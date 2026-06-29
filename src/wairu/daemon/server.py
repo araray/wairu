@@ -25,6 +25,7 @@ import asyncio
 import logging
 import os
 import signal
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,9 +34,12 @@ from wairu.daemon.ipc import (
     Command,
     IPCRequest,
     IPCResponse,
+    activate_trace_context,
+    capture_trace_context,
     read_message,
     write_message,
 )
+from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.sessions.recovery import (
     RecoveryManager,
     create_checkpoint_from_session,
@@ -110,6 +114,7 @@ class DaemonServer:
         max_iterations: int = 100,
         max_cost_usd: float = 50.0,
         config_path: Path | None = None,
+        warm_up: bool = False,
     ) -> None:
         """Start the daemon with a goal.
 
@@ -124,6 +129,7 @@ class DaemonServer:
             max_iterations: Maximum iterations for the session.
             max_cost_usd: Maximum cost limit.
             config_path: Optional config file path.
+            warm_up: Enable llmcore provider and embedding warm-up during startup.
         """
         self._started_at = datetime.now(timezone.utc)
 
@@ -145,6 +151,7 @@ class DaemonServer:
                 max_iterations=max_iterations,
                 max_cost_usd=max_cost_usd,
                 config_path=config_path,
+                warm_up=warm_up,
             )
 
             # Initialize heartbeat for plugin background tasks
@@ -162,6 +169,7 @@ class DaemonServer:
                 try:
                     prev_state = await self._state_mgr.load()
                     if not prev_state.is_empty:
+                        self._restore_session_from_state(prev_state)
                         logger.info(
                             "Resuming from iteration %d, phase: %s",
                             prev_state.iteration,
@@ -204,6 +212,7 @@ class DaemonServer:
         max_iterations: int,
         max_cost_usd: float,
         config_path: Path | None,
+        warm_up: bool = False,
     ) -> None:
         """Initialize the AutonomousSession."""
         from wairu.sessions.manager import SessionManager
@@ -216,6 +225,7 @@ class DaemonServer:
             execution_engine=execution_engine,
             max_iterations=max_iterations,
             max_cost_usd=max_cost_usd,
+            warm_up=warm_up,
         )
 
     def _init_heartbeat(self, config_path: Path | None = None) -> None:
@@ -309,6 +319,17 @@ class DaemonServer:
         except Exception as e:
             logger.debug("StateManager init failed (non-fatal): %s", e)
 
+    def _restore_session_from_state(self, state: Any) -> None:
+        """Apply persisted autonomous state to the live session and daemon counters."""
+        if self._session is None:
+            return
+
+        from wairu.sessions.state_restore import restore_session_from_state, state_total_cost
+
+        restore_session_from_state(self._session, state)
+        self._iteration_count = int(getattr(state, "iteration", 0) or 0)
+        self._total_cost = state_total_cost(state)
+
     async def _run_autonomous_loop(self) -> None:
         """Run the autonomous iteration loop until completion or shutdown."""
         if not self._session:
@@ -396,8 +417,9 @@ class DaemonServer:
     async def _run_ipc_server(self) -> None:
         """Run the Unix domain socket IPC server."""
         # Clean up stale socket
-        if await asyncio.to_thread(os.path.exists, self.socket_path):
-            await asyncio.to_thread(os.unlink, self.socket_path)
+        # Keep startup deterministic; executor-backed async file helpers can hang here.
+        if os.path.exists(self.socket_path):  # noqa: ASYNC240
+            os.unlink(self.socket_path)
 
         self._ipc_server = await asyncio.start_unix_server(
             self._handle_ipc_client,
@@ -424,14 +446,18 @@ class DaemonServer:
         """Handle a single IPC client connection."""
         try:
             message = await read_message(reader)
+            activate_trace_context(message.trace_context)
 
-            if not isinstance(message, IPCRequest):
-                response = IPCResponse(
-                    id=message.id,
-                    error="Expected a request message",
-                )
-            else:
-                response = await self._handle_command(message)
+            with _ipc_dispatch_span(message):
+                if not isinstance(message, IPCRequest):
+                    response = IPCResponse(
+                        id=message.id,
+                        error="Expected a request message",
+                    )
+                else:
+                    response = await self._handle_command(message)
+
+                response.trace_context = capture_trace_context()
 
             await write_message(writer, response)
 
@@ -442,6 +468,7 @@ class DaemonServer:
             try:
                 error_resp = IPCResponse(
                     error=f"Internal error: {e}",
+                    trace_context=capture_trace_context(),
                 )
                 await write_message(writer, error_resp)
             except Exception:
@@ -501,6 +528,9 @@ class DaemonServer:
             elif cmd == Command.METRICS.value:
                 return IPCResponse(id=request.id, data=self._get_metrics())
 
+            elif cmd == Command.DIAGNOSTICS.value:
+                return IPCResponse(id=request.id, data=self._get_diagnostics(request))
+
             elif cmd == Command.LOGS.value:
                 n = request.params.get("lines", 50)
                 logs = self._read_logs(n)
@@ -555,6 +585,29 @@ class DaemonServer:
 
         return status
 
+    def _get_diagnostics(self, request: IPCRequest | None = None) -> dict[str, Any]:
+        """Build daemon diagnostics with federated P-01 event output."""
+
+        status = self._get_status()
+        federated_events: list[dict[str, Any]] = []
+        try:
+            from wairu.federation import federate_daemon_status
+
+            event = federate_daemon_status(
+                status,
+                correlation_id=request.id if request else None,
+                trace_context=request.trace_context if request else None,
+            )
+            federated_events.append(event.to_dict())
+        except Exception as exc:
+            logger.debug("Daemon diagnostics federation skipped: %s", exc)
+
+        return {
+            "schema": "wairu.daemon.diagnostics.v1",
+            "status": status,
+            "federated_events": federated_events,
+        }
+
     def _read_logs(self, lines: int = 50) -> list[str]:
         """Read the last N lines of the log file.
 
@@ -597,17 +650,7 @@ class DaemonServer:
 
     def _checkpoint_extra(self, result: dict[str, Any]) -> dict[str, Any]:
         """Build JSON-safe extra checkpoint metadata for daemon state."""
-        extra: dict[str, Any] = {
-            "execution_engine": result.get("engine")
-            or getattr(self._session, "execution_engine", "lite"),
-        }
-        if "darwin_iterations" in result:
-            extra["darwin_iterations"] = result.get("darwin_iterations", 0)
-        if "darwin_state" in result:
-            extra["darwin_state"] = result.get("darwin_state") or {}
-        if "pending_tool_approval" in result:
-            extra["pending_tool_approval"] = result.get("pending_tool_approval") or []
-        return extra
+        return build_checkpoint_extra(result, self._session)
 
     def _signal_shutdown(self) -> None:
         """Handle SIGTERM/SIGINT by requesting graceful shutdown."""
@@ -641,6 +684,7 @@ class DaemonServer:
                     session_id=session_id,
                     iteration=self._iteration_count,
                     phase="shutdown",
+                    extra=self._checkpoint_extra({}) if self._session is not None else None,
                 )
             except Exception as e:
                 logger.debug("Final state save error: %s", e)
@@ -670,20 +714,47 @@ class DaemonServer:
                 pass
 
         # Remove socket file
-        if await asyncio.to_thread(os.path.exists, self.socket_path):
+        # Keep shutdown deterministic; executor-backed async file helpers can hang here.
+        if os.path.exists(self.socket_path):  # noqa: ASYNC240
             try:
-                await asyncio.to_thread(os.unlink, self.socket_path)
+                os.unlink(self.socket_path)
             except Exception:
                 pass
 
         # Remove PID file
-        if await asyncio.to_thread(os.path.exists, self.pid_file):
+        if os.path.exists(self.pid_file):  # noqa: ASYNC240
             try:
-                await asyncio.to_thread(os.unlink, self.pid_file)
+                os.unlink(self.pid_file)
             except Exception:
                 pass
 
         logger.info("Daemon stopped")
+
+
+def _ipc_dispatch_span(message: Any):
+    """Create a daemon IPC dispatch span when llmcore tracing is available."""
+    try:
+        from llmcore.tracing import create_span, get_tracer
+    except ImportError:
+        return nullcontext()
+
+    try:
+        raw_type = getattr(message, "type", "")
+        msg_type = getattr(raw_type, "value", str(raw_type))
+        command = str(getattr(message, "command", "") or "")
+        span_name = f"wairu.daemon.ipc.{command or msg_type or 'message'}"
+        return create_span(
+            get_tracer("wairu.daemon"),
+            span_name,
+            **{
+                "ipc.message_id": str(getattr(message, "id", "") or ""),
+                "ipc.message_type": msg_type,
+                "wairu.daemon.command": command,
+            },
+        )
+    except Exception as exc:
+        logger.debug("Failed to create daemon IPC span: %s", exc)
+        return nullcontext()
 
 
 def is_daemon_running(

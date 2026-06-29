@@ -12,9 +12,7 @@ import asyncio
 import json
 import os
 import struct
-import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -66,6 +64,19 @@ class TestIPCMessages:
         assert d["name"] == "iteration_complete"
         assert d["data"]["iter"] == 5
 
+    def test_trace_context_serializes_when_present(self):
+        """IPC messages include trace context only when a carrier is present."""
+        from wairu.daemon.ipc import IPCRequest
+
+        trace_context = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "tracestate": "vendor=value",
+        }
+        req = IPCRequest(id="abc", command="status", trace_context=trace_context)
+
+        assert req.to_dict()["trace_context"] == trace_context
+        assert "trace_context" not in IPCRequest(id="plain", command="status").to_dict()
+
     def test_message_to_bytes(self):
         """IPCMessage.to_bytes produces length-prefixed JSON."""
         from wairu.daemon.ipc import HEADER_FORMAT, HEADER_SIZE, IPCRequest
@@ -91,6 +102,42 @@ class TestIPCMessages:
         msg = parse_message({"type": "request", "id": "r1", "command": "stop", "params": {}})
         assert isinstance(msg, IPCRequest)
         assert msg.command == "stop"
+
+    def test_parse_message_preserves_trace_context(self):
+        """parse_message preserves the optional W3C trace carrier."""
+        from wairu.daemon.ipc import IPCRequest, parse_message
+
+        trace_context = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        }
+        msg = parse_message(
+            {
+                "type": "request",
+                "id": "r1",
+                "command": "status",
+                "params": {},
+                "trace_context": trace_context,
+            }
+        )
+
+        assert isinstance(msg, IPCRequest)
+        assert msg.trace_context == trace_context
+
+    def test_parse_message_drops_invalid_trace_context(self):
+        """Malformed trace carriers are ignored without rejecting the message."""
+        from wairu.daemon.ipc import parse_message
+
+        msg = parse_message(
+            {
+                "type": "request",
+                "id": "r1",
+                "command": "status",
+                "params": {},
+                "trace_context": "not-a-carrier",
+            }
+        )
+
+        assert msg.trace_context is None
 
     def test_parse_message_response(self):
         """parse_message returns IPCResponse for type=response."""
@@ -162,6 +209,37 @@ class TestIPCStreamIO:
         assert msg.command == "status"
         assert msg.params == {"v": True}
 
+    @pytest.mark.asyncio
+    async def test_send_request_injects_trace_context(self):
+        """send_request injects the active trace carrier into outgoing requests."""
+        from wairu.daemon.ipc import IPCResponse, send_request
+
+        trace_context = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        }
+        reader = MagicMock()
+        writer = MagicMock()
+        writer.wait_closed = AsyncMock()
+        captured: dict[str, Any] = {}
+
+        async def fake_write(_writer, message):
+            captured["message"] = message
+
+        async def fake_read(_reader):
+            return IPCResponse(id=captured["message"].id, data={"pong": True})
+
+        with (
+            patch("asyncio.open_unix_connection", AsyncMock(return_value=(reader, writer))),
+            patch("wairu.daemon.ipc.capture_trace_context", return_value=trace_context),
+            patch("wairu.daemon.ipc.write_message", side_effect=fake_write),
+            patch("wairu.daemon.ipc.read_message", side_effect=fake_read),
+        ):
+            response = await send_request("/tmp/wairu.sock", "ping")
+
+        assert response.data == {"pong": True}
+        assert captured["message"].trace_context == trace_context
+        writer.close.assert_called_once()
+
 
 class TestCommand:
     """Tests for the Command enum."""
@@ -178,6 +256,7 @@ class TestCommand:
         assert Command.LOGS.value == "logs"
         assert Command.METRICS.value == "metrics"
         assert Command.GOAL_STATUS.value == "goal_status"
+        assert Command.DIAGNOSTICS.value == "diagnostics"
 
 
 # ============================================================================
@@ -208,6 +287,7 @@ class TestSessionCheckpoint:
         assert d["iteration"] == 5
         assert d["total_cost"] == 1.23
         assert d["status"] == "running"
+        assert d["extra"] == {}
 
     def test_from_dict_roundtrip(self):
         """from_dict(to_dict()) preserves all fields."""
@@ -226,6 +306,7 @@ class TestSessionCheckpoint:
             status="completed",
             goal_status={"primary": "done"},
             conversation_summary="All tests passed.",
+            extra={"execution_engine": "darwin", "approved_tools": ["run_command"]},
         )
         restored = SessionCheckpoint.from_dict(original.to_dict())
         assert restored.session_id == original.session_id
@@ -236,6 +317,22 @@ class TestSessionCheckpoint:
         assert restored.status == original.status
         assert restored.goal_status == original.goal_status
         assert restored.conversation_summary == original.conversation_summary
+        assert restored.extra == original.extra
+
+    def test_from_dict_accepts_legacy_checkpoint_without_extra(self):
+        """Older checkpoint files without extra metadata still load."""
+        from wairu.sessions.recovery import SessionCheckpoint
+
+        restored = SessionCheckpoint.from_dict(
+            {
+                "version": 1,
+                "session_id": "legacy",
+                "goal": "old checkpoint",
+            }
+        )
+
+        assert restored.session_id == "legacy"
+        assert restored.extra == {}
 
     def test_from_dict_unsupported_version(self):
         """from_dict raises ValueError for wrong version."""
@@ -377,6 +474,17 @@ class TestCreateCheckpointFromSession:
         session._model = "gpt-4o"
         session._max_iterations = 20
         session._max_cost_usd = 10.0
+        session.execution_engine = "darwin"
+        session._approved_tools = {"run_command"}
+        session._darwin_pending_tool_approval = [{"tool_name": "write_file"}]
+        session.get_darwin_state_snapshot = lambda: {
+            "session_id": "s99",
+            "resume_snapshot": {
+                "schema_version": "llmcore.enhanced_agent_state.v1",
+                "session_id": "s99",
+                "goal": "resume me",
+            },
+        }
         session.get_goal_status.return_value = {"primary": "active"}
 
         cp = create_checkpoint_from_session(session, status="running")
@@ -386,6 +494,10 @@ class TestCreateCheckpointFromSession:
         assert cp.total_cost == 2.5
         assert cp.status == "running"
         assert cp.goal_status == {"primary": "active"}
+        assert cp.extra["execution_engine"] == "darwin"
+        assert cp.extra["approved_tools"] == ["run_command"]
+        assert cp.extra["pending_tool_approval"] == [{"tool_name": "write_file"}]
+        assert cp.extra["darwin_state"]["resume_snapshot"]["goal"] == "resume me"
 
     def test_handles_missing_attributes(self):
         """Gracefully handles sessions missing optional attributes."""
@@ -491,6 +603,30 @@ class TestDaemonServerCommandHandling:
         assert "checkpoint_interval" in resp.data
 
     @pytest.mark.asyncio
+    async def test_handle_diagnostics_returns_federated_status_event(self, server):
+        """Diagnostics command returns status plus federated events."""
+        from wairu.daemon.ipc import IPCRequest
+
+        trace_context = {
+            "traceparent": "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01",
+        }
+        req = IPCRequest(id="diag-1", command="diagnostics", trace_context=trace_context)
+        resp = await server._handle_command(req)
+
+        assert resp.ok
+        assert resp.data["schema"] == "wairu.daemon.diagnostics.v1"
+        assert "running" in resp.data["status"]
+        assert len(resp.data["federated_events"]) == 1
+
+        event = resp.data["federated_events"][0]
+        assert event["source_system"] == "wairu"
+        assert event["source_component"] == "daemon.server"
+        assert event["category"] == "daemon"
+        assert event["event_type"].startswith("daemon.status.")
+        assert event["correlation_id"] == "diag-1"
+        assert event["trace_id"] == "0123456789abcdef0123456789abcdef"
+
+    @pytest.mark.asyncio
     async def test_handle_goal_status_no_session(self, server):
         """Goal status without session returns null."""
         from wairu.daemon.ipc import IPCRequest
@@ -512,6 +648,39 @@ class TestDaemonServerCommandHandling:
         resp = await server._handle_command(req)
         assert resp.ok
         assert resp.data["goal_status"] == {"primary": "active"}
+
+    @pytest.mark.asyncio
+    async def test_ipc_client_handler_propagates_trace_context(self, server):
+        """Client handler activates inbound trace context and returns a carrier."""
+        from wairu.daemon.ipc import IPCRequest
+
+        inbound = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        }
+        outbound = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-1111111111111111-01",
+        }
+        request = IPCRequest(id="r1", command="ping", trace_context=inbound)
+        writer = MagicMock()
+        writer.wait_closed = AsyncMock()
+        responses: list[Any] = []
+
+        async def fake_write(_writer, response):
+            responses.append(response)
+
+        with (
+            patch("wairu.daemon.server.read_message", AsyncMock(return_value=request)),
+            patch("wairu.daemon.server.write_message", side_effect=fake_write),
+            patch("wairu.daemon.server.activate_trace_context") as activate,
+            patch("wairu.daemon.server.capture_trace_context", return_value=outbound),
+        ):
+            await server._handle_ipc_client(MagicMock(), writer)
+
+        activate.assert_called_once_with(inbound)
+        assert responses[0].id == "r1"
+        assert responses[0].data == {"pong": True}
+        assert responses[0].trace_context == outbound
+        writer.close.assert_called_once()
 
 
 class TestDaemonServerStatus:
@@ -693,6 +862,24 @@ class TestDaemonClient:
         assert logs == ["line1", "line2"]
 
     @pytest.mark.asyncio
+    async def test_diagnostics(self, mock_send_request):
+        """diagnostics() returns the diagnostics payload."""
+        from wairu.daemon.client import DaemonClient
+        from wairu.daemon.ipc import IPCResponse
+
+        payload = {
+            "schema": "wairu.daemon.diagnostics.v1",
+            "status": {"running": True},
+            "federated_events": [{"event_type": "daemon.status.running"}],
+        }
+        mock_send_request.return_value = IPCResponse(data=payload)
+        client = DaemonClient(socket_path="/tmp/test.sock")
+
+        diagnostics = await client.diagnostics()
+
+        assert diagnostics == payload
+
+    @pytest.mark.asyncio
     async def test_error_response_raises(self, mock_send_request):
         """Client raises RuntimeError on error response."""
         from wairu.daemon.client import DaemonClient
@@ -776,6 +963,13 @@ class TestSystemdGeneration:
         )
         assert "WAIRU_CONFIG=/etc/wairu/config.toml" in content
         assert "--config /etc/wairu/config.toml" in content
+
+    def test_generate_warm_up_flag(self):
+        """Warm-up appears in ExecStart when explicitly enabled."""
+        from wairu.daemon.systemd import generate_unit_file
+
+        content = generate_unit_file(goal="Test", warm_up=True)
+        assert "--warm-up" in content
 
     def test_write_unit_file(self, tmp_path):
         """write_unit_file creates the file on disk."""

@@ -30,9 +30,10 @@ References:
 
 from __future__ import annotations
 
+import inspect
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
 
@@ -69,7 +70,7 @@ class SemantiscanPlugin(WairuPlugin):
     version = "1.0.0"
     description = "RAG-based code intelligence and semantic search"
     author = "Wairu Team"
-    tags = ["rag", "code", "search", "builtin"]
+    tags: ClassVar[list[str]] = ["rag", "code", "search", "builtin"]
 
     async def initialize(self) -> None:
         """Read configuration and prepare for lazy pipeline init."""
@@ -220,7 +221,7 @@ class SemantiscanPlugin(WairuPlugin):
             }
 
         path = target_path or self.target_path
-        resolved = Path(path).resolve()
+        resolved = Path(path).resolve()  # noqa: ASYNC240
 
         if not resolved.is_dir():
             return {
@@ -309,6 +310,9 @@ class SemantiscanPlugin(WairuPlugin):
                 language = getattr(chunk, "language", None)
                 if language:
                     result_item["language"] = language
+                citation = _citation_from_chunk(chunk)
+                if citation:
+                    result_item["citation"] = citation
                 results.append(result_item)
 
             return {
@@ -371,7 +375,7 @@ class SemantiscanPlugin(WairuPlugin):
         k = top_k if top_k > 0 else self.top_k
 
         try:
-            result = pipeline.run(query=query, top_k=k)
+            result = _run_query_pipeline(pipeline, query=query, top_k=k)
 
             # Parse the pipeline result
             if isinstance(result, dict):
@@ -379,6 +383,13 @@ class SemantiscanPlugin(WairuPlugin):
                     "status": "success",
                     "query": query,
                     **result,
+                }
+            result_dict = _plain_dict(result)
+            if result_dict:
+                return {
+                    "status": "success",
+                    "query": query,
+                    **result_dict,
                 }
             elif isinstance(result, str):
                 return {
@@ -399,6 +410,59 @@ class SemantiscanPlugin(WairuPlugin):
                 "error": str(exc),
                 "query": query,
             }
+
+
+def _citation_from_chunk(chunk: Any) -> dict[str, Any] | None:
+    """Return a plain citation dictionary from old or new semantiscan chunks."""
+    to_citation = getattr(chunk, "to_citation", None)
+    citation = to_citation() if callable(to_citation) else None
+    if citation is None:
+        citation = getattr(chunk, "citation", None)
+    return _plain_dict(citation)
+
+
+def _run_query_pipeline(pipeline: Any, *, query: str, top_k: int) -> Any:
+    """Call old and new semantiscan query pipelines without assuming kwargs."""
+    run = pipeline.run
+    kwargs: dict[str, Any] = {"query": query}
+    try:
+        parameters = inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "top_k" in parameters:
+        kwargs["top_k"] = top_k
+    return run(**kwargs)
+
+
+def _plain_dict(value: Any) -> dict[str, Any] | None:
+    """Serialize optional semantiscan models without importing their classes."""
+    if not value:
+        return None
+    if isinstance(value, dict):
+        return dict(value)
+
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        for kwargs in ({"mode": "json"}, {}):
+            try:
+                data = model_dump(**kwargs)
+            except TypeError:
+                continue
+            if isinstance(data, dict):
+                return dict(data)
+
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        data = to_dict()
+        if isinstance(data, dict):
+            return dict(data)
+
+    dict_method = getattr(value, "dict", None)
+    if callable(dict_method):
+        data = dict_method()
+        if isinstance(data, dict):
+            return dict(data)
+    return None
 
 
 __all__ = ["SemantiscanPlugin"]

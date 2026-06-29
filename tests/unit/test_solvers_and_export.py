@@ -14,9 +14,8 @@ Covers:
 """
 
 import json
-from datetime import datetime, timezone
-from pathlib import Path
-from unittest.mock import MagicMock
+from dataclasses import asdict
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -57,6 +56,65 @@ class TestSolverState:
         assert state.current_step_index == 0
         assert state.active_step is not None
         assert state.active_step.description == "Step A"
+        assert all(step.planned_input is None for step in state.plan)
+        assert all(step.resolved_context is None for step in state.plan)
+        assert all(step.output is None for step in state.plan)
+        assert all(step.kind == "generic" for step in state.plan)
+
+    def test_set_plan_typed(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan_typed(
+            [
+                {
+                    "description": "Read config",
+                    "kind": "summarize",
+                    "planned_input": {
+                        "tool_name": "read_file",
+                        "path": "~/.wairu/config.toml",
+                    },
+                },
+                {"description": "Parse TOML"},
+            ]
+        )
+
+        assert len(state.plan) == 2
+        assert state.plan[0].status == "active"
+        assert state.plan[0].planned_input == {
+            "tool_name": "read_file",
+            "path": "~/.wairu/config.toml",
+        }
+        assert state.plan[0].kind == "summarize"
+        assert state.plan[1].kind == "generic"
+        assert state.plan[1].planned_input is None
+        assert state.current_step_index == 0
+
+    def test_record_step_execution(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["A"])
+
+        state.record_step_execution(
+            resolved_context={"path": "/home/araray/.wairu/config.toml"},
+            output={"status": "ok", "bytes_read": 1523},
+        )
+
+        assert state.plan[0].resolved_context == {"path": "/home/araray/.wairu/config.toml"}
+        assert state.plan[0].output == {"status": "ok", "bytes_read": 1523}
+
+    def test_record_step_execution_without_active_step_is_noop(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+
+        state.record_step_execution(
+            resolved_context={"path": "/tmp/x"},
+            output={"status": "ok"},
+        )
+
+        assert state.plan == []
 
     def test_advance_step(self):
         from wairu.solvers.base import SolverState
@@ -135,6 +193,113 @@ class TestPlanStep:
         assert step.description == "Do something"
         assert step.status == "pending"
         assert step.result_summary == ""
+        assert step.planned_input is None
+        assert step.resolved_context is None
+        assert step.output is None
+        assert step.kind == "generic"
+
+    def test_trace_fields_are_json_serializable(self):
+        from wairu.solvers.base import PlanStep
+
+        step = PlanStep(
+            index=0,
+            description="Read config",
+            planned_input={"tool_name": "read_file", "path": "~/.wairu/config.toml"},
+            resolved_context={"path": "/home/araray/.wairu/config.toml"},
+            output={"status": "ok", "bytes_read": 1523},
+        )
+
+        payload = json.loads(json.dumps(asdict(step)))
+
+        assert payload["planned_input"] == {
+            "tool_name": "read_file",
+            "path": "~/.wairu/config.toml",
+        }
+        assert payload["resolved_context"] == {"path": "/home/araray/.wairu/config.toml"}
+        assert payload["output"] == {"status": "ok", "bytes_read": 1523}
+
+
+class TestSummarizePlanSteps:
+    """Test objective-aware summarize step helpers."""
+
+    def test_make_summarize_step(self):
+        from wairu.solvers.base import make_summarize_step
+
+        step = make_summarize_step(
+            index=1,
+            source_ref="@last_observation",
+            summary_objective={"purpose": "enable next step", "max_tokens": 500},
+            strategy="extractive",
+            next_step_index=2,
+        )
+
+        assert step.index == 1
+        assert step.kind == "summarize"
+        assert step.status == "pending"
+        assert step.planned_input == {
+            "source_ref": "@last_observation",
+            "summary_objective": {"purpose": "enable next step", "max_tokens": 500},
+            "summarizer_strategy": "extractive",
+            "next_step_index": 2,
+        }
+
+    def test_maybe_insert_summarize_step_disabled_by_default(self):
+        from wairu.solvers.base import SolverState
+
+        state = SolverState(goal="test")
+        state.set_plan(["Read large file", "Analyze findings"])
+
+        inserted = state.maybe_insert_summarize_step(observation_tokens=50_000)
+
+        assert inserted is False
+        assert [step.kind for step in state.plan] == ["generic", "generic"]
+        assert state.current_step_index == 0
+
+    def test_maybe_insert_summarize_step_before_active_next_step(self):
+        from wairu.solvers.base import SolverState, SummarizePolicy
+
+        state = SolverState(goal="test")
+        state.set_plan(["Read large file", "Analyze findings"])
+        state.advance_step("read complete")
+
+        inserted = state.maybe_insert_summarize_step(
+            observation_tokens=50_000,
+            policy=SummarizePolicy(
+                enabled=True,
+                threshold_tokens=40_000,
+                summary_max_tokens=4_000,
+            ),
+        )
+
+        assert inserted is True
+        assert [step.index for step in state.plan] == [0, 1, 2]
+        assert state.plan[1].kind == "summarize"
+        assert state.plan[1].status == "active"
+        assert state.current_step_index == 1
+        assert state.plan[2].description == "Analyze findings"
+        assert state.plan[2].status == "pending"
+        assert state.plan[1].planned_input == {
+            "source_ref": "@last_observation",
+            "summary_objective": {
+                "purpose": "enable next step: Analyze findings",
+                "target_audience": "plan_step_2",
+                "max_tokens": 4_000,
+            },
+            "summarizer_strategy": "abstractive",
+            "next_step_index": 2,
+        }
+
+    def test_maybe_insert_summarize_step_avoids_duplicate_active_summary(self):
+        from wairu.solvers.base import SolverState, SummarizePolicy
+
+        policy = SummarizePolicy(enabled=True, threshold_tokens=40_000)
+        state = SolverState(goal="test")
+        state.set_plan(["Read large file", "Analyze findings"])
+        state.advance_step("read complete")
+
+        assert state.maybe_insert_summarize_step(50_000, policy) is True
+        assert state.maybe_insert_summarize_step(50_000, policy) is False
+        assert [step.kind for step in state.plan] == ["generic", "summarize", "generic"]
 
 
 class TestSolverDecision:
@@ -220,6 +385,21 @@ class TestReactiveSolver:
 
         decision = await solver.after_iteration(state, 1, result)
         assert decision.action.value == "complete"
+        assert "Parsed GOAL_COMPLETE" in decision.reason
+
+    async def test_after_iteration_ignores_completion_signal_inside_think(self, solver):
+        state = await solver.prepare("test")
+        result = {
+            "iteration": 1,
+            "response": (
+                "<think>I should say GOAL_COMPLETE when done, but I am not done.</think>\n"
+                "Still inspecting files."
+            ),
+            "phase": "think",
+        }
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
 
     async def test_after_iteration_escalation_flag(self, solver):
         state = await solver.prepare("test")
@@ -235,10 +415,36 @@ class TestReactiveSolver:
 
     async def test_after_iteration_escalation_keyword(self, solver):
         state = await solver.prepare("test")
-        result = {"iteration": 1, "response": "I NEEDS_ESCALATION for this", "phase": "think"}
+        result = {"iteration": 1, "response": "I NEEDS_ESCALATION: for this", "phase": "think"}
 
         decision = await solver.after_iteration(state, 1, result)
         assert decision.action.value == "escalate"
+        assert decision.reason == "for this"
+
+    async def test_after_iteration_ignores_escalation_signal_inside_think(self, solver):
+        state = await solver.prepare("test")
+        result = {
+            "iteration": 1,
+            "response": (
+                "<think>If blocked, I should say NEEDS_ESCALATION.</think>\n"
+                "Trying the next command."
+            ),
+            "phase": "think",
+        }
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
+
+    async def test_after_iteration_marker_substrings_do_not_trigger(self, solver):
+        state = await solver.prepare("test")
+        result = {
+            "iteration": 1,
+            "response": "This is NOT_GOAL_COMPLETE and NEEDS_ESCALATION_PENDING",
+            "phase": "think",
+        }
+
+        decision = await solver.after_iteration(state, 1, result)
+        assert decision.action.value == "continue"
 
     async def test_after_iteration_error_tracking(self, solver):
         state = await solver.prepare("test")
@@ -332,6 +538,27 @@ class TestProactiveSolver:
         assert len(state.plan) == 2
         assert state.plan[0].description == "Step X"
 
+    async def test_prepare_with_typed_context_plan(self, solver):
+        context = {
+            "plan": [
+                {
+                    "description": "Read config",
+                    "planned_input": {"tool_name": "read_file", "path": "~/.wairu/config.toml"},
+                },
+                "Summarize findings",
+            ]
+        }
+
+        state = await solver.prepare("test", context=context)
+
+        assert state.plan[0].description == "Read config"
+        assert state.plan[0].planned_input == {
+            "tool_name": "read_file",
+            "path": "~/.wairu/config.toml",
+        }
+        assert state.plan[1].description == "Summarize findings"
+        assert state.plan[1].planned_input is None
+
     async def test_prepare_with_config_plan(self):
         from wairu.solvers.proactive import ProactiveSolver
 
@@ -370,6 +597,21 @@ class TestProactiveSolver:
         decision = await solver.after_iteration(state, 1, result)
         assert decision.action.value == "continue"
         assert state.plan[0].status == "done"
+        assert state.plan[0].resolved_context == {
+            "iteration": 1,
+            "phase": "act",
+            "step_index": 0,
+            "result_keys": ["iteration", "phase", "response", "tools_executed"],
+            "tools_executed_count": 1,
+        }
+        assert state.plan[0].output == {
+            "phase": "act",
+            "goal_complete": False,
+            "needs_escalation": False,
+            "has_response": True,
+            "tools_executed_count": 1,
+            "response_preview": "Step A done",
+        }
         assert state.plan[1].status == "active"
 
     async def test_after_iteration_plan_exhausted_enters_verification(self, solver):
@@ -656,7 +898,7 @@ class TestProactiveSolver:
             "response": "ran command",
             "tools_executed": [{"tool_name": "run_command"}],
         }
-        decision = await solver.after_iteration(state, 1, result)
+        await solver.after_iteration(state, 1, result)
 
         # Plan SHOULD advance — step A done, step B active
         assert state.plan[0].status == "done"
@@ -981,6 +1223,23 @@ class TestSessionExporter:
         assert data["session_id"] == "abc-123"
         assert data["goal"] == "Fix all failing tests"
         assert len(data["iterations"]) == 2
+        assert data["federated_events"] == []
+
+    def test_export_json_includes_federated_events(self, transcript):
+        from wairu.sessions.export import ExportFormat, SessionExporter
+
+        transcript.federated_events = [
+            {
+                "event_type": "session.iteration_completed",
+                "source_system": "wairu",
+            }
+        ]
+        exporter = SessionExporter()
+        json_str = exporter.export_transcript(transcript, ExportFormat.JSON)
+
+        data = json.loads(json_str)
+        assert data["federated_events"][0]["event_type"] == "session.iteration_completed"
+        assert data["federated_events"][0]["source_system"] == "wairu"
 
     def test_export_text(self, transcript):
         from wairu.sessions.export import ExportFormat, SessionExporter
@@ -1250,6 +1509,75 @@ class TestCreateTranscriptFromSession:
         assert transcript.total_cost == pytest.approx(0.03)
         assert transcript.total_tokens == 130
 
+    def test_with_iterations_estimates_missing_tokens_with_session_model(self):
+        from wairu.sessions.export import create_transcript_from_session
+
+        session = MagicMock()
+        session.session_id = "test"
+        session.goal = "test"
+        session.provider = "openai"
+        session.model = "gpt-4o"
+        session.max_iterations = 5
+        session.max_cost_usd = 1.0
+
+        iterations = [
+            {"iteration": 1, "phase": "think", "response": "working", "cost": 0.01},
+        ]
+
+        with patch("wairu.sessions.export.count_tokens", return_value=9) as mock_count:
+            transcript = create_transcript_from_session(session, iterations=iterations)
+
+        assert transcript.iterations[0].tokens == 9
+        assert transcript.total_tokens == 9
+        mock_count.assert_called_once_with("working", model="gpt-4o")
+
+    def test_with_iterations_populates_federated_events(self):
+        from wairu.sessions.export import create_transcript_from_session
+
+        session = MagicMock()
+        session.session_id = "test"
+        session.goal = "test"
+        session.provider = None
+        session.model = None
+        session.max_iterations = 5
+        session.max_cost_usd = 1.0
+
+        iterations = [
+            {
+                "iteration": 1,
+                "phase": "think",
+                "response": "working",
+                "cost": 0.01,
+                "tokens": 50,
+                "execution_id": "exec-1",
+                "correlation_id": "corr-1",
+                "darwin_observability_events": [
+                    {
+                        "event_id": "darwin-1",
+                        "event_type": "context_failure",
+                        "category": "rag",
+                        "severity": "warning",
+                        "iteration": 1,
+                        "phase": "retrieve",
+                        "data": {"error_type": "retrieval_empty"},
+                    }
+                ],
+            }
+        ]
+
+        transcript = create_transcript_from_session(session, iterations=iterations)
+
+        assert len(transcript.federated_events) == 2
+        session_event, darwin_event = transcript.federated_events
+        assert session_event["source_system"] == "wairu"
+        assert session_event["event_type"] == "session.iteration_completed"
+        assert session_event["session_id"] == "test"
+        assert session_event["execution_id"] == "exec-1"
+        assert session_event["correlation_id"] == "corr-1"
+        assert session_event["payload"]["tokens"] == 50
+        assert darwin_event["event_type"] == "context_failure"
+        assert darwin_event["payload"]["error_type"] == "retrieval_empty"
+
     def test_handles_missing_attributes(self):
         from wairu.sessions.export import create_transcript_from_session
 
@@ -1307,16 +1635,16 @@ class TestSolverExportIntegration:
 
 
 __all__ = [
-    "TestSolverState",
-    "TestPlanStep",
-    "TestSolverDecision",
-    "TestReactiveSolver",
-    "TestProactiveSolver",
-    "TestHybridSolver",
     "TestCreateSolver",
-    "TestIterationRecord",
-    "TestSessionTranscript",
-    "TestSessionExporter",
     "TestCreateTranscriptFromSession",
+    "TestHybridSolver",
+    "TestIterationRecord",
+    "TestPlanStep",
+    "TestProactiveSolver",
+    "TestReactiveSolver",
+    "TestSessionExporter",
+    "TestSessionTranscript",
+    "TestSolverDecision",
     "TestSolverExportIntegration",
+    "TestSolverState",
 ]

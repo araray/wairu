@@ -11,6 +11,7 @@ Manages session lifecycle for both interactive and autonomous modes:
   ResourceMonitor, EscalationManager) integration
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -83,6 +84,7 @@ class SessionManager:
         deadline: Optional[datetime] = None,
         execution_engine: str = "lite",
         session_id: Optional[str] = None,
+        warm_up: bool = False,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -96,6 +98,7 @@ class SessionManager:
             deadline: Optional deadline datetime
             execution_engine: Autonomous execution engine: "lite", "darwin", or "auto"
             session_id: Optional existing session ID to resume
+            warm_up: Enable llmcore provider and embedding warm-up during startup
 
         Returns:
             AutonomousSession instance
@@ -112,6 +115,7 @@ class SessionManager:
             deadline=deadline,
             manager=self,
             execution_engine=execution_engine,
+            warm_up=warm_up,
         )
 
         await session.initialize()
@@ -125,6 +129,7 @@ class SessionManager:
                 "provider": provider,
                 "model": model,
                 "execution_engine": session.execution_engine,
+                "warm_up": bool(warm_up),
                 "created_at": datetime.now(timezone.utc).isoformat(),
             },
         )
@@ -324,6 +329,7 @@ class AutonomousSession:
         deadline: Optional[datetime],
         manager: "SessionManager",
         execution_engine: str = "lite",
+        warm_up: bool = False,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -335,6 +341,7 @@ class AutonomousSession:
         self._manager = manager
         self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
         self._execution_engine = self._requested_execution_engine
+        self.warm_up = bool(warm_up)
 
         # Runtime state
         self._iteration = 0
@@ -344,9 +351,14 @@ class AutonomousSession:
         self._darwin_unavailable_reason: Optional[str] = None
         self._darwin_pending_tool_approval: list[dict[str, Any]] = []
         self._darwin_registered_tool_count = 0
+        self._darwin_observability: Optional[Any] = None
+        self._darwin_observability_sink: Optional[Any] = None
+        self._darwin_observability_cursor = 0
         self._grimoire: Optional[Any] = None
         self._grimoire_prompt_registry: Optional[Any] = None
         self._grimoire_registered_rune_count = 0
+        self._grimoire_procedural_selector: Optional[Any] = None
+        self._grimoire_procedural_selection: Optional[Any] = None
         self._semantiscan_api: Optional[Any] = None
         self._memory_backend: Optional[Any] = None
         self._cognitive_cycle: Optional[Any] = None
@@ -440,6 +452,11 @@ class AutonomousSession:
         # 11. Optionally register Wairu plugin tools as in-memory Grimoire runes.
         await self._register_grimoire_plugin_tools()
 
+        # 12. Ask Grimoire for procedural spell/rune hints after runtime runes
+        # have been registered. Recommendations are prompt context only; Wairu
+        # plugin execution and approval remain the runtime boundary.
+        await self._refresh_grimoire_procedural_selection()
+
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls."""
         try:
@@ -450,6 +467,9 @@ class AutonomousSession:
                 config_overrides["llmcore.default_provider"] = self.provider
             if self.model:
                 config_overrides["llmcore.default_model"] = self.model
+            if self.warm_up:
+                config_overrides["llmcore.provider_warm_up_enabled"] = True
+                config_overrides["llmcore.embedding_warm_up_enabled"] = True
 
             config_path = str(self._manager.config_path) if self._manager.config_path else None
             self._llmcore = await LLMCore.create(
@@ -485,7 +505,23 @@ class AutonomousSession:
                 factory_kwargs["prompt_registry"] = self._grimoire_prompt_registry
             if self._memory_backend is not None:
                 factory_kwargs["memory_backend"] = self._memory_backend
-            manager = factory(**factory_kwargs)
+            observability = self._ensure_darwin_observability()
+            if observability is not None:
+                factory_kwargs["observability"] = observability
+            try:
+                manager = factory(**factory_kwargs)
+            except TypeError as exc:
+                if not self._factory_rejected_keyword(exc, "observability"):
+                    raise
+                logger.debug(
+                    "Darwin manager factory rejected observability; retrying without it: %s",
+                    exc,
+                )
+                factory_kwargs.pop("observability", None)
+                self._darwin_observability = None
+                self._darwin_observability_sink = None
+                self._darwin_observability_cursor = 0
+                manager = factory(**factory_kwargs)
             if inspect.isawaitable(manager):
                 manager = await manager
             self._darwin_manager = manager
@@ -494,6 +530,43 @@ class AutonomousSession:
             logger.info("Darwin execution engine initialized")
         except Exception as e:
             self._set_darwin_unavailable(f"Darwin manager initialization failed: {e}")
+
+    def _ensure_darwin_observability(self) -> Optional[Any]:
+        """Create a llmcore observability bridge for Darwin runs."""
+        if self._darwin_observability is not None:
+            return self._darwin_observability
+
+        try:
+            from llmcore.agents.observability import EventLogger, InMemorySink
+            from llmcore.agents.observability_factory import ObservabilityComponents
+        except Exception as exc:
+            logger.debug("llmcore observability unavailable for Darwin bridge: %s", exc)
+            return None
+
+        sink = InMemorySink(max_events=200)
+        event_logger = EventLogger(
+            session_id=f"fly-{self.session_id}",
+            sinks=[sink],
+            default_tags=["wairu", "darwin"],
+        )
+        self._darwin_observability_sink = sink
+        self._darwin_observability_cursor = 0
+        self._darwin_observability = ObservabilityComponents(
+            enabled=True,
+            logger=event_logger,
+            config={"source": "wairu.darwin"},
+        )
+        return self._darwin_observability
+
+    @staticmethod
+    def _factory_rejected_keyword(exc: TypeError, keyword: str) -> bool:
+        """Return whether a factory TypeError means an unsupported keyword."""
+        message = str(exc)
+        return keyword in message and (
+            "unexpected keyword" in message
+            or "got an unexpected" in message
+            or "invalid keyword" in message
+        )
 
     def _set_darwin_unavailable(self, reason: str) -> None:
         """Record Darwin unavailability and apply auto-engine fallback."""
@@ -757,12 +830,25 @@ class AutonomousSession:
                 self._llmcore,
                 config=api_config if isinstance(api_config, dict) else None,
             )
-            self._memory_backend = SemantiscanMemoryBackend(
-                retrieve_fn=self._semantiscan_api.retrieve,
-                collection=collection,
-                strategy=strategy,
-                default_kwargs=default_kwargs,
-            )
+            backend_kwargs = {
+                "retrieve_fn": self._semantiscan_api.retrieve,
+                "collection": collection,
+                "strategy": strategy,
+                "default_kwargs": default_kwargs,
+            }
+            consolidate_fn = getattr(self._semantiscan_api, "memory_consolidate", None)
+            if callable(consolidate_fn):
+                backend_kwargs["consolidate_fn"] = consolidate_fn
+            try:
+                self._memory_backend = SemantiscanMemoryBackend(**backend_kwargs)
+            except TypeError as exc:
+                if "consolidate_fn" not in backend_kwargs or not self._factory_rejected_keyword(
+                    exc,
+                    "consolidate_fn",
+                ):
+                    raise
+                backend_kwargs.pop("consolidate_fn", None)
+                self._memory_backend = SemantiscanMemoryBackend(**backend_kwargs)
             logger.info(
                 "Semantiscan memory backend initialized: collection=%s strategy=%s",
                 collection,
@@ -903,6 +989,15 @@ class AutonomousSession:
         owasp = getattr(tool_def, "owasp", None)
         if owasp:
             metadata["owasp"] = [str(item) for item in owasp]
+        permissions = getattr(tool_def, "permissions", None)
+        if permissions:
+            metadata["permissions"] = [str(item) for item in permissions]
+        execution_target = getattr(tool_def, "execution_target", None)
+        if execution_target:
+            metadata["execution_target"] = str(execution_target)
+        tags = getattr(tool_def, "tags", None)
+        if tags:
+            metadata["tags"] = [str(item) for item in tags]
         return metadata
 
     @staticmethod
@@ -1012,6 +1107,45 @@ class AutonomousSession:
         if count:
             logger.info("Registered %d Wairu plugin rune(s) with Grimoire", count)
 
+    async def _refresh_grimoire_procedural_selection(self) -> None:
+        """Refresh optional Grimoire procedural recommendations for this goal."""
+        self._grimoire_procedural_selector = None
+        self._grimoire_procedural_selection = None
+        if self._grimoire is None:
+            return
+
+        section = self._wairu_config_section("grimoire")
+        if section.get("procedural_selection_enabled", True) is False:
+            return
+
+        try:
+            from wairu.integrations.grimoire_procedural import (
+                GrimoireProceduralSelectionConfig,
+                GrimoireProceduralSelector,
+            )
+
+            config = GrimoireProceduralSelectionConfig.from_section(section)
+            selector = GrimoireProceduralSelector(
+                self._grimoire,
+                plugin_registry=self._plugin_registry,
+                config=config,
+            )
+            selection = await selector.select_for_goal(self.goal)
+        except Exception as e:
+            logger.warning("Grimoire procedural selection skipped: %s", e)
+            return
+
+        self._grimoire_procedural_selector = selector
+        self._grimoire_procedural_selection = selection
+        spell_count = len(getattr(selection, "spells", ()) or ())
+        tool_count = len(getattr(selection, "tools", ()) or ())
+        if spell_count or tool_count:
+            logger.info(
+                "Grimoire procedural selection found %d spell(s), %d tool(s)",
+                spell_count,
+                tool_count,
+            )
+
     # ------------------------------------------------------------------
     # Iteration loop
     # ------------------------------------------------------------------
@@ -1062,6 +1196,8 @@ class AutonomousSession:
                 "needs_escalation": False,
                 "cost": 0.0,
                 "engine": "lite",
+                "provider": self.provider,
+                "model": self.model,
             }
 
         # Post-iteration bookkeeping
@@ -1086,15 +1222,38 @@ class AutonomousSession:
             if not self._resource_monitor.can_proceed():
                 logger.warning("Resource constraints active — attempting to wait")
                 try:
-                    await self._resource_monitor.wait_for_resources(timeout=60)
+                    available = await self._resource_monitor.wait_for_resources(timeout=60)
                 except TimeoutError:
                     return "Resource constraints exceeded (CPU/memory/cost)"
+                if not available:
+                    return "Resource constraints exceeded (CPU/memory/cost)"
             if self._resource_monitor.should_throttle():
+                throttle_seconds = self._resource_throttle_wait_seconds()
+                if throttle_seconds > 0:
+                    logger.info(
+                        "Resource soft limit active — throttling for %.2fs",
+                        throttle_seconds,
+                    )
+                    await asyncio.sleep(throttle_seconds)
+                    return (
+                        "Throttling due to resource pressure "
+                        f"(waited {throttle_seconds:g}s)"
+                    )
                 return "Throttling due to resource pressure"
         except Exception as e:
             logger.debug(f"Resource check failed (non-fatal): {e}")
 
         return None
+
+    def _resource_throttle_wait_seconds(self) -> float:
+        """Return configured soft-throttle wait duration in seconds."""
+        autonomous = self._wairu_config_section("autonomous")
+        value = autonomous.get("resource_throttle_wait_seconds", 0.0)
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return min(max(seconds, 0.0), 300.0)
 
     async def _post_iteration(self, result: dict) -> None:
         """Post-iteration bookkeeping: update goals, recent context, resources."""
@@ -1189,7 +1348,10 @@ class AutonomousSession:
             success = bool(self._result_value(result, "success", False))
             tokens = int(self._result_value(result, "total_tokens", 0) or 0)
             darwin_iterations = int(self._result_value(result, "iteration_count", 0) or 0)
+            iteration_summaries = self._darwin_iteration_summaries(result)
+            tools_executed = self._darwin_tools_executed(iteration_summaries)
             darwin_state = self._darwin_agent_state_snapshot(result)
+            observability_events = self._darwin_observability_events()
 
             failed_with_error = bool(error and not success)
             pending_approval = list(self._darwin_pending_tool_approval)
@@ -1213,14 +1375,20 @@ class AutonomousSession:
                 "tokens": tokens,
                 "tokens_used": tokens,
                 "pricing_available": False,
-                "tools_executed": [],
+                "tools_executed": tools_executed,
                 "engine": "darwin",
+                "provider": self.provider,
+                "model": self.model,
                 "darwin_iterations": darwin_iterations,
             }
+            if iteration_summaries:
+                result_dict["darwin_iteration_summaries"] = iteration_summaries
             if darwin_state:
                 result_dict["darwin_state"] = darwin_state
             if pending_approval:
                 result_dict["pending_tool_approval"] = pending_approval
+            if observability_events:
+                result_dict["darwin_observability_events"] = observability_events
             return result_dict
         except Exception as e:
             logger.exception("Darwin iteration failed")
@@ -1237,6 +1405,8 @@ class AutonomousSession:
                 "pricing_available": False,
                 "tools_executed": [],
                 "engine": "darwin",
+                "provider": self.provider,
+                "model": self.model,
                 "darwin_iterations": 0,
             }
 
@@ -1256,6 +1426,8 @@ class AutonomousSession:
             "pricing_available": False,
             "tools_executed": [],
             "engine": "darwin",
+            "provider": self.provider,
+            "model": self.model,
             "darwin_iterations": 0,
         }
 
@@ -1265,6 +1437,175 @@ class AutonomousSession:
         if isinstance(result, dict):
             return result.get(key, default)
         return getattr(result, key, default)
+
+    def _darwin_iteration_summaries(self, result: Any) -> list[dict[str, Any]]:
+        """Read bounded Darwin iteration summaries from an AgentResult."""
+        summaries = self._result_value(result, "iteration_summaries", None)
+        if summaries is None:
+            to_dict = getattr(result, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    data = to_dict()
+                except Exception as exc:
+                    logger.debug("Darwin result to_dict() failed: %s", exc)
+                else:
+                    if isinstance(data, dict):
+                        summaries = data.get("iteration_summaries")
+
+        if not isinstance(summaries, list):
+            return []
+        return [summary for summary in summaries if isinstance(summary, dict)]
+
+    def _darwin_observability_events(self) -> list[dict[str, Any]]:
+        """Return new bounded llmcore diagnostics emitted during the last run."""
+        sink = self._darwin_observability_sink
+        if sink is None:
+            return []
+
+        try:
+            events = sink.get_events()
+        except Exception as exc:
+            logger.debug("Darwin observability events unavailable: %s", exc)
+            return []
+
+        new_events = events[self._darwin_observability_cursor :]
+        self._darwin_observability_cursor = len(events)
+
+        summaries: list[dict[str, Any]] = []
+        for event in new_events:
+            summary = self._darwin_observability_event_summary(event)
+            if summary is not None:
+                summaries.append(summary)
+        return summaries
+
+    def _darwin_observability_event_summary(
+        self,
+        event: Any,
+    ) -> Optional[dict[str, Any]]:
+        """Convert an llmcore event to Wairu's bounded checkpoint shape."""
+        try:
+            data = event.to_dict() if callable(getattr(event, "to_dict", None)) else {}
+        except Exception as exc:
+            logger.debug("Darwin observability event serialization failed: %s", exc)
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        if data.get("event_type") != "context_failure" and data.get("category") != "rag":
+            return None
+
+        summary: dict[str, Any] = {}
+        for key in (
+            "event_id",
+            "timestamp",
+            "session_id",
+            "execution_id",
+            "category",
+            "event_type",
+            "severity",
+            "iteration",
+            "phase",
+            "error_type",
+            "recoverable",
+            "query",
+            "query_type",
+            "source",
+            "source_id",
+            "num_results",
+            "results_truncated",
+            "top_score",
+            "avg_score",
+            "threshold_score",
+        ):
+            if data.get(key) is not None:
+                summary[key] = data[key]
+
+        error_message = data.get("error_message")
+        if error_message:
+            summary["error_message"] = str(error_message)[:1000]
+
+        tags = data.get("tags")
+        if isinstance(tags, list):
+            summary["tags"] = [str(tag)[:80] for tag in tags[:20]]
+
+        documents_used = data.get("documents_used")
+        if isinstance(documents_used, list):
+            summary["documents_used"] = [
+                str(document)[:200] for document in documents_used[:20]
+            ]
+
+        payload = data.get("data")
+        if isinstance(payload, dict):
+            summary["data"] = self._bounded_observability_payload(payload)
+
+        return summary
+
+    @classmethod
+    def _bounded_observability_payload(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        """Bound nested llmcore diagnostic data before checkpointing."""
+        return {
+            str(key)[:80]: cls._bounded_observability_value(value)
+            for key, value in list(payload.items())[:20]
+        }
+
+    @classmethod
+    def _bounded_observability_value(cls, value: Any) -> Any:
+        """Convert diagnostic payload values to bounded JSON-safe values."""
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, str):
+            return value[:1000]
+        if isinstance(value, dict):
+            return {
+                str(key)[:80]: cls._bounded_observability_value(item)
+                for key, item in list(value.items())[:20]
+            }
+        if isinstance(value, list):
+            return [cls._bounded_observability_value(item) for item in value[:20]]
+        return str(value)[:1000]
+
+    def _darwin_tools_executed(
+        self,
+        iteration_summaries: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Convert Darwin iteration summaries to Wairu tool-execution records."""
+        tools_executed: list[dict[str, Any]] = []
+        for summary in iteration_summaries:
+            action = summary.get("action")
+            tool_result = summary.get("tool_result")
+            if not isinstance(action, dict) or not isinstance(tool_result, dict):
+                continue
+
+            tool_name = str(action.get("name") or "").strip()
+            if not tool_name:
+                continue
+
+            arguments = action.get("arguments")
+            is_error = bool(tool_result.get("is_error", False))
+            record: dict[str, Any] = {
+                "tool_name": tool_name,
+                "arguments": arguments if isinstance(arguments, dict) else {},
+                "success": bool(tool_result.get("execution_success", not is_error))
+                and not is_error,
+            }
+
+            content = str(tool_result.get("content") or "")
+            if is_error:
+                record["error"] = content
+            else:
+                record["result"] = content
+
+            if "truncated" in tool_result:
+                record["truncated"] = bool(tool_result["truncated"])
+            if "execution_time_ms" in tool_result:
+                record["execution_time_ms"] = self._safe_float(
+                    tool_result.get("execution_time_ms"),
+                )
+            if "iteration_number" in summary:
+                record["iteration"] = self._safe_int(summary.get("iteration_number"))
+
+            tools_executed.append(record)
+        return tools_executed
 
     def _darwin_agent_state_snapshot(self, result: Any) -> Optional[dict[str, Any]]:
         """Extract bounded, JSON-safe state from a Darwin AgentResult."""
@@ -1612,8 +1953,11 @@ class AutonomousSession:
                 "escalation_message": escalation_msg,
                 "cost": cost,
                 "tokens": total_tokens,
+                "tokens_used": total_tokens,
                 "pricing_available": pricing_available,
                 "tools_executed": tools_executed,
+                "provider": self.provider,
+                "model": self.model,
             }
             if pending_approvals:
                 result_dict["pending_tool_approval"] = pending_approvals
@@ -1630,6 +1974,9 @@ class AutonomousSession:
                 "escalation_message": f"LLM call failed: {e}",
                 "cost": 0.0,
                 "tokens": 0,
+                "tokens_used": 0,
+                "provider": self.provider,
+                "model": self.model,
             }
 
     async def _request_tool_approval(
@@ -1784,7 +2131,32 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"Failed to append plugin tools to prompt: {e}")
 
+        grimoire_context = self._format_grimoire_procedural_prompt_context()
+        if grimoire_context:
+            prompt += f"\n\n{grimoire_context}"
+
         return prompt
+
+    def _format_grimoire_procedural_prompt_context(self) -> str:
+        """Format optional Grimoire procedural hints for the system prompt."""
+        selector = self._grimoire_procedural_selector
+        selection = self._grimoire_procedural_selection
+        if selector is None or selection is None:
+            return ""
+
+        config = getattr(selector, "config", None)
+        if config is not None and not bool(getattr(config, "prompt_context", True)):
+            return ""
+
+        formatter = getattr(selector, "format_prompt_context", None)
+        if not callable(formatter):
+            return ""
+
+        try:
+            return str(formatter(selection) or "")
+        except Exception as e:
+            logger.debug("Failed to format Grimoire procedural context: %s", e)
+            return ""
 
     # ------------------------------------------------------------------
     # Plan, status & cleanup
@@ -1877,9 +2249,19 @@ class AutonomousSession:
                 "requested_execution_engine": self._requested_execution_engine,
                 "has_darwin_manager": self._darwin_manager is not None,
                 "darwin_registered_tool_count": self._darwin_registered_tool_count,
+                "has_darwin_observability": self._darwin_observability is not None,
                 "has_grimoire": self._grimoire is not None,
                 "has_grimoire_prompt_registry": self._grimoire_prompt_registry is not None,
                 "grimoire_registered_rune_count": self._grimoire_registered_rune_count,
+                "has_grimoire_procedural_selection": (
+                    self._grimoire_procedural_selection is not None
+                ),
+                "grimoire_procedural_spell_count": len(
+                    getattr(self._grimoire_procedural_selection, "spells", ()) or ()
+                ),
+                "grimoire_procedural_tool_count": len(
+                    getattr(self._grimoire_procedural_selection, "tools", ()) or ()
+                ),
                 "has_semantiscan_memory_backend": self._memory_backend is not None,
                 "has_synthesizer": self._context_synthesizer is not None,
                 "has_resource_monitor": self._resource_monitor is not None,
@@ -1939,6 +2321,12 @@ class AutonomousSession:
         self._approved_tools.add(tool_name)
         logger.info("Tool '%s' pre-approved for this session", tool_name)
 
+    def get_darwin_state_snapshot(self) -> Optional[dict[str, Any]]:
+        """Return the latest JSON-safe Darwin state snapshot for persistence."""
+        if self._agent_state is None:
+            return None
+        return self._darwin_agent_state_snapshot({"agent_state": self._agent_state})
+
     async def close(self) -> None:
         """Clean up all resources."""
         # Stop ResourceMonitor background task
@@ -1966,6 +2354,16 @@ class AutonomousSession:
                 logger.debug(f"Error closing SemantiscanAPI (safe to ignore): {e}")
             self._semantiscan_api = None
             self._memory_backend = None
+
+        # Close Darwin observability bridge before closing shared LLMCore.
+        if self._darwin_observability is not None:
+            try:
+                await self._darwin_observability.close()
+            except Exception as e:
+                logger.debug(f"Error closing Darwin observability (safe to ignore): {e}")
+            self._darwin_observability = None
+            self._darwin_observability_sink = None
+            self._darwin_observability_cursor = 0
 
         # Close LLMCore
         if self._llmcore is not None:

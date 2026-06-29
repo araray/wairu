@@ -18,6 +18,7 @@ Scope: ``session`` — registered once, cleared after all tests complete.
 
 from __future__ import annotations
 
+import importlib
 import sys
 import types
 from unittest.mock import MagicMock
@@ -29,6 +30,11 @@ def _ensure_module(dotted_path: str) -> types.ModuleType:
     """Create and register a stub module, wiring parent→child attrs."""
     if dotted_path in sys.modules and isinstance(sys.modules[dotted_path], types.ModuleType):
         return sys.modules[dotted_path]
+
+    try:
+        return importlib.import_module(dotted_path)
+    except ImportError:
+        pass
 
     mod = types.ModuleType(dotted_path)
     mod.__package__ = dotted_path

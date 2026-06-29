@@ -31,6 +31,8 @@ from wairu.solvers.base import (
     SolverMode,
     SolverState,
     SolverStrategy,
+    SummarizePolicy,
+    make_summarize_step,
 )
 from wairu.solvers.hybrid import HybridSolver
 from wairu.solvers.proactive import ProactiveSolver
@@ -64,7 +66,7 @@ def create_solver(
             mode = SolverMode(mode.lower())
         except ValueError:
             valid = ", ".join(m.value for m in SolverMode)
-            raise ValueError(f"Unknown solver mode '{mode}'. Valid modes: {valid}")
+            raise ValueError(f"Unknown solver mode '{mode}'. Valid modes: {valid}") from None
 
     cls = _REGISTRY.get(mode)
     if cls is None:
@@ -80,8 +82,10 @@ __all__ = [
     "SolverMode",
     "SolverState",
     "SolverStrategy",
+    "SummarizePolicy",
     "ReactiveSolver",
     "ProactiveSolver",
     "HybridSolver",
     "create_solver",
+    "make_summarize_step",
 ]

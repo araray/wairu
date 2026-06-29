@@ -42,6 +42,7 @@ def daemon_command(
     provider: str | None = None,
     model: str | None = None,
     engine: str | None = None,
+    warm_up: bool | None = None,
     max_iterations: int = 100,
     max_cost: float = 50.0,
     lines: int = 50,
@@ -57,6 +58,7 @@ def daemon_command(
         provider: LLM provider override.
         model: Model override.
         engine: Autonomous execution engine override.
+        warm_up: Eagerly warm llmcore providers and embeddings before first use.
         max_iterations: Max iterations for the session.
         max_cost: Max cost in USD.
         lines: Number of log lines to show.
@@ -70,6 +72,7 @@ def daemon_command(
     socket_path = daemon_cfg.get("socket_path", DEFAULT_SOCKET_PATH)
     pid_file = daemon_cfg.get("pid_file", DEFAULT_PID_FILE)
     execution_engine = engine or autonomous_cfg.get("execution_engine", "lite")
+    warm_up_enabled = bool(autonomous_cfg.get("warm_up", False) if warm_up is None else warm_up)
 
     if action == "start":
         if not goal:
@@ -86,6 +89,7 @@ def daemon_command(
             socket_path=socket_path,
             pid_file=pid_file,
             config_path=config,
+            warm_up=warm_up_enabled,
         )
 
     elif action == "stop":
@@ -109,6 +113,7 @@ def daemon_command(
             max_cost=max_cost,
             output_path=output,
             config_path=str(config) if config else None,
+            warm_up=warm_up_enabled,
         )
 
     else:
@@ -126,6 +131,7 @@ def _start_daemon(
     socket_path: str,
     pid_file: str,
     config_path: Path | None,
+    warm_up: bool = False,
 ) -> None:
     """Start the daemon server."""
     from wairu.daemon.server import DaemonServer, is_daemon_running
@@ -158,6 +164,7 @@ def _start_daemon(
                 max_iterations=max_iterations,
                 max_cost_usd=max_cost,
                 config_path=config_path,
+                warm_up=warm_up,
             )
         )
     except KeyboardInterrupt:
@@ -289,6 +296,7 @@ def _generate_systemd(
     max_cost: float,
     output_path: str | None,
     config_path: str | None,
+    warm_up: bool = False,
 ) -> None:
     """Generate a systemd unit file."""
     from wairu.daemon.systemd import generate_unit_file
@@ -300,6 +308,7 @@ def _generate_systemd(
         max_iterations=max_iterations,
         max_cost=max_cost,
         config_path=config_path,
+        warm_up=warm_up,
     )
 
     if output_path:

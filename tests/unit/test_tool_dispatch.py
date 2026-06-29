@@ -12,10 +12,9 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock
 
@@ -170,6 +169,60 @@ class TestConvertToolsToLLMCore:
         result = convert_tools_to_llmcore([td])
         props = result[0].parameters["properties"]
         assert props["timeout"]["default"] == 30
+
+    def test_parameter_json_schema_constraints_preserved(self):
+        td = _make_tool(
+            parameters={
+                "path": {
+                    "type": "string",
+                    "required": True,
+                    "pattern": "^/tmp/",
+                    "description": "Allowed path",
+                },
+                "mode": {"type": "string", "enum": ["read", "write"], "default": "read"},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 120},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+        )
+
+        result = convert_tools_to_llmcore([td])
+
+        schema = result[0].parameters
+        props = schema["properties"]
+        assert schema["required"] == ["path"]
+        assert props["path"]["pattern"] == "^/tmp/"
+        assert "required" not in props["path"]
+        assert props["mode"]["enum"] == ["read", "write"]
+        assert props["mode"]["default"] == "read"
+        assert props["timeout"]["minimum"] == 1
+        assert props["timeout"]["maximum"] == 120
+        assert props["tags"]["items"] == {"type": "string"}
+
+    def test_full_json_schema_parameters_preserved(self):
+        td = _make_tool(
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "required": True,
+                        "pattern": "^[a-z]+",
+                    },
+                    "timeout": {"type": "integer", "minimum": 1},
+                },
+                "required": ["timeout"],
+            },
+        )
+
+        result = convert_tools_to_llmcore([td])
+
+        schema = result[0].parameters
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == ["timeout", "command"]
+        assert schema["properties"]["command"]["pattern"] == "^[a-z]+"
+        assert "required" not in schema["properties"]["command"]
 
     def test_multiple_tools(self):
         tools = [
@@ -427,7 +480,7 @@ class TestExecuteTool:
     async def test_type_error_on_wrong_arguments(self):
         """LLM provides wrong argument names → TypeError."""
 
-        async def strict_handler(command: str, timeout: int = 30) -> str:
+        async def strict_handler(command: str, timeout: int = 30) -> str:  # noqa: ASYNC109
             return f"ran {command}"
 
         td = _make_tool(handler=strict_handler)

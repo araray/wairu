@@ -24,8 +24,10 @@ Configuration keys:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
+from wairu.sessions.signals import parse_control_signal, strip_think_blocks
 from wairu.solvers.base import (
     SolverAction,
     SolverDecision,
@@ -130,7 +132,9 @@ class ReactiveSolver(SolverStrategy):
             SolverDecision with the recommended next action.
         """
         state.iteration_count = iteration
-        response_text = (result.get("response") or "").lower()
+        response = result.get("response")
+        control_signal = parse_control_signal(response)
+        response_text = control_signal.signal_text
         phase = result.get("phase", "")
         max_failures = self._config.get("max_consecutive_failures", 3)
         completion_kw = self._config.get("completion_keywords", _DEFAULT_COMPLETION_KEYWORDS)
@@ -148,20 +152,33 @@ class ReactiveSolver(SolverStrategy):
             state.history.append((iteration, decision))
             return decision
 
-        # 2. Completion keywords in response
-        for kw in completion_kw:
-            if kw.lower() in response_text:
-                decision = SolverDecision(
-                    action=SolverAction.COMPLETE,
-                    reason=f"Completion keyword detected: '{kw}'",
-                    confidence=0.8,
-                )
-                state.failure_count = 0
-                state.last_action = decision.action
-                state.history.append((iteration, decision))
-                return decision
+        # 2. Parsed completion signal in visible response text
+        if control_signal.goal_complete:
+            decision = SolverDecision(
+                action=SolverAction.COMPLETE,
+                reason="Parsed GOAL_COMPLETE control signal",
+                confidence=0.8,
+            )
+            state.failure_count = 0
+            state.last_action = decision.action
+            state.history.append((iteration, decision))
+            return decision
 
-        # 3. Escalation check
+        # 3. Configured legacy completion markers, boundary-aware and
+        # applied only to visible text after stripping <think> blocks.
+        matched_completion = _match_configured_keyword(response_text, completion_kw)
+        if matched_completion:
+            decision = SolverDecision(
+                action=SolverAction.COMPLETE,
+                reason=f"Completion keyword detected: '{matched_completion}'",
+                confidence=0.8,
+            )
+            state.failure_count = 0
+            state.last_action = decision.action
+            state.history.append((iteration, decision))
+            return decision
+
+        # 4. Escalation check
         if result.get("needs_escalation", False):
             decision = SolverDecision(
                 action=SolverAction.ESCALATE,
@@ -172,18 +189,28 @@ class ReactiveSolver(SolverStrategy):
             state.history.append((iteration, decision))
             return decision
 
-        for kw in escalation_kw:
-            if kw.lower() in response_text:
-                decision = SolverDecision(
-                    action=SolverAction.ESCALATE,
-                    reason=f"Escalation keyword detected: '{kw}'",
-                    confidence=0.7,
-                )
-                state.last_action = decision.action
-                state.history.append((iteration, decision))
-                return decision
+        if control_signal.needs_escalation:
+            decision = SolverDecision(
+                action=SolverAction.ESCALATE,
+                reason=control_signal.escalation_message or "Parsed NEEDS_ESCALATION control signal",
+                confidence=0.7,
+            )
+            state.last_action = decision.action
+            state.history.append((iteration, decision))
+            return decision
 
-        # 4. Error phase — increment failure counter
+        matched_escalation = _match_configured_keyword(response_text, escalation_kw)
+        if matched_escalation:
+            decision = SolverDecision(
+                action=SolverAction.ESCALATE,
+                reason=f"Escalation keyword detected: '{matched_escalation}'",
+                confidence=0.7,
+            )
+            state.last_action = decision.action
+            state.history.append((iteration, decision))
+            return decision
+
+        # 5. Error phase — increment failure counter
         if phase == "error" or result.get("response") is None:
             state.failure_count += 1
             state.total_failures += 1
@@ -223,6 +250,24 @@ class ReactiveSolver(SolverStrategy):
         state.last_action = decision.action
         state.history.append((iteration, decision))
         return decision
+
+
+def _match_configured_keyword(text: str | None, keywords: list[str]) -> str | None:
+    """Return the first configured keyword matched as a visible token/phrase."""
+    visible_text = strip_think_blocks(text)
+    if not visible_text:
+        return None
+    for keyword in keywords:
+        marker = str(keyword).strip()
+        if not marker:
+            continue
+        pattern = re.compile(
+            rf"(?<![A-Z0-9_]){re.escape(marker)}(?![A-Z0-9_])",
+            re.IGNORECASE,
+        )
+        if pattern.search(visible_text):
+            return marker
+    return None
 
 
 __all__ = ["ReactiveSolver"]

@@ -37,6 +37,7 @@ def generate_unit_file(
     model: str | None = None,
     max_iterations: int = 100,
     max_cost: float = 50.0,
+    warm_up: bool = False,
     memory_max: str = "6G",
     cpu_quota: str = "80%",
     restart_sec: int = 30,
@@ -56,6 +57,7 @@ def generate_unit_file(
         model: Model override.
         max_iterations: Maximum iterations.
         max_cost: Maximum cost in USD.
+        warm_up: Add --warm-up to the daemon command.
         memory_max: systemd MemoryMax limit.
         cpu_quota: systemd CPUQuota limit.
         restart_sec: Seconds before restart after failure.
@@ -93,6 +95,8 @@ def generate_unit_file(
         cmd_parts.append(f"--model {model}")
     if config_path:
         cmd_parts.append(f"--config {config_path}")
+    if warm_up:
+        cmd_parts.append("--warm-up")
 
     exec_start = " ".join(cmd_parts)
 
