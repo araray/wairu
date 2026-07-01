@@ -425,6 +425,90 @@ def fly(
     )
 
 
+@app.command(name="research")
+def research(
+    ctx: typer.Context,
+    topic: str = typer.Argument(
+        ...,
+        help="The research topic or question to investigate",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        "-p",
+        help="LLM provider",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Model to use",
+    ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Execution engine: lite, darwin, or auto",
+    ),
+    depth: str = typer.Option(
+        "medium",
+        "--depth",
+        help="Research depth preset: shallow, medium, or deep",
+    ),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Path to write the final report to",
+    ),
+    max_iterations: Optional[int] = typer.Option(
+        None,
+        "--max-iterations",
+        "-n",
+        help="Override the depth preset's iteration ceiling",
+    ),
+    max_cost: Optional[float] = typer.Option(
+        None,
+        "--max-cost",
+        help="Override the depth preset's cost ceiling (USD)",
+    ),
+    max_hours: float = typer.Option(
+        2.0,
+        "--max-hours",
+        help="Maximum runtime in hours",
+    ),
+) -> None:
+    """Run an autonomous research session on a topic.
+
+    This is a specialization of [bold]fly[/bold] tuned for open-ended
+    research: higher iteration/cost ceilings, a research-oriented goal
+    framing, and guidance to use web_search/web_fetch and cite sources.
+    The final report is included in the session transcript and exported
+    alongside other fly transcripts.
+
+    [bold]Examples:[/bold]
+        wairu research "Latest advances in RLHF"
+        wairu research "Compare DPO vs PPO" --depth shallow
+        wairu research "Survey graph RAG" --depth deep --max-cost 8
+    """
+    from wairu.cli.commands.research import research_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
+    research_command(
+        topic=topic,
+        config=config_path,
+        provider=provider,
+        model=model,
+        engine=engine,
+        depth=depth,
+        output=output,
+        max_iterations=max_iterations,
+        max_cost=max_cost,
+        max_hours=max_hours,
+        early_config=early_config,
+    )
+
+
 @app.command(name="status")
 def status(
     ctx: typer.Context,
