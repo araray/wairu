@@ -65,6 +65,7 @@ def fly_command(
     max_cost: float = 10.0,
     dry_run: bool = False,
     early_config: Optional[dict[str, Any]] = None,
+    final_output_path: Optional[Path] = None,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -82,6 +83,9 @@ def fly_command(
         max_cost: Maximum cost in USD
         dry_run: If True, plan only without executing
         early_config: Pre-loaded config dict (to avoid re-loading)
+        final_output_path: Optional path to write the final agent response to
+            (used by `wairu research --output`). When set, the last non-empty
+            response text is written to this file after the session completes.
     """
     console.print("\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
@@ -106,6 +110,7 @@ def fly_command(
                 max_cost=max_cost,
                 dry_run=dry_run,
                 early_config=early_config,
+                final_output_path=final_output_path,
             )
         )
     except KeyboardInterrupt:
@@ -129,6 +134,7 @@ async def _run_autonomous(
     resume: bool = False,
     warm_up: Optional[bool] = None,
     early_config: Optional[dict[str, Any]] = None,
+    final_output_path: Optional[Path] = None,
 ) -> None:
     """
     Run autonomous operation.
@@ -594,6 +600,12 @@ async def _run_autonomous(
             start_time,
         )
 
+        # Optionally write the final agent response to a dedicated file.
+        # Used by `wairu research --output`. Falls back to the last
+        # iteration result if last_response is empty.
+        if final_output_path is not None:
+            _write_final_output(final_output_path, last_response, iteration_results)
+
     finally:
         # Cleanup: stop heartbeat, close autonomous session, then session manager
         if heartbeat is not None:
@@ -1034,6 +1046,32 @@ def _create_state_manager(
     except Exception as e:
         logger.debug("StateManager creation failed (non-fatal): %s", e)
         return None
+
+
+def _write_final_output(
+    output_path: Path,
+    last_response: str,
+    iteration_results: list[dict],
+) -> None:
+    """Write the final agent response to a dedicated output file.
+
+    Used by ``wairu research --output``. Falls back to the last iteration's
+    response text when ``last_response`` is empty (e.g. when the loop ended
+    via escalation before a final answer). Non-fatal.
+    """
+    content = last_response
+    if not content and iteration_results:
+        content = iteration_results[-1].get("response") or ""
+    if not content:
+        content = "(No final response was produced.)"
+
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(content, encoding="utf-8")
+        console.print(f"[green]Report written to: {output_path}[/green]")
+    except Exception as exc:
+        logger.warning("Failed to write final output to %s: %s", output_path, exc)
+        console.print(f"[yellow]Could not write report to {output_path}: {exc}[/yellow]")
 
 
 async def _export_transcript(

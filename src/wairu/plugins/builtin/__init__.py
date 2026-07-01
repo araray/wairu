@@ -11,8 +11,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.builtin.memory import MemoryPlugin
 from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
+from wairu.plugins.builtin.todos import TodosPlugin
 from wairu.plugins.builtin.web import WebPlugin
 
 if TYPE_CHECKING:
@@ -24,12 +26,16 @@ BUILTIN_PLUGINS: list[type[WairuPlugin]] = [
     FilesPlugin,
     WebPlugin,
     SemantiscanPlugin,
+    TodosPlugin,
+    MemoryPlugin,
 ]
 
 __all__ = [
     "BUILTIN_PLUGINS",
     "FilesPlugin",
+    "MemoryPlugin",
     "SemantiscanPlugin",
     "ShellPlugin",
+    "TodosPlugin",
     "WebPlugin",
 ]

@@ -100,9 +100,8 @@ def research_command(
 
     # Delegate to the same machinery as `fly`. The transcript auto-export
     # (governed by [wairu.transcript]) captures the full session; if the
-    # user gave --output we additionally point them at the transcript path
-    # produced by the fly loop, since the report lives in the final
-    # iteration's response text.
+    # user gave --output we additionally write the final agent response
+    # (the report) to that path.
     fly_command(
         goal=goal,
         config=config,
@@ -116,20 +115,8 @@ def research_command(
         max_cost=effective_cost,
         dry_run=False,
         early_config=early_config,
+        final_output_path=output,
     )
-
-    if output:
-        # The fly loop writes a transcript under the configured transcript
-        # directory.  We cannot reliably reach the in-memory final response
-        # from here without coupling, so we direct the user to the transcript
-        # and note the intended output path.
-        console.print()
-        console.print(
-            "[dim]The full transcript (including the final report) was exported "
-            "to the transcript directory configured under "
-            "[wairu.transcript.directory]. Copy it to your --output path:[/dim]"
-        )
-        console.print(f"[dim]  cp <transcript>.md {output}[/dim]")
 
 
 __all__ = ["research_command"]

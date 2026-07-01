@@ -472,5 +472,91 @@ class FilesPlugin(WairuPlugin):
             "size": len(new_content.encode("utf-8")),
         }
 
+    @tool(
+        description=(
+            "Apply multiple find-and-replace edits to a single file in one "
+            "call. Each edit must have 'old' (unique text to find) and 'new' "
+            "(replacement). Edits apply in order. Use this for several "
+            "non-overlapping changes to one file instead of many patch_file "
+            "calls with approval round-trips."
+        ),
+        requires_approval=True,
+        risk_level="medium",
+        owasp=[
+            "A01:2021-Broken Access Control",
+            "A04:2021-Insecure Design",
+        ],
+    )
+    async def edit_file(
+        self,
+        path: str,
+        edits: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Apply multiple find-and-replace edits to one file.
+
+        Args:
+            path: File to edit.
+            edits: Ordered list of ``{old, new}`` mappings. Each ``old`` must
+                be unique in the file at the point it is applied.
+
+        Returns:
+            Dict with ``path``, ``applied`` (count), ``failed`` (count),
+            and optional ``errors``.
+        """
+        if not isinstance(edits, list) or not edits:
+            return {"error": "edits must be a non-empty list of {old, new} objects"}
+
+        try:
+            resolved = self._resolve(path)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+        if not resolved.exists() or not resolved.is_file():
+            return {"error": f"File not found or not a file: {path}"}
+
+        try:
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"error": f"Could not read file: {exc}"}
+
+        applied = 0
+        errors: list[str] = []
+        for i, edit in enumerate(edits):
+            if not isinstance(edit, dict):
+                errors.append(f"edit {i}: not an object")
+                continue
+            old = edit.get("old")
+            new = edit.get("new", "")
+            if not isinstance(old, str) or not old:
+                errors.append(f"edit {i}: missing or empty 'old'")
+                continue
+            occurrences = content.count(old)
+            if occurrences == 0:
+                errors.append(f"edit {i}: old text not found")
+                continue
+            if occurrences > 1:
+                errors.append(f"edit {i}: old text appears {occurrences} times (not unique)")
+                continue
+            content = content.replace(old, new, 1)
+            applied += 1
+
+        if applied == 0:
+            return {
+                "path": str(resolved),
+                "applied": 0,
+                "failed": len(errors),
+                "errors": errors,
+            }
+
+        resolved.write_text(content, encoding="utf-8")
+        result: dict[str, Any] = {
+            "path": str(resolved),
+            "applied": applied,
+            "failed": len(errors),
+            "size": len(content.encode("utf-8")),
+        }
+        if errors:
+            result["errors"] = errors
+        return result
+
 
 __all__ = ["FilesPlugin"]

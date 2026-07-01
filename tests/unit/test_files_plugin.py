@@ -208,3 +208,58 @@ class TestAllowedDirsEnforcement:
         result = await initialized_plugin.read_file_lines(path=str(elsewhere / "secret.txt"))
         assert "error" in result
         assert "allowed" in result["error"]
+
+
+class TestEditFile:
+    async def test_edit_file_applies_multiple_edits(self, initialized_plugin, tmp_path):
+        f = tmp_path / "code.py"
+        f.write_text("a = 1\nb = 2\nc = 3\n")
+        result = await initialized_plugin.edit_file(
+            path=str(f),
+            edits=[
+                {"old": "a = 1", "new": "a = 10"},
+                {"old": "c = 3", "new": "c = 30"},
+            ],
+        )
+        assert result["applied"] == 2
+        assert result["failed"] == 0
+        content = f.read_text()
+        assert "a = 10" in content
+        assert "c = 30" in content
+        assert "b = 2" in content
+
+    async def test_edit_file_partial_failure_keeps_none(self, initialized_plugin, tmp_path):
+        # If one edit fails uniqueness, nothing is written.
+        f = tmp_path / "dup.txt"
+        f.write_text("x\nx\n")
+        result = await initialized_plugin.edit_file(
+            path=str(f),
+            edits=[{"old": "x", "new": "y"}],
+        )
+        assert result["applied"] == 0
+        assert result["failed"] == 1
+        assert "errors" in result
+        assert f.read_text() == "x\nx\n"
+
+    async def test_edit_file_missing_old_reports_error(self, initialized_plugin, tmp_path):
+        f = tmp_path / "c.txt"
+        f.write_text("hello\n")
+        result = await initialized_plugin.edit_file(
+            path=str(f),
+            edits=[{"old": "not there", "new": "z"}],
+        )
+        assert result["applied"] == 0
+        assert result["failed"] == 1
+
+    async def test_edit_file_empty_edits_rejected(self, initialized_plugin, tmp_path):
+        f = tmp_path / "c.txt"
+        f.write_text("hi\n")
+        result = await initialized_plugin.edit_file(path=str(f), edits=[])
+        assert "error" in result
+
+    async def test_edit_file_not_found(self, initialized_plugin, tmp_path):
+        result = await initialized_plugin.edit_file(
+            path=str(tmp_path / "nope.txt"),
+            edits=[{"old": "a", "new": "b"}],
+        )
+        assert "error" in result
