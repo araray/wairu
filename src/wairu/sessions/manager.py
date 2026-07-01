@@ -410,9 +410,20 @@ class AutonomousSession:
         gracefully to a simple LLMCore.chat() loop.
         """
         try:
-            from llmcore.models import AgentState
+            # Prefer EnhancedAgentState (has working_memory for cross-iteration
+            # accumulation of findings/sources); fall back to the base
+            # AgentState when the cognitive models are unavailable.
+            try:
+                from llmcore.agents.cognitive.models import EnhancedAgentState
 
-            self._agent_state = AgentState(goal=self.goal)
+                self._agent_state = EnhancedAgentState(
+                    goal=self.goal,
+                    session_id=f"fly-{self.session_id}",
+                )
+            except ImportError:
+                from llmcore.models import AgentState
+
+                self._agent_state = AgentState(goal=self.goal)
             logger.info(f"Initialized autonomous session with goal: {self.goal[:50]}...")
         except ImportError as e:
             logger.warning(f"llmcore not fully available: {e}")
@@ -698,6 +709,10 @@ class AutonomousSession:
             # context every iteration.
             self._register_semantic_context_source()
 
+            # Feed EnhancedAgentState.working_memory (accumulated findings /
+            # sources / tool activity) back into each iteration's context.
+            self._register_working_memory_source()
+
         except ImportError:
             logger.debug("ContextSynthesizer not available (llmcore.context not installed)")
         except Exception as e:
@@ -741,6 +756,57 @@ class AutonomousSession:
             logger.info("ContextSynthesizer: semantic (semantiscan) source registered")
         except Exception as e:
             logger.debug(f"SemanticContextSource registration skipped: {e}")
+
+    def _register_working_memory_source(self) -> None:
+        """Register a WorkingMemoryContextSource backed by the agent state.
+
+        No-op unless the agent state exposes ``working_memory`` (i.e. an
+        ``EnhancedAgentState``).  The source reads the dict live each iteration
+        so accumulated findings/sources are re-surfaced in the system prompt.
+        """
+        if self._context_synthesizer is None:
+            return
+        if not hasattr(self._agent_state, "working_memory"):
+            return
+        try:
+            from wairu.sessions.working_memory_source import WorkingMemoryContextSource
+
+            def _get_working_memory() -> dict[str, Any] | None:
+                state = self._agent_state
+                return getattr(state, "working_memory", None) if state is not None else None
+
+            source = WorkingMemoryContextSource(_get_working_memory, priority=85)
+            self._context_synthesizer.add_source("working_memory", source, priority=85)
+            logger.info("ContextSynthesizer: working-memory source registered")
+        except Exception as e:
+            logger.debug(f"WorkingMemoryContextSource registration skipped: {e}")
+
+    def _accumulate_working_memory(self, result: dict) -> None:
+        """Accumulate findings / tool activity into the agent's working memory.
+
+        No-op unless the agent state supports ``set_working_memory`` (an
+        ``EnhancedAgentState``).  Lists are capped to keep memory bounded.
+        """
+        state = self._agent_state
+        if state is None or not hasattr(state, "set_working_memory"):
+            return
+        try:
+            response = (result.get("response") or "").strip()
+            if response:
+                findings = list(state.get_working_memory("findings", []) or [])
+                findings.append(f"[iter {self._iteration}] {response[:500]}")
+                state.set_working_memory("findings", findings[-20:])
+
+            tools = result.get("tools_executed") or []
+            names = [t.get("tool_name") for t in tools if isinstance(t, dict) and t.get("tool_name")]
+            if names:
+                used = list(state.get_working_memory("tools_used", []) or [])
+                used.extend(names)
+                state.set_working_memory("tools_used", used[-50:])
+
+            state.set_working_memory("iterations_completed", self._iteration)
+        except Exception as e:
+            logger.debug(f"Working-memory accumulation failed: {e}")
 
     async def _init_resource_monitor(self) -> None:
         """Initialize ResourceMonitor for constraint enforcement."""
@@ -1357,6 +1423,9 @@ class AutonomousSession:
     async def _post_iteration(self, result: dict) -> None:
         """Post-iteration bookkeeping: update goals, recent context, resources."""
         response_text = result.get("response") or ""
+
+        # Accumulate findings/tool activity into EnhancedAgentState.working_memory
+        self._accumulate_working_memory(result)
 
         # Feed into recent context source
         if self._recent_source is not None and response_text:
