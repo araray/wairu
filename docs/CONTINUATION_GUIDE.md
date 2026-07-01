@@ -126,6 +126,31 @@ wire and extend them.
 - **Ruff:** 0 new errors (25 pre-existing in moltbook plugin, unchanged)
 - **51 source files**, **41 test files**
 
+### Session 2026-07-01 — Tier 1 complete + docs reorg
+
+**Tier 1 (§5 items 1–4) shipped** — tests now **841 passed, 5 skipped**; 0 new ruff errors:
+
+- **Item 1+2 (`5f51a7c`)** — Extracted a reusable `ToolDispatcher`
+  (`sessions/tool_dispatch.py`); `AutonomousSession._run_llmcore_iteration`
+  delegates to it (behaviour preserved). **`wairu run` REPL now supports tool
+  calling** with interactive HITL approval. Shared helpers
+  `inject_llmcore_into_plugins()` / `format_tools_for_prompt()` in
+  `plugins/registry.py`. **P5 fixed**: system message sent only on the first
+  `chat()` per session.
+- **Item 3 (`18e2297`)** — `SemanticContextSource` registered in the fly-mode
+  `ContextSynthesizer` (priority 90) when semantiscan is enabled.
+- **Item 4 (`e0d0061`)** — `auto_decompose` threaded from `wairu research`
+  (True for medium/deep) → `_init_goal_manager`.
+
+**Docs reorganization (§11)** — done in the *separate* `/av/data/repos/docs`
+repo (branch `docs-reorg`, 11 commits): dissolved `organized/` and
+`to_be_organized/` into a **lifecycle taxonomy** (`brainstorm/` · `specs/` ·
+`worklogs/` · `refs/`) per project; consolidated cross-project design docs into
+`_ecosystem/`; added `INDEX.md` + per-project READMEs; removed ~300
+byte-identical duplicates. NOTE: the paths in §7 / §11 that reference
+`docs/wairu/v0.10-current/…` and `organized/…` have moved — see
+`/av/data/repos/docs/INDEX.md` and `docs/wairu/{worklogs,brainstorm}/`.
+
 ### Current builtin plugin inventory
 
 | Plugin | Tools | Risk profile |
@@ -229,29 +254,25 @@ Items are grouped by area and roughly priority-ordered within each group.
 
 Ordered by impact-to-effort ratio. Each item is independently shippable.
 
-### Tier 1 — High impact, medium effort
+### Tier 1 — High impact, medium effort ✅ DONE (2026-07-01)
 
-1. **Wire tool calling into REPL mode (`wairu run`).**
+Items 1–4 are complete (see "Session 2026-07-01" in §3). Kept here for reference.
+
+1. ✅ **Wire tool calling into REPL mode (`wairu run`).**
    The tool dispatch loop in `_run_llmcore_iteration` should be extracted
    and reused in `repl/session.py`. This is the biggest usability gap —
    competitors all support tools interactively. Approach: factor the
    tool-dispatch logic out of `AutonomousSession` into a reusable
    `ToolDispatcher` that both fly and REPL can use.
 
-2. **Fix P5: system message warning spam.**
-   In `_run_llmcore_iteration`, only pass `system_message=` on the first
-   `chat()` call per session. Track a `_system_message_sent` flag. Trivial
-   fix, big quality-of-life improvement.
+2. ✅ **Fix P5: system message warning spam.** Now handled by the
+   `ToolDispatcher._system_message_sent` flag (fly + REPL).
 
-3. **Register `SemanticContextSource` in ContextSynthesizer.**
-   When semantiscan is available, add a semantic context source to the
-   fly-mode ContextSynthesizer so the agent retrieves relevant code
-   context each iteration. Low effort, high value for code tasks.
+3. ✅ **Register `SemanticContextSource` in ContextSynthesizer.** Registered at
+   priority 90 when semantiscan is enabled.
 
-4. **Enable GoalManager auto-decomposition for research.**
-   Set `auto_decompose=True` when running `wairu research` (or when
-   `--depth deep`). This gives the research session explicit sub-goals
-   that the solver can track.
+4. ✅ **Enable GoalManager auto-decomposition for research.** `wairu research`
+   sets `auto_decompose=True` for `--depth medium|deep`.
 
 ### Tier 2 — Medium impact, medium effort
 
@@ -387,3 +408,31 @@ External docs live under `/av/data/repos/docs/wairu/` and
 7. Read the relevant files listed in §2 (Key files)
 8. Implement, test, ruff, commit
 ```
+
+---
+
+## 10. Reference repos
+
+llmcore in /av/data/repos/llmcore
+semantiscan in /av/data/repos/semantiscan
+grimoire in /av/data/repos/grimoire
+confy in /av/data/repos/confy
+wairu in /av/data/repos/wairu
+
+Confy is solely for configuration management and it is used by many other projects and users elsewhere, so changes to it need to be properly planned and make a lot of sense.
+
+Semantiscan is the RAG and memory system.
+
+llmcore is the provider-agnostic for llm resources and other resources like data/storage, network, providers, search apis, orchestration, abstractions and cognitive for agents, swarm capabilities, observability, tracing, etc.
+
+grimoire is our tool to manage prompts, system prompts, recipes, skills, personas/profiles, etc.
+
+wairu is the agent itself.
+
+---
+
+## 11. Documentations
+
+Lots of ideas and improvements have already been implemented and some documents are found in /av/data/repos/docs/{llmcore,wairu,semantiscan,grimoire,confy,organized,to_be_organized} dirs. The organization in these directories is awful and file names may mean nothing, so grep is your friend there. Some ideas were discarded, some were not yet implemented, etc. Your task is also organize this mess so we have a clear design and spec for all these systems.
+
+Other documentation may be found in each app's repos in their own docs/ dir.
