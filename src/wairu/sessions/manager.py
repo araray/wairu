@@ -83,6 +83,7 @@ class SessionManager:
         execution_engine: str = "lite",
         session_id: Optional[str] = None,
         warm_up: bool = False,
+        auto_decompose: bool = False,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -114,6 +115,7 @@ class SessionManager:
             manager=self,
             execution_engine=execution_engine,
             warm_up=warm_up,
+            auto_decompose=auto_decompose,
         )
 
         await session.initialize()
@@ -328,6 +330,7 @@ class AutonomousSession:
         manager: "SessionManager",
         execution_engine: str = "lite",
         warm_up: bool = False,
+        auto_decompose: bool = False,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -340,6 +343,7 @@ class AutonomousSession:
         self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
         self._execution_engine = self._requested_execution_engine
         self.warm_up = bool(warm_up)
+        self.auto_decompose = bool(auto_decompose)
 
         # Runtime state
         self._iteration = 0
@@ -631,14 +635,18 @@ class AutonomousSession:
             )
             await self._goal_manager.initialize()
 
-            # Set the primary goal — don't auto-decompose by default
-            # (decomposition requires an LLM call per sub-goal)
+            # Set the primary goal.  Auto-decomposition (an LLM call per
+            # sub-goal) is off by default for fly, and enabled by `wairu
+            # research` for medium/deep depths via self.auto_decompose.
             try:
                 await self._goal_manager.set_primary_goal(
                     self.goal,
-                    auto_decompose=False,
+                    auto_decompose=self.auto_decompose,
                 )
-                logger.info("GoalManager: primary goal set")
+                logger.info(
+                    "GoalManager: primary goal set (auto_decompose=%s)",
+                    self.auto_decompose,
+                )
             except TypeError:
                 # Older GoalManager.set_primary_goal() may not accept
                 # auto_decompose kwarg — fall back to basic set

@@ -66,6 +66,7 @@ def fly_command(
     dry_run: bool = False,
     early_config: Optional[dict[str, Any]] = None,
     final_output_path: Optional[Path] = None,
+    auto_decompose: bool = False,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -86,6 +87,9 @@ def fly_command(
         final_output_path: Optional path to write the final agent response to
             (used by `wairu research --output`). When set, the last non-empty
             response text is written to this file after the session completes.
+        auto_decompose: If True, decompose the goal into explicit sub-goals via
+            the GoalManager (one LLM call per sub-goal). Used by `wairu research`
+            for medium/deep depths.
     """
     console.print("\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
@@ -111,6 +115,7 @@ def fly_command(
                 dry_run=dry_run,
                 early_config=early_config,
                 final_output_path=final_output_path,
+                auto_decompose=auto_decompose,
             )
         )
     except KeyboardInterrupt:
@@ -135,6 +140,7 @@ async def _run_autonomous(
     warm_up: Optional[bool] = None,
     early_config: Optional[dict[str, Any]] = None,
     final_output_path: Optional[Path] = None,
+    auto_decompose: bool = False,
 ) -> None:
     """
     Run autonomous operation.
@@ -201,6 +207,7 @@ async def _run_autonomous(
             execution_engine=execution_engine,
             session_id=resume_session_id,
             warm_up=warm_up_enabled,
+            auto_decompose=auto_decompose,
         )
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)

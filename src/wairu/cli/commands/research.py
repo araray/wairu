@@ -90,6 +90,10 @@ def research_command(
     effective_iterations = max_iterations if max_iterations is not None else preset_iterations
     effective_cost = max_cost if max_cost is not None else preset_cost
 
+    # Decompose the research goal into explicit sub-goals for medium/deep runs
+    # (each sub-goal costs one LLM call up front). Shallow stays single-goal.
+    auto_decompose = depth_key in ("medium", "deep")
+
     goal = _RESEARCH_GOAL_TEMPLATE.format(topic=topic.strip())
 
     console.print(f"[bold magenta]🔬 Research mode[/bold magenta] [dim]({depth_key})[/dim]")
@@ -116,6 +120,7 @@ def research_command(
         dry_run=False,
         early_config=early_config,
         final_output_path=output,
+        auto_decompose=auto_decompose,
     )
 
 
