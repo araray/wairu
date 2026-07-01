@@ -653,11 +653,12 @@ class AutonomousSession:
             logger.info(f"GoalManager init skipped: {e}")
 
     async def _init_context_synthesizer(self) -> None:
-        """Initialize ContextSynthesizer with goal and recent sources.
+        """Initialize ContextSynthesizer with goal, recent and semantic sources.
 
         Registers:
-          - GoalContextSource  (priority 100) — if GoalManager is available
-          - RecentContextSource (priority 80) — always, for conversation history
+          - GoalContextSource    (priority 100) — if GoalManager is available
+          - SemanticContextSource(priority 90)  — if semantiscan is available
+          - RecentContextSource  (priority 80)  — always, for conversation history
         """
         try:
             from llmcore.context.sources.recent import RecentContextSource
@@ -682,10 +683,56 @@ class AutonomousSession:
             else:
                 logger.info("ContextSynthesizer: recent source registered (no goal source)")
 
+            # Add a semantic (RAG) source when the semantiscan API is available.
+            # This is gated on the [wairu.semantiscan] memory integration being
+            # enabled (which sets ``self._semantiscan_api`` in step 3 of
+            # initialize()).  It lets the agent retrieve relevant indexed code
+            # context every iteration.
+            self._register_semantic_context_source()
+
         except ImportError:
             logger.debug("ContextSynthesizer not available (llmcore.context not installed)")
         except Exception as e:
             logger.info(f"ContextSynthesizer init skipped: {e}")
+
+    def _register_semantic_context_source(self) -> None:
+        """Register a SemanticContextSource backed by semantiscan retrieval.
+
+        No-op unless the semantiscan API was initialised (memory integration
+        enabled).  Wraps ``SemantiscanAPI.retrieve`` in a ``(query, top_k)``
+        adapter so the source's calling convention can't mismatch.
+        """
+        if self._context_synthesizer is None or self._semantiscan_api is None:
+            return
+        try:
+            from llmcore.context.sources.semantic import SemanticContextSource
+        except ImportError:
+            logger.debug("SemanticContextSource not available in this llmcore")
+            return
+
+        section = self._wairu_config_section("semantiscan")
+        collection = str(section.get("collection") or "default").strip() or "default"
+        strategy = str(section.get("strategy") or "hybrid").strip() or "hybrid"
+        defaults = self._semantiscan_default_kwargs(section)
+        api = self._semantiscan_api
+
+        async def _retrieval_fn(query: str, top_k: int = 10) -> list[dict[str, Any]]:
+            kwargs = {**defaults, "collection": collection, "strategy": strategy, "top_k": top_k}
+            try:
+                results = await api.retrieve(query, **kwargs)
+            except TypeError:
+                # Older/stricter retrieve() signature — fall back to the basics.
+                results = await api.retrieve(query, top_k=top_k)
+            if results is None:
+                return []
+            return list(results)
+
+        try:
+            source = SemanticContextSource(retrieval_fn=_retrieval_fn)
+            self._context_synthesizer.add_source("semantic", source, priority=90)
+            logger.info("ContextSynthesizer: semantic (semantiscan) source registered")
+        except Exception as e:
+            logger.debug(f"SemanticContextSource registration skipped: {e}")
 
     async def _init_resource_monitor(self) -> None:
         """Initialize ResourceMonitor for constraint enforcement."""
