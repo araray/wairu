@@ -328,4 +328,73 @@ class PluginRegistry:
         return f"<PluginRegistry loaded={len(self._plugins)} enabled={len(self._enabled)}>"
 
 
-__all__ = ["PluginRegistry"]
+def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int:
+    """Hand the shared LLMCore instance to every plugin that accepts it.
+
+    Some plugins (e.g. ``semantiscan``, ``web``) need the LLMCore instance to
+    perform retrieval / generation or to reach the search-provider manager.
+    Every enabled plugin exposing a ``set_llmcore`` method receives it.
+    Non-fatal: a plugin without that hook simply keeps operating standalone.
+
+    Shared by :class:`~wairu.sessions.manager.AutonomousSession` (fly) and
+    :class:`~wairu.repl.session.REPLSession` (interactive).
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the instance.
+        llmcore: The shared ``LLMCore`` instance (may be ``None`` → no-op).
+
+    Returns:
+        The number of plugins that accepted the instance.
+    """
+    if llmcore is None or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_llmcore", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(llmcore)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_llmcore() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    if injected:
+        logger.debug("Injected LLMCore into %d plugin(s)", injected)
+    return injected
+
+
+def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
+    """Render an ``--- Available Tools ---`` block for a system prompt.
+
+    Shared by fly and REPL so both describe the same tool surface to the model.
+
+    Args:
+        tools: Tool definitions to describe (typically ``registry.get_all_tools()``).
+
+    Returns:
+        The formatted block, or an empty string when there are no tools.
+    """
+    if not tools:
+        return ""
+    tool_lines: list[str] = []
+    for t in tools:
+        params = ", ".join(
+            f"{k}: {v.get('type', 'string') if isinstance(v, dict) else 'string'}"
+            for k, v in t.parameters.items()
+        )
+        risk = f" [risk: {t.risk_level}]" if t.risk_level != "low" else ""
+        tool_lines.append(f"  - {t.name}({params}){risk}: {t.description}")
+    return (
+        "--- Available Tools ---\n"
+        + "\n".join(tool_lines)
+        + "\n\nYou MUST call these tools to perform actions. "
+        "Do NOT merely describe what you would do — invoke the "
+        "appropriate tool function to execute the action."
+    )
+
+
+__all__ = ["PluginRegistry", "format_tools_for_prompt", "inject_llmcore_into_plugins"]

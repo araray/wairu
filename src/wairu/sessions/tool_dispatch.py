@@ -30,11 +30,17 @@ encapsulating all tool-related logic here.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+# Async callback that decides whether a ``requires_approval`` tool may run.
+# Returns True to execute now, False to defer/deny.
+ApprovalCallback = Callable[[Any, dict[str, Any]], Awaitable[bool]]
 
 
 def convert_tools_to_llmcore(
@@ -399,7 +405,239 @@ def _format_result_value(tool_name: str, result: Any) -> str:
     return str(result) if result is not None else "(no output)"
 
 
+@dataclass
+class ToolTurnResult:
+    """Outcome of one :meth:`ToolDispatcher.run_turn` call.
+
+    Attributes:
+        response_text: The final visible assistant text after all tool rounds.
+        tools_executed: Result dicts for tools that were actually executed
+            (``tool_name``, ``call_id``, ``success``, ``result``/``error``).
+        pending_approvals: Tool calls that required approval and were denied
+            (each ``tool_name``, ``risk_level``, ``arguments``).  Only populated
+            when the approval callback returns ``False``.
+    """
+
+    response_text: str = ""
+    tools_executed: list[dict[str, Any]] = field(default_factory=list)
+    pending_approvals: list[dict[str, Any]] = field(default_factory=list)
+
+
+class ToolDispatcher:
+    """Reusable ReAct-style tool-dispatch loop shared by fly and REPL modes.
+
+    Encapsulates the ``chat → extract tool_calls → (approve) → execute →
+    feed results back`` loop that previously lived inline in
+    :meth:`AutonomousSession._run_llmcore_iteration`.  A single dispatcher
+    instance is meant to live for the lifetime of a session so it can track
+    whether the system message has already been sent (see the ``P5`` fix).
+
+    Args:
+        llmcore: The shared ``LLMCore`` instance.
+        session_id: The chat session id passed to ``LLMCore.chat`` and
+            ``get_last_raw_response`` (e.g. ``f"fly-{sid}"`` for fly mode).
+        provider: Optional provider name override.
+        model: Optional model name override.
+        tools: List of wairu :class:`~wairu.plugins.base.ToolDefinition`.
+        approval_callback: Async ``(tool_def, arguments) -> bool`` invoked for
+            tools whose ``requires_approval`` is set.  Returning ``True``
+            executes the tool now; ``False`` records it as pending.  If
+            ``None``, approval-required tools are always denied.
+        defer_pending_approvals: When ``True`` (fly mode), if every tool call
+            in a round is denied-pending, the loop stops WITHOUT feeding the
+            denial errors back to the model (avoids poisoning session history —
+            the fly loop surfaces the pending approvals to its UI and retries
+            next iteration).  When ``False`` (REPL mode), denial errors are fed
+            back so the model can respond within the same turn.
+    """
+
+    def __init__(
+        self,
+        llmcore: Any,
+        session_id: str,
+        *,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        tools: Optional[list[Any]] = None,
+        approval_callback: Optional[ApprovalCallback] = None,
+        defer_pending_approvals: bool = True,
+    ) -> None:
+        self._llmcore = llmcore
+        self._session_id = session_id
+        self._provider = provider
+        self._model = model
+        self._tools = list(tools or [])
+        self._approval_callback = approval_callback
+        self._defer_pending_approvals = defer_pending_approvals
+        # P5: only send the system message on the first chat() of the session.
+        self._system_message_sent = False
+
+    def set_tools(self, tools: list[Any]) -> None:
+        """Replace the tool set (e.g. after a plugin is enabled/disabled)."""
+        self._tools = list(tools or [])
+
+    async def run_turn(
+        self,
+        message: str,
+        system_prompt: str,
+        *,
+        max_tool_rounds: int = 5,
+    ) -> ToolTurnResult:
+        """Run one user/assistant turn, executing any tool calls.
+
+        Args:
+            message: The user-role message to send.
+            system_prompt: The system prompt; only actually sent on the first
+                ``chat()`` call of the dispatcher's lifetime (P5 fix).
+            max_tool_rounds: Safety cap on tool-execution rounds.
+
+        Returns:
+            A :class:`ToolTurnResult`.
+        """
+        llmcore_tools = convert_tools_to_llmcore(self._tools) if self._tools else None
+        if llmcore_tools:
+            logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
+
+        response = await self._chat(message, system_prompt, tools=llmcore_tools)
+        response_text = str(response) if response else ""
+
+        tools_executed: list[dict[str, Any]] = []
+        pending_approvals: list[dict[str, Any]] = []
+
+        for _round in range(max_tool_rounds):
+            raw = await self._get_last_raw_response()
+            tool_calls = extract_tool_calls(raw)
+            if not tool_calls:
+                break  # final text response
+
+            round_results: list[dict[str, Any]] = []
+            for call in tool_calls:
+                tool_def = find_tool_handler(call["name"], self._tools)
+                if tool_def is None:
+                    logger.warning("LLM called unknown tool: %s", call["name"])
+                    round_results.append(
+                        {
+                            "tool_name": call["name"],
+                            "call_id": call["id"],
+                            "success": False,
+                            "result": None,
+                            "error": f"Unknown tool: {call['name']}",
+                        }
+                    )
+                    continue
+
+                if getattr(tool_def, "requires_approval", False):
+                    approved = False
+                    if self._approval_callback is not None:
+                        approved = await self._approval_callback(tool_def, call["arguments"])
+                    if not approved:
+                        pending_approvals.append(
+                            {
+                                "tool_name": call["name"],
+                                "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
+                                "arguments": call["arguments"],
+                            }
+                        )
+                        round_results.append(
+                            {
+                                "tool_name": call["name"],
+                                "call_id": call["id"],
+                                "success": False,
+                                "result": None,
+                                "error": "Tool execution denied — awaiting user approval",
+                            }
+                        )
+                        continue
+
+                logger.info(
+                    "Executing tool: %s(%s)",
+                    call["name"],
+                    ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
+                )
+                exec_result = await execute_tool(tool_def, call["arguments"])
+                if exec_result.get("success"):
+                    logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
+                else:
+                    logger.warning(
+                        "Tool %s failed: %s", call["name"], exec_result.get("error", "unknown error")
+                    )
+                round_results.append(
+                    {
+                        "tool_name": call["name"],
+                        "call_id": call["id"],
+                        **exec_result,
+                    }
+                )
+                tools_executed.append(round_results[-1])
+
+            # If every call this round was denied-pending and none executed,
+            # optionally break without feeding denial errors back (fly mode) to
+            # avoid poisoning the session history.
+            any_succeeded = any(r.get("success") for r in round_results)
+            if self._defer_pending_approvals and not any_succeeded and pending_approvals:
+                logger.info(
+                    "All tool calls pending approval — skipping feedback to avoid "
+                    "session-history poisoning"
+                )
+                break
+
+            # Feed results back.  IMPORTANT: do NOT pass tools= here — the model
+            # already made a native tool call this round; we feed the result as
+            # a user-role message so it produces text (or requests more tools in
+            # the next outer turn).
+            results_msg = format_tool_results_as_message(round_results)
+            response = await self._chat(results_msg, system_prompt, tools=None)
+            response_text = str(response) if response else ""
+
+        return ToolTurnResult(
+            response_text=response_text,
+            tools_executed=tools_executed,
+            pending_approvals=pending_approvals,
+        )
+
+    async def _chat(
+        self,
+        message: str,
+        system_prompt: str,
+        *,
+        tools: Optional[list[Any]],
+    ) -> Any:
+        """Call ``LLMCore.chat``, sending the system message only once (P5)."""
+        system_message = None if self._system_message_sent else system_prompt
+        response = await self._llmcore.chat(
+            message=message,
+            session_id=self._session_id,
+            system_message=system_message,
+            provider_name=self._provider,
+            model_name=self._model,
+            enable_rag=False,
+            save_session=True,
+            tools=tools,
+        )
+        self._system_message_sent = True
+        return response
+
+    async def _get_last_raw_response(self) -> Optional[dict[str, Any]]:
+        """Fetch and normalise the provider's last raw response for this session."""
+        if not hasattr(self._llmcore, "get_last_raw_response"):
+            return None
+        try:
+            raw = self._llmcore.get_last_raw_response(self._session_id)
+        except Exception:
+            return None
+        # Guard against mocks returning awaitables.
+        if raw is not None and inspect.isawaitable(raw):
+            try:
+                raw = await raw
+            except Exception:
+                return None
+        return raw if isinstance(raw, dict) else None
+
+
 __all__ = [
+    "ApprovalCallback",
+    "ToolDispatcher",
+    "ToolTurnResult",
     "convert_tools_to_llmcore",
     "execute_tool",
     "extract_tool_calls",

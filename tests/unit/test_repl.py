@@ -71,6 +71,51 @@ class TestREPLSession:
         assert session._initialized is False
 
     @pytest.mark.asyncio
+    async def test_run_cognitive_cycle_uses_tool_dispatcher(self, session):
+        """When a ToolDispatcher is present, chat routes through it."""
+        from wairu.sessions.tool_dispatch import ToolTurnResult
+
+        session._tool_dispatcher = MagicMock()
+        session._tool_dispatcher.run_turn = AsyncMock(
+            return_value=ToolTurnResult(response_text="tool-driven answer")
+        )
+        session._plugin_registry = None  # system prompt falls back to base
+
+        out = await session._run_cognitive_cycle("list the files here")
+
+        session._tool_dispatcher.run_turn.assert_awaited_once()
+        assert out == "tool-driven answer"
+
+    @pytest.mark.asyncio
+    async def test_repl_approve_tool_yes_no(self, session):
+        """Interactive approval returns True on y/yes, False otherwise."""
+        tool = MagicMock()
+        tool.name = "run_command"
+        tool.risk_level = "high"
+        session._prompt_session = MagicMock()
+
+        session._prompt_session.prompt_async = AsyncMock(return_value="y")
+        assert await session._repl_approve_tool(tool, {"command": "ls"}) is True
+
+        session._prompt_session.prompt_async = AsyncMock(return_value="no")
+        assert await session._repl_approve_tool(tool, {"command": "ls"}) is False
+
+    def test_build_repl_system_prompt_includes_tools(self, session):
+        """The REPL system prompt lists available tools when a registry exists."""
+        registry = MagicMock()
+        tool = MagicMock()
+        tool.name = "list_dir"
+        tool.description = "List a directory"
+        tool.parameters = {"path": {"type": "string"}}
+        tool.risk_level = "low"
+        registry.get_all_tools.return_value = [tool]
+        session._plugin_registry = registry
+
+        prompt = session._build_repl_system_prompt()
+        assert "Available Tools" in prompt
+        assert "list_dir" in prompt
+
+    @pytest.mark.asyncio
     async def test_process_input_command(self, session):
         """Test command input is routed to command handler."""
         session._initialized = True

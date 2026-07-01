@@ -26,6 +26,7 @@ from rich.console import Console
 
 from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
+from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.tui.components import (
     ThinkingSpinner,
     display_assistant_message,
@@ -74,6 +75,8 @@ class REPLSession:
         self._goal_manager: Optional[Any] = None
         self._command_handler: Optional[REPLCommandHandler] = None
         self._prompt_session: Optional[PromptSession] = None
+        self._plugin_registry: Optional[Any] = None
+        self._tool_dispatcher: Optional[ToolDispatcher] = None
 
         # Session state
         self._initialized = False
@@ -107,6 +110,9 @@ class REPLSession:
 
         # Initialize llmcore components
         await self._init_llmcore()
+
+        # Initialize plugins + tool dispatcher (enables tool calling in REPL)
+        await self._init_plugins_and_dispatcher()
 
         # Initialize command handler
         self._command_handler = REPLCommandHandler(self)
@@ -232,7 +238,18 @@ class REPLSession:
         Uses LLMCore.chat() for actual LLM interaction when available,
         or falls back to simple pattern matching for development/testing.
         """
-        # Try LLMCore first (provides actual LLM responses via confy-configured providers)
+        # Preferred path: ToolDispatcher — LLMCore.chat() with native tool
+        # calling.  The dispatcher runs the chat → tool-call → execute →
+        # feed-back loop and prompts interactively for approval-required tools.
+        if self._tool_dispatcher is not None:
+            try:
+                system_prompt = self._build_repl_system_prompt()
+                turn = await self._tool_dispatcher.run_turn(user_message, system_prompt)
+                return turn.response_text
+            except Exception as e:
+                logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
+
+        # Fallback: plain LLMCore.chat() without tools.
         if self._llmcore is not None:
             try:
                 response = await self._llmcore.chat(
@@ -289,6 +306,76 @@ class REPLSession:
         # Fallback for when nothing is available
         return await self._simple_response(user_message)
 
+    async def _init_plugins_and_dispatcher(self) -> None:
+        """Load plugins and build the ToolDispatcher for interactive tool use.
+
+        Without this, ``wairu run`` chats with no tools.  With it, the REPL
+        gains the same tool surface as ``wairu fly`` — file/web/shell/etc. —
+        with interactive HITL approval for ``requires_approval`` tools.
+        Non-fatal: on any failure the REPL falls back to plain chat.
+        """
+        if self._llmcore is None:
+            return
+        try:
+            from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
+
+            registry = PluginRegistry(auto_enable_builtin=True)
+            await registry.discover_and_load()
+            await registry.notify_session_start(self.session_id)
+            inject_llmcore_into_plugins(registry, self._llmcore)
+            self._plugin_registry = registry
+
+            tools = registry.get_all_tools()
+            self._tool_dispatcher = ToolDispatcher(
+                self._llmcore,
+                self.session_id,
+                provider=self.provider,
+                model=self.model,
+                tools=tools,
+                approval_callback=self._repl_approve_tool,
+                # Interactive mode: feed a denial back so the model can respond
+                # within the same turn (no cross-iteration deferral like fly).
+                defer_pending_approvals=False,
+            )
+            logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
+        except Exception as e:
+            logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
+            self._plugin_registry = None
+            self._tool_dispatcher = None
+
+    async def _repl_approve_tool(self, tool_def: Any, arguments: dict) -> bool:
+        """Interactively ask the user to approve a high-risk tool call."""
+        risk = getattr(tool_def, "risk_level", "unknown")
+        console.print(
+            f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]\n"
+            f"  [dim]{arguments}[/dim]"
+        )
+        try:
+            answer = await self._prompt_session.prompt_async(f"Approve {tool_def.name}? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return answer.strip().lower() in ("y", "yes")
+
+    def _build_repl_system_prompt(self) -> str:
+        """Build the interactive system prompt, including the tool list."""
+        base = (
+            "You are Wairu, an interactive AI coding assistant. Help the user with "
+            "coding, analysis, research, and planning. You have tools available — "
+            "call them to read files, search code, run commands, or fetch web "
+            "content instead of guessing. Gather context before acting, and ask "
+            "for clarification when a request is ambiguous."
+        )
+        if self._plugin_registry is not None:
+            try:
+                from wairu.plugins.registry import format_tools_for_prompt
+
+                block = format_tools_for_prompt(self._plugin_registry.get_all_tools())
+                if block:
+                    return f"{base}\n\n{block}"
+            except Exception as e:
+                logger.debug(f"REPL tool-prompt build failed: {e}")
+        return base
+
     async def _simple_response(self, message: str) -> str:
         """
         Generate a simple response when full cognitive cycle isn't available.
@@ -321,6 +408,16 @@ class REPLSession:
 
         # Save session state
         await self._save_session()
+
+        # Shut down plugins (notify + release resources)
+        self._tool_dispatcher = None
+        if self._plugin_registry is not None:
+            try:
+                await self._plugin_registry.notify_session_end(self.session_id)
+                await self._plugin_registry.shutdown()
+            except Exception as e:
+                logger.debug(f"Error shutting down REPL PluginRegistry: {e}")
+            self._plugin_registry = None
 
         # Close LLMCore (releases provider connections, storage handles)
         if self._llmcore is not None:

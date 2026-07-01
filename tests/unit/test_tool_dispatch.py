@@ -583,6 +583,150 @@ class TestFormatToolResultsAsMessage:
 
 
 # =========================================================================
+# =========================================================================
+# ToolDispatcher (chat → tool-call → execute → feed-back loop)
+# =========================================================================
+
+from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult  # noqa: E402
+
+
+def _tool_call_raw(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Build an Ollama-style raw response carrying one tool call."""
+    return {"message": {"tool_calls": [{"function": {"name": name, "arguments": arguments}}]}}
+
+
+class FakeLLMCore:
+    """Scripted LLMCore double for driving the dispatch loop deterministically.
+
+    ``chat_texts`` are returned by successive ``chat()`` calls; ``raw_seq`` are
+    returned by successive ``get_last_raw_response()`` calls (a dict with
+    ``tool_calls`` triggers a tool round; ``None`` ends the loop).
+    """
+
+    def __init__(self, chat_texts: list[str], raw_seq: list[Any]):
+        self._chat_texts = list(chat_texts)
+        self._raw_seq = list(raw_seq)
+        self.chat_calls: list[dict[str, Any]] = []
+
+    async def chat(self, message, session_id, system_message=None, provider_name=None,
+                   model_name=None, enable_rag=False, save_session=True, tools=None):
+        self.chat_calls.append(
+            {"message": message, "system_message": system_message, "tools": tools}
+        )
+        return self._chat_texts.pop(0) if self._chat_texts else "done"
+
+    def get_last_raw_response(self, session_id):
+        return self._raw_seq.pop(0) if self._raw_seq else None
+
+
+class TestToolDispatcher:
+    """Behavioural tests for the reusable ToolDispatcher."""
+
+    async def test_no_tool_calls_returns_text(self):
+        llm = FakeLLMCore(chat_texts=["hello there"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[])
+        result = await d.run_turn("hi", "SYS")
+        assert isinstance(result, ToolTurnResult)
+        assert result.response_text == "hello there"
+        assert result.tools_executed == []
+        assert result.pending_approvals == []
+        assert len(llm.chat_calls) == 1
+        assert llm.chat_calls[0]["system_message"] == "SYS"
+
+    async def test_single_tool_executed_and_fed_back(self):
+        handler = AsyncMock(return_value={"stdout": "listed"})
+        tool = _make_tool(name="list_dir", handler=handler)
+        llm = FakeLLMCore(
+            chat_texts=["(calling tool)", "final answer"],
+            raw_seq=[_tool_call_raw("list_dir", {"path": "."}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool])
+        result = await d.run_turn("list files", "SYS")
+        handler.assert_awaited_once_with(path=".")
+        assert result.response_text == "final answer"
+        assert len(result.tools_executed) == 1
+        assert result.tools_executed[0]["tool_name"] == "list_dir"
+        assert result.tools_executed[0]["success"] is True
+        # first chat carries the tools; feed-back chat does not
+        assert llm.chat_calls[0]["tools"] is not None
+        assert llm.chat_calls[1]["tools"] is None
+
+    async def test_approval_granted_executes(self):
+        handler = AsyncMock(return_value="done")
+        tool = _make_tool(name="run_command", handler=handler,
+                          requires_approval=True, risk_level="high")
+        approve = AsyncMock(return_value=True)
+        llm = FakeLLMCore(
+            chat_texts=["", "ok"],
+            raw_seq=[_tool_call_raw("run_command", {"command": "ls"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], approval_callback=approve)
+        result = await d.run_turn("run ls", "SYS")
+        approve.assert_awaited_once()
+        handler.assert_awaited_once_with(command="ls")
+        assert len(result.tools_executed) == 1
+        assert result.pending_approvals == []
+
+    async def test_approval_denied_defer_skips_feedback(self):
+        handler = AsyncMock(return_value="done")
+        tool = _make_tool(name="run_command", handler=handler,
+                          requires_approval=True, risk_level="high")
+        approve = AsyncMock(return_value=False)
+        llm = FakeLLMCore(
+            chat_texts=["awaiting approval"],
+            raw_seq=[_tool_call_raw("run_command", {"command": "rm -rf /"})],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], approval_callback=approve,
+                           defer_pending_approvals=True)
+        result = await d.run_turn("nuke", "SYS")
+        handler.assert_not_awaited()
+        assert len(result.pending_approvals) == 1
+        assert result.pending_approvals[0]["tool_name"] == "run_command"
+        assert result.tools_executed == []
+        # deferred: no feed-back chat, only the initial chat happened
+        assert len(llm.chat_calls) == 1
+
+    async def test_approval_denied_no_defer_feeds_back(self):
+        tool = _make_tool(name="run_command", handler=AsyncMock(),
+                          requires_approval=True, risk_level="high")
+        approve = AsyncMock(return_value=False)
+        llm = FakeLLMCore(
+            chat_texts=["", "understood, denied"],
+            raw_seq=[_tool_call_raw("run_command", {"command": "ls"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], approval_callback=approve,
+                           defer_pending_approvals=False)
+        result = await d.run_turn("run ls", "SYS")
+        assert len(result.pending_approvals) == 1
+        # REPL semantics: denial IS fed back, so a second chat happened
+        assert len(llm.chat_calls) == 2
+        assert result.response_text == "understood, denied"
+
+    async def test_unknown_tool_does_not_crash(self):
+        llm = FakeLLMCore(
+            chat_texts=["", "recovered"],
+            raw_seq=[_tool_call_raw("nonexistent", {}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[_make_tool(name="known")])
+        result = await d.run_turn("do it", "SYS")
+        assert result.tools_executed == []
+        assert result.response_text == "recovered"
+
+    async def test_system_message_sent_only_once(self):
+        tool = _make_tool(name="list_dir", handler=AsyncMock(return_value="x"))
+        llm = FakeLLMCore(
+            chat_texts=["", "a", "b"],
+            raw_seq=[_tool_call_raw("list_dir", {"p": 1}), None, None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool])
+        await d.run_turn("turn one", "SYS")   # initial + feed-back chats
+        await d.run_turn("turn two", "SYS")   # another turn, same dispatcher
+        systems = [c["system_message"] for c in llm.chat_calls]
+        assert systems[0] == "SYS"
+        assert all(s is None for s in systems[1:])
+
+
+# =========================================================================
 # Entry point
 # =========================================================================
 

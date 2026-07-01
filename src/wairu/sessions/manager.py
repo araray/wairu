@@ -23,11 +23,9 @@ from typing import Any, Optional
 
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
+    ToolDispatcher,
     convert_tools_to_llmcore,
     execute_tool,
-    extract_tool_calls,
-    find_tool_handler,
-    format_tool_results_as_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -374,6 +372,7 @@ class AutonomousSession:
         self._recent_source: Optional[Any] = None
         self._current_subgoal: Optional[Any] = None
         self._plugin_registry: Optional[Any] = None
+        self._tool_dispatcher: Optional[ToolDispatcher] = None
 
         # Tool approval whitelist — populated by ``approve_tool()`` when
         # the user grants permission through the escalation UI.
@@ -462,6 +461,34 @@ class AutonomousSession:
         # have been registered. Recommendations are prompt context only; Wairu
         # plugin execution and approval remain the runtime boundary.
         await self._refresh_grimoire_procedural_selection()
+
+        # 13. Build the shared ToolDispatcher for the lite (llmcore.chat) loop.
+        # It owns the chat → tool-call → execute → feed-back loop and tracks
+        # whether the system message has been sent (P5 fix).  Approval is
+        # deferred in fly mode: the callback returns False for unapproved
+        # tools so the fly UI can prompt and pre-approve via approve_tool().
+        self._init_tool_dispatcher()
+
+    def _init_tool_dispatcher(self) -> None:
+        """Create the session-scoped ToolDispatcher for lite-engine iterations."""
+        if self._llmcore is None:
+            self._tool_dispatcher = None
+            return
+        tools: list[Any] = []
+        if self._plugin_registry is not None:
+            try:
+                tools = self._plugin_registry.get_all_tools()
+            except Exception as e:
+                logger.debug("Tool collection for dispatcher failed: %s", e)
+        self._tool_dispatcher = ToolDispatcher(
+            self._llmcore,
+            f"fly-{self.session_id}",
+            provider=self.provider,
+            model=self.model,
+            tools=tools,
+            approval_callback=self._request_tool_approval,
+            defer_pending_approvals=True,
+        )
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls."""
@@ -737,31 +764,13 @@ class AutonomousSession:
     def _inject_llmcore_into_plugins(self) -> None:
         """Inject the shared LLMCore instance into plugins that accept it.
 
-        Some plugins (e.g. ``semantiscan``, ``web``) need the LLMCore
-        instance to perform retrieval / generation or to reach the search
-        provider manager.  Wairu creates the LLMCore lazily in
-        ``_init_llmcore``; we hand it to every plugin that exposes a
-        ``set_llmcore`` method.  Non-fatal: a plugin without that hook
-        simply keeps operating standalone.
+        Delegates to :func:`wairu.plugins.registry.inject_llmcore_into_plugins`
+        (shared with REPL mode).  Non-fatal: a plugin without a ``set_llmcore``
+        hook simply keeps operating standalone.
         """
-        if self._llmcore is None or self._plugin_registry is None:
-            return
-        injected = 0
-        for plugin in self._plugin_registry.get_enabled():
-            setter = getattr(plugin, "set_llmcore", None)
-            if not callable(setter):
-                continue
-            try:
-                setter(self._llmcore)
-                injected += 1
-            except Exception as exc:  # plugin is isolated
-                logger.debug(
-                    "Plugin %s set_llmcore() failed (non-fatal): %s",
-                    getattr(plugin, "name", "?"),
-                    exc,
-                )
-        if injected:
-            logger.debug("Injected LLMCore into %d plugin(s)", injected)
+        from wairu.plugins.registry import inject_llmcore_into_plugins
+
+        inject_llmcore_into_plugins(self._plugin_registry, self._llmcore)
 
     def _load_runtime_config(self) -> dict[str, Any]:
         """Load Wairu config from defaults plus the active user/config path."""
@@ -1769,172 +1778,25 @@ class AutonomousSession:
             "Be specific and actionable."
         )
 
-        # ── Gather native tools ──────────────────────────────────────
-        wairu_tools: list[Any] = []
-        llmcore_tools: list[Any] | None = None
-        if self._plugin_registry is not None:
-            try:
-                wairu_tools = self._plugin_registry.get_all_tools()
-                if wairu_tools:
-                    llmcore_tools = convert_tools_to_llmcore(wairu_tools)
-                    logger.debug(
-                        "Passing %d native tools to LLMCore",
-                        len(llmcore_tools),
-                    )
-            except Exception as e:
-                logger.debug("Tool conversion failed (non-fatal): %s", e)
+        # ── Run the chat + tool-dispatch loop via the shared dispatcher ──
+        # The dispatcher owns the chat → tool_calls → execute → feed-back loop
+        # (shared with REPL mode) and only sends the system message on the
+        # first chat() of the session (P5 fix).
+        if self._tool_dispatcher is None:
+            self._init_tool_dispatcher()
 
         try:
-            response = await self._llmcore.chat(
-                message=iteration_prompt,
-                session_id=f"fly-{self.session_id}",
-                system_message=system_prompt,
-                provider_name=self.provider,
-                model_name=self.model,
-                enable_rag=False,
-                save_session=True,
-                tools=llmcore_tools,
-            )
+            # Keep the dispatcher's tool set current with the registry.
+            if self._plugin_registry is not None:
+                try:
+                    self._tool_dispatcher.set_tools(self._plugin_registry.get_all_tools())
+                except Exception as e:
+                    logger.debug("Tool refresh failed (non-fatal): %s", e)
 
-            response_text = str(response) if response else ""
-
-            # ── Tool dispatch loop ───────────────────────────────────
-            # Inspect raw response for tool_calls.  If present, execute
-            # them and feed results back for a follow-up LLM turn.
-            # Limit rounds to prevent runaway tool loops.
-            max_tool_rounds = 5
-            tools_executed: list[dict[str, Any]] = []
-            pending_approvals: list[dict[str, Any]] = []
-
-            for _round in range(max_tool_rounds):
-                raw: dict[str, Any] | None = None
-                if hasattr(self._llmcore, "get_last_raw_response"):
-                    try:
-                        raw = self._llmcore.get_last_raw_response(f"fly-{self.session_id}")
-                    except Exception:
-                        raw = None
-                    # Guard against mock objects returning awaitables.
-                    if raw is not None and inspect.isawaitable(raw):
-                        try:
-                            raw = await raw
-                        except Exception:
-                            raw = None
-                    if raw is not None and not isinstance(raw, dict):
-                        raw = None
-                tool_calls = extract_tool_calls(raw)
-
-                if not tool_calls:
-                    break  # LLM produced a final text response
-
-                round_results: list[dict[str, Any]] = []
-                for call in tool_calls:
-                    tool_def = find_tool_handler(call["name"], wairu_tools)
-                    if tool_def is None:
-                        logger.warning("LLM called unknown tool: %s", call["name"])
-                        round_results.append(
-                            {
-                                "tool_name": call["name"],
-                                "call_id": call["id"],
-                                "success": False,
-                                "result": None,
-                                "error": f"Unknown tool: {call['name']}",
-                            }
-                        )
-                        continue
-
-                    # HITL approval for high-risk tools
-                    if tool_def.requires_approval:
-                        approved = await self._request_tool_approval(
-                            tool_def,
-                            call["arguments"],
-                        )
-                        if not approved:
-                            pending_approvals.append(
-                                {
-                                    "tool_name": call["name"],
-                                    "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
-                                    "arguments": call["arguments"],
-                                }
-                            )
-                            round_results.append(
-                                {
-                                    "tool_name": call["name"],
-                                    "call_id": call["id"],
-                                    "success": False,
-                                    "result": None,
-                                    "error": "Tool execution denied — awaiting user approval",
-                                }
-                            )
-                            continue
-
-                    logger.info(
-                        "Executing tool: %s(%s)",
-                        call["name"],
-                        ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
-                    )
-                    exec_result = await execute_tool(tool_def, call["arguments"])
-                    if exec_result.get("success"):
-                        logger.info(
-                            "Tool %s result:\n%s",
-                            call["name"],
-                            exec_result.get("result", ""),
-                        )
-                    else:
-                        logger.warning(
-                            "Tool %s failed: %s",
-                            call["name"],
-                            exec_result.get("error", "unknown error"),
-                        )
-                    round_results.append(
-                        {
-                            "tool_name": call["name"],
-                            "call_id": call["id"],
-                            **exec_result,
-                        }
-                    )
-                    tools_executed.append(round_results[-1])
-
-                # If ALL tool calls in this round were denied pending
-                # approval (and none actually executed), break out of the
-                # tool loop WITHOUT feeding the denial errors back to the
-                # LLM.  Feeding denial errors poisons the session history
-                # — the model learns "tools get denied" and stops trying,
-                # repeating NEEDS_ESCALATION in plain text forever.
-                #
-                # The pending_approvals list is surfaced to the fly-loop
-                # UI, which prompts the user and calls approve_tool().
-                # On the next iteration the tool is whitelisted and the
-                # LLM (seeing no denial in history) will call it again.
-                any_succeeded = any(r.get("success") for r in round_results)
-                if not any_succeeded and pending_approvals:
-                    logger.info(
-                        "All tool calls pending approval — skipping "
-                        "feedback to avoid session-history poisoning"
-                    )
-                    break
-
-                # Feed results back to the LLM.
-                # IMPORTANT: Do NOT pass tools= here.  The model already
-                # made a native tool call in this round; we're feeding
-                # the execution result back as a user-role message.  If
-                # we pass tools= again, the model stays in "tool-calling
-                # mode" and may ignore the result text (protocol expects
-                # tool-role messages that llmcore doesn't yet support).
-                # Omitting tools= forces the model to process the result
-                # as regular text and produce a text response.  If the
-                # model needs more tools, it says so in text, and the
-                # next outer iteration handles it.
-                results_msg = format_tool_results_as_message(round_results)
-                response = await self._llmcore.chat(
-                    message=results_msg,
-                    session_id=f"fly-{self.session_id}",
-                    system_message=system_prompt,
-                    provider_name=self.provider,
-                    model_name=self.model,
-                    enable_rag=False,
-                    save_session=True,
-                )
-                response_text = str(response) if response else ""
+            turn = await self._tool_dispatcher.run_turn(iteration_prompt, system_prompt)
+            response_text = turn.response_text
+            tools_executed = turn.tools_executed
+            pending_approvals = turn.pending_approvals
 
             # ── Cost tracking ────────────────────────────────────────
             cost = 0.0
@@ -2160,25 +2022,14 @@ class AutonomousSession:
             except Exception as e:
                 logger.warning(f"ContextSynthesizer failed, using static prompt: {e}")
 
-        # Append plugin tools summary
+        # Append plugin tools summary (shared formatter with REPL mode)
         if self._plugin_registry is not None:
             try:
-                tools = self._plugin_registry.get_all_tools()
-                if tools:
-                    tool_lines = []
-                    for t in tools:
-                        params = ", ".join(
-                            f"{k}: {v.get('type', 'string')}" for k, v in t.parameters.items()
-                        )
-                        risk = f" [risk: {t.risk_level}]" if t.risk_level != "low" else ""
-                        tool_lines.append(f"  - {t.name}({params}){risk}: {t.description}")
-                    prompt += (
-                        "\n\n--- Available Tools ---\n"
-                        + "\n".join(tool_lines)
-                        + "\n\nYou MUST call these tools to perform actions. "
-                        "Do NOT merely describe what you would do — invoke the "
-                        "appropriate tool function to execute the action."
-                    )
+                from wairu.plugins.registry import format_tools_for_prompt
+
+                tools_block = format_tools_for_prompt(self._plugin_registry.get_all_tools())
+                if tools_block:
+                    prompt += f"\n\n{tools_block}"
             except Exception as e:
                 logger.debug(f"Failed to append plugin tools to prompt: {e}")
 
@@ -2426,6 +2277,7 @@ class AutonomousSession:
             self._llmcore = None
 
         # Clear references
+        self._tool_dispatcher = None
         self._goal_manager = None
         self._context_synthesizer = None
         self._recent_source = None
