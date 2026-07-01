@@ -1,0 +1,11 @@
+name: wairu-research-spells
+version: 1.0.0
+description: >-
+  Research-mode prompt spells for wairu: query decomposition, source
+  evaluation, finding synthesis, report generation, and citation formatting.
+authors: [wairu]
+license: MIT
+tags: [wairu, research]
+
+spell_paths: [spells/]
+promptlet_paths: [spells/promptlets/]
