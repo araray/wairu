@@ -1,0 +1,210 @@
+# tests/unit/test_files_plugin.py
+"""Tests for the Files built-in plugin (list_dir, glob, grep, read_file_lines, patch_file)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
+
+from wairu.plugins.builtin.files import FilesPlugin
+
+
+@pytest.fixture
+def plugin(tmp_path: Path) -> FilesPlugin:
+    p = FilesPlugin(config={"allowed_dirs": [str(tmp_path)]})
+    return p
+
+
+@pytest.fixture
+async def initialized_plugin(plugin: FilesPlugin) -> FilesPlugin:
+    await plugin.initialize()
+    return plugin
+
+
+class TestPluginMetadata:
+    def test_name(self):
+        assert FilesPlugin().name == "files"
+
+    def test_tags(self):
+        assert "filesystem" in FilesPlugin().tags
+        assert "builtin" in FilesPlugin().tags
+
+    def test_metadata(self):
+        meta = FilesPlugin().get_metadata()
+        assert meta.name == "files"
+
+
+class TestListDir:
+    async def test_list_dir_basic(self, initialized_plugin, tmp_path):
+        (tmp_path / "a.py").write_text("print('a')")
+        (tmp_path / "b.txt").write_text("hello")
+        (tmp_path / "sub").mkdir()
+
+        result = await initialized_plugin.list_dir(path=str(tmp_path))
+        assert result["count"] == 3
+        names = {e["name"] for e in result["entries"]}
+        assert names == {"a.py", "b.txt", "sub"}
+        types = {e["name"]: e["type"] for e in result["entries"]}
+        assert types["sub"] == "dir"
+        assert types["a.py"] == "file"
+
+    async def test_list_dir_hidden_excluded_by_default(self, initialized_plugin, tmp_path):
+        (tmp_path / ".hidden").write_text("x")
+        (tmp_path / "visible").write_text("y")
+
+        result = await initialized_plugin.list_dir(path=str(tmp_path))
+        names = {e["name"] for e in result["entries"]}
+        assert "visible" in names
+        assert ".hidden" not in names
+
+        result_hidden = await initialized_plugin.list_dir(
+            path=str(tmp_path), include_hidden=True
+        )
+        names_hidden = {e["name"] for e in result_hidden["entries"]}
+        assert ".hidden" in names_hidden
+
+    async def test_list_dir_not_found(self, initialized_plugin, tmp_path):
+        result = await initialized_plugin.list_dir(path=str(tmp_path / "nope"))
+        assert "error" in result
+
+    async def test_list_dir_not_a_directory(self, initialized_plugin, tmp_path):
+        f = tmp_path / "f.txt"
+        f.write_text("x")
+        result = await initialized_plugin.list_dir(path=str(f))
+        assert "error" in result
+
+
+class TestGlob:
+    async def test_glob_python_files(self, initialized_plugin, tmp_path):
+        (tmp_path / "a.py").write_text("x")
+        (tmp_path / "b.py").write_text("y")
+        (tmp_path / "c.txt").write_text("z")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "d.py").write_text("w")
+
+        result = await initialized_plugin.glob(pattern="**/*.py", path=str(tmp_path))
+        assert result["count"] == 3
+        matches = {Path(m).name for m in result["matches"]}
+        assert matches == {"a.py", "b.py", "d.py"}
+
+    async def test_glob_no_matches(self, initialized_plugin, tmp_path):
+        result = await initialized_plugin.glob(pattern="**/*.rs", path=str(tmp_path))
+        assert result["count"] == 0
+        assert result["matches"] == []
+
+
+class TestGrep:
+    async def test_grep_finds_matches(self, initialized_plugin, tmp_path):
+        (tmp_path / "a.py").write_text("def foo():\n    return 42\n\ndef bar():\n    pass\n")
+        (tmp_path / "b.py").write_text("x = 1\n")
+
+        result = await initialized_plugin.grep(pattern="def ", path=str(tmp_path))
+        assert result["count"] == 2
+        contents = [m["content"] for m in result["matches"]]
+        assert any("def foo" in c for c in contents)
+        assert any("def bar" in c for c in contents)
+
+    async def test_grep_respects_include(self, initialized_plugin, tmp_path):
+        (tmp_path / "a.py").write_text("target_line\n")
+        (tmp_path / "b.txt").write_text("target_line\n")
+
+        result = await initialized_plugin.grep(
+            pattern="target_line", path=str(tmp_path), include="*.py"
+        )
+        assert result["count"] == 1
+        assert result["matches"][0]["file"].endswith("a.py")
+
+    async def test_grep_invalid_regex(self, initialized_plugin, tmp_path):
+        result = await initialized_plugin.grep(pattern="(unclosed", path=str(tmp_path))
+        assert "error" in result
+
+
+class TestReadFileLines:
+    async def test_read_file_lines_basic(self, initialized_plugin, tmp_path):
+        f = tmp_path / "lines.txt"
+        f.write_text("line1\nline2\nline3\n")
+
+        result = await initialized_plugin.read_file_lines(path=str(f))
+        assert result["total_lines"] == 3
+        assert result["lines"][0] == "1|line1"
+        assert result["lines"][2] == "3|line3"
+
+    async def test_read_file_lines_offset_limit(self, initialized_plugin, tmp_path):
+        f = tmp_path / "lines.txt"
+        f.write_text("".join(f"line{i}\n" for i in range(1, 21)))
+
+        result = await initialized_plugin.read_file_lines(
+            path=str(f), offset=5, limit=3
+        )
+        assert result["offset"] == 5
+        assert result["limit"] == 3
+        assert len(result["lines"]) == 3
+        assert result["lines"][0] == "5|line5"
+        assert result["lines"][2] == "7|line7"
+
+    async def test_read_file_lines_not_found(self, initialized_plugin, tmp_path):
+        result = await initialized_plugin.read_file_lines(path=str(tmp_path / "nope"))
+        assert "error" in result
+
+
+class TestPatchFile:
+    async def test_patch_file_creates_new(self, initialized_plugin, tmp_path):
+        target = tmp_path / "new.py"
+        result = await initialized_plugin.patch_file(
+            path=str(target), old_string="", new_string="print('hi')\n"
+        )
+        assert result["created"] is True
+        assert target.read_text() == "print('hi')\n"
+
+    async def test_patch_file_replaces_unique(self, initialized_plugin, tmp_path):
+        f = tmp_path / "code.py"
+        f.write_text("old_value = 1\nother = 2\n")
+        result = await initialized_plugin.patch_file(
+            path=str(f), old_string="old_value = 1", new_string="new_value = 42"
+        )
+        assert result["replaced"] == 1
+        content = f.read_text()
+        assert "new_value = 42" in content
+        assert "old_value" not in content
+
+    async def test_patch_file_rejects_non_unique(self, initialized_plugin, tmp_path):
+        f = tmp_path / "dup.txt"
+        f.write_text("dup\ndup\ndup\n")
+        result = await initialized_plugin.patch_file(
+            path=str(f), old_string="dup", new_string="x"
+        )
+        assert result["replaced"] == 0
+        assert "error" in result
+        # File unchanged
+        assert f.read_text() == "dup\ndup\ndup\n"
+
+    async def test_patch_file_not_found(self, initialized_plugin, tmp_path):
+        result = await initialized_plugin.patch_file(
+            path=str(tmp_path / "missing.txt"),
+            old_string="something",
+            new_string="else",
+        )
+        assert "error" in result
+
+    async def test_patch_file_old_string_missing(self, initialized_plugin, tmp_path):
+        f = tmp_path / "c.txt"
+        f.write_text("hello world\n")
+        result = await initialized_plugin.patch_file(
+            path=str(f), old_string="not present", new_string="x"
+        )
+        assert "error" in result
+        assert result["replaced"] == 0
+
+
+class TestAllowedDirsEnforcement:
+    async def test_outside_allowed_dirs_blocked(self, initialized_plugin, tmp_path, tmp_path_factory):
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        (elsewhere / "secret.txt").write_text("secret\n")
+        result = await initialized_plugin.read_file_lines(path=str(elsewhere / "secret.txt"))
+        assert "error" in result
+        assert "allowed" in result["error"]

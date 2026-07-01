@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
+from wairu.plugins.builtin.web import WebPlugin
 
 if TYPE_CHECKING:
     from wairu.plugins.base import WairuPlugin
@@ -19,7 +21,15 @@ if TYPE_CHECKING:
 # All built-in plugin classes — loaded by PluginRegistry._load_builtin_plugins().
 BUILTIN_PLUGINS: list[type[WairuPlugin]] = [
     ShellPlugin,
+    FilesPlugin,
+    WebPlugin,
     SemantiscanPlugin,
 ]
 
-__all__ = ["BUILTIN_PLUGINS", "SemantiscanPlugin", "ShellPlugin"]
+__all__ = [
+    "BUILTIN_PLUGINS",
+    "FilesPlugin",
+    "SemantiscanPlugin",
+    "ShellPlugin",
+    "WebPlugin",
+]

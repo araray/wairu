@@ -445,6 +445,12 @@ class AutonomousSession:
         # 9. Initialize PluginRegistry for tool discovery
         await self._init_plugin_registry()
 
+        # 9b. Inject the LLMCore instance into any plugin that exposes
+        # set_llmcore().  Without this, plugins like semantiscan that rely
+        # on the shared LLMCore instance for retrieval/generation silently
+        # fail their tools (e.g. get_context returns "LLMCore not configured").
+        self._inject_llmcore_into_plugins()
+
         # 10. Bridge Wairu plugin tools into Darwin's ToolManager when both
         # systems are available.
         await self._register_darwin_plugin_tools()
@@ -727,6 +733,35 @@ class AutonomousSession:
         except Exception as e:
             logger.info(f"PluginRegistry init skipped: {e}")
             self._plugin_registry = None
+
+    def _inject_llmcore_into_plugins(self) -> None:
+        """Inject the shared LLMCore instance into plugins that accept it.
+
+        Some plugins (e.g. ``semantiscan``, ``web``) need the LLMCore
+        instance to perform retrieval / generation or to reach the search
+        provider manager.  Wairu creates the LLMCore lazily in
+        ``_init_llmcore``; we hand it to every plugin that exposes a
+        ``set_llmcore`` method.  Non-fatal: a plugin without that hook
+        simply keeps operating standalone.
+        """
+        if self._llmcore is None or self._plugin_registry is None:
+            return
+        injected = 0
+        for plugin in self._plugin_registry.get_enabled():
+            setter = getattr(plugin, "set_llmcore", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(self._llmcore)
+                injected += 1
+            except Exception as exc:  # plugin is isolated
+                logger.debug(
+                    "Plugin %s set_llmcore() failed (non-fatal): %s",
+                    getattr(plugin, "name", "?"),
+                    exc,
+                )
+        if injected:
+            logger.debug("Injected LLMCore into %d plugin(s)", injected)
 
     def _load_runtime_config(self) -> dict[str, Any]:
         """Load Wairu config from defaults plus the active user/config path."""
@@ -2067,28 +2102,39 @@ class AutonomousSession:
         static_prompt = (
             "You are an autonomous AI agent executing a goal. "
             "Analyze the goal, reason about the next step, and take action.\n\n"
-            "RULES:\n"
+            "CORE RULES:\n"
+            "- Gather context before acting: read files, explore the directory "
+            "tree, and search the codebase before writing or editing anything.\n"
             "- Work through each plan step before moving on.\n"
             "- Only say 'GOAL_COMPLETE' when ALL plan steps have been executed "
             "and verified AND you have provided a concrete answer or result. "
             "Do NOT declare completion prematurely.\n"
             "- If you need human input, say 'NEEDS_ESCALATION: <reason>'.\n"
-            "- If tools are available, invoke them — do not just describe "
-            "what you would do.\n\n"
+            "- Invoke tools to act — do NOT just describe what you would do.\n\n"
+            "TOOL SELECTION:\n"
+            "- To explore files: list_dir (directory listing), glob (find files "
+            "by name pattern), grep (search file contents).\n"
+            "- To read a file: read_file_lines (paginated, supports offset/limit "
+            "for large files) — prefer it over run_command for reading.\n"
+            "- To edit a file: patch_file (targeted find-and-replace with a "
+            "uniqueness guard) — prefer it over rewriting whole files.\n"
+            "- To write a new file: patch_file with empty old_string, or write_file.\n"
+            "- To run shell commands, build, install, or script: run_command.\n"
+            "- For web information: web_search then web_fetch on the best URL.\n"
+            "- For semantic code search over an indexed codebase: search_code / "
+            "get_context (requires indexing with index_code first).\n\n"
             "RESOURCEFULNESS:\n"
-            "- The 'run_command' tool gives you full shell access. Use it "
-            "creatively: curl/wget for HTTP requests, python3 for scripts, "
-            "pip install for packages, etc.\n"
-            "- If the task requires information from the internet, use "
-            "curl to query public APIs or fetch web pages.\n"
-            "- If no specialized tool exists for a task, write and run a "
-            "script via run_command.\n\n"
+            "- run_command gives full shell access: curl/wget for HTTP, python3 "
+            "for scripts, pip install for packages, git, make, etc.\n"
+            "- If no specialized tool fits, write and run a script via run_command.\n"
+            "- When an edit fails because old_string is not unique, include more "
+            "surrounding context lines to make it unique.\n\n"
             "COMPLETION:\n"
-            "- When you have the answer, present it clearly and concisely "
-            "to the user, then say GOAL_COMPLETE.\n"
+            "- When you have the answer, present it clearly and concisely, then "
+            "say GOAL_COMPLETE.\n"
             "- If you genuinely cannot accomplish the goal after exhausting "
-            "available approaches, explain what you tried, why it failed, "
-            "and say GOAL_COMPLETE with your best available answer."
+            "available approaches, explain what you tried, why it failed, and "
+            "say GOAL_COMPLETE with your best available answer."
         )
 
         prompt = static_prompt
@@ -2120,7 +2166,8 @@ class AutonomousSession:
                         params = ", ".join(
                             f"{k}: {v.get('type', 'string')}" for k, v in t.parameters.items()
                         )
-                        tool_lines.append(f"  - {t.name}({params}): {t.description}")
+                        risk = f" [risk: {t.risk_level}]" if t.risk_level != "low" else ""
+                        tool_lines.append(f"  - {t.name}({params}){risk}: {t.description}")
                     prompt += (
                         "\n\n--- Available Tools ---\n"
                         + "\n".join(tool_lines)
@@ -2176,13 +2223,14 @@ class AutonomousSession:
                         f"Create a concise 3-7 step action plan for this goal:\n\n"
                         f"Goal: {self.goal}\n\n"
                         f"You have these capabilities:\n"
-                        f"- run_command: execute shell commands (curl, wget, python3, etc.)\n"
-                        f"- read_file / write_file: file system access\n"
-                        f"- analyze_code: code analysis\n\n"
+                        f"- list_dir / glob / grep: explore files and search contents\n"
+                        f"- read_file_lines / patch_file: read and edit files\n"
+                        f"- run_command: execute shell commands (curl, python3, git, etc.)\n"
+                        f"- web_search / web_fetch: search and read the web\n\n"
                         f"Each step must be a specific, actionable task — not a generic "
                         f"placeholder like 'analyze goal' or 'verify results'.\n"
                         f"For information retrieval tasks, include steps for fetching data "
-                        f"(e.g., 'Use curl to query weather API for Porto Alegre').\n\n"
+                        f"(e.g., 'web_search for recent RLHF papers').\n\n"
                         f"Respond with numbered steps only, one per line."
                     ),
                     session_id=f"plan-{self.session_id}",
