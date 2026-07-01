@@ -151,6 +151,22 @@ byte-identical duplicates. NOTE: the paths in §7 / §11 that reference
 `docs/wairu/v0.10-current/…` and `organized/…` have moved — see
 `/av/data/repos/docs/INDEX.md` and `docs/wairu/{worklogs,brainstorm}/`.
 
+### Session 2026-07-01 (cont.) — Tier 2 complete
+
+**Tier 2 (§5 items 5–8) shipped** — tests now **862 passed, 5 skipped**:
+
+- **Items 5+8 (`1888d0f`)** — Use `EnhancedAgentState` (has `working_memory`);
+  accumulate findings/tool activity per iteration in `_post_iteration`; add a
+  wairu `WorkingMemoryContextSource` (llmcore has none) registered in the
+  ContextSynthesizer (priority 85) to feed accumulation back each iteration.
+- **Item 7 (`ef493cf`)** — `LLMCoreSandboxPlugin` bridges llmcore
+  `execute_shell`/`execute_python` as opt-in `sandbox_shell`/`sandbox_python`
+  tools; advertises no tools unless `[wairu.plugins.llmcore_sandbox] enabled` +
+  a Docker/VM backend is up. (End-to-end docker exec unverified in CI.)
+- **Item 6 (`b2b119a`)** — Research grimoire spell pack under `prompts/`
+  (query decomposition, source evaluation, synthesis, report, citations),
+  wireable via `[wairu.grimoire]`.
+
 ### Current builtin plugin inventory
 
 | Plugin | Tools | Risk profile |
@@ -161,6 +177,7 @@ byte-identical duplicates. NOTE: the paths in §7 / §11 that reference
 | `semantiscan` | `index_code`, `search_code`, `get_context` | index=medium/approval, rest=low |
 | `todos` | `todo_write`, `todo_read` | low |
 | `memory` | `note_save`, `note_load`, `note_delete` | low |
+| `llmcore_sandbox` | `sandbox_shell`, `sandbox_python` (opt-in) | high/approval |
 
 ---
 
@@ -274,26 +291,21 @@ Items 1–4 are complete (see "Session 2026-07-01" in §3). Kept here for refere
 4. ✅ **Enable GoalManager auto-decomposition for research.** `wairu research`
    sets `auto_decompose=True` for `--depth medium|deep`.
 
-### Tier 2 — Medium impact, medium effort
+### Tier 2 — Medium impact, medium effort ✅ DONE (2026-07-01)
 
-5. **Wire `EnhancedAgentState` with working memory.**
-   Replace basic `AgentState(goal=…)` with `EnhancedAgentState` and use
-   `working_memory` dict to accumulate findings/sources across iterations.
-   Enables the research working-memory schema from the deep research plan.
+Items 5–8 are complete (see "Session 2026-07-01 (cont.)" in §3).
 
-6. **Create a research grimoire spell pack.**
-   Spells for: query decomposition, source evaluation, finding synthesis,
-   report generation, citation formatting. Store under a `prompts/`
-   directory and wire via grimoire config.
+5. ✅ **Wire `EnhancedAgentState` with working memory.** Now used with
+   per-iteration accumulation in `_post_iteration`.
 
-7. **Bridge llmcore sandbox tools.**
-   When `sandbox_mode = "docker"` in config, bridge llmcore's
-   `execute_*` sandbox tools into the wairu PluginRegistry so the agent
-   can run code in isolation.
+6. ✅ **Create a research grimoire spell pack.** Under `prompts/`, wireable via
+   `[wairu.grimoire]`.
 
-8. **Add a `WorkingMemorySource` for ContextSynthesizer.**
-   Feed accumulated findings/sources back into each iteration's context.
-   Proposed in the deep research plan §3.1.
+7. ✅ **Bridge llmcore sandbox tools.** `LLMCoreSandboxPlugin` (opt-in). Note:
+   docker end-to-end execution is unverified in CI.
+
+8. ✅ **Add a `WorkingMemorySource` for ContextSynthesizer.** Custom wairu
+   source (llmcore has none), registered at priority 85.
 
 ### Tier 3 — Lower impact, higher effort
 
