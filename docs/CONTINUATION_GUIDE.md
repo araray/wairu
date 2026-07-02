@@ -193,9 +193,9 @@ Items are grouped by area and roughly priority-ordered within each group.
 | P0 | Plan exhaustion by think-only iterations → premature completion | ✅ Fixed (proactive solver now only advances plan on tool execution; think-only iterations accumulate stalls) | Verified in `solvers/proactive.py:422-459` |
 | P1 | Context explosion: 2K → 78K tokens after one tool result | ⬜ Open | Architectural — needs context windowing in llmcore's ContextManager (sliding window + summaries of older turns). Short-term workaround: set `max_context_tokens` to match model window in provider config. |
 | P2 | Resource throttling advisory-only | ✅ Fixed (fly loop now applies backoff sleep when "Throttling" in warning) | Verified in `cli/commands/fly.py:469-481` |
-| P3 | Model card `gpt-5.2-pro.json` validation: "extra high" not in schema | ⬜ Open (in llmcore, not wairu) | Fix in `/av/data/repos/llmcore/src/llmcore/model_cards/default_cards/openai/gpt-5.2-pro.json` — change to "high" or extend schema in `schema.py:313` |
+| P3 | Model card `gpt-5.2-pro.json` validation: "extra high" not in schema | ✅ Fixed (validation) — the card is now `"reasoning_effort": "high"` in llmcore; the validation error is gone. ⚠️ Deeper issue remains: the model's real top tier ("x-high") is **unreachable** — the enum caps at `high` in both `model_cards/schema.py:321` and `providers/openai_provider.py:308`. Full fix = extend the enum. | |
 | P4 | Stale state resume: "Resuming from iteration N" but resets to 0 | ✅ Fixed (fly.py:275 now reads `resume_state.iteration`) | |
-| P5 | System message warning spam on every `chat()` call | ⬜ Open | `_run_llmcore_iteration` passes `system_message=` on every call. Fix: only pass on first call, or suppress warning in llmcore when system message matches existing. Noisy but harmless. |
+| P5 | System message warning spam on every `chat()` call | ✅ Fixed (2026-07-01) | `ToolDispatcher._system_message_sent` (`sessions/tool_dispatch.py`) sends `system_message=` only on the first `chat()` of the session; applies to fly + REPL. |
 
 ### 4.2 Tool surface (parity with competitors)
 
