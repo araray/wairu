@@ -1,0 +1,341 @@
+# src/wairu/cli/commands/mcp.py
+"""
+Wairu MCP Command (F1)
+
+Manage MCP (Model Context Protocol) servers:
+- list:    Show configured servers and their status
+- add:     Add a server to the user config (~/.config/wairu/config.toml)
+- remove:  Remove a server from the user config
+- test:    Connect to a server, list its tools, and disconnect
+
+Usage:
+    wairu mcp [list]
+    wairu mcp add <name> <command> [args...] [--env K=V] [--allow tool]
+    wairu mcp remove <name>
+    wairu mcp test <name>
+
+Config writes are TEXT-LEVEL edits of the ``[wairu.mcp.servers.<name>]``
+table: the rest of the user config file — including comments and layout —
+is preserved verbatim.  (A tomllib+writer round-trip of the whole file
+would drop comments, and no TOML writer is a declared wairu dependency.)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+logger = logging.getLogger(__name__)
+console = Console()
+
+# Server names become TOML bare keys and tool-name prefixes; keep them tame.
+_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
+
+# Header line of a server block in the user config (bare-key names only —
+# exactly what `wairu mcp add` writes).
+_SERVER_HEADER_RE = re.compile(r"^\s*\[wairu\.mcp\.servers\.(?P<name>[A-Za-z0-9_-]+)\]\s*(#.*)?$")
+
+
+def mcp_command(
+    action: str = "list",
+    name: Optional[str] = None,
+    command_args: Optional[list[str]] = None,
+    env: Optional[list[str]] = None,
+    allow: Optional[list[str]] = None,
+    config: Optional[Path] = None,
+) -> None:
+    """Manage MCP servers.
+
+    Args:
+        action: Action to perform (list, add, remove, test).
+        name: Server name (for add/remove/test).
+        command_args: Launch command followed by its arguments (for add).
+        env: ``KEY=VALUE`` environment entries (for add).
+        allow: Tool names exempt from approval (for add).
+        config: Optional explicit config file (used by list/test).
+    """
+    action = action.lower()
+
+    if action == "list":
+        _list_servers(config)
+    elif action == "add":
+        if not name or not command_args:
+            console.print("[red]Error: server name and command required for 'add'[/red]")
+            console.print(
+                "[dim]Usage: wairu mcp add <name> <command> \\[args...] "
+                "\\[--env K=V] \\[--allow tool][/dim]"
+            )
+            raise typer.Exit(1)
+        _add_server(name, command_args, env or [], allow or [])
+    elif action == "remove":
+        if not name:
+            console.print("[red]Error: server name required for 'remove'[/red]")
+            console.print("[dim]Usage: wairu mcp remove <name>[/dim]")
+            raise typer.Exit(1)
+        _remove_server(name)
+    elif action == "test":
+        if not name:
+            console.print("[red]Error: server name required for 'test'[/red]")
+            console.print("[dim]Usage: wairu mcp test <name>[/dim]")
+            raise typer.Exit(1)
+        asyncio.run(_test_server(name, config))
+    else:
+        console.print(f"[red]Unknown action: {action}[/red]")
+        console.print("[dim]Available actions: list, add, remove, test[/dim]")
+        raise typer.Exit(1)
+
+
+# ------------------------------------------------------------------
+# list
+# ------------------------------------------------------------------
+
+
+def _sdk_available() -> bool:
+    """Whether the optional ``mcp`` SDK is importable."""
+    try:
+        import mcp  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _list_servers(config: Optional[Path]) -> None:
+    """List configured MCP servers (defaults + user/explicit config merged)."""
+    from wairu.plugins.mcp_bridge import load_mcp_config, load_mcp_server_configs
+
+    servers = load_mcp_server_configs(load_mcp_config(config))
+
+    if not _sdk_available():
+        console.print(
+            "[yellow]Note: the 'mcp' SDK is not installed — servers cannot be "
+            "used until you run: pip install 'wairu\\[mcp]'[/yellow]"
+        )
+
+    if not servers:
+        console.print("[dim]No MCP servers configured.[/dim]")
+        console.print("[dim]Add one with: wairu mcp add <name> <command> \\[args...][/dim]")
+        return
+
+    table = Table(title="MCP Servers")
+    table.add_column("Name", style="cyan", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Command")
+    table.add_column("Allowed tools")
+
+    for server in servers:
+        status = "[green]enabled[/green]" if server.enabled else "[dim]disabled[/dim]"
+        command = " ".join([server.command, *server.args])
+        allowed = ", ".join(server.allow) if server.allow else "[dim]none (all HITL)[/dim]"
+        table.add_row(server.name, status, command, allowed)
+
+    console.print(table)
+
+
+# ------------------------------------------------------------------
+# add / remove — text-level user-config editing
+# ------------------------------------------------------------------
+
+
+def _toml_str(value: str) -> str:
+    """Encode a string as a TOML basic string (JSON escaping is TOML-valid)."""
+    return json.dumps(value)
+
+
+def _format_server_block(
+    name: str,
+    command: str,
+    args: list[str],
+    env: dict[str, str],
+    allow: list[str],
+) -> str:
+    """Render one ``[wairu.mcp.servers.<name>]`` table as TOML text."""
+    lines = [f"[wairu.mcp.servers.{name}]"]
+    lines.append(f"command = {_toml_str(command)}")
+    lines.append(f"args = [{', '.join(_toml_str(a) for a in args)}]")
+    if env:
+        pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in env.items())
+        lines.append(f"env = {{ {pairs} }}")
+    lines.append("enabled = true")
+    lines.append(f"allow = [{', '.join(_toml_str(t) for t in allow)}]")
+    return "\n".join(lines) + "\n"
+
+
+def _remove_server_block(text: str, name: str) -> tuple[str, bool]:
+    """Remove the ``[wairu.mcp.servers.<name>]`` table from config text.
+
+    Deletes from the table header up to (excluding) the next table header
+    or EOF.  Everything else — comments, layout, other tables — is
+    preserved verbatim.
+
+    Args:
+        text: Full config file text.
+        name: Server name (bare key).
+
+    Returns:
+        ``(new_text, removed)``.
+    """
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    removed = False
+    skipping = False
+    for line in lines:
+        match = _SERVER_HEADER_RE.match(line)
+        if match:
+            if match.group("name") == name:
+                skipping = True
+                removed = True
+                continue
+            skipping = False
+            out.append(line)
+            continue
+        if skipping:
+            if line.lstrip().startswith("["):  # next table starts — stop skipping
+                skipping = False
+                out.append(line)
+            continue
+        out.append(line)
+    return "".join(out), removed
+
+
+def _parse_env_entries(entries: list[str]) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` strings into a dict, rejecting malformed items."""
+    env: dict[str, str] = {}
+    for entry in entries:
+        key, sep, value = entry.partition("=")
+        if not sep or not key.strip():
+            console.print(f"[red]Error: invalid --env entry {entry!r} (expected KEY=VALUE)[/red]")
+            raise typer.Exit(1)
+        env[key.strip()] = value
+    return env
+
+
+def _user_config_path() -> Path:
+    """The user config file that add/remove edit."""
+    from wairu.config import get_user_config_path
+
+    return get_user_config_path()
+
+
+def _add_server(
+    name: str,
+    command_args: list[str],
+    env_entries: list[str],
+    allow: list[str],
+) -> None:
+    """Add (or replace) a server block in the user config."""
+    if not _NAME_RE.match(name):
+        console.print(
+            f"[red]Error: invalid server name {name!r} — use letters, digits, "
+            f"'_' or '-' (must not start with '-')[/red]"
+        )
+        raise typer.Exit(1)
+
+    env = _parse_env_entries(env_entries)
+    command, *args = command_args
+
+    path = _user_config_path()
+    text = path.read_text() if path.exists() else ""
+
+    text, replaced = _remove_server_block(text, name)
+    block = _format_server_block(name, command, args, env, allow)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    if text:
+        text += "\n"
+    text += block
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+    verb = "Updated" if replaced else "Added"
+    console.print(f"[green]✓ {verb} MCP server '{name}' in {path}[/green]")
+    console.print(
+        "[dim]All its tools require approval by default; add tool names to "
+        f"the 'allow' list of \\[wairu.mcp.servers.{name}] to exempt them.[/dim]"
+    )
+    console.print(f"[dim]Try it with: wairu mcp test {name}[/dim]")
+
+
+def _remove_server(name: str) -> None:
+    """Remove a server block from the user config."""
+    path = _user_config_path()
+    if not path.exists():
+        console.print(f"[yellow]No user config at {path} — nothing to remove.[/yellow]")
+        raise typer.Exit(1)
+
+    text, removed = _remove_server_block(path.read_text(), name)
+    if not removed:
+        console.print(f"[yellow]MCP server '{name}' not found in {path}[/yellow]")
+        raise typer.Exit(1)
+
+    path.write_text(text)
+    console.print(f"[green]✓ Removed MCP server '{name}' from {path}[/green]")
+
+
+# ------------------------------------------------------------------
+# test
+# ------------------------------------------------------------------
+
+
+async def _test_server(name: str, config: Optional[Path]) -> None:
+    """Connect to a configured server, list its tools, and disconnect."""
+    from wairu.plugins.mcp_bridge import (
+        MCPToolSource,
+        load_mcp_config,
+        load_mcp_server_configs,
+    )
+
+    servers = {s.name: s for s in load_mcp_server_configs(load_mcp_config(config))}
+    server = servers.get(name)
+    if server is None:
+        console.print(f"[red]MCP server '{name}' is not configured.[/red]")
+        if servers:
+            console.print(f"[dim]Configured servers: {', '.join(sorted(servers))}[/dim]")
+        else:
+            console.print("[dim]Add one with: wairu mcp add <name> <command> \\[args...][/dim]")
+        raise typer.Exit(1)
+
+    if not _sdk_available():
+        console.print(
+            "[red]The 'mcp' SDK is not installed.[/red] "
+            "Install it with: pip install 'wairu\\[mcp]'"
+        )
+        raise typer.Exit(1)
+
+    console.print(f"Connecting to MCP server [cyan]{name}[/cyan] "
+                  f"([dim]{' '.join([server.command, *server.args])}[/dim]) ...")
+
+    source = MCPToolSource(server)
+    try:
+        definitions = await asyncio.to_thread(source.get_tool_definitions)
+        if source.state != "connected":
+            console.print(f"[red]✗ Could not connect to MCP server '{name}'[/red]")
+            console.print("[dim]See the warning above for details.[/dim]")
+            raise typer.Exit(1)
+
+        console.print(f"[green]✓ Connected — {len(definitions)} tool(s)[/green]")
+        if definitions:
+            table = Table(title=f"Tools on '{name}'")
+            table.add_column("Tool", style="green", no_wrap=True)
+            table.add_column("Approval", no_wrap=True)
+            table.add_column("Description")
+            for td in definitions:
+                approval = (
+                    "[yellow]required[/yellow]" if td.requires_approval else "[green]auto[/green]"
+                )
+                table.add_row(td.name, approval, td.description)
+            console.print(table)
+    finally:
+        await source.close()
+    console.print("[dim]Disconnected.[/dim]")
+
+
+__all__ = ["mcp_command"]

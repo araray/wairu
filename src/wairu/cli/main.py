@@ -697,6 +697,67 @@ def plugin(
     plugin_command(action=action, plugin_name=plugin_name, config=config_path)
 
 
+@app.command(name="mcp")
+def mcp(
+    ctx: typer.Context,
+    action: str = typer.Argument(
+        "list",
+        help="Action: list, add, remove, test",
+    ),
+    name: Optional[str] = typer.Argument(
+        None,
+        help="Server name (for add/remove/test)",
+    ),
+    command_args: Optional[list[str]] = typer.Argument(
+        None,
+        help="Server launch command and its arguments (for add). "
+        "Prefix with -- if the arguments contain dashes.",
+    ),
+    env: Optional[list[str]] = typer.Option(
+        None,
+        "--env",
+        "-e",
+        help="KEY=VALUE environment entry for the server (repeatable, for add)",
+    ),
+    allow: Optional[list[str]] = typer.Option(
+        None,
+        "--allow",
+        help="Tool name exempt from HITL approval (repeatable, for add)",
+    ),
+) -> None:
+    r"""
+    Manage MCP (Model Context Protocol) servers.
+
+    Configured servers are launched over stdio and their tools appear in
+    the REPL and fly sessions as "<name>__<tool>", requiring approval
+    unless allowlisted. Requires the mcp SDK: pip install 'wairu\[mcp]'.
+
+    [bold]Actions:[/bold]
+        list     Show configured servers and their status
+        add      Add a server to ~/.config/wairu/config.toml
+        remove   Remove a server from the user config
+        test     Connect to a server, list its tools, disconnect
+
+    [bold]Examples:[/bold]
+        wairu mcp
+        wairu mcp add semantiscan semantiscan-mcp --allow search
+        wairu mcp add files uvx -- mcp-server-filesystem /data
+        wairu mcp test semantiscan
+        wairu mcp remove semantiscan
+    """
+    from wairu.cli.commands.mcp import mcp_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    mcp_command(
+        action=action,
+        name=name,
+        command_args=command_args,
+        env=env,
+        allow=allow,
+        config=config_path,
+    )
+
+
 @app.command(name="daemon")
 def daemon(
     ctx: typer.Context,
