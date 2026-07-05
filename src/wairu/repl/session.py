@@ -29,10 +29,11 @@ from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
 from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.tui.components import (
-    ThinkingSpinner,
+    StreamRenderer,
     display_assistant_message,
     display_error,
     display_system_message,
+    format_tool_activity_line,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,9 @@ class REPLSession:
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
         # lazily on first dispatcher turn and closed in cleanup().
         self._mcp_sources: list[Any] = []
+        # F2: live renderer for the turn currently streaming (if any); the
+        # dispatcher's on_token/on_tool_activity callbacks route to it.
+        self._stream_renderer: Optional[StreamRenderer] = None
 
         # Session state
         self._initialized = False
@@ -227,23 +231,29 @@ class REPLSession:
         Send a message through the cognitive cycle.
 
         This is the main interaction path with the Darwin agent.
+
+        With TUI enabled, a :class:`StreamRenderer` (F2) shows a thinking
+        spinner and then renders streamed tokens incrementally; tool calls
+        print one-line activity entries as they execute.  The final message
+        is always printed permanently after the live region clears, so
+        transcript output is identical whether or not streaming happened.
         """
         self._turn_count += 1
         self._record_turn("user", message)
 
-        # Show thinking indicator if TUI enabled
+        # Live thinking/streaming indicator if TUI enabled (F2).
+        renderer: Optional[StreamRenderer] = None
         if self.enable_tui:
-            spinner = ThinkingSpinner()
+            renderer = StreamRenderer()
+            self._stream_renderer = renderer
+            renderer.start()
 
         try:
-            if self.enable_tui:
-                spinner.start()
-
             # Run cognitive cycle iteration
             response = await self._run_cognitive_cycle(message)
 
-            if self.enable_tui:
-                spinner.stop()
+            if renderer is not None:
+                renderer.stop()
 
             # Display response
             if response:
@@ -251,10 +261,12 @@ class REPLSession:
                 self._record_turn("assistant", response)
 
         except Exception as e:
-            if self.enable_tui:
-                spinner.stop()
+            if renderer is not None:
+                renderer.stop()
             display_error(f"Agent error: {e}")
             logger.exception("Error in cognitive cycle")
+        finally:
+            self._stream_renderer = None
 
     async def _run_cognitive_cycle(self, user_message: str) -> str:
         """
@@ -333,6 +345,10 @@ class REPLSession:
                 # Interactive mode: feed a denial back so the model can respond
                 # within the same turn (no cross-iteration deferral like fly).
                 defer_pending_approvals=False,
+                # F2: stream tokens into the live renderer (TUI only) and
+                # surface one-line tool-activity entries as tools execute.
+                on_token=self._on_stream_token if self.enable_tui else None,
+                on_tool_activity=self._on_tool_activity,
             )
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:
@@ -357,18 +373,48 @@ class REPLSession:
             self._mcp_sources = []
         return list(self._mcp_sources)
 
+    def _on_stream_token(self, delta: str) -> None:
+        """Dispatcher ``on_token`` callback → route to the active renderer (F2)."""
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.on_token(delta)
+
+    def _on_tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
+        """Dispatcher ``on_tool_activity`` callback → one-line activity entry (F2)."""
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.tool_activity(tool_name, arguments, status)
+            return
+        # Non-TUI mode: plain permanent lines.
+        line = format_tool_activity_line(tool_name, arguments, status)
+        if line is not None:
+            console.print(line)
+
     async def _repl_approve_tool(self, tool_def: Any, arguments: dict) -> bool:
-        """Interactively ask the user to approve a high-risk tool call."""
-        risk = getattr(tool_def, "risk_level", "unknown")
-        console.print(
-            f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]\n"
-            f"  [dim]{arguments}[/dim]"
-        )
+        """Interactively ask the user to approve a high-risk tool call.
+
+        The live stream region (if any) is paused while prompting so the
+        approval question is not overdrawn by the spinner/stream (F2).
+        """
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.pause()
         try:
-            answer = await self._prompt_session.prompt_async(f"Approve {tool_def.name}? [y/N] ")
-        except (EOFError, KeyboardInterrupt):
-            return False
-        return answer.strip().lower() in ("y", "yes")
+            risk = getattr(tool_def, "risk_level", "unknown")
+            console.print(
+                f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]\n"
+                f"  [dim]{arguments}[/dim]"
+            )
+            try:
+                answer = await self._prompt_session.prompt_async(
+                    f"Approve {tool_def.name}? [y/N] "
+                )
+            except (EOFError, KeyboardInterrupt):
+                return False
+            return answer.strip().lower() in ("y", "yes")
+        finally:
+            if renderer is not None:
+                renderer.resume()
 
     def _build_repl_system_prompt(self) -> str:
         """Build the interactive system prompt, including the tool list."""

@@ -4,19 +4,22 @@ Wairu TUI Components
 
 Rich-based terminal UI components for Wairu:
 - ThinkingSpinner: Animated spinner for processing indicators
+- StreamRenderer: rich.Live incremental renderer for streamed turns (F2)
 - Display functions for messages, errors, panels
 - Progress visualization
 - Syntax highlighting for code
 """
 
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.spinner import Spinner
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
@@ -72,6 +75,127 @@ class ThinkingSpinner:
     def update(self, message: str) -> None:
         """Update the spinner message."""
         self.message = message
+
+
+def format_tool_activity_line(
+    tool_name: str,
+    arguments: Optional[dict[str, Any]],
+    status: str = "start",
+    max_args_width: int = 80,
+) -> Optional[str]:
+    """Format a one-line tool-activity entry (F2), e.g. ``⚒ read_file(path=...)``.
+
+    Args:
+        tool_name: Name of the tool being executed.
+        arguments: The tool-call arguments (may be ``None``).
+        status: One of ``"start"``, ``"success"``, ``"error"``, ``"denied"``.
+        max_args_width: Truncation width for the rendered argument list.
+
+    Returns:
+        A rich-markup string, or ``None`` for statuses that render nothing
+        (``"success"`` — the start line already showed the call).
+    """
+    if status == "success":
+        return None
+    name = escape(str(tool_name))
+    if status == "error":
+        return f"[red]⚒ {name} — failed[/red]"
+    if status == "denied":
+        return f"[yellow]⚒ {name} — denied (awaiting approval)[/yellow]"
+    args_str = ", ".join(f"{k}={v!r}" for k, v in (arguments or {}).items())
+    if len(args_str) > max_args_width:
+        args_str = args_str[: max_args_width - 3] + "..."
+    return f"[dim]⚒ {name}({escape(args_str)})[/dim]"
+
+
+class StreamRenderer:
+    """Incremental renderer for one streaming assistant turn (F2).
+
+    Shows a thinking spinner inside a *transient* ``rich.Live`` region until
+    the first token arrives, then renders the accumulating response text
+    in-place.  Tool-activity lines are printed permanently *above* the live
+    region as tool calls execute.  On :meth:`stop` the live region
+    disappears — the caller prints the final message via
+    :func:`display_assistant_message`, so the permanent transcript output is
+    identical to the non-streaming path (which also makes a retried,
+    partially re-emitted stream harmless: only the live preview flickers).
+
+    Example::
+
+        renderer = StreamRenderer()
+        renderer.start()
+        renderer.on_token("Hel")           # from ToolDispatcher on_token
+        renderer.tool_activity("read_file", {"path": "x"}, "start")
+        renderer.stop()
+    """
+
+    def __init__(self, message: str = "Thinking") -> None:
+        self.message = message
+        self._live: Optional[Live] = None
+        self._parts: list[str] = []
+        self._paused = False
+
+    @property
+    def text(self) -> str:
+        """The response text accumulated so far."""
+        return "".join(self._parts)
+
+    def start(self) -> None:
+        """Start the live region (idempotent)."""
+        if self._live is not None:
+            return
+        self._live = Live(
+            self._render(),
+            console=console,
+            refresh_per_second=8,
+            transient=True,
+        )
+        self._live.start()
+
+    def on_token(self, delta: str) -> None:
+        """Append a streamed text delta and refresh the live region."""
+        self._parts.append(delta)
+        if self._live is not None:
+            self._live.update(self._render())
+
+    def tool_activity(
+        self,
+        tool_name: str,
+        arguments: Optional[dict[str, Any]] = None,
+        status: str = "start",
+    ) -> None:
+        """Print a permanent one-line tool-activity entry above the stream."""
+        line = format_tool_activity_line(tool_name, arguments, status)
+        if line is None:
+            return
+        target = self._live.console if self._live is not None else console
+        target.print(line)
+
+    def pause(self) -> None:
+        """Temporarily hide the live region (e.g. while prompting for approval)."""
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+            self._paused = True
+
+    def resume(self) -> None:
+        """Restore the live region after :meth:`pause`."""
+        if self._paused:
+            self._paused = False
+            self.start()
+
+    def stop(self) -> None:
+        """Stop and clear the live region (accumulated text stays readable)."""
+        self._paused = False
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+
+    def _render(self) -> Any:
+        """Current renderable: spinner before the first token, text after."""
+        if not self._parts:
+            return Spinner("dots", text=Text(self.message, style="cyan"))
+        return Text(self.text)
 
 
 def display_welcome(
@@ -273,6 +397,7 @@ def create_goal_panel(
 
 
 __all__ = [
+    "StreamRenderer",
     "ThinkingSpinner",
     "create_goal_panel",
     "create_progress_panel",
@@ -284,4 +409,5 @@ __all__ = [
     "display_user_message",
     "display_warning",
     "display_welcome",
+    "format_tool_activity_line",
 ]

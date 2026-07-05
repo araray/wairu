@@ -339,5 +339,46 @@ class TestToolDispatcherWindowedMode:
         assert llm.chat_calls[1]["system_message"] is None
 
 
+class StreamingRecordingLLMCore(RecordingLLMCore):
+    """RecordingLLMCore that honours ``stream=True`` with chunked deltas (F2)."""
+
+    async def chat(self, message: str, *, stream: bool = False, **kwargs: Any) -> Any:
+        text = await super().chat(message, **kwargs)
+        self.chat_calls[-1]["stream"] = stream
+        if not stream:
+            return text
+
+        async def _gen() -> Any:
+            for i in range(0, len(text), 5):
+                yield text[i : i + 5]
+
+        return _gen()
+
+
+class TestWindowedStreaming:
+    """F2 x C-1: streaming composes with the sliding window."""
+
+    async def test_windowed_chat_streams_and_records_full_text(self):
+        tokens: list[str] = []
+        llm = StreamingRecordingLLMCore(responses=["windowed answer"])
+        d = ToolDispatcher(
+            llm,
+            "sid",
+            tools=[],
+            context_window=ContextWindowPolicy(),
+            on_token=tokens.append,
+        )
+        result = await d.run_turn("hi", "SYS")
+
+        assert result.response_text == "windowed answer"
+        assert "".join(tokens) == "windowed answer"
+        assert llm.chat_calls[0]["stream"] is True
+        # The full accumulated text (not a generator repr) enters the window.
+        assert ("assistant", "windowed answer") in d._history
+        # Windowed invariants hold on the streamed path too.
+        assert llm.chat_calls[0]["save_session"] is False
+        assert llm.chat_calls[0]["system_message"] == "SYS"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

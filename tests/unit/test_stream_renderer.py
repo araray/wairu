@@ -1,0 +1,143 @@
+# tests/unit/test_stream_renderer.py
+"""
+Unit tests for the F2 streaming REPL surface:
+
+- StreamRenderer: rich.Live incremental renderer (token accumulation,
+  pause/resume, tool-activity lines).
+- format_tool_activity_line: one-line tool-activity formatting.
+- REPLSession callback routing: dispatcher on_token / on_tool_activity
+  reach the active renderer; approval prompts pause the live region.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from wairu.tui.components import StreamRenderer, format_tool_activity_line
+
+
+class TestFormatToolActivityLine:
+    def test_start_line_shows_call_shape(self):
+        line = format_tool_activity_line("read_file", {"path": "src/x.py"}, "start")
+        assert "⚒" in line
+        assert "read_file" in line
+        assert "path=" in line
+
+    def test_long_arguments_truncated(self):
+        line = format_tool_activity_line("t", {"blob": "x" * 500}, "start")
+        assert "..." in line
+        assert len(line) < 200
+
+    def test_success_renders_nothing(self):
+        assert format_tool_activity_line("t", {}, "success") is None
+
+    def test_error_and_denied_lines(self):
+        assert "failed" in format_tool_activity_line("t", {}, "error")
+        assert "denied" in format_tool_activity_line("t", {}, "denied")
+
+    def test_markup_in_arguments_is_escaped(self):
+        line = format_tool_activity_line("t", {"s": "[red]boo[/red]"}, "start")
+        # escaped markup must not survive as an active tag
+        assert "[red]" not in line.replace("\\[red]", "")
+
+
+class TestStreamRenderer:
+    def test_tokens_accumulate(self):
+        r = StreamRenderer()
+        r.on_token("Hel")
+        r.on_token("lo")
+        assert r.text == "Hello"
+
+    def test_lifecycle_without_terminal(self):
+        """start/update/pause/resume/stop run headless without crashing."""
+        r = StreamRenderer()
+        r.start()
+        r.on_token("chunk ")
+        r.tool_activity("read_file", {"path": "a"}, "start")
+        r.pause()
+        r.resume()
+        r.on_token("two")
+        r.stop()
+        assert r.text == "chunk two"
+
+    def test_stop_is_idempotent(self):
+        r = StreamRenderer()
+        r.start()
+        r.stop()
+        r.stop()
+
+    def test_resume_without_pause_is_noop(self):
+        r = StreamRenderer()
+        r.resume()
+        assert r._live is None
+
+    def test_render_spinner_before_first_token_text_after(self):
+        from rich.spinner import Spinner
+        from rich.text import Text
+
+        r = StreamRenderer()
+        assert isinstance(r._render(), Spinner)
+        r.on_token("hi")
+        rendered = r._render()
+        assert isinstance(rendered, Text)
+        assert rendered.plain == "hi"
+
+
+class TestREPLSessionStreamingWiring:
+    @pytest.fixture
+    def session(self):
+        from wairu.repl.session import REPLSession
+
+        return REPLSession(session_id="stream-test", enable_tui=True)
+
+    def test_on_stream_token_routes_to_active_renderer(self, session):
+        renderer = MagicMock()
+        session._stream_renderer = renderer
+        session._on_stream_token("abc")
+        renderer.on_token.assert_called_once_with("abc")
+
+    def test_on_stream_token_without_renderer_is_noop(self, session):
+        session._stream_renderer = None
+        session._on_stream_token("abc")  # must not raise
+
+    def test_on_tool_activity_routes_to_renderer(self, session):
+        renderer = MagicMock()
+        session._stream_renderer = renderer
+        session._on_tool_activity("read_file", {"path": "x"}, "start")
+        renderer.tool_activity.assert_called_once_with("read_file", {"path": "x"}, "start")
+
+    def test_on_tool_activity_without_renderer_prints_line(self, session, capsys):
+        session._stream_renderer = None
+        session._on_tool_activity("read_file", {"path": "x"}, "start")
+        assert "read_file" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_approval_pauses_and_resumes_renderer(self, session):
+        renderer = MagicMock()
+        session._stream_renderer = renderer
+        session._prompt_session = MagicMock()
+        session._prompt_session.prompt_async = AsyncMock(return_value="y")
+        tool = MagicMock()
+        tool.name = "run_command"
+        tool.risk_level = "high"
+
+        approved = await session._repl_approve_tool(tool, {"command": "ls"})
+
+        assert approved is True
+        renderer.pause.assert_called_once()
+        renderer.resume.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_chat_clears_renderer_reference(self, session):
+        """After a TUI turn the renderer reference is cleared even on success."""
+        session._run_cognitive_cycle = AsyncMock(return_value="answer")
+        await session._chat("hi")
+        assert session._stream_renderer is None
+
+    @pytest.mark.asyncio
+    async def test_chat_clears_renderer_reference_on_error(self, session):
+        session._run_cognitive_cycle = AsyncMock(side_effect=RuntimeError("boom"))
+        await session._chat("hi")  # error is displayed, not raised
+        assert session._stream_renderer is None

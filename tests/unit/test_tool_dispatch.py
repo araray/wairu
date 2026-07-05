@@ -1144,6 +1144,209 @@ class TestToolDispatcherSources:
 
 
 # =========================================================================
+# Streaming tokens + tool-activity callbacks (F2)
+# =========================================================================
+
+
+class StreamingFakeLLMCore(FakeLLMCore):
+    """FakeLLMCore that honours ``chat(stream=True)`` with chunked deltas."""
+
+    CHUNK = 4
+
+    async def chat(self, message, session_id, system_message=None, provider_name=None,
+                   model_name=None, enable_rag=False, save_session=True, tools=None,
+                   stream=False, explicitly_staged_items=None):
+        self.chat_calls.append(
+            {"message": message, "system_message": system_message,
+             "tools": tools, "stream": stream}
+        )
+        text = self._chat_texts.pop(0) if self._chat_texts else "done"
+        if not stream:
+            return text
+
+        async def _gen():
+            for i in range(0, len(text), self.CHUNK):
+                yield text[i : i + self.CHUNK]
+
+        return _gen()
+
+
+class IgnoresStreamLLMCore:
+    """Backend that silently ignores ``stream=True`` (returns a full string)."""
+
+    def __init__(self):
+        self.chat_count = 0
+
+    async def chat(self, message="", session_id="", **kwargs):
+        self.chat_count += 1
+        return "full text"
+
+    def get_last_raw_response(self, session_id=""):
+        return None
+
+
+class TestDispatcherStreaming:
+    """F2: on_token plumbing through ToolDispatcher._chat."""
+
+    async def test_no_tools_chat_streams_tokens(self):
+        """With no tool schemas, the chat streams and deltas hit on_token."""
+        tokens: list[str] = []
+        # Poisoned raw response: if run_turn consulted get_last_raw_response
+        # after a streamed chat, it would see this stale tool call.
+        llm = StreamingFakeLLMCore(
+            chat_texts=["hello streaming world"],
+            raw_seq=[_tool_call_raw("stale_tool", {})],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[], on_token=tokens.append)
+        result = await d.run_turn("hi", "SYS")
+        assert result.response_text == "hello streaming world"
+        assert "".join(tokens) == "hello streaming world"
+        assert len(tokens) > 1  # actually chunked
+        assert llm.chat_calls[0]["stream"] is True
+        # The stale raw tool call was NOT re-inspected/executed.
+        assert result.tools_executed == []
+        assert len(llm.chat_calls) == 1
+
+    async def test_tool_turn_streams_only_the_feedback_chat(self):
+        """The tool-carrying chat stays non-streaming; the follow-up streams."""
+        tokens: list[str] = []
+        handler = AsyncMock(return_value={"stdout": "listed"})
+        tool = _make_tool(name="list_dir", handler=handler)
+        llm = StreamingFakeLLMCore(
+            chat_texts=["", "final streamed answer"],
+            raw_seq=[
+                _tool_call_raw("list_dir", {"path": "."}),
+                _tool_call_raw("list_dir", {"path": "POISON"}),  # must not be re-read
+            ],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], on_token=tokens.append)
+        result = await d.run_turn("list files", "SYS")
+        handler.assert_awaited_once_with(path=".")
+        assert result.response_text == "final streamed answer"
+        assert "".join(tokens) == "final streamed answer"
+        assert llm.chat_calls[0]["stream"] is False  # tools attached
+        assert llm.chat_calls[1]["stream"] is True   # feedback chat, tools=None
+        assert len(result.tools_executed) == 1
+
+    async def test_async_on_token_callback_awaited(self):
+        tokens: list[str] = []
+
+        async def on_token(delta: str) -> None:
+            tokens.append(delta)
+
+        llm = StreamingFakeLLMCore(chat_texts=["async ok"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[], on_token=on_token)
+        result = await d.run_turn("hi", "SYS")
+        assert result.response_text == "async ok"
+        assert "".join(tokens) == "async ok"
+
+    async def test_backend_without_stream_kwarg_falls_back(self):
+        """A backend whose chat() rejects stream= disables streaming for good."""
+        tokens: list[str] = []
+        # FakeLLMCore.chat has no stream parameter → TypeError on first try.
+        llm = FakeLLMCore(chat_texts=["plain one", "plain two"], raw_seq=[None, None])
+        d = ToolDispatcher(llm, "sid", tools=[], on_token=tokens.append)
+        r1 = await d.run_turn("hi", "SYS")
+        r2 = await d.run_turn("again", "SYS")
+        assert r1.response_text == "plain one"
+        assert r2.response_text == "plain two"
+        assert tokens == []  # nothing ever streamed
+        assert d._stream_unsupported is True
+        assert len(llm.chat_calls) == 2  # failed stream attempts never bound
+
+    async def test_backend_ignoring_stream_treated_as_non_streamed(self):
+        tokens: list[str] = []
+        llm = IgnoresStreamLLMCore()
+        d = ToolDispatcher(llm, "sid", tools=[], on_token=tokens.append)
+        result = await d.run_turn("hi", "SYS")
+        assert result.response_text == "full text"
+        assert tokens == []
+        assert llm.chat_count == 1
+
+    async def test_no_on_token_never_requests_streaming(self):
+        """Without a callback the stream= kwarg is never sent (legacy path)."""
+        llm = StreamingFakeLLMCore(chat_texts=["plain"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[])
+        result = await d.run_turn("hi", "SYS")
+        assert result.response_text == "plain"
+        assert llm.chat_calls[0]["stream"] is False
+
+    async def test_on_token_exception_does_not_kill_turn(self):
+        def bad_callback(delta: str) -> None:
+            raise RuntimeError("UI exploded")
+
+        llm = StreamingFakeLLMCore(chat_texts=["still fine"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[], on_token=bad_callback)
+        result = await d.run_turn("hi", "SYS")
+        assert result.response_text == "still fine"
+
+    # NOTE: the windowed-mode streaming test lives in test_context_window.py —
+    # windowed chats need the real llmcore package, which this file stubs out.
+
+
+class TestDispatcherToolActivity:
+    """F2: on_tool_activity emits start/success/error/denied events."""
+
+    async def test_start_and_success_events(self):
+        events: list[tuple[str, str]] = []
+        tool = _make_tool(name="list_dir", handler=AsyncMock(return_value="x"))
+        llm = FakeLLMCore(
+            chat_texts=["", "ok"],
+            raw_seq=[_tool_call_raw("list_dir", {"path": "."}), None],
+        )
+        d = ToolDispatcher(
+            llm, "sid", tools=[tool],
+            on_tool_activity=lambda name, args, status: events.append((name, status)),
+        )
+        await d.run_turn("go", "SYS")
+        assert events == [("list_dir", "start"), ("list_dir", "success")]
+
+    async def test_error_event_on_handler_failure(self):
+        events: list[tuple[str, str]] = []
+        tool = _make_tool(name="boom", handler=AsyncMock(side_effect=RuntimeError("no")))
+        llm = FakeLLMCore(
+            chat_texts=["", "ok"],
+            raw_seq=[_tool_call_raw("boom", {}), None],
+        )
+        d = ToolDispatcher(
+            llm, "sid", tools=[tool],
+            on_tool_activity=lambda name, args, status: events.append((name, status)),
+        )
+        await d.run_turn("go", "SYS")
+        assert events == [("boom", "start"), ("boom", "error")]
+
+    async def test_denied_event(self):
+        events: list[tuple[str, str]] = []
+        tool = _make_tool(name="danger", handler=AsyncMock(), requires_approval=True)
+        llm = FakeLLMCore(
+            chat_texts=["waiting"],
+            raw_seq=[_tool_call_raw("danger", {"x": 1})],
+        )
+        d = ToolDispatcher(
+            llm, "sid", tools=[tool],
+            approval_callback=AsyncMock(return_value=False),
+            on_tool_activity=lambda name, args, status: events.append((name, status)),
+        )
+        await d.run_turn("go", "SYS")
+        assert events == [("danger", "denied")]
+
+    async def test_activity_callback_exception_swallowed(self):
+        tool = _make_tool(name="list_dir", handler=AsyncMock(return_value="x"))
+        llm = FakeLLMCore(
+            chat_texts=["", "ok"],
+            raw_seq=[_tool_call_raw("list_dir", {}), None],
+        )
+
+        def bad(name, args, status):
+            raise RuntimeError("UI exploded")
+
+        d = ToolDispatcher(llm, "sid", tools=[tool], on_tool_activity=bad)
+        result = await d.run_turn("go", "SYS")
+        assert result.response_text == "ok"
+        assert result.tools_executed[0]["success"] is True
+
+
+# =========================================================================
 # Entry point
 # =========================================================================
 

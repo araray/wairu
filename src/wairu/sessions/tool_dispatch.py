@@ -65,6 +65,15 @@ _NO_RETRY_POLICY = RetryPolicy(max_attempts=1)
 # Returns True to execute now, False to defer/deny.
 ApprovalCallback = Callable[[Any, dict[str, Any]], Awaitable[bool]]
 
+# Called with each text delta of a streamed response (F2).  May be sync or
+# async; return values are ignored (awaited when awaitable).
+TokenCallback = Callable[[str], Any]
+
+# Called as tool calls move through the dispatcher (F2 activity lines):
+# ``(tool_name, arguments, status)`` with status one of ``"start"``,
+# ``"success"``, ``"error"``, ``"denied"``.  Sync or async.
+ToolActivityCallback = Callable[[str, dict[str, Any], str], Any]
+
 
 def convert_tools_to_llmcore(
     tool_definitions: list[Any],
@@ -565,6 +574,22 @@ class ToolDispatcher:
             with a single ``"[N older turns elided]"`` marker.  When ``None``
             (default, REPL mode), the legacy persistent-session behaviour is
             unchanged.
+        on_token: Optional callback receiving each text delta of a streamed
+            response (F2).  Streaming is only used for chats issued WITHOUT
+            tool schemas — llmcore's tool-call plumbing is non-streaming
+            only (``get_last_raw_response`` is populated by non-streaming
+            ``chat()`` calls and streamed chunks carry text deltas only), so
+            the tool-carrying chat of each turn stays non-streaming while
+            the tool-result feedback chat (the final visible answer of a
+            tool-using turn) streams.  When the backend rejects or ignores
+            ``stream=True``, the dispatcher falls back to non-streaming
+            transparently.  Callback errors are swallowed (logged) — a UI
+            bug must not kill the turn.
+        on_tool_activity: Optional callback receiving
+            ``(tool_name, arguments, status)`` as tool calls move through
+            the dispatcher — ``"start"`` just before execution, then
+            ``"success"``/``"error"``, or ``"denied"`` for approval-denied
+            calls.  Sync or async; errors are swallowed (logged).
     """
 
     def __init__(
@@ -580,6 +605,8 @@ class ToolDispatcher:
         defer_pending_approvals: bool = True,
         retry_policy: Optional[RetryPolicy] = None,
         context_window: Optional[ContextWindowPolicy] = None,
+        on_token: Optional[TokenCallback] = None,
+        on_tool_activity: Optional[ToolActivityCallback] = None,
     ) -> None:
         self._llmcore = llmcore
         # C-1: windowed mode requires an llmcore session with NO stored
@@ -611,6 +638,17 @@ class ToolDispatcher:
         self._dropped_turns = 0
         # PR-1: collisions already warned about (one warning per shadowed tool).
         self._collision_warned: set[str] = set()
+        # F2: streaming + tool-activity callbacks.
+        self._on_token = on_token
+        self._on_tool_activity = on_tool_activity
+        # Set when the backend rejects stream= (TypeError) — never retried.
+        self._stream_unsupported = False
+        # True when the most recent chat() was consumed as a stream; a
+        # streamed response never carries tool calls (tools=None) and the
+        # raw-response cache is stale after it, so run_turn must not
+        # re-inspect get_last_raw_response() (it would re-execute the
+        # previous round's tool calls).
+        self._last_response_streamed = False
 
     @property
     def session_id(self) -> str:
@@ -727,6 +765,12 @@ class ToolDispatcher:
         pending_approvals: list[dict[str, Any]] = []
 
         for _round in range(max_tool_rounds):
+            # F2: a streamed response was produced by a tools=None chat, so
+            # it cannot contain tool calls — and get_last_raw_response()
+            # still holds the PREVIOUS (tool-call) response, which must not
+            # be re-inspected or its tools would run again.
+            if self._last_response_streamed:
+                break
             raw = await self._get_last_raw_response()
             tool_calls = extract_tool_calls(raw)
             if not tool_calls:
@@ -753,6 +797,7 @@ class ToolDispatcher:
                     if self._approval_callback is not None:
                         approved = await self._approval_callback(tool_def, call["arguments"])
                     if not approved:
+                        await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                         pending_approvals.append(
                             {
                                 "tool_name": call["name"],
@@ -776,6 +821,7 @@ class ToolDispatcher:
                     call["name"],
                     ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
                 )
+                await self._emit_tool_activity(call["name"], call["arguments"], "start")
                 # R-1: only tools that declare themselves idempotent may be
                 # retried on transient failures.  For everything else one
                 # call (and one HITL approval) authorizes exactly one
@@ -800,10 +846,12 @@ class ToolDispatcher:
                     )
                 if exec_result.get("success"):
                     logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
+                    await self._emit_tool_activity(call["name"], call["arguments"], "success")
                 else:
                     logger.warning(
                         "Tool %s failed: %s", call["name"], exec_result.get("error", "unknown error")
                     )
+                    await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 round_results.append(
                     {
                         "tool_name": call["name"],
@@ -859,20 +907,119 @@ class ToolDispatcher:
         system_message = None if self._system_message_sent else system_prompt
 
         async def _do_chat() -> Any:
-            return await self._llmcore.chat(
+            return await self._chat_once(
                 message=message,
-                session_id=self._session_id,
                 system_message=system_message,
-                provider_name=self._provider,
-                model_name=self._model,
-                enable_rag=False,
-                save_session=True,
                 tools=tools,
+                save_session=True,
             )
 
         response = await retry_call(_do_chat, policy=self._retry_policy)
         self._system_message_sent = True
         return response
+
+    async def _chat_once(
+        self,
+        *,
+        message: str,
+        system_message: Optional[str],
+        tools: Optional[list[Any]],
+        save_session: bool,
+        staged: Any = None,
+        pass_staged: bool = False,
+    ) -> str:
+        """One ``LLMCore.chat`` call, streaming when possible (F2).
+
+        Streaming is attempted only when an ``on_token`` callback is set AND
+        no tool schemas are being sent: llmcore's tool-call detection relies
+        on ``get_last_raw_response``, which is populated by non-streaming
+        ``chat()`` calls only, and streamed chunks carry text deltas only —
+        tools + streaming do not combine.  A backend that raises
+        ``TypeError`` on ``stream=`` (e.g. simple test doubles) permanently
+        disables streaming for this dispatcher; a backend that ignores
+        ``stream=True`` and returns a plain string is treated as
+        non-streamed.
+
+        Retries wrap this whole method: if a stream fails midway and is
+        retried, tokens are re-emitted from the start of the response — the
+        RETURNED text is always the final attempt's complete accumulation.
+
+        Args:
+            message: User-role message.
+            system_message: System prompt for this call (or ``None``).
+            tools: llmcore ``Tool`` list, or ``None``.
+            save_session: Forwarded to ``LLMCore.chat``.
+            staged: Value for ``explicitly_staged_items``.
+            pass_staged: Whether to forward ``staged`` at all (the windowed
+                path always passes the kwarg; the legacy path never does).
+
+        Returns:
+            The complete response text.
+        """
+        kwargs: dict[str, Any] = {
+            "message": message,
+            "session_id": self._session_id,
+            "system_message": system_message,
+            "provider_name": self._provider,
+            "model_name": self._model,
+            "enable_rag": False,
+            "save_session": save_session,
+            "tools": tools,
+        }
+        if pass_staged:
+            kwargs["explicitly_staged_items"] = staged
+
+        self._last_response_streamed = False
+        if self._on_token is not None and tools is None and not self._stream_unsupported:
+            try:
+                response = await self._llmcore.chat(stream=True, **kwargs)
+            except TypeError as e:
+                logger.debug("Streaming unsupported by llmcore backend: %s", e)
+                self._stream_unsupported = True
+            else:
+                if hasattr(response, "__aiter__"):
+                    return await self._consume_stream(response)
+                return response  # backend ignored stream=True → full response
+        return await self._llmcore.chat(**kwargs)
+
+    async def _consume_stream(self, chunks: Any) -> str:
+        """Drain a streamed response, emitting each delta to ``on_token``."""
+        parts: list[str] = []
+        async for chunk in chunks:
+            text = str(chunk) if chunk is not None else ""
+            if not text:
+                continue
+            parts.append(text)
+            await self._emit_token(text)
+        self._last_response_streamed = True
+        return "".join(parts)
+
+    async def _emit_token(self, text: str) -> None:
+        """Invoke the ``on_token`` callback (sync or async); never raises."""
+        if self._on_token is None:
+            return
+        try:
+            result = self._on_token(text)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:
+            logger.debug("on_token callback failed: %s", e)
+
+    async def _emit_tool_activity(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        status: str,
+    ) -> None:
+        """Invoke the ``on_tool_activity`` callback (sync or async); never raises."""
+        if self._on_tool_activity is None:
+            return
+        try:
+            result = self._on_tool_activity(tool_name, arguments, status)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:
+            logger.debug("on_tool_activity callback failed: %s", e)
 
     async def _windowed_chat(
         self,
@@ -916,16 +1063,13 @@ class ToolDispatcher:
         staged = self._window_to_staged_messages(window, elided)
 
         async def _do_chat() -> Any:
-            return await self._llmcore.chat(
+            return await self._chat_once(
                 message=message,
-                session_id=self._session_id,
                 system_message=system_prompt,
-                provider_name=self._provider,
-                model_name=self._model,
-                enable_rag=False,
-                save_session=False,
                 tools=tools,
-                explicitly_staged_items=staged or None,
+                save_session=False,
+                staged=staged or None,
+                pass_staged=True,
             )
 
         response = await retry_call(_do_chat, policy=self._retry_policy)
@@ -990,6 +1134,8 @@ class ToolDispatcher:
 
 __all__ = [
     "ApprovalCallback",
+    "TokenCallback",
+    "ToolActivityCallback",
     "ToolDispatcher",
     "ToolTurnResult",
     "convert_tools_to_llmcore",
