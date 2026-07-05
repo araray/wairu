@@ -389,6 +389,9 @@ class MCPToolSource:
         self._session_future: concurrent.futures.Future[Any] | None = None
         self._close_event: asyncio.Event | None = None
         self._ready = threading.Event()
+        # Set by _session_task's finally — i.e. only after the stdio_client /
+        # ClientSession scopes have fully unwound (subprocess terminated).
+        self._task_done = threading.Event()
         self._connect_error: Exception | None = None
 
     @property
@@ -561,6 +564,7 @@ class MCPToolSource:
         finally:
             self._session = None
             self._ready.set()
+            self._task_done.set()
 
     def _make_handler(self, qualified_name: str) -> Callable[..., Any]:
         """Bind a fallback async handler routing through :meth:`execute`."""
@@ -591,7 +595,16 @@ class MCPToolSource:
             logger.info("MCP server %r disconnected", self._server.name)
 
     def _stop_worker(self) -> None:
-        """Unpark the session task, stop the loop, and join the thread."""
+        """Unwind the session task, stop the loop, and join the thread.
+
+        A task parked on the close event exits gracefully through its
+        context managers.  A task still stuck mid-connect (hung spawn or
+        handshake — it parks only after signalling ready) is **cancelled**
+        instead, so the anyio scopes unwind and ``stdio_client``'s exit
+        terminates the server subprocess: stopping the loop while those
+        scopes are open would leak the child past :meth:`close` and past
+        wairu's own lifetime.
+        """
         loop = self._loop
         thread = self._thread
         session_future = self._session_future
@@ -605,14 +618,31 @@ class MCPToolSource:
         if loop is None:
             return
         try:
-            if close_event is not None:
-                loop.call_soon_threadsafe(close_event.set)
-            if session_future is not None:
+            exited = False
+            if session_future is not None and self._ready.is_set():
+                # The task reached (or already left) its park on the close
+                # event — unparking lets it exit through the context managers.
+                if close_event is not None:
+                    loop.call_soon_threadsafe(close_event.set)
                 try:
                     session_future.result(timeout=5.0)
+                    exited = True
                 except Exception as e:
                     logger.debug(
                         "MCP server %r session task exit: %s", self._server.name, e
+                    )
+                    # A raised task exception still means the scopes unwound.
+                    exited = self._task_done.is_set()
+            if session_future is not None and not exited:
+                # Stuck mid-connect (hung handshake) or unresponsive: cancel
+                # the task and wait for _task_done, which _session_task sets
+                # only after stdio_client terminated the subprocess.
+                session_future.cancel()
+                if not self._task_done.wait(timeout=10.0):
+                    logger.warning(
+                        "MCP server %r session task did not unwind after cancel — "
+                        "its subprocess may be left running",
+                        self._server.name,
                     )
             loop.call_soon_threadsafe(loop.stop)
             if thread is not None:

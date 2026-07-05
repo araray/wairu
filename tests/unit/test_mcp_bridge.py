@@ -19,9 +19,13 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import time
 import types
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -67,6 +71,7 @@ class SDKRecorder:
             ),
         ]
         self.spawn_error: Exception | None = None
+        self.hang_initialize = False
         self.call_result: Any = None
         self.session_closed = 0
         self.transport_closed = 0
@@ -105,6 +110,9 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
             return False
 
         async def initialize(self) -> None:
+            if recorder.hang_initialize:
+                # A server that spawned but never completes the handshake.
+                await asyncio.Event().wait()
             recorder.initialized += 1
 
         async def list_tools(self):
@@ -133,6 +141,29 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
     monkeypatch.setitem(sys.modules, "mcp.client.stdio", stdio_mod)
     monkeypatch.setattr(mcp_bridge, "_sdk_warning_emitted", False)
     return recorder
+
+
+def _procs_with_marker(marker: str) -> list[int]:
+    """PIDs of live processes whose cmdline contains ``marker`` (Linux)."""
+    pids: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if marker.encode() in cmdline:
+            pids.append(int(entry.name))
+    return pids
+
+
+def _wait_marker_gone(marker: str, timeout: float = 5.0) -> list[int]:
+    """Poll until no process carries ``marker`` (grace for reaping)."""
+    deadline = time.monotonic() + timeout
+    while (pids := _procs_with_marker(marker)) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return pids
 
 
 def _server(**overrides: Any) -> MCPServerConfig:
@@ -410,6 +441,50 @@ class TestMCPToolSource:
         with pytest.raises(LookupError):
             await source.execute("demo__echo", {})
         await source.close()
+
+    async def test_hung_handshake_unwinds_transport_on_timeout(
+        self, sdk: SDKRecorder, caplog: pytest.LogCaptureFixture
+    ):
+        """A connect timeout must cancel the stuck session task.
+
+        The task is blocked inside ``initialize()`` — it never parks on the
+        close event, so only cancellation unwinds the ``stdio_client`` scope
+        (which is what terminates the server subprocess with the real SDK).
+        """
+        sdk.hang_initialize = True
+        source = MCPToolSource(_server(), connect_timeout=0.3)
+        with caplog.at_level("WARNING", logger="wairu.plugins.mcp_bridge"):
+            assert source.get_tool_definitions() == []
+        assert source.state == "failed"
+        assert sdk.transport_closed == 1
+        await source.close()
+        assert sdk.transport_closed == 1  # no double teardown
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="scans /proc for the child")
+    async def test_hung_real_server_subprocess_is_terminated(self):
+        """A spawned-but-mute server child must not outlive the failed connect.
+
+        Real ``mcp`` SDK, real subprocess: ``python -c 'sleep'`` spawns fine
+        but never speaks MCP, so the lazy connect times out.  The teardown
+        must terminate the child — pre-fix it leaked past ``close()`` and
+        reparented to PID 1 when wairu exited.
+        """
+        pytest.importorskip("mcp")
+        marker = f"wairu-mcp-leak-test-{uuid.uuid4().hex}"
+        source = MCPToolSource(
+            MCPServerConfig(
+                name="hung",
+                command=sys.executable,
+                args=["-c", f"import time; time.sleep(600)  # {marker}"],
+            ),
+            connect_timeout=1.0,
+        )
+        try:
+            assert await asyncio.to_thread(source.get_tool_definitions) == []
+            assert source.state == "failed"
+        finally:
+            await source.close()
+        assert await asyncio.to_thread(_wait_marker_gone, marker) == []
 
     async def test_missing_sdk_degrades_with_single_warning(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
