@@ -1,0 +1,225 @@
+# tests/cli/test_headless.py
+"""CLI tests for headless mode: wairu -p/--print (F11).
+
+Uses the shared MockLLMCore double (tests/conftest.py) and patches the
+two module-level indirection points in print_cmd (``_create_llmcore``
+and ``_load_tools``) so no real provider or plugin loading is involved.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+from typing import Any
+
+from typer.testing import CliRunner
+
+from wairu.cli.main import app
+from wairu.plugins.base import ToolDefinition
+
+runner = CliRunner()
+
+
+def make_tool(
+    name: str = "run_command",
+    risk_level: str = "high",
+    requires_approval: bool = True,
+) -> tuple[ToolDefinition, list[dict[str, Any]]]:
+    """Build a stub tool; returns (definition, recorded handler calls)."""
+    calls: list[dict[str, Any]] = []
+
+    async def handler(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return {"stdout": "file-a\nfile-b", "returncode": 0}
+
+    tool = ToolDefinition(
+        name=name,
+        description="Stub command runner",
+        parameters={"command": {"type": "string"}},
+        handler=handler,
+        requires_approval=requires_approval,
+        risk_level=risk_level,
+    )
+    return tool, calls
+
+
+@contextlib.contextmanager
+def headless_env(monkeypatch: Any, llm: Any, tools: list[ToolDefinition]):
+    """Patch print_cmd's llmcore/tool wiring to the given doubles."""
+    import wairu.cli.commands.print_cmd as print_cmd
+
+    async def fake_create(config: Any, provider: Any, model: Any) -> Any:
+        return llm
+
+    async def fake_load(llmcore: Any, session_id: str) -> tuple[Any, list[ToolDefinition]]:
+        return None, tools
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", fake_create)
+    monkeypatch.setattr(print_cmd, "_load_tools", fake_load)
+    yield
+
+
+class TestHeadlessOutput:
+    def test_text_output(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore(final_text="All done.")
+        tool, calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["-p", "list the files"])
+        assert result.exit_code == 0
+        assert "All done." in result.stdout
+        # High-risk gated tool with no allow-list: denied, never executed.
+        assert calls == []
+
+    def test_json_output_shape(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore(final_text="All done.")
+        tool, _calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["-p", "list the files", "--output-format", "json"])
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["response"] == "All done."
+        assert payload["session_id"].startswith("headless-")
+        assert payload["turns"] == 1
+        assert payload["tokens_used"] == 0
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": False, "ok": False}]
+
+    def test_stdin_prompt_via_dash(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore()
+        tool, _calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["-p", "-"], input="prompt from stdin")
+        assert result.exit_code == 0
+        assert llm.chat_messages[0] == "prompt from stdin"
+
+    def test_piped_stdin_appended_to_prompt(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore()
+        tool, _calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["-p", "review this diff"], input="diff --git a b")
+        assert result.exit_code == 0
+        assert llm.chat_messages[0] == "review this diff\n\ndiff --git a b"
+
+
+class TestHeadlessApprovalPolicy:
+    def test_allowed_tools_approves_gated_tool(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore()
+        tool, calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(
+                app,
+                ["-p", "list files", "--allowed-tools", "run_command", "--output-format", "json"],
+            )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert calls == [{"command": "ls -la", "timeout": 10}]
+
+    def test_default_mode_approves_low_risk(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore()
+        tool, calls = make_tool(risk_level="low")
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["-p", "list files", "--output-format", "json"])
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert len(calls) == 1
+
+    def test_approve_all_mode(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore()
+        tool, calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(
+                app,
+                ["-p", "list files", "--permission-mode", "approve-all", "--output-format", "json"],
+            )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert len(calls) == 1
+
+    def test_deny_all_mode_overrides_allowed_tools(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore()
+        tool, calls = make_tool(risk_level="low")
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(
+                app,
+                [
+                    "-p",
+                    "list files",
+                    "--allowed-tools",
+                    "run_command",
+                    "--permission-mode",
+                    "deny-all",
+                    "--output-format",
+                    "json",
+                ],
+            )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": False, "ok": False}]
+        assert calls == []
+
+    def test_denial_still_yields_final_text(self, monkeypatch, make_mock_llmcore):
+        """A denied tool surfaces as the standard not-approved result, not a crash."""
+        llm = make_mock_llmcore(final_text="Cannot run that tool.")
+        tool, _calls = make_tool()
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(
+                app, ["-p", "list files", "--permission-mode", "deny-all"]
+            )
+        assert result.exit_code == 0
+        assert "Cannot run that tool." in result.stdout
+        # The denial was fed back to the model (REPL semantics).
+        assert any("denied" in msg for msg in llm.chat_messages[1:])
+
+
+class TestHeadlessExitCodes:
+    def test_llmcore_unavailable_exits_3(self, monkeypatch):
+        import wairu.cli.commands.print_cmd as print_cmd
+
+        async def fake_create(config: Any, provider: Any, model: Any) -> Any:
+            raise ImportError("No module named 'llmcore'")
+
+        monkeypatch.setattr(print_cmd, "_create_llmcore", fake_create)
+        result = runner.invoke(app, ["-p", "hello"])
+        assert result.exit_code == 3
+
+    def test_llmcore_none_exits_3(self, monkeypatch):
+        import wairu.cli.commands.print_cmd as print_cmd
+
+        async def fake_create(config: Any, provider: Any, model: Any) -> Any:
+            return None
+
+        monkeypatch.setattr(print_cmd, "_create_llmcore", fake_create)
+        result = runner.invoke(app, ["-p", "hello"])
+        assert result.exit_code == 3
+
+    def test_turn_failure_exits_1(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore()
+
+        async def boom(**kwargs: Any) -> str:
+            raise RuntimeError("kaboom")
+
+        llm.chat = boom  # type: ignore[method-assign]
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(app, ["-p", "hello"])
+        assert result.exit_code == 1
+
+    def test_invalid_output_format_exits_1(self, monkeypatch, make_mock_llmcore):
+        with headless_env(monkeypatch, make_mock_llmcore(), []):
+            result = runner.invoke(app, ["-p", "hello", "--output-format", "yaml"])
+        assert result.exit_code == 1
+
+    def test_invalid_permission_mode_exits_1(self, monkeypatch, make_mock_llmcore):
+        with headless_env(monkeypatch, make_mock_llmcore(), []):
+            result = runner.invoke(app, ["-p", "hello", "--permission-mode", "yolo"])
+        assert result.exit_code == 1
+
+    def test_empty_prompt_exits_1(self, monkeypatch, make_mock_llmcore):
+        with headless_env(monkeypatch, make_mock_llmcore(), []):
+            result = runner.invoke(app, ["-p", "-"], input="")
+        assert result.exit_code == 1
+
+    def test_print_with_subcommand_exits_1(self):
+        result = runner.invoke(app, ["-p", "hello", "status"])
+        assert result.exit_code == 1

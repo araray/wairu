@@ -7,10 +7,11 @@ Comprehensive guide for using Wairu's interactive and autonomous modes.
 1. [Getting Started](#getting-started)
 2. [Interactive Mode (REPL)](#interactive-mode-repl)
 3. [Autonomous Mode (Fly)](#autonomous-mode-fly)
-4. [Goal Management](#goal-management)
-5. [Configuration](#configuration)
-6. [Common Workflows](#common-workflows)
-7. [Troubleshooting](#troubleshooting)
+4. [Headless Mode](#headless-mode)
+5. [Goal Management](#goal-management)
+6. [Configuration](#configuration)
+7. [Common Workflows](#common-workflows)
+8. [Troubleshooting](#troubleshooting)
 
 ## Getting Started
 
@@ -207,6 +208,74 @@ Summary:
   - Added 12 new test functions
   - Coverage increased from 67% to 89%
   - All tests passing
+```
+
+## Headless Mode
+
+Headless mode (`-p`/`--print`) runs ONE agentic turn — chat, tool calls,
+tool results, final answer — without any interactive UI, then exits.
+Built for CI pipelines and shell scripting.
+
+### Basic Usage
+
+```bash
+# One-shot prompt, plain-text answer on stdout
+wairu -p "summarize the failing tests"
+
+# Read the whole prompt from stdin
+wairu -p - < prompt.txt
+
+# Piped stdin is appended to the prompt as context
+git diff | wairu -p "review this diff"
+
+# Machine-readable output
+wairu -p "list the TODOs in src/" --output-format json
+```
+
+JSON output is a single object:
+
+```json
+{
+  "response": "…final assistant text…",
+  "session_id": "headless-1a2b3c4d",
+  "turns": 1,
+  "tokens_used": 1234,
+  "tool_calls": [{"name": "run_command", "approved": true, "ok": true}]
+}
+```
+
+### Tool Approval Policy
+
+There is no human to approve tools, so approval-gated tools
+(`requires_approval=True`) are decided by policy:
+
+```bash
+# Default: approve tools that are low-risk OR named in --allowed-tools
+wairu -p "fix the lint errors" --allowed-tools run_command,write_file
+
+# Modes: default | allow-low | deny-all | approve-all
+wairu -p "audit this repo" --permission-mode deny-all      # gated tools never run
+wairu -p "run the build" --permission-mode approve-all     # trust the sandbox (CI)
+```
+
+Denied tools do not crash the run — the model receives the standard
+"not approved" tool result and still produces a final answer.
+
+### Provider Selection and Exit Codes
+
+```bash
+wairu -p "explain this error" --provider anthropic --model claude-sonnet-4-20250514
+```
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | Success |
+| 1 | Fatal error (bad flags, empty prompt, turn failure) |
+| 3 | Provider / llmcore unavailable |
+
+```bash
+# CI example: fail the job only on real errors
+wairu -p "review this diff for bugs" --output-format json > review.json || exit 1
 ```
 
 ## Goal Management
