@@ -535,6 +535,171 @@ class TestToolsCommand:
         assert "not available" in capsys.readouterr().out
 
 
+class TestTodoPanel:
+    """F2: compact plan panel rendered after turns when todos exist."""
+
+    def test_create_todo_panel_renders_checklist(self):
+        from rich.console import Console
+
+        from wairu.tui.components import create_todo_panel
+
+        panel = create_todo_panel(
+            [
+                {"id": "1", "content": "write tests", "status": "completed"},
+                {"id": "2", "content": "fix the bug", "status": "in_progress"},
+                {"id": "3", "content": "ship it", "status": "pending"},
+                {"id": "4", "content": "old idea", "status": "cancelled"},
+            ]
+        )
+        console = Console(record=True, width=60)
+        console.print(panel)
+        out = console.export_text()
+        assert "write tests" in out
+        assert "fix the bug" in out
+        assert "☑" in out  # completed
+        assert "▸" in out  # in_progress
+        assert "☐" in out  # pending
+        assert "✗" in out  # cancelled
+        assert "1/4 done" in out
+
+    @staticmethod
+    def _session_with_todos(todos):
+        s = REPLSession(session_id="todo-test", enable_tui=True)
+        plugin = MagicMock()
+        plugin.todo_read = AsyncMock(return_value={"count": len(todos), "todos": todos})
+        registry = MagicMock()
+        registry.is_enabled.return_value = True
+        registry.get.return_value = plugin
+        s._plugin_registry = registry
+        s._run_cognitive_cycle = AsyncMock(return_value="done")
+        return s, plugin
+
+    @pytest.mark.asyncio
+    async def test_panel_shown_after_turn_with_items(self, capsys):
+        s, _ = self._session_with_todos(
+            [{"id": "1", "content": "step one", "status": "in_progress"}]
+        )
+        await s._chat("hi")
+        out = capsys.readouterr().out
+        assert "Plan" in out
+        assert "step one" in out
+
+    @pytest.mark.asyncio
+    async def test_no_panel_when_list_empty(self, capsys):
+        s, _ = self._session_with_todos([])
+        await s._chat("hi")
+        assert "Plan" not in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_no_panel_when_plugin_disabled(self, capsys):
+        s, plugin = self._session_with_todos(
+            [{"id": "1", "content": "hidden", "status": "pending"}]
+        )
+        s._plugin_registry.is_enabled.return_value = False
+        await s._chat("hi")
+        plugin.todo_read.assert_not_awaited()
+        assert "hidden" not in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_panel_failure_is_nonfatal(self, capsys):
+        s, plugin = self._session_with_todos([])
+        plugin.todo_read = AsyncMock(side_effect=RuntimeError("boom"))
+        await s._chat("hi")  # must not raise
+        assert "done" in capsys.readouterr().out  # the answer still rendered
+
+
+class TestCostCommand:
+    """F2/F12: /cost shows wairu counters + best-effort llmcore stats."""
+
+    @staticmethod
+    def _handler(llmcore):
+        session = MagicMock()
+        session.llmcore_session_id = "llm-1"
+        session._llmcore = llmcore
+        session.get_session_info.return_value = {
+            "session_id": "s",
+            "turn_count": 2,
+            "tokens_used": 4321,
+            "provider": "mock",
+            "model": "mock-model",
+        }
+        return REPLCommandHandler(session)
+
+    @pytest.mark.asyncio
+    async def test_cost_with_llmcore_stats_and_estimate(self, capsys):
+        from types import SimpleNamespace
+
+        llm = MagicMock()
+        llm.get_session_token_stats = AsyncMock(
+            return_value=SimpleNamespace(
+                total_prompt_tokens=1200,
+                total_completion_tokens=300,
+                total_tokens=1500,
+                interaction_count=3,
+                total_cached_tokens=0,
+            )
+        )
+        llm.estimate_session_cost = AsyncMock(
+            return_value=SimpleNamespace(
+                pricing_source="model_card", total_cost=0.1234, currency="USD"
+            )
+        )
+        handler = self._handler(llm)
+
+        assert await handler.handle("/cost") is True
+
+        out = capsys.readouterr().out
+        assert "4,321" in out  # wairu counter
+        assert "1,500" in out  # llmcore total
+        assert "0.1234" in out
+        llm.get_session_token_stats.assert_awaited_once_with("llm-1")
+        llm.estimate_session_cost.assert_awaited_once_with("llm-1")
+
+    @pytest.mark.asyncio
+    async def test_cost_hides_estimate_when_pricing_unavailable(self, capsys):
+        from types import SimpleNamespace
+
+        llm = MagicMock()
+        llm.get_session_token_stats = AsyncMock(
+            return_value=SimpleNamespace(
+                total_prompt_tokens=10,
+                total_completion_tokens=5,
+                total_tokens=15,
+                interaction_count=1,
+                total_cached_tokens=0,
+            )
+        )
+        llm.estimate_session_cost = AsyncMock(
+            return_value=SimpleNamespace(pricing_source="unavailable", total_cost=0.0)
+        )
+        handler = self._handler(llm)
+
+        assert await handler.handle("/cost") is True
+        out = capsys.readouterr().out
+        assert "Estimated cost" not in out
+        assert "15" in out
+
+    @pytest.mark.asyncio
+    async def test_cost_degrades_without_llmcore_stats_api(self, capsys, make_mock_llmcore):
+        # conftest MockLLMCore has neither stats nor estimate methods.
+        handler = self._handler(make_mock_llmcore())
+
+        assert await handler.handle("/cost") is True
+        out = capsys.readouterr().out
+        assert "4,321" in out
+        assert "stats unavailable" in out
+
+    @pytest.mark.asyncio
+    async def test_cost_swallows_stats_errors(self, capsys):
+        llm = MagicMock()
+        llm.get_session_token_stats = AsyncMock(side_effect=RuntimeError("no session"))
+        llm.estimate_session_cost = AsyncMock(side_effect=RuntimeError("no session"))
+        handler = self._handler(llm)
+
+        assert await handler.handle("/cost") is True
+        assert "4,321" in capsys.readouterr().out
+
+
 class TestREPLCommandParsing:
     """Test command parsing edge cases."""
 

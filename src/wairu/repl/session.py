@@ -30,6 +30,7 @@ from wairu.repl.commands import REPLCommandHandler
 from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.tui.components import (
     StreamRenderer,
+    create_todo_panel,
     display_assistant_message,
     display_error,
     display_system_message,
@@ -260,6 +261,9 @@ class REPLSession:
                 display_assistant_message(response)
                 self._record_turn("assistant", response)
 
+            # F2: compact plan panel when the todos plugin holds items.
+            await self._maybe_show_todo_panel()
+
         except Exception as e:
             if renderer is not None:
                 renderer.stop()
@@ -372,6 +376,27 @@ class REPLSession:
             logger.warning(f"MCP tool sources skipped: {e}")
             self._mcp_sources = []
         return list(self._mcp_sources)
+
+    async def _maybe_show_todo_panel(self) -> None:
+        """Render the compact plan panel when the todos plugin has items (F2).
+
+        Best-effort and TUI-only: any failure (plugin missing/disabled,
+        unexpected payload) silently skips the panel.
+        """
+        if not self.enable_tui or self._plugin_registry is None:
+            return
+        try:
+            if not self._plugin_registry.is_enabled("todos"):
+                return
+            plugin = self._plugin_registry.get("todos")
+            if plugin is None:
+                return
+            data = await plugin.todo_read()
+            todos = data.get("todos") if isinstance(data, dict) else None
+            if todos:
+                console.print(create_todo_panel(todos))
+        except Exception as e:
+            logger.debug(f"Todo panel skipped: {e}")
 
     def _on_stream_token(self, delta: str) -> None:
         """Dispatcher ``on_token`` callback → route to the active renderer (F2)."""

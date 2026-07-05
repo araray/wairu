@@ -644,6 +644,63 @@ class REPLCommandHandler:
         console.print()
         return True
 
+    @command("cost", help="Show token usage and estimated cost")
+    async def _cmd_cost(self, args: str) -> bool:
+        """Show wairu token counters plus llmcore session stats/cost (F2/F12).
+
+        llmcore figures are best-effort: ``get_session_token_stats`` and
+        ``estimate_session_cost`` are queried when available and their
+        failures degrade to the wairu-side counter only.
+        """
+        info = self.session.get_session_info()
+
+        table = Table(title="Session Cost", box=None)
+        table.add_column("Metric", style="cyan")
+        table.add_column("Value", style="green")
+        table.add_row("Tokens used (wairu)", f"{info['tokens_used']:,}")
+
+        llmcore = getattr(self.session, "_llmcore", None)
+        session_id = getattr(self.session, "llmcore_session_id", None)
+
+        stats = None
+        if llmcore is not None and session_id and hasattr(llmcore, "get_session_token_stats"):
+            try:
+                stats = await llmcore.get_session_token_stats(session_id)
+            except Exception as e:
+                logger.debug("Session token stats unavailable: %s", e)
+        if stats is not None:
+            table.add_row("Prompt tokens", f"{getattr(stats, 'total_prompt_tokens', 0):,}")
+            table.add_row(
+                "Completion tokens", f"{getattr(stats, 'total_completion_tokens', 0):,}"
+            )
+            table.add_row("Total tokens", f"{getattr(stats, 'total_tokens', 0):,}")
+            table.add_row("Interactions", str(getattr(stats, "interaction_count", 0)))
+            cached = getattr(stats, "total_cached_tokens", 0)
+            if cached:
+                table.add_row("Cached tokens", f"{cached:,}")
+
+        cost = None
+        if llmcore is not None and session_id and hasattr(llmcore, "estimate_session_cost"):
+            try:
+                cost = await llmcore.estimate_session_cost(session_id)
+            except Exception as e:
+                logger.debug("Session cost estimate unavailable: %s", e)
+        if cost is not None and getattr(cost, "pricing_source", "unavailable") != "unavailable":
+            currency = getattr(cost, "currency", "USD")
+            table.add_row(
+                "Estimated cost", f"{getattr(cost, 'total_cost', 0.0):.4f} {currency}"
+            )
+            table.add_row("Pricing source", str(cost.pricing_source))
+
+        console.print()
+        console.print(table)
+        if stats is None and cost is None:
+            console.print(
+                "[dim]llmcore session stats unavailable — showing wairu counters only[/dim]"
+            )
+        console.print()
+        return True
+
 
 # ---------------------------------------------------------------------------
 # /resume display helpers

@@ -359,6 +359,54 @@ def create_status_table(data: dict) -> Table:
     return table
 
 
+# Checklist glyphs per todos-plugin status.
+_TODO_GLYPHS = {
+    "pending": "☐",
+    "in_progress": "▸",
+    "completed": "☑",
+    "cancelled": "✗",
+}
+
+_TODO_STYLES = {
+    "pending": "",
+    "in_progress": "bold yellow",
+    "completed": "dim",
+    "cancelled": "dim strike",
+}
+
+
+def create_todo_panel(todos: list) -> Panel:
+    """Compact checkbox panel of the todos plugin state (F2 plan panel).
+
+    Args:
+        todos: List of ``{id, content, status}`` dicts as returned by the
+            todos plugin (statuses: pending/in_progress/completed/cancelled).
+            The ``in_progress`` item is highlighted.
+
+    Returns:
+        Rich Panel with one checklist line per item.
+    """
+    body = Text()
+    done = 0
+    for index, item in enumerate(todos):
+        status = str(item.get("status", "pending")) if isinstance(item, dict) else "pending"
+        content = str(item.get("content", "")) if isinstance(item, dict) else str(item)
+        if status == "completed":
+            done += 1
+        glyph = _TODO_GLYPHS.get(status, "☐")
+        if index:
+            body.append("\n")
+        body.append(f"{glyph} {content}", style=_TODO_STYLES.get(status, ""))
+
+    return Panel(
+        body,
+        title=f"Plan ({done}/{len(todos)} done)",
+        title_align="left",
+        border_style="cyan",
+        padding=(0, 1),
+    )
+
+
 def create_goal_panel(
     goal: str,
     progress: float = 0.0,
@@ -402,6 +450,7 @@ __all__ = [
     "create_goal_panel",
     "create_progress_panel",
     "create_status_table",
+    "create_todo_panel",
     "display_assistant_message",
     "display_code",
     "display_error",
