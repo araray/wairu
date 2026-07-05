@@ -126,6 +126,36 @@ def fly_command(
         raise
 
 
+def _solver_setup_from_config(cfg: Any) -> tuple[str, dict[str, Any]]:
+    """Extract the solver strategy and solver config from a loaded config.
+
+    Only the DDS-03 ``[wairu.solver.summarize]`` policy (C-2) is passed
+    through to :func:`~wairu.solvers.create_solver`.  The other
+    ``[wairu.solver]`` keys are strategy-scoped tuning knobs — e.g.
+    ``max_consecutive_failures`` is documented for the *reactive* solver —
+    and forwarding the whole section would let the packaged default
+    (``3``) silently override the proactive/hybrid code default (``2``),
+    delaying replan/escalation by a full failed iteration on every stock
+    install.
+
+    Args:
+        cfg: The merged config dict (``{"wairu": {"solver": {...}}}``).
+
+    Returns:
+        ``(strategy, solver_config)`` — strategy defaults to ``"hybrid"``;
+        ``solver_config`` is ``{}`` or ``{"summarize": {...}}``.
+    """
+    strategy = "hybrid"
+    solver_config: dict[str, Any] = {}
+    section = cfg.get("wairu", {}).get("solver", {}) if isinstance(cfg, dict) else {}
+    if isinstance(section, dict):
+        strategy = section.get("default_strategy", "hybrid")
+        summarize = section.get("summarize")
+        if isinstance(summarize, dict):
+            solver_config = {"summarize": summarize}
+    return strategy, solver_config
+
+
 async def _run_autonomous(
     goal: str,
     config: Optional[Path],
@@ -264,15 +294,13 @@ async def _run_autonomous(
                 solver_config: dict[str, Any] = {}
                 try:
                     cfg = early_config if early_config is not None else _load_early_config(config)
-                    section = cfg.get("wairu", {}).get("solver", {})
-                    if isinstance(section, dict):
-                        solver_config = section
-                    strategy = solver_config.get("default_strategy", "hybrid")
+                    strategy, solver_config = _solver_setup_from_config(cfg)
                 except Exception:
                     pass
 
-                # The [wairu.solver] section carries solver tuning knobs,
-                # including the DDS-03 [wairu.solver.summarize] policy (C-2).
+                # Only the DDS-03 [wairu.solver.summarize] policy (C-2) is
+                # forwarded — see _solver_setup_from_config for why the rest
+                # of [wairu.solver] must not be.
                 solver = create_solver(strategy, config=solver_config)
                 solver_state = await solver.prepare(goal)
                 console.print(f"[dim]Solver strategy: {solver.mode.value}[/dim]")
