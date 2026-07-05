@@ -216,7 +216,22 @@ server mode, per-server allowlists.
 is tool-call-dense. Deliberately **no llmcore changes**: MCP lives at the
 agent layer.
 
-### F2 — Coding-agent REPL UX — M/L 🟦
+### F2 — Coding-agent REPL UX — M/L 🟦 — 🟡 MVP done (2026-07-05, `5692d23`+`ce1c5d7`+`dd7b819`+`b7fb372`)
+
+> **Status note (2026-07-05):** MVP shipped — decorator-based slash-command
+> registry (plugins contribute via `WairuPlugin.get_commands()`, consumed at
+> REPL init), token streaming through `ToolDispatcher` `on_token` rendered by
+> a `rich.Live` `StreamRenderer` with ⚒ tool-activity lines, `/resume` picker
+> re-attaching in place over `LLMCore.list_sessions`, `/tools` with
+> risk/approval markers, `/cost` (best-effort `get_session_token_stats` +
+> `estimate_session_cost`), and a post-turn todo plan panel.  Investigation
+> confirmed llmcore tools+streaming do **not** combine (`get_last_raw_response`
+> is populated by non-streaming chats only; streamed chunks carry text deltas
+> only), so exactly the `tools=None` chats stream — the tool-carrying chat of
+> each turn keeps the spinner, and `run_turn` breaks after a streamed response
+> to avoid re-reading the stale raw-response cache.  Remaining for Full:
+> `/mcp`, `/persona`, `/compact`, `/undo`, tab completion, Textual split-pane
+> TUI, syntax-highlighted diffs.
 
 **Delivers:** token-streamed responses; live tool-call activity lines;
 `/resume` session picker; `/tools`, `/mcp`, `/cost`, `/persona`, `/compact`,
@@ -782,3 +797,17 @@ installed and degrades with a warning without it.
   justifies pytest-xdist. Next unblocked work: Phase 1/2 flagship MVPs
   (F1 MCP client, F2 streaming, F11 headless), C-2 DDS-03 wiring, S-2
   optional-dep degrade, C-1 layer 3.
+
+- **2026-07-05 (cont.) — F2 REPL UX MVP** (wairu `5692d23` + `ce1c5d7` +
+  `dd7b819` + `b7fb372`): decorator-based slash-command registry with the
+  `WairuPlugin.get_commands()` hook consumed at REPL init; dispatcher
+  `on_token`/`on_tool_activity` callbacks with `rich.Live` StreamRenderer
+  (spinner→stream, ⚒ activity lines, pause/resume around HITL approval);
+  `/resume` picker re-attaching in place via the PR-2 path (new
+  `ToolDispatcher.attach_session`); `/tools` over the PR-1 bus
+  (`list_tool_entries`); post-turn todo plan panel; `/cost` best-effort on
+  `get_session_token_stats`/`estimate_session_cost`.  Key finding recorded
+  on the F2 card: llmcore tools+streaming don't combine, so only
+  `tools=None` chats stream and `run_turn` breaks after a streamed response
+  (stale raw-response cache would re-execute tools).  Suite after: wairu
+  **1104 passed, 5 skipped**, ruff clean.
