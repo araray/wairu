@@ -1,0 +1,333 @@
+# src/wairu/cli/commands/print_cmd.py
+"""
+Wairu Print Command — Headless/CI Mode (F11)
+
+``wairu -p "PROMPT"`` runs ONE agentic turn (chat → tool calls → tool
+results → final text) through the same :class:`ToolDispatcher` machinery
+as the REPL, then exits.  No interactive UI, no prompt_toolkit: tool
+approval comes from a declarative policy
+(:mod:`wairu.sessions.approval_policy`) driven by ``--permission-mode``
+and ``--allowed-tools``.
+
+Usage:
+    wairu -p "summarize the failing tests"
+    wairu -p - < prompt.txt
+    git diff | wairu -p "review this diff" --output-format json
+    wairu -p "fix lint" --allowed-tools run_command --permission-mode default
+
+Output formats:
+    text  Final assistant text on stdout (default).
+    json  One JSON object: {"response", "session_id", "turns",
+          "tokens_used", "tool_calls": [{"name", "approved", "ok"}]}.
+
+Exit codes:
+    0  success
+    1  fatal error (bad flags, empty prompt, turn failure)
+    3  provider / llmcore unavailable
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from wairu.sessions.approval_policy import build_approval_callback
+from wairu.sessions.tool_dispatch import ApprovalCallback, ToolDispatcher, ToolTurnResult
+
+logger = logging.getLogger(__name__)
+
+EXIT_OK = 0
+EXIT_FATAL = 1
+EXIT_PROVIDER_UNAVAILABLE = 3
+
+#: Valid values for ``--output-format``.
+OUTPUT_FORMATS: tuple[str, ...] = ("text", "json")
+
+HEADLESS_SYSTEM_PROMPT = (
+    "You are Wairu, an AI coding assistant running in non-interactive "
+    "(headless) mode. Complete the user's request in a single turn, using "
+    "the available tools when needed. There is no human available for "
+    "follow-up questions — state any assumptions explicitly and produce "
+    "your best complete answer."
+)
+
+
+def print_command(
+    prompt: str,
+    config: Optional[Path] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    output_format: str = "text",
+    allowed_tools: Optional[str] = None,
+    permission_mode: str = "default",
+    early_config: Optional[dict[str, Any]] = None,
+) -> int:
+    """Run one headless agentic turn and return a process exit code.
+
+    Args:
+        prompt: The user prompt; ``"-"`` reads it from stdin, and piped
+            stdin content is appended to a literal prompt.
+        config: Path to configuration file (same chain as ``wairu run``).
+        provider: LLM provider override.
+        model: Model override.
+        output_format: ``"text"`` or ``"json"``.
+        allowed_tools: Comma-separated tool names auto-approved by policy.
+        permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
+        early_config: Pre-loaded config dict (to avoid re-loading).
+
+    Returns:
+        Process exit code (0 ok, 1 fatal, 3 provider/llmcore unavailable).
+    """
+    if output_format not in OUTPUT_FORMATS:
+        print(
+            f"Error: invalid --output-format {output_format!r} "
+            f"(choose from: {', '.join(OUTPUT_FORMATS)})",
+            file=sys.stderr,
+        )
+        return EXIT_FATAL
+
+    try:
+        approval_callback = build_approval_callback(permission_mode, allowed_tools)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_FATAL
+
+    resolved_prompt = _resolve_prompt(prompt)
+    if not resolved_prompt.strip():
+        print("Error: empty prompt", file=sys.stderr)
+        return EXIT_FATAL
+
+    # Resolve provider/model exactly like the run command: CLI flag first,
+    # then [wairu], then [llmcore] config sections.
+    early_config = early_config or {}
+    wairu_config = early_config.get("wairu", {})
+    llmcore_config = early_config.get("llmcore", {})
+    effective_provider = (
+        provider
+        or wairu_config.get("default_provider")
+        or llmcore_config.get("default_provider")
+    )
+    effective_model = (
+        model or wairu_config.get("default_model") or llmcore_config.get("default_model")
+    )
+
+    try:
+        return asyncio.run(
+            _run_headless(
+                prompt=resolved_prompt,
+                config=config,
+                provider=effective_provider,
+                model=effective_model,
+                output_format=output_format,
+                approval_callback=approval_callback,
+            )
+        )
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
+    except Exception as e:
+        logger.exception("Headless run failed")
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_FATAL
+
+
+async def _run_headless(
+    prompt: str,
+    config: Optional[Path],
+    provider: Optional[str],
+    model: Optional[str],
+    output_format: str,
+    approval_callback: ApprovalCallback,
+) -> int:
+    """Async core of the headless turn: wire llmcore + tools, run, print."""
+    session_id = f"headless-{uuid.uuid4().hex[:8]}"
+
+    try:
+        llmcore = await _create_llmcore(config, provider, model)
+    except Exception as e:
+        print(f"Error: llmcore/provider unavailable: {e}", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
+    if llmcore is None:
+        print("Error: llmcore/provider unavailable", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
+
+    registry: Optional[Any] = None
+    try:
+        registry, tools = await _load_tools(llmcore, session_id)
+
+        dispatcher = ToolDispatcher(
+            llmcore,
+            session_id,
+            provider=provider,
+            model=model,
+            tools=tools,
+            approval_callback=approval_callback,
+            # Single-turn mode: feed denials back so the model can still
+            # produce a final answer within this turn (REPL semantics).
+            defer_pending_approvals=False,
+        )
+
+        try:
+            turn = await dispatcher.run_turn(prompt, _build_system_prompt(tools))
+        except Exception as e:
+            logger.exception("Headless turn failed")
+            print(f"Error: {e}", file=sys.stderr)
+            return EXIT_PROVIDER_UNAVAILABLE if _is_provider_error(e) else EXIT_FATAL
+
+        if output_format == "json":
+            payload = {
+                "response": turn.response_text,
+                "session_id": session_id,
+                "turns": 1,
+                "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
+                "tool_calls": _summarize_tool_calls(turn),
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(turn.response_text)
+        return EXIT_OK
+    finally:
+        if registry is not None:
+            try:
+                await registry.notify_session_end(session_id)
+                await registry.shutdown()
+            except Exception as e:
+                logger.debug("Headless plugin shutdown error: %s", e)
+        try:
+            await llmcore.close()
+        except Exception as e:
+            logger.debug("Headless llmcore close error (safe to ignore): %s", e)
+
+
+def _resolve_prompt(prompt: str) -> str:
+    """Combine the ``-p`` argument with piped stdin content.
+
+    ``"-"`` means the whole prompt comes from stdin.  Otherwise, when
+    stdin is piped (not a TTY), its content is appended to the literal
+    prompt as extra context — e.g. ``git diff | wairu -p "review this"``.
+    """
+    stdin_text = ""
+    try:
+        if prompt == "-" or not sys.stdin.isatty():
+            stdin_text = sys.stdin.read()
+    except Exception:  # stdin closed/unreadable — treat as no piped input
+        stdin_text = ""
+
+    if prompt == "-":
+        return stdin_text.strip()
+    stdin_text = stdin_text.strip()
+    if stdin_text:
+        return f"{prompt}\n\n{stdin_text}"
+    return prompt
+
+
+async def _create_llmcore(
+    config: Optional[Path],
+    provider: Optional[str],
+    model: Optional[str],
+) -> Any:
+    """Create the LLMCore instance (module-level indirection for tests).
+
+    Follows the same config-loading path as the REPL: LLMCore loads its
+    configuration via confy internally, with CLI provider/model flags
+    applied as config overrides.
+    """
+    from llmcore.api import LLMCore
+
+    config_overrides: dict[str, Any] = {}
+    if provider:
+        config_overrides["llmcore.default_provider"] = provider
+    if model:
+        config_overrides["llmcore.default_model"] = model
+
+    return await LLMCore.create(
+        config_file_path=str(config) if config else None,
+        config_overrides=config_overrides or None,
+    )
+
+
+async def _load_tools(llmcore: Any, session_id: str) -> tuple[Optional[Any], list[Any]]:
+    """Load the builtin plugin toolset (module-level indirection for tests).
+
+    Best-effort: returns ``(registry, tools)``, or ``(None, [])`` on any
+    failure, in which case the turn runs as plain chat without tools.
+    """
+    try:
+        from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
+
+        registry = PluginRegistry(auto_enable_builtin=True)
+        await registry.discover_and_load()
+        await registry.notify_session_start(session_id)
+        inject_llmcore_into_plugins(registry, llmcore)
+        return registry, registry.get_all_tools()
+    except Exception as e:
+        logger.warning("Headless plugin load failed (running without tools): %s", e)
+        return None, []
+
+
+def _build_system_prompt(tools: list[Any]) -> str:
+    """Build the headless system prompt, including the tool list block."""
+    if tools:
+        try:
+            from wairu.plugins.registry import format_tools_for_prompt
+
+            block = format_tools_for_prompt(tools)
+            if block:
+                return f"{HEADLESS_SYSTEM_PROMPT}\n\n{block}"
+        except Exception as e:
+            logger.debug("Headless tool-prompt build failed: %s", e)
+    return HEADLESS_SYSTEM_PROMPT
+
+
+def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
+    """Flatten a turn's tool activity into ``{name, approved, ok}`` records.
+
+    Executed tools were either approval-free or policy-approved; denied
+    (pending) ones were gated and rejected by the policy.
+    """
+    calls: list[dict[str, Any]] = [
+        {
+            "name": executed.get("tool_name"),
+            "approved": True,
+            "ok": bool(executed.get("success")),
+        }
+        for executed in turn.tools_executed
+    ]
+    calls.extend(
+        {"name": pending.get("tool_name"), "approved": False, "ok": False}
+        for pending in turn.pending_approvals
+    )
+    return calls
+
+
+async def _tokens_used(llmcore: Any, session_id: str) -> int:
+    """Best-effort token count for the turn (0 when unavailable)."""
+    try:
+        stats = await llmcore.get_session_token_stats(session_id)
+        total = int(getattr(stats, "total_tokens", 0) or 0)
+        if total:
+            return total
+    except Exception:
+        pass
+    try:
+        info = llmcore.get_last_interaction_context_info(session_id)
+        return int(getattr(info, "total_tokens", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _is_provider_error(exc: Exception) -> bool:
+    """True when *exc* is an llmcore ProviderError (exit code 3)."""
+    try:
+        from llmcore.exceptions import ProviderError
+    except ImportError:
+        return False
+    return isinstance(exc, ProviderError)
+
+
+__all__ = ["print_command"]

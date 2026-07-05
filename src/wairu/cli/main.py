@@ -240,6 +240,41 @@ def main_callback(
         "--debug",
         help="Enable debug output.",
     ),
+    print_prompt: Optional[str] = typer.Option(
+        None,
+        "--print",
+        "-p",
+        help=(
+            "Headless mode: run ONE agentic turn with PROMPT and exit. "
+            "Use '-' to read the prompt from stdin; piped stdin is appended "
+            "to a literal prompt."
+        ),
+    ),
+    output_format: str = typer.Option(
+        "text",
+        "--output-format",
+        help="Headless output format: text or json.",
+    ),
+    allowed_tools: Optional[str] = typer.Option(
+        None,
+        "--allowed-tools",
+        help="Headless mode: comma-separated tool names to auto-approve.",
+    ),
+    permission_mode: str = typer.Option(
+        "default",
+        "--permission-mode",
+        help="Headless approval policy: default, allow-low, deny-all, or approve-all.",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        help="LLM provider (headless mode).",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="Model to use (headless mode).",
+    ),
 ) -> None:
     """
     Wairu - Agentic CLI for AI-assisted development.
@@ -249,6 +284,9 @@ def main_callback(
 
     [bold]Autonomous Mode[/bold]:
         wairu fly "Your goal here"
+
+    [bold]Headless Mode[/bold] (one turn, then exit):
+        wairu -p "Your prompt" --output-format json
 
     [bold]Background Daemon[/bold]:
         wairu daemon start
@@ -265,6 +303,27 @@ def main_callback(
 
     # Also store loaded config to avoid re-loading
     ctx.obj["early_config"] = _load_toml_config(config)
+
+    # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
+    if print_prompt is not None:
+        if ctx.invoked_subcommand is not None:
+            console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
+            raise typer.Exit(1)
+
+        from wairu.cli.commands.print_cmd import print_command
+
+        raise typer.Exit(
+            print_command(
+                prompt=print_prompt,
+                config=config,
+                provider=provider,
+                model=model,
+                output_format=output_format,
+                allowed_tools=allowed_tools,
+                permission_mode=permission_mode,
+                early_config=ctx.obj["early_config"],
+            )
+        )
 
     # If no command specified, default to 'run'
     if ctx.invoked_subcommand is None:
