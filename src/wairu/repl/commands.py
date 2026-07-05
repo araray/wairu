@@ -97,7 +97,7 @@ class REPLCommandHandler:
   [dim]/goal clear[/dim]      Clear current goal
 [cyan]/status, /s[/cyan]       Show session status
 [cyan]/clear, /cls[/cyan]      Clear the screen
-[cyan]/history[/cyan]          Show command history
+[cyan]/history[/cyan]          Show conversation history
 [cyan]/session[/cyan]          Show session info
 [cyan]/save[/cyan]             Save current session
 [cyan]/model[/cyan]            Show or change model
@@ -202,7 +202,28 @@ class REPLCommandHandler:
         return True
 
     async def _cmd_history(self, args: str) -> bool:
-        """Show command history."""
+        """Show conversation history (transcript), falling back to command history.
+
+        On a resumed session the transcript includes turns restored from the
+        llmcore session — the source of truth for transcripts (PR-2).
+        """
+        from rich.markup import escape
+
+        get_transcript = getattr(self.session, "get_transcript", None)
+        transcript = get_transcript() if callable(get_transcript) else []
+
+        if isinstance(transcript, list) and transcript:
+            console.print("\n[bold]Conversation History:[/bold]")
+            for i, turn in enumerate(transcript[-20:], 1):
+                role = str(turn.get("role", "?"))
+                content = " ".join(str(turn.get("content", "")).split())
+                if len(content) > 120:
+                    content = content[:117] + "..."
+                style = "cyan" if role == "user" else "green"
+                console.print(f"  {i}. [{style}]{role}[/{style}]: {escape(content)}")
+            console.print()
+            return True
+
         history_path = self.session.get_history_path()
 
         if history_path.exists():

@@ -334,3 +334,175 @@ class TestSessionPersistence:
 
         assert session._turn_count == 25
         assert session._tokens_used == 10000
+
+
+class TestLLMCoreTranscripts:
+    """PR-2: the llmcore session is the source of truth for REPL transcripts."""
+
+    @staticmethod
+    def _make_session(tmp_path, session_id="rt-test", **kwargs):
+        s = REPLSession(session_id=session_id, enable_tui=False, **kwargs)
+        s._data_dir = tmp_path
+        s._session_dir = tmp_path / "sessions"
+        s._session_dir.mkdir(parents=True, exist_ok=True)
+        s._history_file = tmp_path / "history"
+        return s
+
+    @staticmethod
+    def _write_session_file(session, payload: dict) -> None:
+        import json
+
+        path = session._session_dir / f"{session.session_id}.json"
+        path.write_text(json.dumps(payload))
+
+    @staticmethod
+    def _read_session_file(session) -> dict:
+        import json
+
+        path = session._session_dir / f"{session.session_id}.json"
+        return json.loads(path.read_text())
+
+    @staticmethod
+    def _mock_llmcore_with_history():
+        """Mock LLMCore whose get_session returns a stored transcript."""
+        from types import SimpleNamespace
+
+        messages = [
+            SimpleNamespace(role="system", content="be helpful", timestamp=None),
+            SimpleNamespace(role="user", content="hello there", timestamp=None),
+            SimpleNamespace(role="assistant", content="hi! how can I help?", timestamp=None),
+            SimpleNamespace(role="tool", content='{"result": "ok"}', timestamp=None),
+            SimpleNamespace(role="user", content="list files", timestamp=None),
+            SimpleNamespace(role="assistant", content="a.py and b.py", timestamp=None),
+        ]
+        chat_session = SimpleNamespace(id="rt-test", messages=messages)
+        llmcore = MagicMock()
+        llmcore.get_session = AsyncMock(return_value=chat_session)
+        return llmcore
+
+    @pytest.mark.asyncio
+    async def test_save_resume_round_trip(self, tmp_path):
+        """Save records the llmcore session id; resume rebuilds the transcript."""
+        # First run: save the session file.
+        s1 = self._make_session(tmp_path)
+        s1._turn_count = 2
+        s1._tokens_used = 42
+        await s1._save_session()
+
+        data = self._read_session_file(s1)
+        assert data["llmcore_session_id"] == "rt-test"
+        assert data["started_at"]
+        assert data["turn_count"] == 2
+
+        # Second run: resume against a mock llmcore holding the transcript.
+        s2 = self._make_session(tmp_path)
+        s2._llmcore = self._mock_llmcore_with_history()
+        assert await s2._session_exists("rt-test") is True
+
+        await s2._restore_session()
+
+        s2._llmcore.get_session.assert_awaited_once_with("rt-test")
+        assert s2.llmcore_session_id == "rt-test"
+        transcript = s2.get_transcript()
+        # system/tool plumbing is excluded from the visible transcript
+        assert [t["role"] for t in transcript] == ["user", "assistant", "user", "assistant"]
+        assert transcript[0]["content"] == "hello there"
+        assert transcript[-1]["content"] == "a.py and b.py"
+        assert s2._turn_count == 2
+        assert s2._tokens_used == 42
+
+    @pytest.mark.asyncio
+    async def test_resume_attaches_to_recorded_llmcore_id(self, tmp_path):
+        """Resume attaches to the persisted llmcore session id, not a new one."""
+        s = self._make_session(tmp_path, session_id="wid")
+        self._write_session_file(
+            s,
+            {
+                "session_id": "wid",
+                "llmcore_session_id": "other-llm-id",
+                "turn_count": 1,
+                "tokens_used": 10,
+            },
+        )
+        s._llmcore = self._mock_llmcore_with_history()
+
+        await s._restore_session()
+
+        assert s.llmcore_session_id == "other-llm-id"
+        s._llmcore.get_session.assert_awaited_once_with("other-llm-id")
+
+    @pytest.mark.asyncio
+    async def test_old_format_file_tolerated(self, tmp_path):
+        """Old-format files (no llmcore_session_id) load without crashing."""
+        s = self._make_session(tmp_path, session_id="old-fmt")
+        self._write_session_file(
+            s, {"session_id": "old-fmt", "turn_count": 25, "tokens_used": 10000}
+        )
+
+        # llmcore has no stored session for this id — get_session raises.
+        s._llmcore = MagicMock()
+        s._llmcore.get_session = AsyncMock(side_effect=Exception("session not found"))
+
+        await s._restore_session()
+
+        assert s._turn_count == 25
+        assert s._tokens_used == 10000
+        assert s.llmcore_session_id == s.session_id
+        assert s.get_transcript() == []
+
+    @pytest.mark.asyncio
+    async def test_restore_without_llmcore(self, tmp_path):
+        """Restore still works when llmcore is unavailable (behaves as before)."""
+        s = self._make_session(tmp_path, session_id="no-llm")
+        self._write_session_file(s, {"session_id": "no-llm", "turn_count": 3, "tokens_used": 7})
+        s._llmcore = None
+
+        await s._restore_session()
+
+        assert s._turn_count == 3
+        assert s.get_transcript() == []
+
+    @pytest.mark.asyncio
+    async def test_chat_records_transcript_turns(self, tmp_path):
+        """Live turns are appended to the transcript as they happen."""
+        s = self._make_session(tmp_path)
+        s._run_cognitive_cycle = AsyncMock(return_value="the answer")
+
+        await s._chat("what is up?")
+
+        transcript = s.get_transcript()
+        assert transcript[0]["role"] == "user"
+        assert transcript[0]["content"] == "what is up?"
+        assert transcript[1]["role"] == "assistant"
+        assert transcript[1]["content"] == "the answer"
+
+    @pytest.mark.asyncio
+    async def test_plain_chat_uses_llmcore_session_id(self, tmp_path):
+        """The plain-chat fallback sends the llmcore session id, not the wairu id."""
+        s = self._make_session(tmp_path, session_id="wid")
+        s.llmcore_session_id = "llm-xyz"
+        s._tool_dispatcher = None
+        s._llmcore = MagicMock()
+        s._llmcore.chat = AsyncMock(return_value="ok")
+
+        out = await s._run_cognitive_cycle("hello")
+
+        assert out == "ok"
+        assert s._llmcore.chat.call_args.kwargs["session_id"] == "llm-xyz"
+
+    @pytest.mark.asyncio
+    async def test_history_command_shows_restored_turns(self, tmp_path, capsys):
+        """/history renders the transcript restored from llmcore."""
+        s = self._make_session(tmp_path)
+        s._llmcore = self._mock_llmcore_with_history()
+        self._write_session_file(s, {"session_id": "rt-test", "llmcore_session_id": "rt-test"})
+        await s._restore_session()
+
+        handler = REPLCommandHandler(s)
+        result = await handler.handle("/history")
+
+        assert result is True
+        out = capsys.readouterr().out
+        assert "Conversation History" in out
+        assert "hello there" in out
+        assert "a.py and b.py" in out

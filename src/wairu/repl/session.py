@@ -65,6 +65,11 @@ class REPLSession:
         self.provider = provider
         self.model = model
         self.session_id = session_id or str(uuid.uuid4())[:8]
+        # llmcore chat session id — the source of truth for transcripts
+        # (PR-2).  Defaults to the wairu session id; on resume it is
+        # re-attached from the persisted value so both runs append to the
+        # SAME llmcore session instead of forking a parallel one.
+        self.llmcore_session_id: str = self.session_id
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
@@ -82,6 +87,10 @@ class REPLSession:
         self._running = False
         self._turn_count = 0
         self._tokens_used = 0
+        self._started_at = datetime.now(timezone.utc).isoformat()
+        # Conversation turns for this run; on resume, seeded from the
+        # llmcore session so /history shows restored turns.
+        self._transcript: list[dict[str, Any]] = []
 
         # Data directory
         self._data_dir = Path.home() / ".local" / "share" / "wairu"
@@ -107,6 +116,11 @@ class REPLSession:
         # Load configuration
         await self._load_config()
 
+        # Restore an existing session BEFORE wiring the dispatcher so it
+        # attaches to the recorded llmcore session id (PR-2).
+        if await self._session_exists(self.session_id):
+            await self._restore_session()
+
         # Initialize llmcore components
         await self._init_llmcore()
 
@@ -121,10 +135,6 @@ class REPLSession:
             history=FileHistory(str(self._history_file)),
             auto_suggest=AutoSuggestFromHistory(),
         )
-
-        # Try to restore existing session
-        if await self._session_exists(self.session_id):
-            await self._restore_session()
 
         self._initialized = True
         logger.info("REPL session initialized")
@@ -205,6 +215,7 @@ class REPLSession:
         This is the main interaction path with the Darwin agent.
         """
         self._turn_count += 1
+        self._record_turn("user", message)
 
         # Show thinking indicator if TUI enabled
         if self.enable_tui:
@@ -223,6 +234,7 @@ class REPLSession:
             # Display response
             if response:
                 display_assistant_message(response)
+                self._record_turn("assistant", response)
 
         except Exception as e:
             if self.enable_tui:
@@ -253,7 +265,7 @@ class REPLSession:
             try:
                 response = await self._llmcore.chat(
                     message=user_message,
-                    session_id=self.session_id,
+                    session_id=self.llmcore_session_id,
                     provider_name=self.provider,
                     model_name=self.model,
                     enable_rag=False,  # Disable RAG for simple chat
@@ -297,7 +309,7 @@ class REPLSession:
             tools = registry.get_all_tools()
             self._tool_dispatcher = ToolDispatcher(
                 self._llmcore,
-                self.session_id,
+                self.llmcore_session_id,
                 provider=self.provider,
                 model=self.model,
                 tools=tools,
@@ -408,6 +420,25 @@ class REPLSession:
         """Get the path to the history file."""
         return self._history_file
 
+    def get_transcript(self) -> list[dict[str, Any]]:
+        """Get the conversation transcript as ``{role, content, timestamp}`` dicts.
+
+        On a resumed session this includes the turns restored from the
+        llmcore session (the source of truth for transcripts) followed by
+        any turns from the current run.
+        """
+        return list(self._transcript)
+
+    def _record_turn(self, role: str, content: str) -> None:
+        """Append a conversation turn to the in-memory transcript."""
+        self._transcript.append(
+            {
+                "role": role,
+                "content": content,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
     def get_session_info(self) -> dict:
         """Get session information for status display."""
         # self.model and self.provider are set from effective values
@@ -433,6 +464,7 @@ class REPLSession:
 
         return {
             "session_id": self.session_id,
+            "llmcore_session_id": self.llmcore_session_id,
             "turn_count": self._turn_count,
             "tokens_used": self._tokens_used,
             "provider": effective_provider or "default",
@@ -532,7 +564,14 @@ class REPLSession:
         return session_file.exists()
 
     async def _restore_session(self) -> None:
-        """Restore an existing session."""
+        """Restore an existing session.
+
+        Reads the wairu session file, re-attaches to the recorded llmcore
+        session id (the source of truth for transcripts, PR-2), and rebuilds
+        the conversation transcript from ``LLMCore.get_session`` so the agent
+        resumes with real prior context.  Old-format files (without
+        ``llmcore_session_id``) restore counters only, exactly as before.
+        """
         import json
 
         session_file = self._session_dir / f"{self.session_id}.json"
@@ -540,28 +579,92 @@ class REPLSession:
         try:
             with open(session_file) as f:
                 data = json.load(f)
-
-            self._turn_count = data.get("turn_count", 0)
-            self._tokens_used = data.get("tokens_used", 0)
-
-            display_system_message(f"Resumed session: {self.session_id}")
-            logger.info(f"Restored session: {self.session_id}")
-
         except Exception as e:
             logger.warning(f"Failed to restore session: {e}")
+            return
+
+        self._turn_count = data.get("turn_count", 0)
+        self._tokens_used = data.get("tokens_used", 0)
+        if data.get("started_at"):
+            self._started_at = data["started_at"]
+        # Resume with the persisted provider/model unless overridden via CLI.
+        if not self.provider and data.get("provider"):
+            self.provider = data["provider"]
+        if not self.model and data.get("model"):
+            self.model = data["model"]
+
+        # New-format files record the llmcore session id; attach to it.
+        # Old-format files fall back to the wairu id (identical to before).
+        recorded = data.get("llmcore_session_id")
+        if recorded:
+            self.llmcore_session_id = recorded
+
+        await self._rebuild_transcript_from_llmcore()
+
+        display_system_message(f"Resumed session: {self.session_id}")
+        logger.info(f"Restored session: {self.session_id}")
+
+    async def _rebuild_transcript_from_llmcore(self) -> None:
+        """Rebuild the conversation transcript from llmcore's stored session.
+
+        Best-effort: any failure (llmcore unavailable, session id not found,
+        old-format file whose id has no stored transcript) leaves the
+        transcript empty and the REPL behaves exactly as it did before PR-2.
+        """
+        self._transcript = []
+        if self._llmcore is None:
+            return
+
+        try:
+            chat_session = await self._llmcore.get_session(self.llmcore_session_id)
+        except Exception as e:
+            logger.debug(f"No llmcore transcript for {self.llmcore_session_id}: {e}")
+            return
+
+        for message in getattr(chat_session, "messages", None) or []:
+            role = getattr(message, "role", None)
+            role = str(getattr(role, "value", role) or "")
+            if role not in ("user", "assistant"):
+                continue  # keep system/tool plumbing out of the visible transcript
+            timestamp = getattr(message, "timestamp", None)
+            self._transcript.append(
+                {
+                    "role": role,
+                    "content": str(getattr(message, "content", "") or ""),
+                    "timestamp": (
+                        timestamp.isoformat() if hasattr(timestamp, "isoformat") else timestamp
+                    ),
+                }
+            )
+
+        if self._transcript:
+            user_turns = sum(1 for turn in self._transcript if turn["role"] == "user")
+            self._turn_count = max(self._turn_count, user_turns)
+            logger.info(
+                "Restored %d transcript message(s) from llmcore session %s",
+                len(self._transcript),
+                self.llmcore_session_id,
+            )
 
     async def _save_session(self) -> None:
-        """Save session state."""
+        """Save session state.
+
+        The transcript itself lives in llmcore's session storage; this file
+        only records which llmcore session to re-attach to plus lightweight
+        display metadata.
+        """
         import json
 
         session_file = self._session_dir / f"{self.session_id}.json"
 
         data = {
             "session_id": self.session_id,
+            "llmcore_session_id": self.llmcore_session_id,
             "turn_count": self._turn_count,
             "tokens_used": self._tokens_used,
             "provider": self.provider,
             "model": self.model,
+            "started_at": self._started_at,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
