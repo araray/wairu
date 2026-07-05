@@ -95,21 +95,51 @@ jobs:
 
       # Full run: everything except the one smoke test that imports grimoire
       # directly (not a declared dependency, see above).
+      #
+      # Coverage ratchet: the full suite measured 76.308% total coverage on
+      # 2026-07-05, so the floor is that rounded down to a whole percent.
+      # Raise the floor when coverage rises; never lower it to make CI pass.
+      # Bare --cov picks up [tool.coverage.run] source from pyproject.toml.
+      #
+      # -rs + tee: the skip report is captured for the skip-visibility guard
+      # below. shell: bash gives pipefail, so pytest failures still fail the
+      # step despite the pipe.
       - name: Run tests (full)
         if: matrix.deps == 'full'
+        shell: bash
         run: |
-          pytest tests/ -q \
-            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke"
+          pytest tests/ -q -rs \
+            --cov --cov-fail-under=76 \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke" \
+            | tee pytest-output.txt
 
       # Minimal run: additionally deselect the two Darwin cross-repo smoke
       # tests that import semantiscan directly. Everything else (unit, cli,
       # daemon, integration) runs against mocks and stays green without the
       # [rag] extra — verified by blocking semantiscan/grimoire imports and
-      # running the full suite locally.
+      # running the full suite locally. No coverage gate here: the deselects
+      # would make the number a moving target; the full leg owns the ratchet.
       - name: Run tests (minimal)
         if: matrix.deps == 'minimal'
+        shell: bash
         run: |
-          pytest tests/ -q \
+          pytest tests/ -q -rs \
             --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_semantiscan_memory_backend_cross_repo_smoke" \
             --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_memory_editable_smoke" \
-            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke"
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke" \
+            | tee pytest-output.txt
+
+      # Skips must be visible, and a skip caused by a missing hard dependency
+      # is a broken environment, not an acceptable outcome: typer and llmcore
+      # are hard deps of wairu, so "typer not available" / "llmcore not
+      # available" skips mean the install above is silently broken. Keyed
+      # e2e skips (missing API keys, RUN_E2E_TESTS unset) remain allowed.
+      - name: Skip visibility guard
+        shell: bash
+        run: |
+          echo "=== pytest skip report ==="
+          grep '^SKIPPED' pytest-output.txt || echo "(no skipped tests)"
+          if grep '^SKIPPED' pytest-output.txt | grep -Ei 'typer not available|llmcore not available'; then
+            echo "::error::Tests skipped due to missing hard dependency (typer/llmcore) — the environment is broken."
+            exit 1
+          fi
