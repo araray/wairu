@@ -117,9 +117,12 @@ class TestInitCommand:
         assert result.exit_code == 0
         assert "init" in result.stdout.lower()
 
-    def test_init_creates_config(self, tmp_path):
+    def test_init_creates_config(self, tmp_path, monkeypatch):
         """Test init command creates config file."""
         config_path = tmp_path / "wairu" / "config.toml"
+        # Run outside any project so the F3 WAIRU.md step never writes to
+        # the developer's checkout (init generates WAIRU.md in cwd).
+        monkeypatch.chdir(tmp_path)
 
         # Patch where the function is imported/used in the init command
         with patch("wairu.config.get_user_config_path", return_value=config_path):
@@ -129,11 +132,12 @@ class TestInitCommand:
         assert config_path.exists()
         assert "created" in result.stdout.lower() or "✓" in result.stdout
 
-    def test_init_refuses_overwrite_without_force(self, tmp_path):
+    def test_init_refuses_overwrite_without_force(self, tmp_path, monkeypatch):
         """Test init refuses to overwrite existing config without --force."""
         config_path = tmp_path / "wairu" / "config.toml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text("# existing config")
+        monkeypatch.chdir(tmp_path)
 
         with patch("wairu.config.get_user_config_path", return_value=config_path):
             result = runner.invoke(app, ["init"])
@@ -141,11 +145,12 @@ class TestInitCommand:
         assert result.exit_code == 1
         assert "exists" in result.stdout.lower() or "already" in result.stdout.lower()
 
-    def test_init_overwrites_with_force(self, tmp_path):
+    def test_init_overwrites_with_force(self, tmp_path, monkeypatch):
         """Test init overwrites existing config with --force."""
         config_path = tmp_path / "wairu" / "config.toml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text("# old config")
+        monkeypatch.chdir(tmp_path)
 
         with patch("wairu.config.get_user_config_path", return_value=config_path):
             result = runner.invoke(app, ["init", "--force"])
@@ -155,9 +160,10 @@ class TestInitCommand:
         content = config_path.read_text()
         assert "[wairu]" in content
 
-    def test_init_creates_parent_directories(self, tmp_path):
+    def test_init_creates_parent_directories(self, tmp_path, monkeypatch):
         """Test init creates parent directories if they don't exist."""
         config_path = tmp_path / "deep" / "nested" / "wairu" / "config.toml"
+        monkeypatch.chdir(tmp_path)
 
         with patch("wairu.config.get_user_config_path", return_value=config_path):
             result = runner.invoke(app, ["init"])
