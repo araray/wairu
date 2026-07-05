@@ -131,8 +131,18 @@ class REPLSession:
         # Initialize plugins + tool dispatcher (enables tool calling in REPL)
         await self._init_plugins_and_dispatcher()
 
-        # Initialize command handler
+        # Initialize command handler (builtin commands + plugin-contributed
+        # commands via the WairuPlugin.get_commands() hook, F2).
         self._command_handler = REPLCommandHandler(self)
+        if self._plugin_registry is not None:
+            try:
+                added = await self._command_handler.register_plugin_commands(
+                    self._plugin_registry
+                )
+                if added:
+                    logger.info("Registered %d plugin REPL command(s)", added)
+            except Exception as e:
+                logger.warning(f"Plugin command registration skipped: {e}")
 
         # Initialize prompt toolkit session
         self._prompt_session = PromptSession(

@@ -240,6 +240,119 @@ class TestREPLCommandHandler:
         mock_manager.set_primary_goal.assert_called_once_with("Test goal")
 
 
+class TestCommandRegistry:
+    """F2: decorator-based command registry migration."""
+
+    @pytest.fixture
+    def handler(self):
+        mock_session = MagicMock()
+        mock_session.session_id = "test-session"
+        mock_session._goal_manager = None
+        return REPLCommandHandler(mock_session)
+
+    def test_all_builtin_commands_and_aliases_resolvable(self, handler):
+        """Every pre-refactor command name and alias resolves to a spec."""
+        expected = {
+            "help": "help",
+            "h": "help",
+            "?": "help",
+            "quit": "quit",
+            "exit": "quit",
+            "q": "quit",
+            "goal": "goal",
+            "g": "goal",
+            "status": "status",
+            "s": "status",
+            "clear": "clear",
+            "cls": "clear",
+            "history": "history",
+            "session": "session",
+            "save": "save",
+            "model": "model",
+        }
+        for token, canonical in expected.items():
+            spec = handler.registry.resolve(token)
+            assert spec is not None, f"/{token} did not resolve"
+            assert spec.name == canonical
+
+    def test_registry_preserves_definition_order(self, handler):
+        """/help lists commands in their historical order."""
+        names = [spec.name for spec in handler.registry.specs()]
+        prefix = ["help", "quit", "goal", "status", "clear", "history", "session", "save", "model"]
+        assert names[: len(prefix)] == prefix
+
+    def test_collision_first_registration_wins(self, handler):
+        """Registering a colliding name is refused with the original intact."""
+        from wairu.repl.commands import CommandSpec
+
+        original = handler.registry.resolve("help")
+        clash = CommandSpec(name="help", handler=lambda args: None, source="test")
+        assert handler.registry.register(clash) is False
+        assert handler.registry.resolve("help") is original
+
+    def test_alias_collision_refused_entirely(self, handler):
+        """A spec whose alias collides is not registered under any name."""
+        from wairu.repl.commands import CommandSpec
+
+        clash = CommandSpec(name="fresh", handler=lambda args: None, aliases=("q",))
+        assert handler.registry.register(clash) is False
+        assert handler.registry.resolve("fresh") is None
+
+    def test_help_lists_registered_commands(self, handler):
+        """The generated help text covers every registered command."""
+        text = handler._format_help()
+        for spec in handler.registry.specs():
+            assert f"/{spec.name}" in text
+
+    @pytest.mark.asyncio
+    async def test_plugin_commands_consumed(self, handler):
+        """register_plugin_commands wires plugin dict entries into the registry."""
+        from wairu.repl.commands import CommandSpec
+
+        calls = {}
+
+        async def ping(args):
+            calls["ping"] = args
+
+        def pong(session, args):  # sync, (session, args) shape
+            calls["pong"] = (session, args)
+            return False  # exits the REPL
+
+        plugin = MagicMock()
+        plugin.name = "demo"
+        plugin.get_commands = AsyncMock(
+            return_value={
+                "ping": ping,
+                "pong": CommandSpec(name="pong", handler=pong, aliases=("pg",), help="Pong!"),
+                "help": ping,  # collides with builtin — must be skipped
+            }
+        )
+        registry = MagicMock()
+        registry.get_enabled.return_value = [plugin]
+
+        added = await handler.register_plugin_commands(registry)
+
+        assert added == 2
+        assert await handler.handle("/ping hello") is True
+        assert calls["ping"] == "hello"
+        # alias resolves; two-parameter handler receives (session, args);
+        # explicit False return exits the REPL
+        assert await handler.handle("/pg now") is False
+        assert calls["pong"] == (handler.session, "now")
+        # builtin /help still resolves to the builtin handler
+        assert handler.registry.resolve("help").source == "builtin"
+
+    @pytest.mark.asyncio
+    async def test_plugin_get_commands_failure_is_nonfatal(self, handler):
+        plugin = MagicMock()
+        plugin.name = "broken"
+        plugin.get_commands = AsyncMock(side_effect=RuntimeError("boom"))
+        registry = MagicMock()
+        registry.get_enabled.return_value = [plugin]
+
+        assert await handler.register_plugin_commands(registry) == 0
+
+
 class TestREPLCommandParsing:
     """Test command parsing edge cases."""
 

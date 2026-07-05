@@ -419,10 +419,16 @@ class WairuPlugin(ABC):
     async def get_commands(self) -> dict[str, Any]:
         """Get REPL commands provided by this plugin.
 
-        Override to register custom REPL commands.
+        Override to register custom REPL commands.  Consumed at REPL init by
+        :meth:`wairu.repl.commands.REPLCommandHandler.register_plugin_commands`.
 
         Returns:
-            Dictionary mapping command names to handler callables.
+            Dictionary mapping command names (without the leading ``/``) to
+            either a handler callable (sync or async, taking ``(args)`` or
+            ``(session, args)``; returning exactly ``False`` exits the REPL)
+            or a full :class:`wairu.repl.commands.CommandSpec` for aliases
+            and help text.  Names that collide with existing commands are
+            skipped with a warning — builtins always win.
         """
         return {}
 

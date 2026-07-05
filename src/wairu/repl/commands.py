@@ -4,10 +4,19 @@ Wairu REPL Commands
 
 Handles REPL commands like /help, /goal, /status, /exit, etc.
 Commands are prefixed with / to distinguish from regular chat messages.
+
+Commands are declared with the :func:`command` decorator and collected in a
+:class:`CommandRegistry` (F2).  Plugins can contribute commands via the
+optional :meth:`~wairu.plugins.base.WairuPlugin.get_commands` hook, consumed
+at REPL init through :meth:`REPLCommandHandler.register_plugin_commands`.
 """
 
+from __future__ import annotations
+
+import inspect
 import logging
-from typing import TYPE_CHECKING, Callable
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from rich.console import Console
 from rich.panel import Panel
@@ -20,12 +29,121 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 
+# ---------------------------------------------------------------------------
+# Command registry (F2)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    """Declaration of one slash command.
+
+    Attributes:
+        name: Canonical command name (without the leading ``/``).
+        handler: The callable that executes the command.  Builtin handlers
+            are bound methods taking ``(args: str)``; plugin handlers may
+            take ``(args)`` or ``(session, args)`` (see
+            :meth:`REPLCommandHandler.register_plugin_commands`).  Sync or
+            async.  Returning exactly ``False`` exits the REPL; any other
+            return value (including ``None``) continues.
+        aliases: Alternative names resolving to the same command.
+        help: Help text.  The first line is the summary shown in ``/help``;
+            any further lines are rendered as dim detail lines below it.
+        source: Origin label — ``"builtin"`` or the contributing plugin name.
+    """
+
+    name: str
+    handler: Callable[..., Any]
+    aliases: tuple[str, ...] = ()
+    help: str = ""
+    source: str = "builtin"
+
+
+def command(
+    name: str,
+    *,
+    aliases: Sequence[str] = (),
+    help: str = "",  # noqa: A002 — mirrors CommandSpec.help; argparse-style API
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorator marking a :class:`REPLCommandHandler` method as a command.
+
+    The attached :class:`CommandSpec` is discovered (in definition order)
+    when the handler is instantiated, with the method bound to the instance.
+
+    Args:
+        name: Canonical command name (without ``/``).
+        aliases: Alternative names.
+        help: Help text (first line = summary, rest = detail lines).
+    """
+
+    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+        func._command_spec = CommandSpec(  # type: ignore[attr-defined]
+            name=name,
+            handler=func,
+            aliases=tuple(aliases),
+            help=help,
+        )
+        return func
+
+    return decorator
+
+
+@dataclass
+class CommandRegistry:
+    """Registry mapping command names (and aliases) to :class:`CommandSpec`.
+
+    Preserves registration order for ``/help`` rendering.  Lookups are
+    case-insensitive (names are stored lowercased).
+    """
+
+    _specs: list[CommandSpec] = field(default_factory=list)
+    _lookup: dict[str, CommandSpec] = field(default_factory=dict)
+
+    def register(self, spec: CommandSpec) -> bool:
+        """Register a command spec.
+
+        Returns:
+            ``True`` when registered; ``False`` when the name or any alias
+            collides with an existing command (nothing is registered and a
+            warning is logged — first registration wins).
+        """
+        keys = [spec.name.lower(), *(a.lower() for a in spec.aliases)]
+        taken = [k for k in keys if k in self._lookup]
+        if taken:
+            logger.warning(
+                "Command %r from %s collides with existing command(s) %s — skipped",
+                spec.name,
+                spec.source,
+                ", ".join(f"/{k}" for k in taken),
+            )
+            return False
+        self._specs.append(spec)
+        for key in keys:
+            self._lookup[key] = spec
+        return True
+
+    def resolve(self, token: str) -> CommandSpec | None:
+        """Resolve a command name or alias (case-insensitive)."""
+        return self._lookup.get(token.lower())
+
+    def specs(self) -> list[CommandSpec]:
+        """All registered specs in registration order."""
+        return list(self._specs)
+
+
+# ---------------------------------------------------------------------------
+# Command handler
+# ---------------------------------------------------------------------------
+
+
 class REPLCommandHandler:
     """
     Handler for REPL commands.
 
-    Manages a registry of commands and dispatches them based on user input.
-    Commands are case-insensitive and can have arguments.
+    Builds a :class:`CommandRegistry` from the methods decorated with
+    :func:`command` (builtins) and any plugin-contributed commands, and
+    dispatches command lines against it.  Commands are case-insensitive
+    and can have arguments.
 
     Args:
         session: The parent REPL session
@@ -33,24 +151,62 @@ class REPLCommandHandler:
 
     def __init__(self, session: "REPLSession"):
         self.session = session
-        self._commands: dict[str, Callable] = {
-            "help": self._cmd_help,
-            "h": self._cmd_help,
-            "?": self._cmd_help,
-            "quit": self._cmd_quit,
-            "exit": self._cmd_quit,
-            "q": self._cmd_quit,
-            "goal": self._cmd_goal,
-            "g": self._cmd_goal,
-            "status": self._cmd_status,
-            "s": self._cmd_status,
-            "clear": self._cmd_clear,
-            "cls": self._cmd_clear,
-            "history": self._cmd_history,
-            "session": self._cmd_session,
-            "save": self._cmd_save,
-            "model": self._cmd_model,
-        }
+        self.registry = CommandRegistry()
+        self._register_builtin_commands()
+
+    def _register_builtin_commands(self) -> None:
+        """Collect ``@command``-decorated methods in definition order."""
+        seen: set[str] = set()
+        for klass in reversed(type(self).__mro__):
+            for attr_name, attr in vars(klass).items():
+                spec = getattr(attr, "_command_spec", None)
+                if spec is None or attr_name in seen:
+                    continue
+                seen.add(attr_name)
+                self.registry.register(replace(spec, handler=getattr(self, attr_name)))
+
+    async def register_plugin_commands(self, plugin_registry: Any) -> int:
+        """Consume :meth:`WairuPlugin.get_commands` from all enabled plugins.
+
+        Each plugin may return a mapping of command name → handler, where
+        the handler is either a plain callable (sync or async, taking
+        ``(args)`` or ``(session, args)``) or a full :class:`CommandSpec`
+        (the dict key wins as canonical name).  Name collisions with
+        existing commands are skipped with a warning — builtins always win.
+
+        Args:
+            plugin_registry: A :class:`~wairu.plugins.registry.PluginRegistry`.
+
+        Returns:
+            Number of commands registered.
+        """
+        added = 0
+        for plugin in plugin_registry.get_enabled():
+            try:
+                commands = await plugin.get_commands()
+            except Exception as e:
+                logger.warning("Plugin %s get_commands() failed: %s", plugin.name, e)
+                continue
+            if not commands:
+                continue
+            for name, value in commands.items():
+                if isinstance(value, CommandSpec):
+                    spec = replace(value, name=str(name), source=plugin.name)
+                elif callable(value):
+                    spec = CommandSpec(
+                        name=str(name),
+                        handler=value,
+                        help=inspect.getdoc(value) or "",
+                        source=plugin.name,
+                    )
+                else:
+                    logger.warning(
+                        "Plugin %s command %r is not callable — skipped", plugin.name, name
+                    )
+                    continue
+                if self.registry.register(spec):
+                    added += 1
+        return added
 
     async def handle(self, command_line: str) -> bool:
         """
@@ -75,49 +231,95 @@ class REPLCommandHandler:
         args = parts[1] if len(parts) > 1 else ""
 
         # Look up command
-        handler = self._commands.get(cmd)
+        spec = self.registry.resolve(cmd)
 
-        if handler:
-            return await handler(args)
+        if spec is not None:
+            return await self._invoke(spec, args)
         else:
             console.print(f"[red]Unknown command: /{cmd}[/red]")
             console.print("[dim]Type /help to see available commands[/dim]")
             return True
 
+    async def _invoke(self, spec: CommandSpec, args: str) -> bool:
+        """Invoke a command handler, normalising signature and return value.
+
+        Handlers taking two positional parameters receive ``(session, args)``
+        (the plugin-friendly shape); one-parameter handlers receive
+        ``(args)`` (the builtin bound-method shape).  Only an explicit
+        ``False`` return exits the REPL.
+        """
+        handler = spec.handler
+        try:
+            positional = [
+                p
+                for p in inspect.signature(handler).parameters.values()
+                if p.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+        except (TypeError, ValueError):
+            positional = []
+
+        if len(positional) >= 2:
+            result = handler(self.session, args)
+        else:
+            result = handler(args)
+        if inspect.isawaitable(result):
+            result = await result
+        return result is not False
+
+    # ------------------------------------------------------------------
+    # Builtin commands
+    # ------------------------------------------------------------------
+
+    @command("help", aliases=("h", "?"), help="Show this help message")
     async def _cmd_help(self, args: str) -> bool:
         """Show help information."""
-        help_text = """
-[bold]REPL Commands[/bold]
-
-[cyan]/help, /h, /?[/cyan]     Show this help message
-[cyan]/quit, /exit, /q[/cyan]  Exit Wairu
-[cyan]/goal, /g[/cyan]         Manage goals
-  [dim]/goal[/dim]            Show current goal
-  [dim]/goal set <text>[/dim] Set a new goal
-  [dim]/goal clear[/dim]      Clear current goal
-[cyan]/status, /s[/cyan]       Show session status
-[cyan]/clear, /cls[/cyan]      Clear the screen
-[cyan]/history[/cyan]          Show conversation history
-[cyan]/session[/cyan]          Show session info
-[cyan]/save[/cyan]             Save current session
-[cyan]/model[/cyan]            Show or change model
-  [dim]/model[/dim]           Show current model
-  [dim]/model <name>[/dim]    Change to specified model
-
-[bold]Tips[/bold]
-• Just type normally to chat with the assistant
-• Use Tab for auto-completion
-• Use ↑/↓ arrows to navigate history
-• Press Ctrl+D to exit
-        """
-        console.print(Panel(help_text.strip(), title="Help", border_style="blue"))
+        console.print(Panel(self._format_help(), title="Help", border_style="blue"))
         return True
 
+    def _format_help(self) -> str:
+        """Render the command list (from the registry) plus usage tips."""
+        specs = self.registry.specs()
+        labels = [
+            ", ".join(f"/{n}" for n in (spec.name, *spec.aliases)) for spec in specs
+        ]
+        width = max((len(label) for label in labels), default=0) + 2
+
+        lines = ["[bold]REPL Commands[/bold]", ""]
+        for spec, label in zip(specs, labels, strict=True):
+            summary, *details = (spec.help or "").splitlines() or [""]
+            if spec.source != "builtin":
+                summary = f"{summary} [dim](plugin: {spec.source})[/dim]"
+            lines.append(f"[cyan]{label}[/cyan]{' ' * (width - len(label))}{summary}")
+            for detail in details:
+                lines.append(f"  [dim]{detail}[/dim]")
+
+        lines += [
+            "",
+            "[bold]Tips[/bold]",
+            "• Just type normally to chat with the assistant",
+            "• Use Tab for auto-completion",
+            "• Use ↑/↓ arrows to navigate history",
+            "• Press Ctrl+D to exit",
+        ]
+        return "\n".join(lines)
+
+    @command("quit", aliases=("exit", "q"), help="Exit Wairu")
     async def _cmd_quit(self, args: str) -> bool:
         """Exit the REPL."""
         console.print("[dim]Goodbye![/dim]")
         return False  # Signal to exit
 
+    @command(
+        "goal",
+        aliases=("g",),
+        help=(
+            "Manage goals\n"
+            "/goal            Show current goal\n"
+            "/goal set <text> Set a new goal\n"
+            "/goal clear      Clear current goal"
+        ),
+    )
     async def _cmd_goal(self, args: str) -> bool:
         """Manage goals."""
         if not args:
@@ -177,6 +379,7 @@ class REPLCommandHandler:
         else:
             console.print("[yellow]Goal manager not available[/yellow]")
 
+    @command("status", aliases=("s",), help="Show session status")
     async def _cmd_status(self, args: str) -> bool:
         """Show session status."""
         info = self.session.get_session_info()
@@ -196,11 +399,13 @@ class REPLCommandHandler:
         console.print()
         return True
 
+    @command("clear", aliases=("cls",), help="Clear the screen")
     async def _cmd_clear(self, args: str) -> bool:
         """Clear the screen."""
         console.clear()
         return True
 
+    @command("history", help="Show conversation history")
     async def _cmd_history(self, args: str) -> bool:
         """Show conversation history (transcript), falling back to command history.
 
@@ -246,6 +451,7 @@ class REPLCommandHandler:
             console.print("[dim]No history file yet[/dim]")
         return True
 
+    @command("session", help="Show session info")
     async def _cmd_session(self, args: str) -> bool:
         """Show session information."""
         console.print(f"\n[bold]Current Session:[/bold] {self.session.session_id}")
@@ -255,12 +461,21 @@ class REPLCommandHandler:
         )
         return True
 
+    @command("save", help="Save current session")
     async def _cmd_save(self, args: str) -> bool:
         """Save current session."""
         await self.session._save_session()
         console.print("[green]✓ Session saved[/green]")
         return True
 
+    @command(
+        "model",
+        help=(
+            "Show or change model\n"
+            "/model           Show current model\n"
+            "/model <name>    Change to specified model"
+        ),
+    )
     async def _cmd_model(self, args: str) -> bool:
         """Show or change model."""
         if not args:
@@ -276,4 +491,9 @@ class REPLCommandHandler:
         return True
 
 
-__all__ = ["REPLCommandHandler"]
+__all__ = [
+    "CommandRegistry",
+    "CommandSpec",
+    "REPLCommandHandler",
+    "command",
+]
