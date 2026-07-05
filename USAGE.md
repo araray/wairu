@@ -17,7 +17,7 @@ Comprehensive guide for using Wairu's interactive and autonomous modes.
 ### Prerequisites
 
 1. Python 3.11 or later
-2. llmcore >= 0.30.0 installed
+2. llmcore >= 0.49.14 installed
 3. At least one LLM provider configured (API key set)
 
 ### First Run
@@ -412,7 +412,7 @@ wairu run  # Creates new session
 **"GoalManager not available"**
 ```bash
 # Install llmcore with full dependencies
-pip install "llmcore[full]>=0.30.0"
+pip install "llmcore[full]>=0.49.14"
 ```
 
 ### Debug Mode
