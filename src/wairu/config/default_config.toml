@@ -146,7 +146,7 @@ base_delay = 1.0
 max_delay = 30.0
 
 # -----------------------------------------------------------------------------
-# Project intelligence (F3): WAIRU.md context injection
+# Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------
 [wairu.project]
 # When true, Wairu looks for a project context file (WAIRU.md by default) at
@@ -161,6 +161,11 @@ context_file = "WAIRU.md"
 # Maximum number of characters injected from the context file; longer files
 # are truncated with a marker. Set to 0 to disable the cap.
 max_chars = 8000
+
+# Also inject a short "Repository state" block (current branch, dirty-file
+# count, last 5 commit subjects) when the working directory is inside a git
+# repository. Silently skipped outside a git repo or when git is missing.
+git = true
 
 # -----------------------------------------------------------------------------
 # Optional Grimoire Live-Bind Integration

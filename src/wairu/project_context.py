@@ -1,16 +1,19 @@
 # src/wairu/project_context.py
 """
-Project intelligence: WAIRU.md context loading (F3).
+Project intelligence: WAIRU.md context loading + git awareness (F3).
 
 At session start (REPL and fly) Wairu looks for a project context file —
 ``WAIRU.md`` by default — in the working directory, walking up to the git
 repository root (or the filesystem root when not inside a git repo).  The
 nearest file wins.  Its content is injected into the system prompt as a
-clearly delimited section, capped at a configurable size.
+clearly delimited section, capped at a configurable size, together with a
+short "Repository state" block (current branch, dirty-file count, recent
+commit subjects) when inside a git repository.
 
 Everything here is best-effort: a missing/unreadable file, a disabled
-config section, or any unexpected failure degrades to "no project
-context" — never an error surfaced to the user.
+config section, a non-git directory, missing git, or any unexpected
+failure degrades to "no project context" — never an error surfaced to
+the user.
 
 Configured via ``[wairu.project]``::
 
@@ -18,11 +21,13 @@ Configured via ``[wairu.project]``::
     enabled = true
     context_file = "WAIRU.md"
     max_chars = 8000
+    git = true
 """
 
 from __future__ import annotations
 
 import logging
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -31,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONTEXT_FILE = "WAIRU.md"
 DEFAULT_MAX_CHARS = 8000
+GIT_TIMEOUT_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -38,15 +44,18 @@ class ProjectContextConfig:
     """Settings for project context injection, from ``[wairu.project]``.
 
     Attributes:
-        enabled: Master switch for the whole feature.
+        enabled: Master switch for the whole feature (context file + git).
         context_file: Name of the project context file to look for.
         max_chars: Cap on injected characters; longer files are truncated
             with a marker. ``0`` disables the cap.
+        git: Include the "Repository state" git block (branch, dirty-file
+            count, recent commits) alongside the context file.
     """
 
     enabled: bool = True
     context_file: str = DEFAULT_CONTEXT_FILE
     max_chars: int = DEFAULT_MAX_CHARS
+    git: bool = True
 
     @classmethod
     def from_config(cls, section: Optional[dict[str, Any]]) -> "ProjectContextConfig":
@@ -62,6 +71,7 @@ class ProjectContextConfig:
             enabled=bool(section.get("enabled", True)),
             context_file=context_file or DEFAULT_CONTEXT_FILE,
             max_chars=max(0, max_chars),
+            git=bool(section.get("git", True)),
         )
 
 
@@ -116,6 +126,63 @@ def load_context_text(path: Path, max_chars: int = DEFAULT_MAX_CHARS) -> Optiona
         )
         text = text[:max_chars].rstrip() + marker
     return text
+
+
+# ---------------------------------------------------------------------------
+# Git awareness
+# ---------------------------------------------------------------------------
+
+
+def _run_git(args: list[str], cwd: Path, timeout: float = GIT_TIMEOUT_SECONDS) -> Optional[str]:
+    """Run one git command; return stripped stdout, or ``None`` on any failure."""
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.debug("git %s skipped: %s", args, e)
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def collect_git_state(cwd: Path, timeout: float = GIT_TIMEOUT_SECONDS) -> Optional[str]:
+    """Best-effort snapshot of the repository state for prompt injection.
+
+    Returns a short multi-line block — current branch, dirty-file count,
+    and the last 5 commit subjects — or ``None`` when ``cwd`` is not
+    inside a git work tree or git is unavailable.  Each subprocess call
+    is bounded by ``timeout`` seconds.  Never raises.
+    """
+    inside = _run_git(["rev-parse", "--is-inside-work-tree"], cwd, timeout)
+    if inside != "true":
+        return None
+
+    lines: list[str] = []
+    branch = _run_git(["branch", "--show-current"], cwd, timeout)
+    if branch:
+        lines.append(f"Branch: {branch}")
+    else:
+        # Detached HEAD: fall back to a short commit id when one exists.
+        head = _run_git(["rev-parse", "--short", "HEAD"], cwd, timeout)
+        lines.append(f"Branch: (detached at {head})" if head else "Branch: (no commits yet)")
+
+    status = _run_git(["status", "--porcelain"], cwd, timeout)
+    if status is not None:
+        dirty = sum(1 for line in status.splitlines() if line.strip())
+        lines.append(f"Uncommitted changes: {dirty} file(s)")
+
+    log = _run_git(["log", "-5", "--pretty=format:%s"], cwd, timeout)
+    if log:
+        lines.append("Recent commits:")
+        lines.extend(f"  - {subject}" for subject in log.splitlines() if subject.strip())
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -368,8 +435,9 @@ def build_project_context_block(
 ) -> str:
     """Assemble the delimited project-context section for a system prompt.
 
-    Returns ``""`` when the feature is disabled or when there is nothing
-    to inject.  Never raises.
+    Combines the nearest context file (if any) with the git "Repository
+    state" block (if inside a git repo).  Returns ``""`` when the feature
+    is disabled or when there is nothing to inject.  Never raises.
 
     Args:
         cwd: Directory to start from; defaults to the process working dir.
@@ -400,16 +468,28 @@ def build_project_context_block(
     except Exception as e:
         logger.debug("Project context file skipped: %s", e)
 
+    if config.git:
+        try:
+            git_state = collect_git_state(base)
+            if git_state:
+                parts.append(
+                    f"--- Repository state ---\n{git_state}\n--- End repository state ---"
+                )
+        except Exception as e:
+            logger.debug("Git context skipped: %s", e)
+
     return "\n\n".join(parts)
 
 
 __all__ = [
     "DEFAULT_CONTEXT_FILE",
     "DEFAULT_MAX_CHARS",
+    "GIT_TIMEOUT_SECONDS",
     "PROJECT_MARKERS",
     "ProjectContextConfig",
     "ProjectInfo",
     "build_project_context_block",
+    "collect_git_state",
     "detect_project_info",
     "find_context_file",
     "generate_wairu_md",

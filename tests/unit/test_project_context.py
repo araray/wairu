@@ -1,11 +1,13 @@
 # tests/unit/test_project_context.py
 """
-Unit tests for F3 project intelligence: WAIRU.md context loading and
-system prompt injection (REPL + fly).
+Unit tests for F3 project intelligence: WAIRU.md context loading, git
+awareness, and system prompt injection (REPL + fly).
 """
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -15,6 +17,7 @@ from wairu.project_context import (
     DEFAULT_CONTEXT_FILE,
     ProjectContextConfig,
     build_project_context_block,
+    collect_git_state,
     detect_project_info,
     find_context_file,
     generate_wairu_md,
@@ -173,6 +176,97 @@ class TestBuildProjectContextBlock:
         (tmp_path / "WAIRU.md").write_text("from cwd")
         monkeypatch.chdir(tmp_path)
         assert "from cwd" in build_project_context_block()
+
+
+requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        env={
+            "PATH": "/usr/bin:/bin:/usr/local/bin",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "HOME": str(repo),  # isolate from user gitconfig
+        },
+    )
+
+
+@pytest.fixture
+def scratch_repo(tmp_path):
+    """A real git repo with two commits and one dirty file."""
+    repo = tmp_path / "scratch"
+    repo.mkdir()
+    _git(repo, "init", "--initial-branch=feature/ctx")
+    (repo / "a.txt").write_text("one")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-m", "first commit subject")
+    (repo / "b.txt").write_text("two")
+    _git(repo, "add", "b.txt")
+    _git(repo, "commit", "-m", "second commit subject")
+    (repo / "a.txt").write_text("changed but not committed")
+    return repo
+
+
+@requires_git
+class TestCollectGitState:
+    """Best-effort git 'Repository state' block."""
+
+    def test_scratch_repo_state(self, scratch_repo):
+        state = collect_git_state(scratch_repo)
+        assert state is not None
+        assert "Branch: feature/ctx" in state
+        assert "Uncommitted changes: 1 file(s)" in state
+        assert "Recent commits:" in state
+        assert "  - second commit subject" in state
+        assert "  - first commit subject" in state
+        # Newest first.
+        assert state.index("second commit subject") < state.index("first commit subject")
+
+    def test_non_git_dir_returns_none(self, tmp_path):
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        assert collect_git_state(plain) is None
+
+    def test_git_missing_returns_none(self, scratch_repo, monkeypatch):
+        def _no_git(*args, **kwargs):
+            raise FileNotFoundError("git not found")
+
+        monkeypatch.setattr("wairu.project_context.subprocess.run", _no_git)
+        assert collect_git_state(scratch_repo) is None
+
+    def test_block_includes_repository_state(self, scratch_repo):
+        (scratch_repo / "WAIRU.md").write_text("project notes")
+        block = build_project_context_block(cwd=scratch_repo)
+        assert "--- Project context (WAIRU.md) ---" in block
+        assert "--- Repository state ---" in block
+        assert "Branch: feature/ctx" in block
+        assert "--- End repository state ---" in block
+
+    def test_git_block_without_context_file(self, scratch_repo):
+        block = build_project_context_block(cwd=scratch_repo)
+        assert "--- Repository state ---" in block
+        assert "Project context" not in block
+
+    def test_git_key_disables_repository_state(self, scratch_repo):
+        (scratch_repo / "WAIRU.md").write_text("project notes")
+        block = build_project_context_block(cwd=scratch_repo, config={"git": False})
+        assert "project notes" in block
+        assert "Repository state" not in block
+
+    def test_non_git_dir_silent_skip_in_block(self, tmp_path):
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        (plain / "WAIRU.md").write_text("still injected")
+        block = build_project_context_block(cwd=plain)
+        assert "still injected" in block
+        assert "Repository state" not in block
 
 
 class TestDetectProjectInfo:

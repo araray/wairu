@@ -971,7 +971,7 @@ class AutonomousSession:
         return section if isinstance(section, dict) else {}
 
     def _build_project_context_block(self) -> str:
-        """Load the F3 project context block (WAIRU.md) for this session.
+        """Load the F3 project context block (WAIRU.md + git state) once.
 
         Reads ``[wairu.project]`` (missing → defaults) and walks up from
         the working directory for the context file.  Best-effort: any

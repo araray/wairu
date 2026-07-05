@@ -448,7 +448,7 @@ class REPLSession:
                 renderer.resume()
 
     def _build_project_context_block(self) -> str:
-        """Load the F3 project context block (WAIRU.md) for this session.
+        """Load the F3 project context block (WAIRU.md + git state) once.
 
         Reads the ``[wairu.project]`` config section (missing → defaults)
         and walks up from the working directory for the context file.
