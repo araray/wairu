@@ -867,10 +867,14 @@ def init(
     ),
 ) -> None:
     """
-    Initialize wairu configuration.
+    Initialize wairu configuration and project context.
 
-    Creates a configuration file at ~/.config/wairu/config.toml
-    with all available options documented.
+    Creates a configuration file at ~/.config/wairu/config.toml with all
+    available options documented. When the current directory looks like a
+    project (git repo or a build manifest such as pyproject.toml or
+    package.json), also generates a WAIRU.md project context file (F3) —
+    injected into every session started inside the project. An existing
+    WAIRU.md is never overwritten, even with --force.
 
     [bold]Examples:[/bold]
         wairu init
@@ -879,29 +883,54 @@ def init(
     import shutil
 
     from wairu.config import get_default_config_path, get_user_config_path
+    from wairu.project_context import looks_like_project, write_wairu_md
 
     default_config = get_default_config_path()
     user_config = get_user_config_path()
+    created_any = False
 
-    # Check if user config exists
+    # --- User configuration -------------------------------------------------
     if user_config.exists() and not force:
         console.print(f"[yellow]Configuration already exists:[/yellow] {user_config}")
         console.print("[dim]Use --force to overwrite[/dim]")
+    elif not default_config.exists():
+        console.print("[red]Error:[/red] Default configuration not found in package")
         raise typer.Exit(1)
-
-    # Create config directory
-    user_config.parent.mkdir(parents=True, exist_ok=True)
-
-    # Copy default config
-    if default_config.exists():
+    else:
+        user_config.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(default_config, user_config)
+        created_any = True
         console.print(f"[green]✓ Configuration created:[/green] {user_config}")
         console.print("\n[dim]Edit this file to customize your settings.[/dim]")
         console.print("[dim]API keys should be set via environment variables:[/dim]")
         console.print("[dim]  export ANTHROPIC_API_KEY=sk-ant-...[/dim]")
         console.print("[dim]  export OPENAI_API_KEY=sk-...[/dim]")
+
+    # --- Project context (F3) ------------------------------------------------
+    project_dir = Path.cwd()
+    if looks_like_project(project_dir):
+        try:
+            created = write_wairu_md(project_dir)
+        except OSError as e:
+            console.print(f"[yellow]Could not write WAIRU.md:[/yellow] {e}")
+        else:
+            if created is not None:
+                created_any = True
+                console.print(f"[green]✓ Project context created:[/green] {created}")
+                console.print(
+                    "[dim]Edit WAIRU.md — it is injected into every wairu session "
+                    "started in this project.[/dim]"
+                )
+            else:
+                console.print(
+                    f"[dim]WAIRU.md already present in {project_dir} — left untouched.[/dim]"
+                )
     else:
-        console.print("[red]Error:[/red] Default configuration not found in package")
+        console.print(
+            "[dim]No project detected in the current directory — skipping WAIRU.md.[/dim]"
+        )
+
+    if not created_any:
         raise typer.Exit(1)
 
 

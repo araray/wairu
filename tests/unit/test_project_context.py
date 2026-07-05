@@ -15,8 +15,12 @@ from wairu.project_context import (
     DEFAULT_CONTEXT_FILE,
     ProjectContextConfig,
     build_project_context_block,
+    detect_project_info,
     find_context_file,
+    generate_wairu_md,
     load_context_text,
+    looks_like_project,
+    write_wairu_md,
 )
 from wairu.repl.session import REPLSession
 from wairu.sessions.manager import AutonomousSession
@@ -169,6 +173,162 @@ class TestBuildProjectContextBlock:
         (tmp_path / "WAIRU.md").write_text("from cwd")
         monkeypatch.chdir(tmp_path)
         assert "from cwd" in build_project_context_block()
+
+
+class TestDetectProjectInfo:
+    """Manifest-driven language/tooling/command detection."""
+
+    def test_python_project(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "demo-proj"\n\n[tool.ruff]\nline-length = 100\n'
+            "\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n"
+        )
+        info = detect_project_info(tmp_path)
+        assert info.name == "demo-proj"
+        assert "Python" in info.languages
+        assert "pyproject.toml" in info.tooling
+        assert info.test_command == "pytest"
+        assert info.lint_command == "ruff check ."
+
+    def test_node_project(self, tmp_path):
+        (tmp_path / "package.json").write_text(
+            '{"name": "webapp", "scripts": {"test": "vitest", "lint": "eslint ."}}'
+        )
+        (tmp_path / "tsconfig.json").write_text("{}")
+        info = detect_project_info(tmp_path)
+        assert info.name == "webapp"
+        assert "TypeScript" in info.languages
+        assert info.test_command == "npm test"
+        assert info.lint_command == "npm run lint"
+
+    def test_npm_default_test_stub_ignored(self, tmp_path):
+        (tmp_path / "package.json").write_text(
+            '{"scripts": {"test": "echo \\"Error: no test specified\\" && exit 1"}}'
+        )
+        assert detect_project_info(tmp_path).test_command is None
+
+    def test_bare_directory_falls_back_to_dir_name(self, tmp_path):
+        info = detect_project_info(tmp_path)
+        assert info.name == tmp_path.resolve().name
+        assert info.languages == []
+        assert info.test_command is None
+
+    def test_malformed_manifests_are_ignored(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text("not [valid toml")
+        (tmp_path / "package.json").write_text("{broken json")
+        info = detect_project_info(tmp_path)
+        assert info.name == tmp_path.resolve().name
+
+
+class TestGenerateWairuMd:
+    """`wairu init` WAIRU.md generation."""
+
+    def test_generated_content(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "genproj"\n')
+        (tmp_path / "src" / "genproj").mkdir(parents=True)
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "node_modules").mkdir()  # must be skipped in the map
+        (tmp_path / ".git").mkdir()  # hidden — skipped too
+        content = generate_wairu_md(tmp_path)
+        assert content.startswith("# genproj")
+        assert "- Language: Python" in content
+        assert "- Test: `pytest`" in content
+        assert "src/\n  genproj/" in content
+        assert "tests/" in content
+        assert "node_modules" not in content
+        assert ".git" not in content
+        assert "## Conventions" in content
+
+    def test_write_creates_when_missing(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\n')
+        created = write_wairu_md(tmp_path)
+        assert created == tmp_path / "WAIRU.md"
+        assert created.read_text().startswith("# x")
+
+    def test_write_never_overwrites(self, tmp_path):
+        target = tmp_path / "WAIRU.md"
+        target.write_text("hand-written — precious")
+        assert write_wairu_md(tmp_path) is None
+        assert target.read_text() == "hand-written — precious"
+
+    def test_looks_like_project(self, tmp_path):
+        assert looks_like_project(tmp_path) is False
+        (tmp_path / "pyproject.toml").write_text("")
+        assert looks_like_project(tmp_path) is True
+
+
+class TestInitCommand:
+    """`wairu init` CLI: generates WAIRU.md alongside the user config."""
+
+    @pytest.fixture
+    def runner(self):
+        from typer.testing import CliRunner
+
+        return CliRunner()
+
+    @pytest.fixture
+    def app(self):
+        from wairu.cli.main import app
+
+        return app
+
+    @pytest.fixture
+    def user_config(self, tmp_path, monkeypatch):
+        """Point the user config path into the tmp dir."""
+        config_path = tmp_path / "config" / "config.toml"
+        monkeypatch.setattr(
+            "wairu.config.get_user_config_path", lambda: config_path
+        )
+        return config_path
+
+    def test_init_creates_config_and_wairu_md(
+        self, runner, app, user_config, tmp_path, monkeypatch
+    ):
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "pyproject.toml").write_text('[project]\nname = "initproj"\n')
+        monkeypatch.chdir(project)
+        result = runner.invoke(app, ["init"])
+        assert result.exit_code == 0
+        assert user_config.exists()
+        assert (project / "WAIRU.md").read_text().startswith("# initproj")
+
+    def test_init_skips_wairu_md_outside_projects(
+        self, runner, app, user_config, tmp_path, monkeypatch
+    ):
+        empty = tmp_path / "not-a-project"
+        empty.mkdir()
+        monkeypatch.chdir(empty)
+        result = runner.invoke(app, ["init"])
+        assert result.exit_code == 0
+        assert not (empty / "WAIRU.md").exists()
+
+    def test_init_never_overwrites_existing_wairu_md(
+        self, runner, app, user_config, tmp_path, monkeypatch
+    ):
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "pyproject.toml").write_text("")
+        (project / "WAIRU.md").write_text("precious")
+        monkeypatch.chdir(project)
+        result = runner.invoke(app, ["init", "--force"])
+        assert result.exit_code == 0
+        assert (project / "WAIRU.md").read_text() == "precious"
+
+    def test_init_exits_1_when_nothing_to_do(
+        self, runner, app, user_config, tmp_path, monkeypatch
+    ):
+        user_config.parent.mkdir(parents=True)
+        user_config.write_text("# existing config")
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "pyproject.toml").write_text("")
+        (project / "WAIRU.md").write_text("existing")
+        monkeypatch.chdir(project)
+        result = runner.invoke(app, ["init"])
+        assert result.exit_code == 1
+        assert user_config.read_text() == "# existing config"
+        assert (project / "WAIRU.md").read_text() == "existing"
 
 
 class TestREPLInjection:
