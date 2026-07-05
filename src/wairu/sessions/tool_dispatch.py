@@ -36,6 +36,13 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
+from wairu.sessions.context_window import (
+    ContextWindowPolicy,
+    HistoryTurn,
+    build_history_window,
+    count_text_tokens,
+    elision_marker,
+)
 from wairu.sessions.resilience import RetryPolicy, retry_call
 
 logger = logging.getLogger(__name__)
@@ -467,6 +474,16 @@ class ToolDispatcher:
         retry_policy: Backoff parameters applied to ``LLMCore.chat`` calls
             and transient tool-handler failures (R-1).  ``None`` uses the
             :class:`~wairu.sessions.resilience.RetryPolicy` defaults.
+        context_window: Optional sliding-window policy bounding what the
+            dispatcher replays per iteration (C-1).  When set, the dispatcher
+            keeps its own bounded ``(role, content)`` history and passes the
+            window explicitly to ``LLMCore.chat`` via
+            ``explicitly_staged_items`` with ``save_session=False`` — llmcore
+            then has no stored history to replay, so prompt tokens are
+            provably bounded by the policy caps.  Older turns are replaced
+            with a single ``"[N older turns elided]"`` marker.  When ``None``
+            (default, REPL mode), the legacy persistent-session behaviour is
+            unchanged.
     """
 
     def __init__(
@@ -480,6 +497,7 @@ class ToolDispatcher:
         approval_callback: Optional[ApprovalCallback] = None,
         defer_pending_approvals: bool = True,
         retry_policy: Optional[RetryPolicy] = None,
+        context_window: Optional[ContextWindowPolicy] = None,
     ) -> None:
         self._llmcore = llmcore
         self._session_id = session_id
@@ -491,6 +509,10 @@ class ToolDispatcher:
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         # P5: only send the system message on the first chat() of the session.
         self._system_message_sent = False
+        # C-1: dispatcher-managed bounded history (windowed mode only).
+        self._context_window = context_window
+        self._history: list[HistoryTurn] = []
+        self._dropped_turns = 0
 
     def set_tools(self, tools: list[Any]) -> None:
         """Replace the tool set (e.g. after a plugin is enabled/disabled)."""
@@ -630,7 +652,13 @@ class ToolDispatcher:
 
         Transient/rate-limit failures are retried with backoff per the
         dispatcher's retry policy (R-1); fatal errors propagate.
+
+        With a ``context_window`` policy the windowed path is used instead:
+        it bounds the replayed history per iteration (C-1).
         """
+        if self._context_window is not None:
+            return await self._windowed_chat(message, system_prompt, tools=tools)
+
         system_message = None if self._system_message_sent else system_prompt
 
         async def _do_chat() -> Any:
@@ -648,6 +676,99 @@ class ToolDispatcher:
         response = await retry_call(_do_chat, policy=self._retry_policy)
         self._system_message_sent = True
         return response
+
+    async def _windowed_chat(
+        self,
+        message: str,
+        system_prompt: str,
+        *,
+        tools: Optional[list[Any]],
+    ) -> Any:
+        """Bounded-context ``LLMCore.chat`` call (C-1 sliding window).
+
+        Instead of letting llmcore replay the full stored session history,
+        the dispatcher keeps its own ``(role, content)`` history, selects
+        the most recent turns within the policy caps, and sends them
+        explicitly via ``explicitly_staged_items`` with
+        ``save_session=False``.  llmcore therefore never has stored history
+        to replay for this session id, and the prompt payload is provably
+        bounded by ``max_history_turns`` / ``max_history_tokens`` /
+        ``max_context_tokens`` (plus the constant-size system prompt and
+        the current message).
+
+        The system message is sent on **every** call — the llmcore-side
+        session is stateless here, so the P5 send-once optimisation does
+        not apply.  Retry semantics match the legacy path (R-1).
+        """
+        policy = self._context_window
+        assert policy is not None  # caller guards
+        reserved_tokens = count_text_tokens(system_prompt, model=self._model) + count_text_tokens(
+            message, model=self._model
+        )
+        window, elided = build_history_window(
+            self._history,
+            policy,
+            model=self._model,
+            reserved_tokens=reserved_tokens,
+        )
+        elided += self._dropped_turns
+        staged = self._window_to_staged_messages(window, elided)
+
+        async def _do_chat() -> Any:
+            return await self._llmcore.chat(
+                message=message,
+                session_id=self._session_id,
+                system_message=system_prompt,
+                provider_name=self._provider,
+                model_name=self._model,
+                enable_rag=False,
+                save_session=False,
+                tools=tools,
+                explicitly_staged_items=staged or None,
+            )
+
+        response = await retry_call(_do_chat, policy=self._retry_policy)
+        self._record_turn(message, str(response) if response else "")
+        return response
+
+    def _window_to_staged_messages(
+        self,
+        window: list[HistoryTurn],
+        elided_count: int,
+    ) -> list[Any]:
+        """Convert a history window into ``llmcore.models.Message`` items.
+
+        Prepends the single elision marker line when older turns were
+        dropped, so the model knows the conversation has a truncated past.
+        """
+        from llmcore.models import Message, Role
+
+        role_map = {"user": Role.USER, "assistant": Role.ASSISTANT, "system": Role.SYSTEM}
+        staged: list[Any] = []
+        if elided_count > 0:
+            staged.append(Message(role=Role.SYSTEM, content=elision_marker(elided_count)))
+        for role, content in window:
+            staged.append(Message(role=role_map.get(role, Role.USER), content=content))
+        return staged
+
+    def _record_turn(self, user_message: str, assistant_text: str) -> None:
+        """Append a completed exchange to the bounded in-memory history.
+
+        Empty assistant turns (pure tool-call responses) are skipped — some
+        providers reject empty message content, and they add no context.
+        The stored history is eagerly trimmed to ``max_history_turns``
+        (the window can never include more), with the dropped count folded
+        into the elision marker.
+        """
+        policy = self._context_window
+        assert policy is not None  # caller guards
+        self._history.append(("user", user_message))
+        if assistant_text.strip():
+            self._history.append(("assistant", assistant_text))
+        if policy.max_history_turns > 0 and len(self._history) > policy.max_history_turns:
+            dropped = len(self._history) - policy.max_history_turns
+            del self._history[:dropped]
+            self._dropped_turns += dropped
 
     async def _get_last_raw_response(self) -> Optional[dict[str, Any]]:
         """Fetch and normalise the provider's last raw response for this session."""

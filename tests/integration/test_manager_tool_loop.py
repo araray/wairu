@@ -14,10 +14,9 @@ logic without requiring real LLM calls.
 
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from dataclasses import dataclass
+from typing import Any, Callable
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -100,6 +99,8 @@ class MockLLMCore:
         enable_rag: bool = False,
         save_session: bool = True,
         tools: list[Any] | None = None,
+        # C-1: the dispatcher's windowed mode stages bounded history here.
+        explicitly_staged_items: list[Any] | None = None,
     ) -> str:
         self._call_count += 1
         if self._call_count == 1:
@@ -383,7 +384,7 @@ class TestToolDispatchLoop:
         session = _build_session(llm, [])  # no tools registered
         session._iteration = 1
 
-        result = await session._run_llmcore_iteration()
+        await session._run_llmcore_iteration()
 
         # The follow-up message should have been sent with error
         assert llm._call_count >= 2  # initial + follow-up

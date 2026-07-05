@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.sessions.context_window import ContextWindowPolicy
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
@@ -504,6 +505,8 @@ class AutonomousSession:
             approval_callback=self._request_tool_approval,
             defer_pending_approvals=True,
             retry_policy=self._resilience_policy(),
+            # C-1: bound what the lite loop replays per iteration.
+            context_window=self._context_window_policy(),
         )
 
     async def _init_llmcore(self) -> None:
@@ -519,6 +522,14 @@ class AutonomousSession:
             if self.warm_up:
                 config_overrides["llmcore.provider_warm_up_enabled"] = True
                 config_overrides["llmcore.embedding_warm_up_enabled"] = True
+            # C-1 layer 1: thread wairu's absolute context cap into llmcore's
+            # [autonomous.context] knob so Darwin-engine context synthesis is
+            # capped llmcore-side.  The plain chat path has no equivalent
+            # llmcore knob; there the cap is enforced by the dispatcher's
+            # sliding window (see ContextWindowPolicy).
+            max_context_tokens = self._max_context_tokens()
+            if max_context_tokens > 0:
+                config_overrides["autonomous.context.max_context_tokens"] = max_context_tokens
 
             config_path = str(self._manager.config_path) if self._manager.config_path else None
             self._llmcore = await LLMCore.create(
@@ -684,7 +695,11 @@ class AutonomousSession:
             from llmcore.context.sources.recent import RecentContextSource
             from llmcore.context.synthesis import ContextSynthesizer
 
-            self._context_synthesizer = ContextSynthesizer(max_tokens=100_000)
+            # C-1 layer 1: cap synthesized context by the configured absolute
+            # budget so the per-iteration prompt augmentation stays bounded.
+            max_context_tokens = self._max_context_tokens()
+            synth_budget = max_context_tokens if max_context_tokens > 0 else 100_000
+            self._context_synthesizer = ContextSynthesizer(max_tokens=synth_budget)
 
             # Always add a recent-context source
             self._recent_source = RecentContextSource(max_turns=20)
@@ -934,6 +949,21 @@ class AutonomousSession:
         :class:`~wairu.sessions.resilience.RetryPolicy` defaults.
         """
         return RetryPolicy.from_config(self._wairu_config_section("resilience"))
+
+    def _context_window_policy(self) -> Optional[ContextWindowPolicy]:
+        """Build the lite-loop context window policy from ``[wairu.context]`` (C-1).
+
+        Returns ``None`` (legacy unbounded replay) when the section disables
+        windowing; missing keys fall back to the policy defaults.
+        """
+        return ContextWindowPolicy.from_config(self._wairu_config_section("context"))
+
+    def _max_context_tokens(self) -> int:
+        """Absolute ``[wairu.context].max_context_tokens`` cap (0 = disabled)."""
+        policy = self._context_window_policy()
+        if policy is None:
+            return 0
+        return max(0, policy.max_context_tokens)
 
     async def _init_grimoire(self) -> None:
         """Initialize optional Grimoire live-bind integration."""

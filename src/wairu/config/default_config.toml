@@ -101,6 +101,35 @@ escalation_mode = "prompt"
 resource_throttle_wait_seconds = 0.0
 
 # -----------------------------------------------------------------------------
+# Context Budget (lite-loop prompt bounding, C-1)
+# -----------------------------------------------------------------------------
+[wairu.context]
+# Master switch. When false, the lite loop falls back to the legacy behavior:
+# llmcore replays the FULL stored session history every iteration, bounded
+# only by the model's context window (the P1 context explosion).
+enabled = true
+
+# Layer 1 — absolute cap on the prompt payload Wairu assembles per LLM call
+# (system prompt + replayed history + current message). Also threaded into
+# llmcore's [autonomous.context].max_context_tokens so Darwin-engine context
+# synthesis is capped llmcore-side, and used as the ContextSynthesizer budget
+# for the lite loop's system prompt. llmcore's own chat path has no absolute
+# prompt-token knob (it truncates only to the model window), so for the lite
+# loop this cap is enforced where the payload is assembled: the dispatcher's
+# sliding window shrinks until the total fits. Set to 0 to disable.
+max_context_tokens = 32000
+
+# Layer 2 — sliding window over the conversation history the lite-loop
+# dispatcher replays per iteration. The window keeps the most recent turns;
+# older content is replaced by a single "[N older turns elided]" marker line.
+# Maximum number of recent turns replayed (0 = no turn cap).
+max_history_turns = 40
+
+# Maximum tokens of replayed history, counted with llmcore's token counter
+# (0 = no token cap).
+max_history_tokens = 24000
+
+# -----------------------------------------------------------------------------
 # Resilience (retry/backoff for LLM chat calls and tool execution)
 # -----------------------------------------------------------------------------
 [wairu.resilience]
