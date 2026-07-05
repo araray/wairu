@@ -56,6 +56,11 @@ from wairu.sessions.resilience import RetryPolicy, retry_call
 
 logger = logging.getLogger(__name__)
 
+# Tool handlers are NOT retried unless the caller explicitly opts in with a
+# policy (R-1 hardening): a handler that raised after producing a side effect
+# (e.g. a POST whose response timed out) must not be silently re-executed.
+_NO_RETRY_POLICY = RetryPolicy(max_attempts=1)
+
 # Async callback that decides whether a ``requires_approval`` tool may run.
 # Returns True to execute now, False to defer/deny.
 ApprovalCallback = Callable[[Any, dict[str, Any]], Awaitable[bool]]
@@ -284,17 +289,21 @@ async def execute_tool(
     Catches exceptions and returns them as error results rather
     than letting them propagate.
 
-    When the handler RAISES an exception that classifies as transient
-    (network blip, timeout, rate limit — see
-    :mod:`wairu.sessions.resilience`), the call is retried with backoff
-    per ``retry_policy``.  A handler that *returns* an ``{"error": ...}``
-    payload is a successful call and is never retried.
+    Retries are strictly opt-in: when ``retry_policy`` is given and the
+    handler RAISES an exception that classifies as transient (network
+    blip, timeout, rate limit — see :mod:`wairu.sessions.resilience`),
+    the call is retried with backoff.  Without an explicit policy the
+    handler runs exactly once — re-executing a handler that may already
+    have produced a side effect is never safe by default.  Only pass a
+    policy for tools known to be idempotent (see
+    ``ToolDefinition.idempotent``).  A handler that *returns* an
+    ``{"error": ...}`` payload is a successful call and is never retried.
 
     Args:
         tool_def: The :class:`~wairu.plugins.base.ToolDefinition`.
         arguments: Keyword arguments parsed from the LLM's tool call.
         retry_policy: Backoff parameters for transient handler failures;
-            defaults to ``RetryPolicy()``.
+            ``None`` (default) disables retries (single attempt).
 
     Returns:
         Dict with ``success`` (bool), ``result`` (Any), and optionally
@@ -327,7 +336,7 @@ async def execute_source_tool(
         tool_name: Name of the tool to execute.
         arguments: Keyword arguments parsed from the LLM's tool call.
         retry_policy: Backoff parameters for transient failures;
-            defaults to ``RetryPolicy()``.
+            ``None`` (default) disables retries (single attempt).
 
     Returns:
         Dict with ``success`` (bool), ``result`` (Any), and optionally
@@ -350,7 +359,10 @@ async def _run_tool_invocation(
 ) -> dict[str, Any]:
     """Shared invocation core for :func:`execute_tool` / :func:`execute_source_tool`."""
     try:
-        result = await retry_call(invoke, policy=retry_policy)
+        # No explicit policy → single attempt.  Tool retries are opt-in
+        # (idempotent tools only); retry_call's own default would retry.
+        policy = retry_policy if retry_policy is not None else _NO_RETRY_POLICY
+        result = await retry_call(invoke, policy=policy)
         return {
             "success": True,
             "result": result,
@@ -536,14 +548,19 @@ class ToolDispatcher:
             next iteration).  When ``False`` (REPL mode), denial errors are fed
             back so the model can respond within the same turn.
         retry_policy: Backoff parameters applied to ``LLMCore.chat`` calls
-            and transient tool-handler failures (R-1).  ``None`` uses the
+            and to transient handler failures of tools that declare
+            ``idempotent=True`` (R-1).  Non-idempotent tools always run
+            exactly once per approval/call — a handler that raised after
+            producing a side effect must not be silently re-executed.
+            ``None`` uses the
             :class:`~wairu.sessions.resilience.RetryPolicy` defaults.
         context_window: Optional sliding-window policy bounding what the
             dispatcher replays per iteration (C-1).  When set, the dispatcher
             keeps its own bounded ``(role, content)`` history and passes the
             window explicitly to ``LLMCore.chat`` via
-            ``explicitly_staged_items`` with ``save_session=False`` — llmcore
-            then has no stored history to replay, so prompt tokens are
+            ``explicitly_staged_items`` with ``save_session=False``, under a
+            uniquely suffixed session id (see :attr:`session_id`) so llmcore
+            never finds stored history to replay — prompt tokens are then
             provably bounded by the policy caps.  Older turns are replaced
             with a single ``"[N older turns elided]"`` marker.  When ``None``
             (default, REPL mode), the legacy persistent-session behaviour is
@@ -565,6 +582,18 @@ class ToolDispatcher:
         context_window: Optional[ContextWindowPolicy] = None,
     ) -> None:
         self._llmcore = llmcore
+        # C-1: windowed mode requires an llmcore session with NO stored
+        # history — llmcore's load_or_create_session otherwise loads any
+        # session persisted under this id (e.g. by a pre-windowing run via
+        # the legacy save_session=True path), replays ALL stored turns on
+        # top of the explicitly staged window, and ignores the per-iteration
+        # system prompt.  A unique per-dispatcher suffix guarantees a fresh
+        # session id; with save_session=False nothing is ever stored under
+        # it either.
+        if context_window is not None:
+            import uuid
+
+            session_id = f"{session_id}-w{uuid.uuid4().hex[:8]}"
         self._session_id = session_id
         self._provider = provider
         self._model = model
@@ -582,6 +611,18 @@ class ToolDispatcher:
         self._dropped_turns = 0
         # PR-1: collisions already warned about (one warning per shadowed tool).
         self._collision_warned: set[str] = set()
+
+    @property
+    def session_id(self) -> str:
+        """The effective llmcore session id used for ``chat()`` calls.
+
+        In windowed mode (C-1) this differs from the constructor argument:
+        a unique suffix keeps the dispatcher clear of any session history
+        persisted under the plain id by pre-windowing runs.  Callers that
+        query llmcore per-session state (e.g. cost/context info) must use
+        this id.
+        """
+        return self._session_id
 
     def set_tools(self, tools: list[Any]) -> None:
         """Replace the direct tool set (e.g. after a plugin is enabled/disabled)."""
@@ -735,18 +776,27 @@ class ToolDispatcher:
                     call["name"],
                     ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
                 )
+                # R-1: only tools that declare themselves idempotent may be
+                # retried on transient failures.  For everything else one
+                # call (and one HITL approval) authorizes exactly one
+                # execution — a handler that raised after side-effecting
+                # (e.g. POST accepted, response timed out) must not be
+                # silently re-executed.
+                tool_retry = (
+                    self._retry_policy if getattr(tool_def, "idempotent", False) else None
+                )
                 if tool_source is None:
                     exec_result = await execute_tool(
                         tool_def,
                         call["arguments"],
-                        retry_policy=self._retry_policy,
+                        retry_policy=tool_retry,
                     )
                 else:
                     exec_result = await execute_source_tool(
                         tool_source,
                         call["name"],
                         call["arguments"],
-                        retry_policy=self._retry_policy,
+                        retry_policy=tool_retry,
                     )
                 if exec_result.get("success"):
                     logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
@@ -837,9 +887,13 @@ class ToolDispatcher:
         the dispatcher keeps its own ``(role, content)`` history, selects
         the most recent turns within the policy caps, and sends them
         explicitly via ``explicitly_staged_items`` with
-        ``save_session=False``.  llmcore therefore never has stored history
-        to replay for this session id, and the prompt payload is provably
-        bounded by ``max_history_turns`` / ``max_history_tokens`` /
+        ``save_session=False``.  The chat runs under the dispatcher's
+        uniquely suffixed :attr:`session_id` (never the plain constructor
+        id, which resumed sessions may have persisted history under via
+        the legacy ``save_session=True`` path), so llmcore never has stored
+        history to replay and the per-iteration system prompt is honored.
+        The prompt payload is therefore provably bounded by
+        ``max_history_turns`` / ``max_history_tokens`` /
         ``max_context_tokens`` (plus the constant-size system prompt and
         the current message).
 

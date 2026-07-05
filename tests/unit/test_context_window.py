@@ -296,15 +296,44 @@ class TestToolDispatcherWindowedMode:
         contents = [m.content for m in staged]
         assert contents == ["one"]  # empty assistant turn skipped
 
+    async def test_windowed_mode_never_chats_under_the_plain_session_id(self):
+        """Resumed sessions may have history persisted under the plain id.
+
+        llmcore's load_or_create_session would replay ALL of that stored
+        history on top of the staged window and ignore the per-iteration
+        system prompt.  Windowed mode therefore chats under a uniquely
+        suffixed id, exposed via .session_id for callers that query
+        llmcore per-session state (cost/context info).
+        """
+        policy = ContextWindowPolicy()
+        llm = RecordingLLMCore()
+        d = ToolDispatcher(llm, "fly-abc123", tools=[], context_window=policy)
+
+        # Never the plain id (which a legacy save_session=True run may have
+        # persisted history under), but derived from it and stable.
+        assert d.session_id != "fly-abc123"
+        assert d.session_id.startswith("fly-abc123-w")
+
+        await d.run_turn("one", "SYS")
+        await d.run_turn("two", "SYS")
+        assert [c["session_id"] for c in llm.chat_calls] == [d.session_id, d.session_id]
+
+        # A second dispatcher (e.g. another resume) gets a fresh id again.
+        d2 = ToolDispatcher(llm, "fly-abc123", tools=[], context_window=policy)
+        assert d2.session_id != d.session_id
+
     async def test_legacy_mode_unchanged_without_policy(self):
         llm = RecordingLLMCore()
         d = ToolDispatcher(llm, "sid", tools=[])
         await d.run_turn("hello", "SYS")
         await d.run_turn("again", "SYS")
 
+        # Legacy mode keeps the exact session id it was given.
+        assert d.session_id == "sid"
         for call in llm.chat_calls:
             assert call["save_session"] is True
             assert call["explicitly_staged_items"] is None
+            assert call["session_id"] == "sid"
         # P5: system message only on the first chat of the session.
         assert llm.chat_calls[0]["system_message"] == "SYS"
         assert llm.chat_calls[1]["system_message"] is None

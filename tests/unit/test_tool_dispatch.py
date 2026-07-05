@@ -37,6 +37,7 @@ class ToolDefinition:
     handler: Callable[..., Any]
     requires_approval: bool = False
     risk_level: str = "low"
+    idempotent: bool = False
 
 
 @dataclass
@@ -77,6 +78,7 @@ def _make_tool(
     handler: Callable[..., Any] | None = None,
     requires_approval: bool = False,
     risk_level: str = "low",
+    idempotent: bool = False,
 ) -> ToolDefinition:
     """Helper to build a ToolDefinition with sensible defaults."""
     if parameters is None:
@@ -93,6 +95,7 @@ def _make_tool(
         handler=handler,
         requires_approval=requires_approval,
         risk_level=risk_level,
+        idempotent=idempotent,
     )
 
 
@@ -791,10 +794,10 @@ class TestToolDispatcherRetry:
             await d.run_turn("hi", "SYS")
         assert llm.attempts == _FAST_RETRY.max_attempts
 
-    async def test_transient_tool_exception_retried(self):
-        """A tool RAISING a transient error is retried and then succeeds."""
+    async def test_transient_idempotent_tool_exception_retried(self):
+        """An IDEMPOTENT tool RAISING a transient error is retried, then succeeds."""
         handler = AsyncMock(side_effect=[ConnectionError("net blip"), "listed"])
-        tool = _make_tool(name="list_dir", handler=handler)
+        tool = _make_tool(name="list_dir", handler=handler, idempotent=True)
         llm = FakeLLMCore(
             chat_texts=["", "final answer"],
             raw_seq=[_tool_call_raw("list_dir", {"path": "."}), None],
@@ -804,6 +807,51 @@ class TestToolDispatcherRetry:
         assert handler.await_count == 2
         assert result.tools_executed[0]["success"] is True
         assert result.tools_executed[0]["result"] == "listed"
+
+    async def test_non_idempotent_tool_never_retried(self):
+        """Side-effecting (default) tools run exactly once even on transient errors.
+
+        A POST whose response timed out may already have been applied
+        server-side; silently re-executing would duplicate the side effect.
+        """
+        handler = AsyncMock(side_effect=ConnectionError("timed out after side effect"))
+        tool = _make_tool(name="create_post", handler=handler)  # idempotent=False
+        llm = FakeLLMCore(
+            chat_texts=["", "recovered"],
+            raw_seq=[_tool_call_raw("create_post", {"title": "x"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], retry_policy=_FAST_RETRY)
+        result = await d.run_turn("post it", "SYS")
+        assert handler.await_count == 1
+        assert result.tools_executed[0]["success"] is False
+        assert "timed out" in result.tools_executed[0]["error"]
+
+    async def test_approved_non_idempotent_tool_executes_once_per_approval(self):
+        """One HITL approval authorizes exactly one handler execution."""
+        handler = AsyncMock(side_effect=asyncio.TimeoutError())
+        tool = _make_tool(
+            name="create_post", handler=handler, requires_approval=True, risk_level="high"
+        )
+        approve = AsyncMock(return_value=True)
+        llm = FakeLLMCore(
+            chat_texts=["", "noted"],
+            raw_seq=[_tool_call_raw("create_post", {"title": "x"}), None],
+        )
+        d = ToolDispatcher(
+            llm, "sid", tools=[tool], approval_callback=approve, retry_policy=_FAST_RETRY
+        )
+        result = await d.run_turn("post it", "SYS")
+        approve.assert_awaited_once()
+        assert handler.await_count == 1
+        assert result.tools_executed[0]["success"] is False
+
+    async def test_execute_tool_without_policy_does_not_retry(self):
+        """execute_tool's default is a single attempt — retries are opt-in."""
+        handler = AsyncMock(side_effect=ConnectionError("blip"))
+        tool = _make_tool(name="t", handler=handler)
+        result = await execute_tool(tool, {})
+        assert handler.await_count == 1
+        assert result["success"] is False
 
     async def test_fatal_tool_exception_not_retried(self):
         """Non-transient tool errors keep the existing error-dict semantics."""

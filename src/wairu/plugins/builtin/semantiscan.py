@@ -49,6 +49,29 @@ _DEFAULT_COLLECTION: str = "default"
 # strategy is always passed explicitly rather than relying on that default.
 _DEFAULT_STRATEGY: str = "hybrid"
 
+# semantiscan's validated RetrievalConfig.strategy only accepts these
+# literals; the retrieve() kwarg additionally accepts aliases such as
+# "vector" and "multi_query".  Values written into the config dict must be
+# translated to the config vocabulary or pydantic validation fails at
+# pipeline construction (breaking every tool).
+_CONFIG_STRATEGIES: frozenset[str] = frozenset({"dense", "sparse", "hybrid", "hyde", "multiquery"})
+_CONFIG_STRATEGY_ALIASES: dict[str, str] = {
+    "vector": "dense",
+    "multi_query": "multiquery",
+}
+
+
+def _to_config_strategy(strategy: str) -> str | None:
+    """Translate a retrieve()-vocabulary strategy to config vocabulary.
+
+    Returns ``None`` when the value has no config-model equivalent (e.g.
+    ``"sota"``, ``"graph_enhanced"``) — such strategies are only passed as
+    the explicit ``retrieve(strategy=...)`` kwarg, never into the validated
+    config.
+    """
+    normalized = _CONFIG_STRATEGY_ALIASES.get(strategy, strategy)
+    return normalized if normalized in _CONFIG_STRATEGIES else None
+
 
 class SemantiscanPlugin(WairuPlugin):
     """Built-in plugin for RAG-based code intelligence via semantiscan.
@@ -157,9 +180,22 @@ class SemantiscanPlugin(WairuPlugin):
         base.setdefault("collection_name", self.collection)
         # Make the retrieval strategy explicit so pipelines that read it
         # from config (e.g. QueryPipeline.run) use wairu's intended one.
-        retrieval = dict(base.get("retrieval") or {})
-        retrieval["strategy"] = self.strategy
-        base["retrieval"] = retrieval
+        # The plugin's strategy uses the retrieve()-kwarg vocabulary
+        # ("vector", "multi_query", ...); semantiscan's validated config
+        # model only accepts its own literals, so translate — and skip
+        # config injection entirely for untranslatable values (they are
+        # still passed explicitly to retrieve()).
+        config_strategy = _to_config_strategy(self.strategy)
+        if config_strategy is not None:
+            retrieval = dict(base.get("retrieval") or {})
+            retrieval["strategy"] = config_strategy
+            base["retrieval"] = retrieval
+        else:
+            logger.debug(
+                "Retrieval strategy %r has no semantiscan config equivalent; "
+                "passing it only as the explicit retrieve() argument",
+                self.strategy,
+            )
         return base
 
     def _ensure_ingest_pipeline(self) -> Any:

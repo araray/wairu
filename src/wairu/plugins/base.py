@@ -51,6 +51,10 @@ class ToolDefinition:
         handler: The bound method that executes the tool.
         requires_approval: Whether HITL approval is needed before execution.
         risk_level: Risk classification -- ``"low"``, ``"medium"``, or ``"high"``.
+        idempotent: Whether re-executing the tool with the same arguments is
+            safe (no duplicated side effects).  Only idempotent tools are
+            retried on transient failures (R-1); the default is ``False`` so
+            side-effecting handlers are never silently re-executed.
         owasp: Optional OWASP category tags related to the tool's risk surface.
         permissions: Semantic capability permissions such as ``"read_fs"``.
         execution_target: Optional execution locality hint such as ``"local"``
@@ -64,6 +68,7 @@ class ToolDefinition:
     handler: Callable[..., Any]
     requires_approval: bool = False
     risk_level: str = "low"
+    idempotent: bool = False
     owasp: list[str] = field(default_factory=list)
     permissions: list[str] = field(default_factory=list)
     execution_target: str | None = None
@@ -143,6 +148,7 @@ def tool(
     description: str,
     requires_approval: bool = False,
     risk_level: str = "low",
+    idempotent: bool = False,
     owasp: list[str] | None = None,
     permissions: list[str] | None = None,
     execution_target: str | None = None,
@@ -159,6 +165,9 @@ def tool(
         description: Tool description shown to the agent.
         requires_approval: Whether HITL approval is needed.
         risk_level: Risk level -- ``"low"``, ``"medium"``, or ``"high"``.
+        idempotent: Whether the tool is safe to re-execute on transient
+            failures (read-only / no duplicated side effects).  Defaults to
+            ``False``: non-idempotent tools are never retried.
         owasp: Optional OWASP category tags related to the tool's risk surface.
         permissions: Semantic capability permissions such as ``"read_fs"``.
         execution_target: Optional execution locality hint such as ``"local"``
@@ -215,6 +224,7 @@ def tool(
             handler=func,
             requires_approval=requires_approval,
             risk_level=risk_level,
+            idempotent=idempotent,
             owasp=list(owasp or []),
             permissions=list(permissions or []),
             execution_target=execution_target,

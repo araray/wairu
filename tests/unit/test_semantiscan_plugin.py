@@ -114,6 +114,62 @@ class TestInitialization:
 
 
 # =============================================================================
+# Config dict / strategy vocabulary translation
+# =============================================================================
+
+
+class TestConfigStrategyTranslation:
+    """_get_config_dict must only write config-model-valid strategy literals.
+
+    The plugin's `strategy` key uses the retrieve()-kwarg vocabulary
+    ("vector", "multi_query", ...); semantiscan's validated RetrievalConfig
+    only accepts {dense, sparse, hybrid, hyde, multiquery}.  Writing an
+    untranslated value raises pydantic ValidationError at pipeline
+    construction and breaks every tool.
+    """
+
+    @staticmethod
+    async def _config_for(strategy: str) -> dict:
+        p = SemantiscanPlugin(config={"strategy": strategy})
+        await p.initialize()
+        return p._get_config_dict()
+
+    @pytest.mark.asyncio
+    async def test_vector_translates_to_dense(self):
+        cfg = await self._config_for("vector")
+        assert cfg["retrieval"]["strategy"] == "dense"
+
+    @pytest.mark.asyncio
+    async def test_multi_query_translates_to_multiquery(self):
+        cfg = await self._config_for("multi_query")
+        assert cfg["retrieval"]["strategy"] == "multiquery"
+
+    @pytest.mark.asyncio
+    async def test_config_literals_pass_through(self):
+        for strategy in ("dense", "sparse", "hybrid", "hyde", "multiquery"):
+            cfg = await self._config_for(strategy)
+            assert cfg["retrieval"]["strategy"] == strategy
+
+    @pytest.mark.asyncio
+    async def test_untranslatable_strategy_not_written_into_config(self):
+        cfg = await self._config_for("graph_enhanced")
+        assert "strategy" not in cfg.get("retrieval", {})
+
+    @pytest.mark.asyncio
+    async def test_untranslatable_strategy_keeps_passthrough_config(self):
+        p = SemantiscanPlugin(
+            config={
+                "strategy": "sota",
+                "semantiscan_config": {"retrieval": {"strategy": "hybrid", "top_k": 3}},
+            }
+        )
+        await p.initialize()
+        cfg = p._get_config_dict()
+        # The raw passthrough section is preserved untouched.
+        assert cfg["retrieval"] == {"strategy": "hybrid", "top_k": 3}
+
+
+# =============================================================================
 # Tool Discovery
 # =============================================================================
 

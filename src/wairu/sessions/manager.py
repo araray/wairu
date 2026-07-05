@@ -522,14 +522,13 @@ class AutonomousSession:
             if self.warm_up:
                 config_overrides["llmcore.provider_warm_up_enabled"] = True
                 config_overrides["llmcore.embedding_warm_up_enabled"] = True
-            # C-1 layer 1: thread wairu's absolute context cap into llmcore's
-            # [autonomous.context] knob so Darwin-engine context synthesis is
-            # capped llmcore-side.  The plain chat path has no equivalent
-            # llmcore knob; there the cap is enforced by the dispatcher's
-            # sliding window (see ContextWindowPolicy).
-            max_context_tokens = self._max_context_tokens()
-            if max_context_tokens > 0:
-                config_overrides["autonomous.context.max_context_tokens"] = max_context_tokens
+            # C-1: wairu's [wairu.context].max_context_tokens cap is enforced
+            # where wairu assembles prompt payloads itself — the dispatcher's
+            # sliding window (ContextWindowPolicy) and the ContextSynthesizer
+            # budget in _init_context_synthesizer().  It is deliberately NOT
+            # written into llmcore config: llmcore has no runtime knob for it
+            # ([autonomous.context] is never read by the Darwin engine), so
+            # Darwin-internal context synthesis is not capped by this setting.
 
             config_path = str(self._manager.config_path) if self._manager.config_path else None
             self._llmcore = await LLMCore.create(
@@ -1971,7 +1970,12 @@ class AutonomousSession:
             total_tokens = 0
             pricing_available = True
             try:
-                info = self._llmcore.get_last_interaction_context_info(f"fly-{self.session_id}")
+                # Use the dispatcher's effective session id: in windowed mode
+                # (C-1) it carries a unique suffix and differs from
+                # f"fly-{self.session_id}".
+                info = self._llmcore.get_last_interaction_context_info(
+                    self._tool_dispatcher.session_id
+                )
                 if info and hasattr(info, "prompt_tokens") and hasattr(info, "completion_tokens"):
                     total_tokens = (info.prompt_tokens or 0) + (info.completion_tokens or 0)
                     estimate = self._llmcore.estimate_cost(

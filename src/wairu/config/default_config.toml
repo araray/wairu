@@ -110,13 +110,13 @@ resource_throttle_wait_seconds = 0.0
 enabled = true
 
 # Layer 1 — absolute cap on the prompt payload Wairu assembles per LLM call
-# (system prompt + replayed history + current message). Also threaded into
-# llmcore's [autonomous.context].max_context_tokens so Darwin-engine context
-# synthesis is capped llmcore-side, and used as the ContextSynthesizer budget
-# for the lite loop's system prompt. llmcore's own chat path has no absolute
-# prompt-token knob (it truncates only to the model window), so for the lite
-# loop this cap is enforced where the payload is assembled: the dispatcher's
-# sliding window shrinks until the total fits. Set to 0 to disable.
+# (system prompt + replayed history + current message). Also used as the
+# ContextSynthesizer budget for the lite loop's system prompt. llmcore's own
+# chat path has no absolute prompt-token knob (it truncates only to the model
+# window), so this cap is enforced where Wairu assembles the payload: the
+# dispatcher's sliding window shrinks until the total fits. NOTE: it does NOT
+# bound the Darwin engine's internal context synthesis — llmcore exposes no
+# runtime knob for that. Set to 0 to disable.
 max_context_tokens = 32000
 
 # Layer 2 — sliding window over the conversation history the lite-loop

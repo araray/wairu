@@ -336,6 +336,18 @@ class TestSessionPersistence:
         assert session._turn_count == 25
         assert session._tokens_used == 10000
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", ["[]", '"x"', "42"])
+    async def test_restore_session_non_dict_json_starts_fresh(self, session, payload):
+        """Corrupt/truncated saves parsing to a non-dict must not crash startup."""
+        session_file = session._session_dir / f"{session.session_id}.json"
+        session_file.write_text(payload)
+
+        await session._restore_session()  # must not raise
+
+        assert session._turn_count == 0
+        assert session._tokens_used == 0
+
 
 class TestLLMCoreTranscripts:
     """PR-2: the llmcore session is the source of truth for REPL transcripts."""

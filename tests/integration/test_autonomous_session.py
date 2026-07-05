@@ -277,11 +277,17 @@ class TestLLMCoreIteration:
         assert call_kwargs["model_name"] == "qwen3:1.7b"
 
     async def test_llmcore_iteration_uses_correct_session_id(self, session_with_llm):
-        """LLMCore.chat() uses fly-prefixed session ID."""
+        """LLMCore.chat() uses a fly-prefixed session ID.
+
+        With context windowing enabled (the default), the dispatcher adds a
+        unique suffix so a resumed session never replays history persisted
+        under the plain id by pre-windowing runs (C-1).
+        """
         await session_with_llm.run_iteration()
 
         call_kwargs = session_with_llm._llmcore.chat.call_args.kwargs
-        assert call_kwargs["session_id"] == "fly-test-auto-001"
+        assert call_kwargs["session_id"].startswith("fly-test-auto-001-w")
+        assert call_kwargs["session_id"] == session_with_llm._tool_dispatcher.session_id
 
     async def test_llmcore_iteration_disables_rag(self, session_with_llm):
         """LLMCore.chat() is called with enable_rag=False."""

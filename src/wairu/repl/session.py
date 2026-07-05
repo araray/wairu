@@ -591,6 +591,14 @@ class REPLSession:
             logger.warning(f"Failed to restore session: {e}")
             return
 
+        # A corrupt/truncated save can parse to a non-dict (e.g. [] or "x");
+        # start fresh instead of crashing REPL startup.
+        if not isinstance(data, dict):
+            logger.warning(
+                "Failed to restore session: %s does not contain a JSON object", session_file
+            )
+            return
+
         self._turn_count = data.get("turn_count", 0)
         self._tokens_used = data.get("tokens_used", 0)
         if data.get("started_at"):
