@@ -706,6 +706,23 @@ class REPLSession:
         display_system_message(f"Resumed session: {self.session_id}")
         logger.info(f"Restored session: {self.session_id}")
 
+    async def resume_llmcore_session(self, llmcore_session_id: str) -> None:
+        """Re-attach the running REPL to another llmcore session (F2 /resume).
+
+        Reuses the PR-2 restore path in place: swaps the active llmcore
+        session id, rebuilds the visible transcript from llmcore's stored
+        messages, re-attaches the tool dispatcher, and persists the new id
+        so the next ``wairu run --session`` resumes it too.
+
+        Args:
+            llmcore_session_id: The llmcore session id to attach to.
+        """
+        self.llmcore_session_id = llmcore_session_id
+        await self._rebuild_transcript_from_llmcore()
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.attach_session(llmcore_session_id)
+        await self._save_session()
+
     async def _rebuild_transcript_from_llmcore(self) -> None:
         """Rebuild the conversation transcript from llmcore's stored session.
 

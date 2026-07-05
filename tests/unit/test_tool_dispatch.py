@@ -1144,6 +1144,37 @@ class TestToolDispatcherSources:
 
 
 # =========================================================================
+# attach_session + list_tool_entries (F2 /resume + /tools)
+# =========================================================================
+
+
+class TestAttachSession:
+    async def test_attach_session_swaps_id_and_resends_system_message(self):
+        llm = FakeLLMCore(chat_texts=["a", "b"], raw_seq=[None, None])
+        d = ToolDispatcher(llm, "sid", tools=[])
+        await d.run_turn("one", "SYS")
+        d.attach_session("other")
+        assert d.session_id == "other"
+        await d.run_turn("two", "SYS2")
+        # P5 flag reset: the new session gets its system prompt.
+        assert llm.chat_calls[0]["system_message"] == "SYS"
+        assert llm.chat_calls[1]["system_message"] == "SYS2"
+
+
+class TestListToolEntries:
+    async def test_list_tool_entries_matches_dispatch_aggregation(self):
+        direct = _make_tool(name="direct_tool")
+        sourced = _make_tool(name="sourced_tool")
+        source = FakeToolSource([sourced])
+        d = ToolDispatcher(FakeLLMCore([], []), "sid", tools=[direct], sources=[source])
+        entries = d.list_tool_entries()
+        assert [(td.name, src) for td, src in entries] == [
+            ("direct_tool", None),
+            ("sourced_tool", source),
+        ]
+
+
+# =========================================================================
 # Streaming tokens + tool-activity callbacks (F2)
 # =========================================================================
 

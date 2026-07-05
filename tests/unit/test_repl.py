@@ -353,6 +353,188 @@ class TestCommandRegistry:
         assert await handler.register_plugin_commands(registry) == 0
 
 
+class TestResumeCommand:
+    """F2: /resume lists llmcore sessions and re-attaches in place."""
+
+    @staticmethod
+    def _chat_session(session_id, *, model=None, messages=None, updated_at=None):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            id=session_id,
+            messages=messages or [],
+            metadata={"model": model} if model else {},
+            updated_at=updated_at,
+        )
+
+    @classmethod
+    def _make_repl(cls, tmp_path, make_mock_llmcore):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+
+        s = REPLSession(session_id="live", enable_tui=False)
+        s._data_dir = tmp_path
+        s._session_dir = tmp_path / "sessions"
+        s._session_dir.mkdir(parents=True, exist_ok=True)
+        s._history_file = tmp_path / "history"
+
+        old_messages = [
+            SimpleNamespace(role="user", content="old question", timestamp=None),
+            SimpleNamespace(role="assistant", content="old answer", timestamp=None),
+        ]
+        sessions = [
+            cls._chat_session(
+                "old-one",
+                model="gpt-x",
+                messages=old_messages,
+                updated_at=datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc),
+            ),
+            cls._chat_session(
+                "old-two",
+                model="claude-y",
+                updated_at=datetime(2026, 7, 3, 9, 30, tzinfo=timezone.utc),
+            ),
+        ]
+        s._llmcore = make_mock_llmcore(sessions=sessions)
+        s._tool_dispatcher = MagicMock()
+        return s
+
+    @pytest.mark.asyncio
+    async def test_resume_lists_sessions_newest_first(
+        self, tmp_path, make_mock_llmcore, capsys
+    ):
+        s = self._make_repl(tmp_path, make_mock_llmcore)
+        handler = REPLCommandHandler(s)
+
+        assert await handler.handle("/resume") is True
+
+        out = capsys.readouterr().out
+        assert "Recent Sessions" in out
+        assert "old-one" in out
+        assert "old-two" in out
+        assert "gpt-x" in out
+        # newest (old-two, 2026-07-03) sorts above old-one (2026-07-01)
+        assert out.index("old-two") < out.index("old-one")
+
+    @pytest.mark.asyncio
+    async def test_resume_by_index_reattaches(self, tmp_path, make_mock_llmcore, capsys):
+        s = self._make_repl(tmp_path, make_mock_llmcore)
+        handler = REPLCommandHandler(s)
+
+        await handler.handle("/resume")
+        # index 2 = old-one (second-newest), which holds a transcript
+        assert await handler.handle("/resume 2") is True
+
+        assert s.llmcore_session_id == "old-one"
+        s._tool_dispatcher.attach_session.assert_called_once_with("old-one")
+        transcript = s.get_transcript()
+        assert [t["content"] for t in transcript] == ["old question", "old answer"]
+        # the new attachment is persisted for the next run
+        import json
+
+        saved = json.loads((s._session_dir / "live.json").read_text())
+        assert saved["llmcore_session_id"] == "old-one"
+        assert "old-one" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_resume_by_id_without_prior_listing(self, tmp_path, make_mock_llmcore):
+        s = self._make_repl(tmp_path, make_mock_llmcore)
+        handler = REPLCommandHandler(s)
+
+        assert await handler.handle("/resume old-two") is True
+
+        assert s.llmcore_session_id == "old-two"
+        s._tool_dispatcher.attach_session.assert_called_once_with("old-two")
+
+    @pytest.mark.asyncio
+    async def test_resume_by_index_without_prior_listing(self, tmp_path, make_mock_llmcore):
+        """An index argument fetches the listing on demand."""
+        s = self._make_repl(tmp_path, make_mock_llmcore)
+        handler = REPLCommandHandler(s)
+
+        assert await handler.handle("/resume 1") is True  # newest = old-two
+
+        assert s.llmcore_session_id == "old-two"
+
+    @pytest.mark.asyncio
+    async def test_resume_unknown_id_is_rejected(self, tmp_path, make_mock_llmcore, capsys):
+        s = self._make_repl(tmp_path, make_mock_llmcore)
+        handler = REPLCommandHandler(s)
+
+        assert await handler.handle("/resume nope") is True
+
+        assert s.llmcore_session_id == "live"  # unchanged
+        s._tool_dispatcher.attach_session.assert_not_called()
+        assert "not found" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_resume_out_of_range_index_is_rejected(
+        self, tmp_path, make_mock_llmcore, capsys
+    ):
+        s = self._make_repl(tmp_path, make_mock_llmcore)
+        handler = REPLCommandHandler(s)
+
+        await handler.handle("/resume")
+        assert await handler.handle("/resume 99") is True
+
+        assert s.llmcore_session_id == "live"
+        assert "No session at index 99" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_resume_without_llmcore(self, tmp_path, capsys):
+        s = REPLSession(session_id="x", enable_tui=False)
+        s._llmcore = None
+        handler = REPLCommandHandler(s)
+
+        assert await handler.handle("/resume") is True
+        assert "llmcore not available" in capsys.readouterr().out
+
+
+class TestToolsCommand:
+    """F2: /tools lists the dispatcher's aggregated tool bus."""
+
+    @staticmethod
+    def _tool(name, *, risk="low", approval=False, description="does things"):
+        t = MagicMock()
+        t.name = name
+        t.risk_level = risk
+        t.requires_approval = approval
+        t.description = description
+        return t
+
+    @pytest.mark.asyncio
+    async def test_tools_lists_risk_and_approval_markers(self, capsys):
+        source = MagicMock()
+        source.name = "mcp:files"
+        dispatcher = MagicMock()
+        dispatcher.list_tool_entries.return_value = [
+            (self._tool("read_file"), None),
+            (self._tool("run_command", risk="high", approval=True), source),
+        ]
+        session = MagicMock()
+        session._tool_dispatcher = dispatcher
+        handler = REPLCommandHandler(session)
+
+        assert await handler.handle("/tools") is True
+
+        out = capsys.readouterr().out
+        assert "read_file" in out
+        assert "run_command" in out
+        assert "high" in out
+        assert "ask" in out  # approval marker
+        assert "mcp:files" in out  # source label
+        assert "plugins" in out  # direct-list label
+
+    @pytest.mark.asyncio
+    async def test_tools_without_dispatcher(self, capsys):
+        session = MagicMock()
+        session._tool_dispatcher = None
+        handler = REPLCommandHandler(session)
+
+        assert await handler.handle("/tools") is True
+        assert "not available" in capsys.readouterr().out
+
+
 class TestREPLCommandParsing:
     """Test command parsing edge cases."""
 

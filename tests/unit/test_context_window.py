@@ -355,6 +355,25 @@ class StreamingRecordingLLMCore(RecordingLLMCore):
         return _gen()
 
 
+class TestWindowedAttachSession:
+    """F2 /resume: attaching in windowed mode resets history and re-suffixes."""
+
+    async def test_attach_session_windowed_resets_history_and_resuffixes(self):
+        llm = RecordingLLMCore(responses=["a", "b"])
+        d = ToolDispatcher(llm, "sid", tools=[], context_window=ContextWindowPolicy())
+        await d.run_turn("one", "SYS")
+        old_id = d.session_id
+        assert d._history  # the first turn was recorded
+
+        d.attach_session("new")
+
+        assert d.session_id.startswith("new-w")
+        assert d.session_id != old_id
+        assert d._history == []
+        await d.run_turn("two", "SYS")
+        assert llm.chat_calls[1]["session_id"] == d.session_id
+
+
 class TestWindowedStreaming:
     """F2 x C-1: streaming composes with the sliding window."""
 

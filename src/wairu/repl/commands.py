@@ -16,7 +16,8 @@ from __future__ import annotations
 import inspect
 import logging
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 from rich.console import Console
 from rich.panel import Panel
@@ -152,6 +153,9 @@ class REPLCommandHandler:
     def __init__(self, session: "REPLSession"):
         self.session = session
         self.registry = CommandRegistry()
+        # Most recent /resume listing — indexes given to ``/resume <n>``
+        # resolve against it.
+        self._resume_listing: Optional[list[Any]] = None
         self._register_builtin_commands()
 
     def _register_builtin_commands(self) -> None:
@@ -489,6 +493,199 @@ class REPLCommandHandler:
             self.session.model = new_model
             console.print(f"[green]✓ Model changed to:[/green] {new_model}")
         return True
+
+    @command(
+        "resume",
+        help=(
+            "List or resume recent sessions\n"
+            "/resume          List recent llmcore sessions\n"
+            "/resume <n|id>   Re-attach to a session by index or id"
+        ),
+    )
+    async def _cmd_resume(self, args: str) -> bool:
+        """List recent llmcore sessions or re-attach to one (F2)."""
+        llmcore = getattr(self.session, "_llmcore", None)
+        if llmcore is None:
+            console.print("[yellow]llmcore not available — cannot list sessions[/yellow]")
+            return True
+        if not args:
+            return await self._list_resume_sessions(llmcore)
+        return await self._pick_resume_session(llmcore, args.strip())
+
+    async def _fetch_recent_sessions(self, llmcore: Any, limit: int = 20) -> Optional[list[Any]]:
+        """Fetch and cache the most recently updated llmcore sessions."""
+        try:
+            sessions = await llmcore.list_sessions(limit=None)
+        except Exception as e:
+            console.print(f"[red]Failed to list sessions: {e}[/red]")
+            return None
+        sessions = sorted(sessions or [], key=_session_sort_key, reverse=True)[:limit]
+        self._resume_listing = sessions
+        return sessions
+
+    async def _list_resume_sessions(self, llmcore: Any) -> bool:
+        """Render the /resume picker table."""
+        sessions = await self._fetch_recent_sessions(llmcore)
+        if sessions is None:
+            return True
+        if not sessions:
+            console.print("[dim]No stored llmcore sessions found[/dim]")
+            return True
+
+        table = Table(title="Recent Sessions", box=None)
+        table.add_column("#", style="cyan", justify="right")
+        table.add_column("ID", style="green")
+        table.add_column("Model")
+        table.add_column("Msgs", justify="right")
+        table.add_column("Updated", style="dim")
+        for i, chat_session in enumerate(sessions, 1):
+            session_id = str(getattr(chat_session, "id", "?"))
+            marker = " [cyan]*[/cyan]" if session_id == self.session.llmcore_session_id else ""
+            table.add_row(
+                str(i),
+                f"{session_id}{marker}",
+                _session_model(chat_session),
+                str(len(getattr(chat_session, "messages", None) or [])),
+                _format_timestamp(getattr(chat_session, "updated_at", None)),
+            )
+        console.print()
+        console.print(table)
+        console.print("[dim]Pick with /resume <#> or /resume <id>  (* = current)[/dim]\n")
+        return True
+
+    async def _pick_resume_session(self, llmcore: Any, token: str) -> bool:
+        """Resolve a /resume argument (index or id) and re-attach to it."""
+        if token.isdigit():
+            listing = self._resume_listing
+            if listing is None:
+                listing = await self._fetch_recent_sessions(llmcore)
+                if listing is None:
+                    return True
+            index = int(token)
+            if not 1 <= index <= len(listing):
+                console.print(f"[red]No session at index {index} — run /resume to list[/red]")
+                return True
+            target_id = str(getattr(listing[index - 1], "id", ""))
+        else:
+            target_id = token
+
+        if target_id == self.session.llmcore_session_id:
+            console.print("[dim]Already attached to that session[/dim]")
+            return True
+
+        # Validate before switching so a typo never detaches the session.
+        try:
+            await llmcore.get_session(target_id)
+        except Exception as e:
+            console.print(f"[red]Session '{target_id}' not found: {e}[/red]")
+            return True
+
+        try:
+            await self.session.resume_llmcore_session(target_id)
+        except Exception as e:
+            console.print(f"[red]Failed to resume '{target_id}': {e}[/red]")
+            return True
+
+        transcript = self.session.get_transcript()
+        console.print(f"[green]✓ Attached to llmcore session:[/green] {target_id}")
+        console.print(
+            f"[dim]{len(transcript)} transcript message(s) restored — /history to view[/dim]"
+        )
+        return True
+
+    @command("tools", help="List tools visible to the dispatcher")
+    async def _cmd_tools(self, args: str) -> bool:
+        """List every tool on the dispatcher bus with risk/approval markers (F2)."""
+        dispatcher = getattr(self.session, "_tool_dispatcher", None)
+        if dispatcher is None:
+            console.print("[yellow]Tool dispatcher not available — no tools loaded[/yellow]")
+            return True
+        try:
+            entries = dispatcher.list_tool_entries()
+        except Exception as e:
+            console.print(f"[red]Failed to list tools: {e}[/red]")
+            return True
+        if not entries:
+            console.print("[dim]No tools registered[/dim]")
+            return True
+
+        risk_styles = {"low": "green", "medium": "yellow", "high": "red"}
+        table = Table(title=f"Tools ({len(entries)})", box=None)
+        table.add_column("Tool", style="cyan")
+        table.add_column("Risk")
+        table.add_column("Approval")
+        table.add_column("Source", style="dim")
+        table.add_column("Description")
+        for tool_def, source in entries:
+            risk = str(getattr(tool_def, "risk_level", "unknown"))
+            style = risk_styles.get(risk, "white")
+            approval = (
+                "[yellow]⚠ ask[/yellow]"
+                if getattr(tool_def, "requires_approval", False)
+                else "[green]auto[/green]"
+            )
+            label = (
+                "plugins"
+                if source is None
+                else str(getattr(source, "name", None) or type(source).__name__)
+            )
+            description = " ".join(str(getattr(tool_def, "description", "")).split())
+            if len(description) > 60:
+                description = description[:57] + "..."
+            table.add_row(
+                str(tool_def.name),
+                f"[{style}]{risk}[/{style}]",
+                approval,
+                label,
+                description,
+            )
+        console.print()
+        console.print(table)
+        console.print()
+        return True
+
+
+# ---------------------------------------------------------------------------
+# /resume display helpers
+# ---------------------------------------------------------------------------
+
+
+def _session_sort_key(chat_session: Any) -> float:
+    """Sortable epoch for a session's ``updated_at`` (0.0 when unknown)."""
+    ts = getattr(chat_session, "updated_at", None)
+    if hasattr(ts, "timestamp"):
+        try:
+            return float(ts.timestamp())
+        except Exception:
+            return 0.0
+    if isinstance(ts, str):
+        try:
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _session_model(chat_session: Any) -> str:
+    """Best-effort model name for a stored llmcore session."""
+    metadata = getattr(chat_session, "metadata", None) or {}
+    model = metadata.get("model") if isinstance(metadata, dict) else None
+    if model:
+        return str(model)
+    for message in reversed(getattr(chat_session, "messages", None) or []):
+        message_metadata = getattr(message, "metadata", None) or {}
+        if isinstance(message_metadata, dict) and message_metadata.get("model"):
+            return str(message_metadata["model"])
+    return "-"
+
+
+def _format_timestamp(ts: Any) -> str:
+    """Compact display form of a datetime/ISO-string timestamp."""
+    if hasattr(ts, "strftime"):
+        return ts.strftime("%Y-%m-%d %H:%M")
+    if isinstance(ts, str):
+        return ts[:16].replace("T", " ")
+    return "-"
 
 
 __all__ = [

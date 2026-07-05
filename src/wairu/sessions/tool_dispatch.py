@@ -666,6 +666,39 @@ class ToolDispatcher:
         """Replace the direct tool set (e.g. after a plugin is enabled/disabled)."""
         self._tools = list(tools or [])
 
+    def attach_session(self, session_id: str) -> None:
+        """Re-attach the dispatcher to a different llmcore session (F2 /resume).
+
+        Mirrors a fresh dispatcher construction against ``session_id``: the
+        system prompt is sent again on the next chat (the newly attached
+        session may not contain one), and in windowed mode (C-1) the bounded
+        history is cleared and a fresh unique suffix is applied — exactly as
+        the constructor would.
+
+        Args:
+            session_id: The llmcore session id to attach to (un-suffixed).
+        """
+        if self._context_window is not None:
+            import uuid
+
+            session_id = f"{session_id}-w{uuid.uuid4().hex[:8]}"
+            self._history = []
+            self._dropped_turns = 0
+        self._session_id = session_id
+        self._system_message_sent = False
+        self._last_response_streamed = False
+
+    def list_tool_entries(self) -> list[tuple[Any, Optional["ToolSource"]]]:
+        """All tools currently visible to the dispatcher (F2 /tools).
+
+        Returns:
+            Ordered ``(tool_definition, source)`` pairs exactly as the
+            dispatch loop resolves them — direct ``tools`` first (``source``
+            is ``None``), then each source's tools, with name collisions
+            already dropped (first definition wins).
+        """
+        return self._aggregate_tools()
+
     def add_source(self, source: "ToolSource") -> None:
         """Append a :class:`~wairu.plugins.sources.ToolSource` to the bus.
 
