@@ -46,6 +46,9 @@ rpi = [
 binary = [
     #"binfiddle>=0.1.0",
 ]
+mcp = [
+    "mcp>=1.0",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
@@ -61,7 +64,7 @@ test = [
     "pytest-mock>=3.10.0",
 ]
 all = [
-    "wairu[rag,rpi,binary,dev]",
+    "wairu[rag,rpi,binary,mcp,dev]",
 ]
 
 [project.scripts]
