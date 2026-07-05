@@ -101,6 +101,22 @@ escalation_mode = "prompt"
 resource_throttle_wait_seconds = 0.0
 
 # -----------------------------------------------------------------------------
+# Resilience (retry/backoff for LLM chat calls and tool execution)
+# -----------------------------------------------------------------------------
+[wairu.resilience]
+# Total attempts per network call, including the first (1 = no retries).
+# Only transient failures (network blips, timeouts, 5xx) and rate limits
+# are retried; fatal errors (auth, bad request, context length) never are.
+max_attempts = 3
+
+# Backoff delay in seconds before the second attempt. Subsequent delays grow
+# exponentially with jitter. A server-provided Retry-After always wins.
+base_delay = 1.0
+
+# Upper bound in seconds for any single backoff delay.
+max_delay = 30.0
+
+# -----------------------------------------------------------------------------
 # Optional Grimoire Live-Bind Integration
 # -----------------------------------------------------------------------------
 [wairu.grimoire]

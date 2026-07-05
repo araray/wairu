@@ -76,6 +76,17 @@ def __getattr__(name: str):
         }
         return _map[name]
 
+    if name in ("ErrorClass", "RetryPolicy", "classify", "retry_call"):
+        from wairu.sessions.resilience import ErrorClass, RetryPolicy, classify, retry_call
+
+        _map = {
+            "ErrorClass": ErrorClass,
+            "RetryPolicy": RetryPolicy,
+            "classify": classify,
+            "retry_call": retry_call,
+        }
+        return _map[name]
+
     if name in ("ControlSignal", "parse_control_signal", "strip_think_blocks"):
         from wairu.sessions.signals import ControlSignal, parse_control_signal, strip_think_blocks
 
@@ -107,6 +118,11 @@ __all__ = [  # noqa: RUF022 - keep grouped by sessions capability
     "find_tool_handler",
     "execute_tool",
     "format_tool_results_as_message",
+    # Resilience (R-1)
+    "ErrorClass",
+    "RetryPolicy",
+    "classify",
+    "retry_call",
     # Signals
     "ControlSignal",
     "parse_control_signal",

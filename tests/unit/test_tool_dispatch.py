@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from dataclasses import dataclass
@@ -724,6 +725,113 @@ class TestToolDispatcher:
         systems = [c["system_message"] for c in llm.chat_calls]
         assert systems[0] == "SYS"
         assert all(s is None for s in systems[1:])
+
+
+# =========================================================================
+# ToolDispatcher retry/backoff (R-1)
+# =========================================================================
+
+from wairu.sessions.resilience import RetryPolicy  # noqa: E402
+
+# No real backoff sleeps in tests (delays collapse to 0.0).
+_FAST_RETRY = RetryPolicy(max_attempts=3, base_delay=0.0, max_delay=0.0)
+
+
+class FlakyLLMCore(FakeLLMCore):
+    """FakeLLMCore whose chat() raises scripted exceptions before succeeding."""
+
+    def __init__(self, chat_texts, raw_seq, *, failures: list[Exception]):
+        super().__init__(chat_texts, raw_seq)
+        self._failures = list(failures)
+        self.attempts = 0
+
+    async def chat(self, *args, **kwargs):
+        self.attempts += 1
+        if self._failures:
+            raise self._failures.pop(0)
+        return await super().chat(*args, **kwargs)
+
+
+class TestToolDispatcherRetry:
+    """R-1: transient chat/tool failures are retried; fatal ones are not."""
+
+    async def test_transient_chat_failures_retried_until_turn_completes(self):
+        """chat() failing twice with a transient error → turn completes on attempt 3."""
+        llm = FlakyLLMCore(
+            chat_texts=["hello after retries"],
+            raw_seq=[None],
+            failures=[ConnectionError("blip 1"), asyncio.TimeoutError()],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[], retry_policy=_FAST_RETRY)
+        result = await d.run_turn("hi", "SYS")
+        assert result.response_text == "hello after retries"
+        assert llm.attempts == 3
+        # The system message survived the retries (P5 flag set only on success).
+        assert llm.chat_calls[0]["system_message"] == "SYS"
+
+    async def test_fatal_chat_error_propagates_without_retry(self):
+        llm = FlakyLLMCore(
+            chat_texts=[],
+            raw_seq=[],
+            failures=[ValueError("bad request"), ValueError("never seen")],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[], retry_policy=_FAST_RETRY)
+        with pytest.raises(ValueError, match="bad request"):
+            await d.run_turn("hi", "SYS")
+        assert llm.attempts == 1
+
+    async def test_chat_max_attempts_exhausted_reraises(self):
+        llm = FlakyLLMCore(
+            chat_texts=["unreachable"],
+            raw_seq=[None],
+            failures=[ConnectionError(f"blip {i}") for i in range(10)],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[], retry_policy=_FAST_RETRY)
+        with pytest.raises(ConnectionError):
+            await d.run_turn("hi", "SYS")
+        assert llm.attempts == _FAST_RETRY.max_attempts
+
+    async def test_transient_tool_exception_retried(self):
+        """A tool RAISING a transient error is retried and then succeeds."""
+        handler = AsyncMock(side_effect=[ConnectionError("net blip"), "listed"])
+        tool = _make_tool(name="list_dir", handler=handler)
+        llm = FakeLLMCore(
+            chat_texts=["", "final answer"],
+            raw_seq=[_tool_call_raw("list_dir", {"path": "."}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], retry_policy=_FAST_RETRY)
+        result = await d.run_turn("list files", "SYS")
+        assert handler.await_count == 2
+        assert result.tools_executed[0]["success"] is True
+        assert result.tools_executed[0]["result"] == "listed"
+
+    async def test_fatal_tool_exception_not_retried(self):
+        """Non-transient tool errors keep the existing error-dict semantics."""
+        handler = AsyncMock(side_effect=RuntimeError("disk full"))
+        tool = _make_tool(name="write_file", handler=handler)
+        llm = FakeLLMCore(
+            chat_texts=["", "recovered"],
+            raw_seq=[_tool_call_raw("write_file", {"path": "/tmp/x"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], retry_policy=_FAST_RETRY)
+        result = await d.run_turn("write it", "SYS")
+        assert handler.await_count == 1
+        assert result.tools_executed[0]["success"] is False
+        assert "disk full" in result.tools_executed[0]["error"]
+
+    async def test_tool_returning_error_dict_is_not_retried(self):
+        """A tool RETURNING an {"error": ...} payload is a success — no retry."""
+        handler = AsyncMock(return_value={"error": "not found"})
+        tool = _make_tool(name="lookup", handler=handler)
+        llm = FakeLLMCore(
+            chat_texts=["", "handled"],
+            raw_seq=[_tool_call_raw("lookup", {"key": "x"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], retry_policy=_FAST_RETRY)
+        result = await d.run_turn("look up x", "SYS")
+        assert handler.await_count == 1
+        assert result.tools_executed[0]["success"] is True
+        assert result.tools_executed[0]["result"] == {"error": "not found"}
 
 
 # =========================================================================

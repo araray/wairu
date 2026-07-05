@@ -36,6 +36,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
+from wairu.sessions.resilience import RetryPolicy, retry_call
+
 logger = logging.getLogger(__name__)
 
 # Async callback that decides whether a ``requires_approval`` tool may run.
@@ -257,6 +259,8 @@ def find_tool_handler(
 async def execute_tool(
     tool_def: Any,
     arguments: dict[str, Any],
+    *,
+    retry_policy: Optional[RetryPolicy] = None,
 ) -> dict[str, Any]:
     """Execute a tool handler and return the result.
 
@@ -264,16 +268,27 @@ async def execute_tool(
     Catches exceptions and returns them as error results rather
     than letting them propagate.
 
+    When the handler RAISES an exception that classifies as transient
+    (network blip, timeout, rate limit — see
+    :mod:`wairu.sessions.resilience`), the call is retried with backoff
+    per ``retry_policy``.  A handler that *returns* an ``{"error": ...}``
+    payload is a successful call and is never retried.
+
     Args:
         tool_def: The :class:`~wairu.plugins.base.ToolDefinition`.
         arguments: Keyword arguments parsed from the LLM's tool call.
+        retry_policy: Backoff parameters for transient handler failures;
+            defaults to ``RetryPolicy()``.
 
     Returns:
         Dict with ``success`` (bool), ``result`` (Any), and optionally
         ``error`` (str) keys.
     """
     try:
-        result = await tool_def.handler(**arguments)
+        result = await retry_call(
+            lambda: tool_def.handler(**arguments),
+            policy=retry_policy,
+        )
         return {
             "success": True,
             "result": result,
@@ -449,6 +464,9 @@ class ToolDispatcher:
             the fly loop surfaces the pending approvals to its UI and retries
             next iteration).  When ``False`` (REPL mode), denial errors are fed
             back so the model can respond within the same turn.
+        retry_policy: Backoff parameters applied to ``LLMCore.chat`` calls
+            and transient tool-handler failures (R-1).  ``None`` uses the
+            :class:`~wairu.sessions.resilience.RetryPolicy` defaults.
     """
 
     def __init__(
@@ -461,6 +479,7 @@ class ToolDispatcher:
         tools: Optional[list[Any]] = None,
         approval_callback: Optional[ApprovalCallback] = None,
         defer_pending_approvals: bool = True,
+        retry_policy: Optional[RetryPolicy] = None,
     ) -> None:
         self._llmcore = llmcore
         self._session_id = session_id
@@ -469,6 +488,7 @@ class ToolDispatcher:
         self._tools = list(tools or [])
         self._approval_callback = approval_callback
         self._defer_pending_approvals = defer_pending_approvals
+        self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         # P5: only send the system message on the first chat() of the session.
         self._system_message_sent = False
 
@@ -554,7 +574,11 @@ class ToolDispatcher:
                     call["name"],
                     ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
                 )
-                exec_result = await execute_tool(tool_def, call["arguments"])
+                exec_result = await execute_tool(
+                    tool_def,
+                    call["arguments"],
+                    retry_policy=self._retry_policy,
+                )
                 if exec_result.get("success"):
                     logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
                 else:
@@ -602,18 +626,26 @@ class ToolDispatcher:
         *,
         tools: Optional[list[Any]],
     ) -> Any:
-        """Call ``LLMCore.chat``, sending the system message only once (P5)."""
+        """Call ``LLMCore.chat``, sending the system message only once (P5).
+
+        Transient/rate-limit failures are retried with backoff per the
+        dispatcher's retry policy (R-1); fatal errors propagate.
+        """
         system_message = None if self._system_message_sent else system_prompt
-        response = await self._llmcore.chat(
-            message=message,
-            session_id=self._session_id,
-            system_message=system_message,
-            provider_name=self._provider,
-            model_name=self._model,
-            enable_rag=False,
-            save_session=True,
-            tools=tools,
-        )
+
+        async def _do_chat() -> Any:
+            return await self._llmcore.chat(
+                message=message,
+                session_id=self._session_id,
+                system_message=system_message,
+                provider_name=self._provider,
+                model_name=self._model,
+                enable_rag=False,
+                save_session=True,
+                tools=tools,
+            )
+
+        response = await retry_call(_do_chat, policy=self._retry_policy)
         self._system_message_sent = True
         return response
 

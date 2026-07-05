@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
@@ -502,6 +503,7 @@ class AutonomousSession:
             tools=tools,
             approval_callback=self._request_tool_approval,
             defer_pending_approvals=True,
+            retry_policy=self._resilience_policy(),
         )
 
     async def _init_llmcore(self) -> None:
@@ -924,6 +926,14 @@ class AutonomousSession:
             return {}
         section = wairu_config.get(name, {})
         return section if isinstance(section, dict) else {}
+
+    def _resilience_policy(self) -> RetryPolicy:
+        """Build the retry policy from ``[wairu.resilience]`` (R-1).
+
+        Missing section or keys fall back to the
+        :class:`~wairu.sessions.resilience.RetryPolicy` defaults.
+        """
+        return RetryPolicy.from_config(self._wairu_config_section("resilience"))
 
     async def _init_grimoire(self) -> None:
         """Initialize optional Grimoire live-bind integration."""
@@ -2201,27 +2211,33 @@ class AutonomousSession:
         """
         if self._llmcore is not None:
             try:
-                response = await self._llmcore.chat(
-                    message=(
-                        f"Create a concise 3-7 step action plan for this goal:\n\n"
-                        f"Goal: {self.goal}\n\n"
-                        f"You have these capabilities:\n"
-                        f"- list_dir / glob / grep: explore files and search contents\n"
-                        f"- read_file_lines / patch_file: read and edit files\n"
-                        f"- run_command: execute shell commands (curl, python3, git, etc.)\n"
-                        f"- web_search / web_fetch: search and read the web\n\n"
-                        f"Each step must be a specific, actionable task — not a generic "
-                        f"placeholder like 'analyze goal' or 'verify results'.\n"
-                        f"For information retrieval tasks, include steps for fetching data "
-                        f"(e.g., 'web_search for recent RLHF papers').\n\n"
-                        f"Respond with numbered steps only, one per line."
-                    ),
-                    session_id=f"plan-{self.session_id}",
-                    provider_name=self.provider,
-                    model_name=self.model,
-                    enable_rag=False,
-                    save_session=False,
+                plan_prompt = (
+                    f"Create a concise 3-7 step action plan for this goal:\n\n"
+                    f"Goal: {self.goal}\n\n"
+                    f"You have these capabilities:\n"
+                    f"- list_dir / glob / grep: explore files and search contents\n"
+                    f"- read_file_lines / patch_file: read and edit files\n"
+                    f"- run_command: execute shell commands (curl, python3, git, etc.)\n"
+                    f"- web_search / web_fetch: search and read the web\n\n"
+                    f"Each step must be a specific, actionable task — not a generic "
+                    f"placeholder like 'analyze goal' or 'verify results'.\n"
+                    f"For information retrieval tasks, include steps for fetching data "
+                    f"(e.g., 'web_search for recent RLHF papers').\n\n"
+                    f"Respond with numbered steps only, one per line."
                 )
+
+                async def _plan_chat() -> Any:
+                    return await self._llmcore.chat(
+                        message=plan_prompt,
+                        session_id=f"plan-{self.session_id}",
+                        provider_name=self.provider,
+                        model_name=self.model,
+                        enable_rag=False,
+                        save_session=False,
+                    )
+
+                # R-1: retry transient/rate-limit failures at the network edge.
+                response = await retry_call(_plan_chat, policy=self._resilience_policy())
 
                 response_text = str(response) if response else ""
                 # Parse numbered steps
