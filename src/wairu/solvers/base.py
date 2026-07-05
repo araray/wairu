@@ -125,6 +125,27 @@ class SummarizePolicy:
     summary_max_tokens: int = 4_000
     strategy: str = "abstractive"
 
+    @classmethod
+    def from_config(cls, section: Any) -> "SummarizePolicy":
+        """Build a policy from a ``[wairu.solver.summarize]`` config section.
+
+        Missing or malformed keys fall back to the dataclass defaults;
+        a non-dict ``section`` yields the (disabled) default policy.
+        """
+        if not isinstance(section, dict):
+            return cls()
+        defaults = cls()
+        return cls(
+            enabled=bool(section.get("enabled", defaults.enabled)),
+            threshold_tokens=_coerce_positive_int(
+                section.get("threshold_tokens"), defaults.threshold_tokens
+            ),
+            summary_max_tokens=_coerce_positive_int(
+                section.get("summary_max_tokens"), defaults.summary_max_tokens
+            ),
+            strategy=str(section.get("strategy", defaults.strategy)),
+        )
+
 
 @dataclass
 class SolverState:
@@ -338,6 +359,17 @@ class SolverState:
 def _optional_dict(value: Any) -> dict[str, Any] | None:
     """Return a shallow dict copy for mapping-like trace values."""
     return dict(value) if isinstance(value, dict) else None
+
+
+def _coerce_positive_int(value: Any, default: int) -> int:
+    """Coerce a config value to a positive int, falling back to ``default``."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        coerced = int(value)
+    except (TypeError, ValueError):
+        return default
+    return coerced if coerced > 0 else default
 
 
 def make_summarize_step(

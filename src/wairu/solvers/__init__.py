@@ -37,6 +37,10 @@ from wairu.solvers.base import (
 from wairu.solvers.hybrid import HybridSolver
 from wairu.solvers.proactive import ProactiveSolver
 from wairu.solvers.reactive import ReactiveSolver
+from wairu.solvers.summarizer import (
+    DefaultObjectiveAwareSummarizer,
+    ObjectiveAwareSummarizer,
+)
 
 _REGISTRY: dict[SolverMode, type[SolverStrategy]] = {
     SolverMode.REACTIVE: ReactiveSolver,
@@ -76,7 +80,9 @@ def create_solver(
 
 
 __all__ = [
+    "DefaultObjectiveAwareSummarizer",
     "HybridSolver",
+    "ObjectiveAwareSummarizer",
     "PlanStep",
     "ProactiveSolver",
     "ReactiveSolver",
