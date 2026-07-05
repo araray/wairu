@@ -1,5 +1,12 @@
 # Wairu Improvement Continuation Guide
 
+> **⚠️ SUPERSEDED (2026-07-05):** this guide is no longer the plan of record.
+> The current master plan — flagship capability workstreams, fixes/hardening,
+> and cross-repo sequencing — is
+> [`IMPROVEMENT_PLAN_2026-07.md`](./IMPROVEMENT_PLAN_2026-07.md).
+> This file is kept as the historical record of the June–July 2026 tier work
+> (Tiers 1–2, diagnostics P0–P5) and its conventions.
+
 **Branch:** `av/26-july_improvements`
 **Last updated:** 2026-07-01
 **Tested with venv:** `/media/araray/emrys/venvs/wairu_ecosystem_3.13.13`

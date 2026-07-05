@@ -1,0 +1,731 @@
+# Wairu Ecosystem — Master Improvement Plan (July 2026)
+
+**Status:** Plan of record
+**Created:** 2026-07-05
+**Branch:** `av/26-july_improvements`
+**Venv:** `/media/araray/emrys/venvs/wairu_ecosystem_3.13.13` (all five repos `pip install -e .`)
+**Repos:** `/av/data/repos/{wairu,llmcore,semantiscan,grimoire,confy}`
+
+> **Supersession notice.** This document consolidates and supersedes, as plan of
+> record, both `docs/CONTINUATION_GUIDE.md` (kept as historical record of the
+> June–July tier work) and the external
+> `/av/data/repos/docs/wairu/worklogs/ECOSYSTEM_FOLLOWUP_ROADMAP_2026-07-01.md`
+> (its A/B/C cards are absorbed into §5 below, refined and re-sequenced).
+> All state claims were re-verified against code on 2026-07-04/05.
+
+---
+
+## 1. Executive summary & vision
+
+Wairu is the agentic CLI face of a five-repo ecosystem. The June–July effort
+closed most of the original diagnostic issues (P0/P2–P5), gave both fly and
+REPL native tool calling with HITL approval, and shipped seven builtin
+plugins. The foundation is real: llmcore has a working 8-phase Darwin
+cognitive cycle, streaming, sandboxing, search providers, personas, and goal
+classification; semantiscan has a four-tier cognitive memory system and
+document ingestion; grimoire has typed tool contracts (runes) that already
+convert to OpenAI tool schemas.
+
+**The headline finding of this planning pass: wairu uses a fraction of what
+its own ecosystem already provides.** The fastest path to a
+Claude-Code-class agent — and past it — is not new infrastructure but wiring:
+MCP interop, streaming REPL UX, project intelligence, and semantiscan-backed
+long-term memory, on top of a short list of correctness and hardening fixes.
+
+**Vision, in three moves:**
+
+1. **Parity** — the felt experience of a modern coding agent: streaming
+   responses, rich slash commands, session resume, diff previews with undo,
+   project context files, hooks, headless mode.
+2. **Interop** — MCP client *and* server. Wairu consumes any MCP server's
+   tools (starting with the two already in-house: semantiscan and grimoire)
+   and exposes its own plugins to other agents.
+3. **Beyond parity** — what no mainstream agent ships: consolidating
+   episodic/semantic long-term memory (semantiscan MemoryService), skills as
+   versioned typed contracts (grimoire runes/rituals), a cognitive engine
+   with live phase visibility (Darwin `run_streaming`), and correlated
+   cross-service cost attribution.
+
+The plan leads with **12 flagship capability workstreams (F1–F12, §4)**,
+carried by **supporting fixes & hardening workstreams (§5)** and sequenced
+together in §6. A **flagship trio** — F1 MCP, F2+F3 coding-agent UX, F6
+long-term memory — anchors the first phases.
+
+---
+
+## 2. Current-state assessment (verified 2026-07-04/05)
+
+### 2.1 wairu (0.2.0, ~17.8K LOC)
+
+- **Commands:** `run` (REPL), `fly` (autonomous), `research`, `goal`,
+  `status`, `config`, `plugin`, `daemon`, `init`.
+- **Engines:** lite `chat()` loop is the **default**; Darwin 8-phase engine is
+  opt-in and invoked as bounded `run(max_iterations=1)` inside wairu's own
+  outer loop — *not* `run_streaming` (which exists at
+  `llmcore/src/llmcore/agents/single_agent.py:701`). Wairu solvers
+  (reactive/proactive/hybrid) only run under lite; they are dead weight under
+  Darwin.
+- **REPL:** tool calling + interactive HITL approval work (`ToolDispatcher`),
+  but only 9 commands (`help/quit/goal/status/clear/history/session/save/model`),
+  no streaming output, no Darwin (`repl/session.py:566` TODO), no session
+  resume picker. The REPL persists only `{turn_count, tokens_used}` while
+  llmcore has full session storage (`list_sessions`/`get_session`/`fork_session`).
+  `tui/` is a spinner + print helpers, not a TUI.
+- **Builtin plugins:** shell, files (list/glob/grep/read/patch/edit), web
+  (search/fetch), semantiscan (index/search/get_context), todos, memory
+  (session-scoped notes only), llmcore_sandbox (opt-in).
+- **No MCP anywhere.** No retry/backoff — one transient 429/503 aborts an
+  iteration. Tool results are fed back as **user-role** messages, not
+  tool-role with `tool_call_id`.
+- **Hygiene:** no CI (`.github/` absent); `__init__.py` says 0.1.0 vs
+  pyproject 0.2.0; USAGE.md cites `llmcore>=0.30.0` vs actual `>=0.49.14`;
+  `rich` listed twice in pyproject; `wairu_plugin_moltbook` demo plugin ships
+  from `src/`; dead `self._cognitive_cycle = None` at
+  `sessions/manager.py:366` and `repl/session.py:73`.
+
+### 2.2 llmcore (0.51.0)
+
+Ready to consume but unused/underused by wairu: `GoalClassifier`
+(complexity/intent/ModelTier routing), `PersonaManager` (5 builtin personas),
+`AgentCircuitBreaker`, `HeartbeatManager` + `AutonomousScheduler`,
+`EscalationManager`, `ContextSynthesizer` with sliding-window
+`context/sources/recent.py` + `budgeting.py` + `compression.py`, sandbox file
+& state tools beyond shell/python, vision via the `Message.metadata`
+`inline_images` convention (anthropic/gemini/openai/zai/ollama/…), media APIs
+(`generate_image`/`generate_speech`/`transcribe_audio`/`ocr`),
+search providers (BrightData/SerpApi/Serper/SemanticScholar),
+`chat_with_usage` token accounting, streaming `chat_completion`, Darwin
+`run_streaming`.
+
+Gaps wairu must own or that need llmcore changes:
+
+- **No MCP** client or server.
+- **No multi-agent** — `agents/manager.py:893` raises `NotImplementedError`
+  ("Darwin Layer 3").
+- **`reasoning_effort` capped at `high`** in both `model_cards/schema.py:321`
+  and `providers/openai_provider.py:308` — gpt-5.2-pro's real top tier is
+  unreachable. Precedent to copy exists in-tree: `deepseek_provider.py` and
+  `zai_provider.py` already model `xhigh`/`max`.
+- **No provider-native search routing** (no Gemini grounding / xAI
+  live_search wiring; xAI is OpenAI-compat only).
+- **P1 root cause:** legacy `agents/context/context_manager.py:516,519`
+  hard-maps `TOOL_RESULT`/`OBSERVATION` → `Priority.CRITICAL` with no
+  pre-insertion size cap — a huge tool result bypasses compression entirely.
+- `Message.content` is `str`-only (`models.py:80`) — the gate on tool-role
+  feedback and structured multimodal content.
+- No CI (`.github/` absent).
+
+### 2.3 semantiscan (0.39.34)
+
+The largest and most mature sibling; the **only repo with CI**
+(`ci.yml`/`nightly.yml`/`phase-gate.yml`).
+
+- **Four-tier cognitive memory system** (working/core/episodic/semantic):
+  `MemoryService` with `add/search/link/forget/consolidate`
+  (`semantiscan/memory/service.py:177/357/533/574/729`), LLM-distilled
+  consolidation, CONTRADICTS edges. **Wairu does not use it at all** — its
+  memory plugin is session-scoped notes.
+- Document ingestion: PDF/EPUB/DJVU/HTML extractors + hierarchical chunking.
+  Rich retrieval: hybrid/HyDE/multi-query/CRAG/graph-fusion/rerank. Own MCP
+  server with 14+ tools (incl. `memory_recall`/`memory_store`).
+- **Sharp edges:** `SemantiscanAPI.from_llmcore` (`api.py:1425`) does not
+  auto-create a `MemoryService` — without an explicit `memory_service` kwarg,
+  memory silently stays disabled (guard at `:1413`); its kwargs also drifted
+  from the v0.40 spec. Default retrieval `strategy="vector"` (`api.py:341`),
+  not hybrid. HyDE/MultiQuery/graph-fusion retrieval loops are sequential
+  (`hyde.py:92`, `multi_query.py:108`, `graph_fusion.py:104`) though a
+  working `asyncio.gather` pattern exists at `cross_collection.py:97`
+  (~40–67% latency reduction available).
+
+### 2.4 grimoire (0.3.0)
+
+- Spells/promptlets/runes/rituals/bundles with versioning + `content_hash`
+  drift detection; jinja `ConjureEngine`; procedural intent-based retrieval;
+  own MCP server.
+- **Runes are typed tool contracts** — `runes/schema.py` provides
+  `command_to_openai_tool_schema()` today. Wairu *publishes* its tools as
+  runes (`bind/wairu.py:238` `register_wairu_plugin_tools`) but never
+  *consumes* runes as tools — the reverse direction is the F8 feature.
+- Rough edges: the two surfaces wairu calls (`register_wairu_plugin_tools`,
+  `_runes` mutation) are spec-silent; CHANGELOG stops at 0.2.0 while
+  pyproject says 0.3.0; no CI.
+
+### 2.5 confy (0.4.2) — change conservatively
+
+Widely reused beyond this ecosystem. Layered config (defaults/files/.env/env
+prefixes/overrides), dot-notation, provenance tracking, app-namespacing.
+Cleanest codebase of the five. Known v1-contract shortfalls: dot-path
+list-index traversal raises `TypeError` though specced; no `contains_dot()`
+free function. `__init__.py` hardcodes 0.4.0 vs pyproject 0.4.2. No CI.
+**V2 feature set stays unbuilt by policy.**
+
+---
+
+## 3. Architectural prerequisites (small, do first)
+
+Two S-sized enablers that several flagships depend on.
+
+### PR-1 — Unified Tool Bus 🟦 S
+
+`ToolDispatcher` (`src/wairu/sessions/tool_dispatch.py`) only consumes
+`ToolDefinition`s from `PluginRegistry.get_all_tools()`. Introduce a
+`ToolSource` abstraction so MCP-backed tools (F1), grimoire rune-backed tools
+(F8), and subagent tools (F10) all register through one path with uniform
+`risk_level`/`requires_approval` semantics and one approval/hook interception
+point (also used by F3 hooks and SF-1 moderation).
+
+### PR-2 — Real REPL transcripts 🟦 S
+
+Make the REPL treat the llmcore session as the source of truth instead of its
+own `{turn_count, tokens_used}` JSON (`repl/session.py:604-626`). llmcore
+already has `list_sessions`/`get_session`/`fork_session`
+(`llmcore/api.py:1985/1997/2081`). Unblocks the resume picker (F2), undo
+(F3), cost views (F12), and session-end memory capture (F6).
+
+---
+
+## 4. Flagship capability workstreams (the lead)
+
+Effort: **S** < 1 session · **M** 1–3 · **L** multi-session.
+Blast radius: 🟦 wairu-only · 🟨 cross-repo · 🟥 shared-lib (conservative).
+
+> **Flagship trio** (highest wow-to-effort, start first):
+> **F1** MCP client · **F2+F3 MVP** streaming REPL + WAIRU.md/diff preview ·
+> **F6** long-term memory (the beyond-parity differentiator).
+
+### F1 — MCP everywhere (client + server) — M 🟦
+
+**Delivers:** `wairu mcp add/list/remove`; any MCP server's tools appear in
+REPL/fly with HITL approval. Day one, semantiscan's 14+ tools (memory,
+retrieval, graph) and grimoire's control-plane tools become callable without
+writing a single new tool. Inverse: `wairu mcp serve` exposes wairu's
+builtin plugins to Claude Code and other agents.
+
+**Build on:** new `plugins/builtin/mcp_bridge.py` using the `mcp` Python SDK
+(both in-house servers are FastMCP — protocol compatibility is proven
+in-ecosystem). Map MCP tool JSON schema → `ToolDefinition`
+(`plugins/base.py:43`) via PR-1. Config `[mcp.servers.<name>]`
+(command/args/env/transport), mirroring `.mcp.json`. Server mode wraps
+`PluginRegistry.get_all_tools()` + `execute_tool()` in FastMCP; the existing
+daemon (`daemon/server.py`) is a natural host.
+
+**Phasing:** MVP = stdio client, tools only, everything `requires_approval`
+unless allowlisted. Full = SSE/HTTP transports, MCP resources/prompts,
+server mode, per-server allowlists.
+**Deps:** PR-1; R-1 (retry) and R-2 (tool-role) should land before GA — MCP
+is tool-call-dense. Deliberately **no llmcore changes**: MCP lives at the
+agent layer.
+
+### F2 — Coding-agent REPL UX — M/L 🟦
+
+**Delivers:** token-streamed responses; live tool-call activity lines;
+`/resume` session picker; `/tools`, `/mcp`, `/cost`, `/persona`, `/compact`,
+`/undo`; persistent plan/todo panel; tab completion.
+
+**Build on:** llmcore streaming already works — thread an `on_token` callback
+through `ToolDispatcher._chat` (`tool_dispatch.py:598`) and render with
+`rich.Live`. Replace the hardcoded command dict (`repl/commands.py:36-53`)
+with a decorator-based registry that plugins can extend (`WairuPlugin` gains
+`get_commands()`). Resume picker over `LLMCore.list_sessions()` (PR-2). Plan
+panel renders the existing `todos` plugin state after each turn.
+`tui/components.py` grows a `StreamRenderer`.
+
+**Phasing:** MVP = streaming + slash registry + resume picker + todo panel.
+Full = Textual split-pane TUI, syntax-highlighted diffs, background-task
+status area.
+**Deps:** PR-2. F4 and F10 reuse its rendering.
+
+### F3 — Project intelligence: WAIRU.md, git, diff preview/undo, hooks — M 🟦
+
+**Delivers:** `wairu init` generates a `WAIRU.md` (project map, conventions,
+commands) auto-injected each session; git branch/status/dirty-files in
+context; every `patch_file`/`edit_file` shows a colored diff in the approval
+prompt; `/undo` reverts the last file mutation; user-configurable
+pre/post-tool shell hooks — the Claude Code hooks model.
+
+**Build on:** inject at `_build_repl_system_prompt()` (`repl/session.py:359`)
+and the fly equivalent; extend the existing `wairu init` to synthesize
+WAIRU.md (optionally via semantiscan's index of the repo). Diff preview:
+compute in `plugins/builtin/files.py` before write; pass the rendered diff
+into the approval callback (`_repl_approve_tool`, `session.py:346`). Undo:
+shadow snapshots under `.wairu/undo/` (or shadow git commits) recorded per
+tool call in the dispatcher. Hooks: `[hooks.pre_tool]`/`[hooks.post_tool]`/
+`[hooks.session_start]` executed inside `execute_tool()` with tool name+args
+as env/JSON stdin.
+
+**Phasing:** MVP = WAIRU.md load + git context + diff-in-approval. Full =
+undo stack, hook matchers, project-level `.wairu/` settings layer (confy
+layering — no confy code changes).
+**Deps:** PR-1 (hook interception), F2 (rendering).
+
+### F4 — Darwin-by-default with streaming cognitive loop — M 🟦 (llmcore minor)
+
+**Delivers:** the 8-phase cognitive engine becomes the engine users actually
+see: live "perceive → plan → act" phase updates in fly and (for complex
+turns) in the REPL — closing the `repl/session.py:566` TODO and retiring the
+`run(max_iterations=1)`-inside-outer-loop anti-pattern.
+
+**Build on:** switch fly's engine path to `EnhancedSingleAgent.run_streaming()`
+(`llmcore/agents/single_agent.py:701`), which already yields
+`IterationUpdate` (action/observation/progress/is_final) and accepts an
+`approval_callback` — wire wairu's HITL prompt straight in. REPL routes
+complex turns (per F5 classification) to the same path.
+
+**Phasing:** MVP = fly-on-`run_streaming` behind `--engine darwin`. Full =
+`auto` prefers Darwin (the C3 cutover decision), REPL routing, lite retired
+or kept as explicit fallback.
+**Deps:** C-1 (context), C-4 (dead-code pre-work), **SF-1 moderation as
+release gate**, F2 renderer, F5 routing. Requires an explicit product
+decision on retiring lite — record it when made.
+
+### F5 — Smart router: goal classification fast-path + model tiering — S/M 🟦
+
+**Delivers:** trivial requests answered instantly on a cheap/fast model;
+complex goals escalated to Darwin on a capable model — an invisible
+latency/cost win on every interaction.
+
+**Build on:** `GoalClassifier`
+(`llmcore/agents/cognitive/goal_classifier.py:242`; returns complexity +
+`suggested_model_tier` FAST/BALANCED/CAPABLE) — ready and unused. Add
+`[wairu.model_tiers]` mapping tier → (provider, model); call `classify()` at
+the top of `REPLSession._run_cognitive_cycle` and fly's goal intake to pick
+engine and model per turn/goal. `/model auto` toggles.
+
+**Phasing:** MVP = heuristic classification + tier mapping in REPL. Full =
+LLM-backed `classify_async`, per-persona tier overrides.
+**Deps:** none hard; F4 for the Darwin leg.
+
+### F6 — True long-term memory (semantiscan four-tier MemoryService) — M/L 🟨
+
+**Delivers:** wairu remembers across sessions and projects — "we decided X
+last week", user preferences, distilled project knowledge; automatic
+consolidation of episodes into semantic facts; `/memory` to
+inspect/search/forget. **No mainstream coding agent ships this.**
+
+**Build on:** `MemoryService`
+(`semantiscan/memory/service.py`: `add:177`, `search:357`, `link:533`,
+`forget:574`, `consolidate:729`) — currently unused by wairu. Two legs:
+(a) rewrite the memory plugin's tools (`memory_store`/`memory_recall`) on
+MemoryService directly (or via F1 MCP transport);
+(b) automatic capture — at session end, summarize the transcript (PR-2) into
+an episodic `MemoryItem`; pre-turn, `search()` and inject results as a
+ContextSynthesizer source, following the existing
+`sessions/working_memory_source.py` pattern. Schedule `consolidate()` via
+the wairu daemon or llmcore `AutonomousScheduler`.
+
+**Phasing:** MVP = explicit store/recall tools + session-end episode write +
+pre-turn recall injection. Full = scheduled consolidation, importance
+feedback (`update_importance`), per-project namespaces, memory panel in TUI.
+**Deps:** **S-1 (hard prereq)**, PR-2; S-4 helps its latency budget.
+
+### F7 — Personas & profiles — S/M 🟨 (grimoire minor)
+
+**Delivers:** `/persona reviewer`, `wairu fly --persona architect`; personas
+bundle system prompt, model tier, and toolset; per-project default persona in
+WAIRU.md.
+
+**Build on:** llmcore `PersonaManager` (`agents/persona/manager.py:40`, 5
+builtins; `run_streaming` already accepts `persona=`) for the Darwin path;
+grimoire personas (promptlets + spell `attributes`, rendered by
+`ConjureEngine`) for prompt content — the spell→augmentation mapping exists
+(`grimoire/bind/wairu.py:326`). Wairu adds a `PersonaProfile` config object:
+persona → (grimoire spell/promptlet, ModelTier, tool allowlist).
+**Deps:** F5 (tier mapping); shares grimoire plumbing with F8.
+
+### F8 — Skills & recipes: runes-as-tools + rituals — M 🟨
+
+**Delivers:** reusable, shareable skills — `/skill release-notes`,
+auto-suggested procedures matched to intent; project-defined tools without
+writing Python plugins.
+
+**Build on:** the missing reverse direction of the existing binder: consume
+runes as tools via `command_to_openai_tool_schema()`
+(`grimoire/runes/schema.py`) — a `GrimoireToolsPlugin` loads rune specs from
+the project's grimoire store and registers them as `ToolDefinition`s (PR-1).
+Recipes = grimoire rituals: `RitualEvaluator.evaluate()/dry_run()`
+(`rituals/evaluator.py`) drives multi-step flows; wairu's existing
+`integrations/grimoire_procedural.py` (intent retrieval, 417 lines) becomes
+the auto-suggestion engine surfaced in the REPL.
+
+**Phasing:** MVP = rune→tool consumption + `/skills` list + manual ritual
+run. Full = ritual execution with per-step approval/checkpoints, skill
+sharing via grimoire bundles.
+**Deps:** PR-1; pairs with F3 hooks; grimoire spec work in S-2.
+
+### F9 — Deep-research v2 — L 🟨
+
+**Delivers:** research runs with a citations ledger, source dedup, PDF/EPUB
+ingestion, corpus-grounded synthesis, and provider-native web grounding — a
+genuinely differentiated `wairu research`.
+
+**Build on:** the C1 research data model from the prior roadmap as substrate.
+Claims/citations graph via semantiscan metastore
+(`upsert_entities`/`put_facts`/`put_edges` in `memory/service.py:71-121`).
+Ingestion: semantiscan extractors + hierarchical chunking to index fetched
+sources into a per-run collection; hybrid/HyDE/CRAG retrieval over the
+gathered corpus for synthesis. Search: llmcore `SearchManager` +
+`batch_web_search`/`scrape_url`. The llmcore slice: provider-native search
+routing (Gemini grounding, xAI live_search) exposed as a
+`native_search=True` chat option, keyed on the model-card
+`capabilities.web_search` flag.
+
+**Phasing:** MVP = citations ledger + URL dedup + PDF ingestion into a
+per-run collection. Full = claim-verification passes, native grounding,
+exportable cited reports.
+**Deps:** builds on Tier-2 working memory (done); F6 shares MemoryService
+plumbing; S-3 for per-query cost attribution.
+
+### F10 — Subagents & parallel fan-out — L 🟦
+
+**Delivers:** a `task` tool the main agent can call — "spawn 3 explorers over
+this codebase", parallel test-run + fix loops — isolated scoped workers with
+budgets, **before** llmcore Layer 3 exists.
+
+**Build on:** wairu-level orchestration: each subagent = its own llmcore
+session (`LLMCore.create_session`) + its own `ToolDispatcher` with a
+restricted toolset (PR-1 makes scoping trivial), or a Darwin `run_streaming`
+call; `asyncio.gather` fan-out; guard with `AgentCircuitBreaker`
+(`agents/resilience/circuit_breaker.py:185`) and `EscalationManager`
+(`autonomous/escalation.py:249`). Results return as tool results to the
+parent turn. When llmcore P-15 (Layer 3, `agents/manager.py:893`) lands,
+swap the backend without changing the wairu-facing `task` contract.
+
+**Phasing:** MVP = sequential `task` tool with scoped tools + result
+summarization. Full = parallel fan-out, live child progress in the TUI,
+per-child budget accounting.
+**Deps:** PR-1, F2 rendering, **S-3 event spine** (correlation), **SF-1**
+(release gate).
+
+### F11 — Headless/CI mode & scripting — S/M 🟦
+
+**Delivers:** `wairu -p "fix the failing test" --json`, `--stream-json`,
+stdin piping, `--allowed-tools`/`--permission-mode` policy flags, meaningful
+exit codes; a GitHub Action recipe. Also unlocks **self-benchmarking**
+(SWE-bench-style harnesses) for every other workstream.
+
+**Build on:** the whole loop exists — `ToolDispatcher.run_turn()` with a
+policy-based approval callback (allow/deny lists instead of interactive
+prompts); add a `-p/--print` path in `cli/main.py`. The daemon gains a
+`/v1/turn` endpoint for long-lived programmatic use.
+**Deps:** none. Cheapest credibility win on the list — schedule early.
+
+### F12 — Cost/usage dashboards + multimodal I/O — S (cost) + M (multimodal) 🟦 (llmcore minor)
+
+**Delivers:** `/cost` and a per-turn token/cost footer; `wairu status
+--usage` across sessions with budget warnings. Multimodal: attach an
+image/screenshot in the REPL; `read_image`/`ocr`/`transcribe`/
+`generate_image` tools.
+
+**Build on:** all llmcore pieces exist — switch the dispatcher to
+`chat_with_usage` (`api.py:1280`) and accumulate;
+`get_session_token_stats`/`estimate_session_cost`;
+`observability/cost_tracker.py`. Vision via the `Message.metadata`
+`inline_images` convention (supported across anthropic/gemini/openai/zai/
+ollama/…); a new `media` builtin plugin wraps provider
+`generate_image`/`generate_speech`/`transcribe_audio`/`ocr`. Typed
+multimodal `Message.content` parts in llmcore is optional hardening, not a
+blocker.
+**Deps:** F2 footer rendering; budget-stop hooks into the dispatcher loop.
+
+---
+
+## 5. Supporting workstreams: fixes & hardening
+
+These carry the flagships. Grouped: correctness / integration seams /
+resilience / quality infrastructure / safety. Cards absorbed from the
+2026-07-01 follow-up roadmap keep their lineage (A1→C-1, A2→S-1, A3→C-3,
+A4→C-2, B1→S-3, B2→SF-1, B3→S-2, B4→S-4, C2→R-1/R-2).
+
+### 5.1 Correctness
+
+#### C-1 — P1 context explosion, layered fix — M 🟨 *(absorbs A1)*
+
+The most important supporting fix; blocks F4 credibility and long F9 runs.
+Verified mechanics: `sessions/tool_dispatch.py:598-618` replays full history
+with `save_session=True`; llmcore `agents/context/context_manager.py:516,519`
+hard-maps `TOOL_RESULT`/`OBSERVATION` → CRITICAL (re-asserted at `:611-612`,
+`:647-648`) with no pre-insertion cap. Three independently shippable layers:
+
+1. **Config cap (S 🟦):** thread `max_context_tokens` from wairu config into
+   the llmcore chat path so llmcore truncates. Ship first.
+2. **Dispatcher sliding window (M 🟦):** cap replayed turns/tokens per
+   iteration reusing llmcore `context/sources/recent.py` + `budgeting.py`
+   (don't reimplement); older turns summarized (hooks into C-2).
+3. **llmcore legacy-manager hardening (S 🟥):** demote oversized
+   TOOL_RESULT/OBSERVATION items from CRITICAL past a per-item token cap;
+   pre-insertion truncate-with-marker. Additive, generous defaults.
+
+**Acceptance:** a multi-iteration `wairu fly` run keeps prompt tokens bounded
+(assert via `get_last_interaction_context_info`); unit test with mock llmcore
+verifying the window cap; llmcore test that a 500K-char tool result no longer
+lands CRITICAL-uncapped.
+
+#### C-2 — Wire DDS-03 summarizer-as-plannable-step — M 🟨 *(absorbs A4)*
+
+`maybe_insert_summarize_step` (`solvers/base.py:275`, with `SummarizePolicy`
+and `make_summarize_step`) has **only test callers**; llmcore
+`SummaryObjective` at `context/compression.py:96`. Call it from
+`solvers/proactive.py`/`hybrid.py` after each observation append; implement a
+`DefaultObjectiveAwareSummarizer` delegating to llmcore `compress()`;
+dispatch `kind=="summarize"` steps in the solver executor and manager loop.
+**Decision to record:** whether DDS-03 lives on (solvers survive as lite
+fallback) or folds into Darwin's PERCEIVE budget once F4 cuts over — don't
+strand the effort.
+**Acceptance:** crossing the policy budget inserts + executes exactly one
+summarize step; solver unit test with a fake summarizer.
+
+#### C-3 — reasoning_effort top tier — S 🟥 *(absorbs A3)*
+
+Extend the Literal at `llmcore/model_cards/schema.py:321` and the enum at
+`providers/openai_provider.py:308` to include `xhigh` (canonical internal
+value), mapping to the provider wire value; copy the in-tree precedent
+(`deepseek_provider.py` maps `"xhigh"→"max"`; `zai_provider.py` accepts
+`none…xhigh|max`). Update `gpt-5.2-pro.json` (openai + poe mirrors);
+round-trip validation test. **Bonus (S):** document one canonical
+cross-provider effort vocabulary (`none|minimal|low|medium|high|xhigh|max`) —
+three providers currently spell it three ways.
+
+#### C-4 — Dead code / bad defaults sweep — S 🟦 (one 🟨 edge)
+
+- Delete dead `self._cognitive_cycle = None` (`sessions/manager.py:366`,
+  `repl/session.py:73`) — pre-work for F4, zero-risk.
+- Move `src/wairu_plugin_moltbook/` out of `src/` (to `examples/` or its own
+  package) — it currently ships in the wheel.
+- `GoalManager.auto_decompose` without an LLM provider: warn instead of
+  silent no-op.
+- Retrieval strategy: **don't** change semantiscan's `strategy="vector"`
+  default (`api.py:341`, widely consumed); make wairu/llmcore call sites pass
+  `strategy="hybrid"` explicitly where intended and log the effective
+  strategy once per session.
+- Collapse the duplicate `rich` requirement in wairu's pyproject (with Q-4).
+
+### 5.2 Integration seams
+
+#### S-1 — `SemantiscanAPI.from_llmcore` reconcile + auto-MemoryService — S/M 🟨 *(absorbs A2; hard prereq for F6)*
+
+Canonicalize on the **implemented** kwargs (`meta_store, graph_store,
+memory_service, config` — the v0.40 spec's signature never existed in code);
+add `auto_memory: bool = True` constructing a default `MemoryService` from
+the llmcore instance's stores when `memory_service` is omitted; emit one
+warning if memory ends up disabled. Update the v0.40 spec doc to match code.
+Wairu side: `_init_semantiscan_memory_backend` asserts the backend non-None
+or logs loudly.
+**Acceptance:** fresh wairu init with semantiscan installed gets working
+`retrieve` + `memory_consolidate` with zero extra kwargs; warn-path test.
+
+#### S-2 — Optional-dependency degrade + grimoire contract — S 🟨 *(absorbs B3)*
+
+Keep constructors strict; fix one level up — the factory/init call sites
+(llmcore backend factory, wairu `_init_semantiscan_memory_backend`,
+prompt-registry wiring) catch ImportError-rooted failures, return `None`, and
+log a single structured warning. Grimoire: add `register_wairu_plugin_tools`,
+`_runes` mutation semantics, and `ProceduralRetriever` to the v0.2-next spec
+as supported surfaces (doc-only).
+**Acceptance:** wairu init succeeds with semantiscan and/or grimoire
+uninstalled (warning, degraded features); enforced forever by Q-1's
+minimal-deps CI leg.
+
+#### S-3 — P-01 federated event spine — M/L 🟨 *(absorbs B1; schedule before F10 and F9 cost views)*
+
+Minimal dependency-free `shared_events` micro-package (`UnifiedEvent` +
+correlation-context contextvar) so all repos can depend on it without
+cycles; sink forwarding in semantiscan `events.py` and an
+`LlmcoreObservabilitySink`; `CostTracker.correlation_id` +
+`summary_by_correlation()`. Wairu generates a correlation id per iteration
+and injects it into both clients.
+**Acceptance:** one `wairu fly` run yields a correlated event stream across
+llmcore + semantiscan with per-query cost totals.
+
+#### S-4 — semantiscan async retrieval parallelism — S 🟨 *(absorbs B4; best ROI-per-line in the plan)*
+
+Port the sequential loops (`retrieval/hyde.py:92`, `multi_query.py:108`,
+`graph_fusion.py:104`) to `asyncio.gather` + `Semaphore(4)`, mirroring
+`cross_collection.py:97`; preserve per-item try/except→empty-list semantics.
+**Acceptance:** identical fused results on fixtures; wall-clock reduction
+demonstrated in a non-gating benchmark test (~40–67% expected).
+
+### 5.3 Resilience
+
+#### R-1 — Retry/backoff/error classification in wairu — M 🟦 *(absorbs C2 first half; prereq for F1/F2)*
+
+New `sessions/resilience.py`: `classify(exc) →
+TRANSIENT|RATE_LIMIT|FATAL|TOOL_ERROR` keyed on llmcore exception types, and
+`retry_call(fn, policy)` with exponential jittered backoff (defaults: 3
+attempts, base 1s, cap 30s; rate-limit honors Retry-After when surfaced).
+Wrap exactly the network edges: `ToolDispatcher._chat`
+(`tool_dispatch.py:598`), `execute_tool`, and the manager's direct chat.
+Emit retry events (spine-compatible once S-3 lands).
+**Acceptance:** flaky-mock test — two transient failures then success
+completes the iteration; FATAL aborts immediately; budgets respected.
+
+#### R-2 — Tool-role message protocol — M 🟥 llmcore + 🟦 wairu *(absorbs C2 second half; do before F1 GA)*
+
+Gate: `llmcore/models.py:80` `Message.content: str`; wairu feeds results back
+as a user message (`format_tool_results_as_message`,
+`tool_dispatch.py:303`). Two conservative commits:
+1. **llmcore:** add optional `tool_call_id: str | None` and
+   `tool_calls: list[dict] | None` to `Message`, accept `role="tool"`; keep
+   `content: str` (serialize structured results to JSON string) so no
+   consumer breaks; providers map tool-role messages to native wire format.
+2. **wairu:** feature-detect (`hasattr(Message, "tool_call_id")`) and switch
+   the feedback path to tool-role messages keyed by extracted ids; fall back
+   to today's user-role text otherwise.
+**Acceptance:** multi-tool turn round-trips with correct id pairing on
+OpenAI + Anthropic; old-wairu/new-llmcore and vice versa still work.
+
+### 5.4 Quality infrastructure *(new — not in the prior roadmaps)*
+
+#### Q-1 — CI bootstrap for wairu, llmcore, grimoire, confy — M total (S each) 🟨 *(position zero — land first)*
+
+Only semantiscan has workflows (`ci.yml`/`nightly.yml`/`phase-gate.yml`) —
+clone that pattern per repo: ruff + (mypy where configured) + pytest on
+3.11/3.12. Ecosystem-specific legs: **wairu** gets a `deps: [full, minimal]`
+matrix — the minimal leg installs without semantiscan/grimoire to enforce
+S-2's degrade guarantees forever; **llmcore** unit-only in CI (keyed e2e
+stays nightly-optional); **confy** adds a public-API-surface snapshot test
+given its external reuse.
+
+#### Q-2 — Coverage measurement + ratchet — S 🟨
+
+`pytest-cov` is already configured in wairu's pyproject — just never run.
+Add `--cov --cov-fail-under=<current>` to CI with a ratchet policy (floor
+only rises). Publish per-repo baselines in the CI summary. Visibility, not
+target-chasing.
+
+#### Q-3 — Skip visibility + hermetic fixtures — S/M 🟦-per-repo
+
+CI prints `pytest -rs` skip summaries and **fails if unit tests skip on
+missing first-party deps** (typer/llmcore skips mask broken envs). Shared
+`MockLLMCore` fixture in wairu `tests/conftest.py` so integration-shaped
+tests stop needing real llmcore. Keyed e2e stays skipif (legitimate).
+
+#### Q-4 — Version/doc hygiene + drift guard — S 🟨
+
+Single-source versions via `importlib.metadata.version()` in each
+`__init__.py` (kills the wairu 0.1.0/0.2.0, confy 0.4.0/0.4.2 class of drift
+structurally); fix USAGE.md's `llmcore>=0.30` → actual; dedupe `rich`; add
+grimoire CHANGELOG 0.3.0 entry; tiny CI check comparing `__version__` to
+package metadata in each Q-1 workflow.
+
+#### Q-5 — Sandbox docker e2e smoke — S/M 🟦
+
+The docker sandbox path (`plugins/builtin/sandbox.py`) is e2e-unverified.
+One **nightly** job: build image, run a canned sandboxed tool call, assert
+output. Gated on docker availability; never blocks merges.
+
+### 5.5 Safety
+
+#### SF-1 — DDS-06 two-stage moderation gateway — M 🟨 *(absorbs B2; release gate for F4 and F10)*
+
+New `llmcore/moderation/`: `ModerationGateway` Protocol +
+`OpenAIModerationGateway` + `ModerationPolicy` (category thresholds, not
+just on/off). Hook placement in wairu is the `ToolDispatcher` — input before
+`_chat`, output before tool execution — one seam covers lite and Darwin.
+**Fail-safe = block on gateway exception when enabled**; disabled by
+default; per-session opt-in. Emit decisions as spine events (soft-dep S-3).
+**Acceptance:** flagged input blocked with a typed error; gateway-down +
+enabled ⇒ block; disabled-by-default verified.
+
+#### SF-2 — confy v1 contract completion — S 🟥 *(strictly additive)*
+
+Teach `get_by_dot`/`set_by_dot` to treat an all-digit segment as a list index
+when the current node is a Sequence (dict lookup still wins on dicts — zero
+behavior change for existing users); add `contains_dot(cfg, key) → bool`
+mirroring `get_by_dot` without raising. Property tests: every
+currently-passing access pattern behaves identically. **V2 features stay
+unbuilt** per the standing conservative mandate.
+
+---
+
+## 6. Cross-repo sequencing
+
+```
+PHASE 0 — gates everything
+  Q-1 CI bootstrap ──► Q-2 coverage ──► Q-3 skip hygiene
+  Q-4 version/doc hygiene (parallel, trivial)
+
+PHASE 1 — independent smalls + flagship-trio MVPs start
+  C-3 effort enum ───────────────► F9 (top-tier reasoning for research)
+  S-1 from_llmcore + auto-memory ► F6 (hard prereq)
+  S-4 async retrieval ───────────► F6 latency budget
+  C-4 dead-code sweep ───────────► F4 pre-work
+  SF-2 confy contract (independent)
+  PR-1 tool bus · PR-2 REPL transcripts
+  F11 headless MVP · F1 client MVP (stdio) · F2 streaming MVP
+
+PHASE 2 — the P1 pair + resilience core
+  C-1 layers 1→2→3 ─┬────────────► F4 Darwin-default
+  C-2 DDS-03 wiring ┘              F9 long runs
+  R-1 retry/backoff ─────────────► F1 GA, F2 GA
+  S-2 optional-dep degrade (enforced by Q-1 minimal leg)
+  F3 project intelligence · F5 smart router · F6 MVP · F12 cost slice
+
+PHASE 3 — protocol + spine + safety
+  R-2 tool-role (llmcore first, wairu second) ──► F1 GA (before MCP ships broadly)
+  S-3 event spine ───────────────► F10, F9 cost attribution
+  SF-1 moderation ───────────────► release gate for F4 GA and F10
+  Q-5 sandbox nightly (anytime after Q-1)
+  F4 darwin streaming · F7 personas · F8 skills · F12 multimodal
+
+PHASE 4 — feature-led; support work done
+  F9 deep-research v2 · F10 subagents/fan-out
+  Darwin-default GA (C3 cutover decision) · llmcore Layer 3 when ready
+```
+
+**Sequencing deltas vs the 2026-07-01 roadmap:** (1) **Q-1 CI jumps to
+position zero** — every later item is a cross-repo change with no regression
+net today. (2) **R-2 tool-role is promoted** from "waits on llmcore someday"
+to a scheduled Phase-3 item, because F1 (MCP) makes user-role tool feedback
+an active liability and the llmcore change is additive-safe. (3) **SF-1 is
+pinned as a release gate** for Darwin-default and multi-agent, not a floating
+Tier-B item.
+
+### Recommended first slice (~two weeks)
+
+**Week 1** (all S, parallelizable):
+1. Q-1 CI for wairu + llmcore + grimoire + confy (clone semantiscan's
+   `ci.yml`; wairu minimal-deps leg stubbed).
+2. Q-4 version/doc hygiene across repos + drift-guard CI step.
+3. C-3 reasoning_effort `xhigh` (schema + provider + two cards + test).
+4. C-4 dead-code sweep.
+5. S-1 `from_llmcore` auto-MemoryService + warn + spec sync.
+
+**Week 2:**
+6. C-1 layer 1 (config cap), then layer 2 (dispatcher sliding window).
+7. R-1 retry/backoff module + flaky-mock tests.
+8. S-4 semantiscan gather-port (3 files).
+9. Q-2 coverage ratchet + Q-3 skip summary, now that CI exists.
+10. PR-1 + PR-2, opening the flagship trio for Phase 1/2.
+
+**Exit criteria:** all four newly-CI'd repos green with coverage baselines;
+a long `wairu fly` run shows bounded prompt tokens; a transient 429 no longer
+aborts an iteration; wairu memory works out of the box with semantiscan
+installed and degrades with a warning without it.
+
+---
+
+## 7. Tracking conventions
+
+- **Status markers:** ⬜ open · 🟡 partial · ✅ done — update *in this file*
+  as items land; add a dated "Session log" entry at the bottom per working
+  session (same discipline as the old continuation guide).
+- **Effort:** S (< 1 session) · M (1–3) · L (multi-session / spec-gated).
+- **Blast radius:** 🟦 wairu-only · 🟨 cross-repo (coordinated commits) ·
+  🟥 shared-lib-conservative (llmcore core / confy — additive,
+  back-compatible only; confy V2 stays unbuilt).
+- **Branch & gates:** wairu work on `av/26-july_improvements`;
+  `python -m pytest tests/ -q` green and `ruff check src/ tests/` clean
+  before each commit; `feat(…)/fix(…)/docs(…)` prefixes; commit frequently.
+- **Resuming work:** activate the shared venv, `git log --oneline -5`, run
+  the test baseline, pick the next unblocked item from §6's current phase,
+  read the files cited on its card, implement → test → ruff → commit → tick
+  the status marker here.
+- **Line-number caveat:** all `file:line` anchors were verified 2026-07-04/05
+  and will drift; treat them as starting points, not gospel.
+
+## Session log
+
+- **2026-07-05** — Plan created. Inputs: three code explorations (wairu,
+  llmcore, semantiscan/grimoire/confy), the 2026-07-01 ecosystem audit +
+  follow-up roadmap, and two design passes (capabilities; fixes/hardening).
+  No code changed.
