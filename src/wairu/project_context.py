@@ -412,6 +412,8 @@ TODO: one paragraph on what this project does.
      touched. -->
 
 - TODO: add project conventions.
+- Wairu keeps local session data (e.g. `/undo` snapshots) under `.wairu/` —
+  keep that directory out of version control (gitignore it).
 """
 
 

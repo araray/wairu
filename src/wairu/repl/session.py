@@ -94,6 +94,9 @@ class REPLSession:
         # F3: project context (WAIRU.md) block, computed once at session
         # start and appended to every system prompt.
         self._project_context_block: str = ""
+        # F3: pre-image snapshot store backing /undo (set with the
+        # dispatcher; None when tool calling is unavailable).
+        self._undo_manager: Optional[Any] = None
 
         # Session state
         self._initialized = False
@@ -344,6 +347,15 @@ class REPLSession:
             self._plugin_registry = registry
 
             tools = registry.get_all_tools()
+            # F3: pre-image snapshots under <cwd>/.wairu/undo so /undo can
+            # revert the most recent approved file mutation.
+            try:
+                from wairu.sessions.undo import UndoManager
+
+                self._undo_manager = UndoManager()
+            except Exception as e:
+                logger.debug(f"Undo manager unavailable: {e}")
+                self._undo_manager = None
             self._tool_dispatcher = ToolDispatcher(
                 self._llmcore,
                 self.llmcore_session_id,
@@ -360,6 +372,7 @@ class REPLSession:
                 # surface one-line tool-activity entries as tools execute.
                 on_token=self._on_stream_token if self.enable_tui else None,
                 on_tool_activity=self._on_tool_activity,
+                undo_manager=self._undo_manager,
             )
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:

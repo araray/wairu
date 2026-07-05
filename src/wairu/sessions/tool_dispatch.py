@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 if TYPE_CHECKING:
     from wairu.plugins.sources import ToolSource
+    from wairu.sessions.undo import UndoManager
 
 from wairu.sessions.context_window import (
     ContextWindowPolicy,
@@ -53,7 +54,11 @@ from wairu.sessions.context_window import (
     count_text_tokens,
     elision_marker,
 )
-from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
+from wairu.sessions.mutation_preview import (
+    MutationPreview,
+    compute_mutation_preview,
+    mutation_target_path,
+)
 from wairu.sessions.resilience import RetryPolicy, retry_call
 
 logger = logging.getLogger(__name__)
@@ -79,6 +84,25 @@ TokenCallback = Callable[[str], Any]
 # ``(tool_name, arguments, status)`` with status one of ``"start"``,
 # ``"success"``, ``"error"``, ``"denied"``.  Sync or async.
 ToolActivityCallback = Callable[[str, dict[str, Any], str], Any]
+
+
+def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
+    """Whether a mutating tool execution actually changed its target file.
+
+    ``execute_tool`` reports ``success=True`` whenever the handler returned
+    without raising — but the file tools signal their own failures by
+    RETURNING an ``{"error": ...}`` payload (e.g. ``old_string`` not found)
+    or, for ``edit_file``, ``applied == 0`` — in which case nothing was
+    written.
+    """
+    if not exec_result.get("success"):
+        return False
+    result = exec_result.get("result")
+    if not isinstance(result, dict):
+        return True
+    if "error" in result:
+        return False
+    return result.get("applied") != 0
 
 
 def _callback_accepts_context(callback: Callable[..., Any]) -> bool:
@@ -640,6 +664,12 @@ class ToolDispatcher:
             the dispatcher — ``"start"`` just before execution, then
             ``"success"``/``"error"``, or ``"denied"`` for approval-denied
             calls.  Sync or async; errors are swallowed (logged).
+        undo_manager: Optional :class:`~wairu.sessions.undo.UndoManager`
+            (F3).  When set, the pre-image of every executed mutating file
+            tool (``patch_file``/``edit_file``/``write_file``) is
+            snapshotted before the write so the mutation can be reverted
+            (REPL ``/undo``); snapshots of failed executions are discarded.
+            ``None`` (default) disables snapshots.
     """
 
     def __init__(
@@ -657,6 +687,7 @@ class ToolDispatcher:
         context_window: Optional[ContextWindowPolicy] = None,
         on_token: Optional[TokenCallback] = None,
         on_tool_activity: Optional[ToolActivityCallback] = None,
+        undo_manager: Optional["UndoManager"] = None,
     ) -> None:
         self._llmcore = llmcore
         # C-1: windowed mode requires an llmcore session with NO stored
@@ -691,6 +722,8 @@ class ToolDispatcher:
         # F2: streaming + tool-activity callbacks.
         self._on_token = on_token
         self._on_tool_activity = on_tool_activity
+        # F3: pre-image snapshots for mutating file tools (None = disabled).
+        self._undo_manager = undo_manager
         # Set when the backend rejects stream= (TypeError) — never retried.
         self._stream_unsupported = False
         # True when the most recent chat() was consumed as a stream; a
@@ -922,6 +955,12 @@ class ToolDispatcher:
                 tool_retry = (
                     self._retry_policy if getattr(tool_def, "idempotent", False) else None
                 )
+                # F3: snapshot the pre-image of mutating file tools so the
+                # mutation can be reverted (/undo).  Best-effort — a failed
+                # snapshot never blocks execution.
+                undo_snapshot = await self._record_undo_snapshot(
+                    call["name"], call["arguments"]
+                )
                 if tool_source is None:
                     exec_result = await execute_tool(
                         tool_def,
@@ -935,6 +974,11 @@ class ToolDispatcher:
                         call["arguments"],
                         retry_policy=tool_retry,
                     )
+                if undo_snapshot is not None and not _mutation_succeeded(exec_result):
+                    # The tool failed (or reported an error): nothing was
+                    # mutated, so the snapshot would make /undo a no-op that
+                    # eats a real snapshot — drop it.
+                    await asyncio.to_thread(self._undo_manager.discard, undo_snapshot)
                 if exec_result.get("success"):
                     logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
                     await self._emit_tool_activity(call["name"], call["arguments"], "success")
@@ -976,6 +1020,28 @@ class ToolDispatcher:
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
         )
+
+    async def _record_undo_snapshot(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> Optional[Any]:
+        """Snapshot the pre-image of a mutating file tool call (F3 /undo).
+
+        Runs off the event loop (file copy).  Returns the snapshot
+        directory, or ``None`` when undo is disabled, the tool does not
+        mutate a file, or snapshotting failed (never raises).
+        """
+        if self._undo_manager is None:
+            return None
+        target = mutation_target_path(tool_name, arguments)
+        if target is None:
+            return None
+        try:
+            return await asyncio.to_thread(self._undo_manager.record, tool_name, target)
+        except Exception as e:
+            logger.warning("Undo snapshot failed for %s: %s", tool_name, e)
+            return None
 
     async def _build_approval_context(
         self,

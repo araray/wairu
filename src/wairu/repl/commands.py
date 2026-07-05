@@ -647,6 +647,26 @@ class REPLCommandHandler:
         console.print()
         return True
 
+    @command(
+        "undo",
+        help=(
+            "Revert the most recent file mutation\n"
+            "Restores the pre-image snapshot from .wairu/undo (or deletes a created file)."
+        ),
+    )
+    async def _cmd_undo(self, args: str) -> bool:
+        """Revert the most recent mutating file-tool execution (F3)."""
+        undo = getattr(self.session, "_undo_manager", None)
+        if undo is None:
+            console.print("[yellow]Undo not available — tool calling is not initialized[/yellow]")
+            return True
+        result = await asyncio.to_thread(undo.undo_last)
+        if result.ok:
+            console.print(f"[green]✓ {result.message}[/green]")
+        else:
+            console.print(f"[yellow]{result.message}[/yellow]")
+        return True
+
     @command("cost", help="Show token usage and estimated cost")
     async def _cmd_cost(self, args: str) -> bool:
         """Show wairu token counters plus llmcore session stats/cost (F2/F12).
