@@ -57,10 +57,12 @@ def __getattr__(name: str):
         "extract_tool_calls",
         "find_tool_handler",
         "execute_tool",
+        "execute_source_tool",
         "format_tool_results_as_message",
     ):
         from wairu.sessions.tool_dispatch import (
             convert_tools_to_llmcore,
+            execute_source_tool,
             execute_tool,
             extract_tool_calls,
             find_tool_handler,
@@ -72,6 +74,7 @@ def __getattr__(name: str):
             "extract_tool_calls": extract_tool_calls,
             "find_tool_handler": find_tool_handler,
             "execute_tool": execute_tool,
+            "execute_source_tool": execute_source_tool,
             "format_tool_results_as_message": format_tool_results_as_message,
         }
         return _map[name]
@@ -117,6 +120,7 @@ __all__ = [  # noqa: RUF022 - keep grouped by sessions capability
     "extract_tool_calls",
     "find_tool_handler",
     "execute_tool",
+    "execute_source_tool",
     "format_tool_results_as_message",
     # Resilience (R-1)
     "ErrorClass",

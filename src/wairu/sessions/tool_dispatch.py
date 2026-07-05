@@ -9,6 +9,12 @@ tool-call responses from the LLM, executes tool handlers (with
 HITL approval for ``requires_approval=True`` tools), and feeds results
 back to the LLM for continued reasoning.
 
+Tools reach the dispatcher over the unified tool bus (PR-1): a direct
+``tools`` list of ``ToolDefinition`` objects (legacy path, unchanged)
+and/or any number of :class:`~wairu.plugins.sources.ToolSource` objects
+(plugin registry, MCP servers, grimoire runes, subagents, ...), all with
+identical ``risk_level`` / ``requires_approval`` semantics.
+
 Architecture::
 
     ┌──────────────┐   tools=  ┌──────────┐
@@ -34,7 +40,10 @@ import inspect
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+
+if TYPE_CHECKING:
+    from wairu.plugins.sources import ToolSource
 
 from wairu.sessions.context_window import (
     ContextWindowPolicy,
@@ -291,11 +300,57 @@ async def execute_tool(
         Dict with ``success`` (bool), ``result`` (Any), and optionally
         ``error`` (str) keys.
     """
+    return await _run_tool_invocation(
+        lambda: tool_def.handler(**arguments),
+        tool_def.name,
+        arguments,
+        retry_policy=retry_policy,
+    )
+
+
+async def execute_source_tool(
+    source: Any,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    retry_policy: Optional[RetryPolicy] = None,
+) -> dict[str, Any]:
+    """Execute a tool through a :class:`~wairu.plugins.sources.ToolSource`.
+
+    Same result-dict contract and retry/error semantics as
+    :func:`execute_tool`, but the invocation is delegated to
+    ``source.execute(tool_name, arguments)`` instead of calling a
+    ``ToolDefinition.handler`` directly.
+
+    Args:
+        source: A :class:`~wairu.plugins.sources.ToolSource`.
+        tool_name: Name of the tool to execute.
+        arguments: Keyword arguments parsed from the LLM's tool call.
+        retry_policy: Backoff parameters for transient failures;
+            defaults to ``RetryPolicy()``.
+
+    Returns:
+        Dict with ``success`` (bool), ``result`` (Any), and optionally
+        ``error`` (str) keys.
+    """
+    return await _run_tool_invocation(
+        lambda: source.execute(tool_name, arguments),
+        tool_name,
+        arguments,
+        retry_policy=retry_policy,
+    )
+
+
+async def _run_tool_invocation(
+    invoke: Callable[[], Awaitable[Any]],
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    retry_policy: Optional[RetryPolicy] = None,
+) -> dict[str, Any]:
+    """Shared invocation core for :func:`execute_tool` / :func:`execute_source_tool`."""
     try:
-        result = await retry_call(
-            lambda: tool_def.handler(**arguments),
-            policy=retry_policy,
-        )
+        result = await retry_call(invoke, policy=retry_policy)
         return {
             "success": True,
             "result": result,
@@ -304,21 +359,21 @@ async def execute_tool(
         # Argument mismatch — common with LLM-generated calls
         logger.warning(
             "Tool %s argument error: %s (args: %s)",
-            tool_def.name,
+            tool_name,
             e,
             arguments,
         )
         return {
             "success": False,
             "result": None,
-            "error": f"Invalid arguments for {tool_def.name}: {e}",
+            "error": f"Invalid arguments for {tool_name}: {e}",
         }
     except Exception as e:
-        logger.error("Tool %s execution failed: %s", tool_def.name, e)
+        logger.error("Tool %s execution failed: %s", tool_name, e)
         return {
             "success": False,
             "result": None,
-            "error": f"Tool {tool_def.name} failed: {e}",
+            "error": f"Tool {tool_name} failed: {e}",
         }
 
 
@@ -461,6 +516,15 @@ class ToolDispatcher:
         provider: Optional provider name override.
         model: Optional model name override.
         tools: List of wairu :class:`~wairu.plugins.base.ToolDefinition`.
+        sources: Optional list of :class:`~wairu.plugins.sources.ToolSource`
+            objects (PR-1 unified tool bus).  Their tool definitions are
+            aggregated with ``tools`` on every turn — ``tools`` first, then
+            each source in order.  On a name collision the first definition
+            wins and a warning is logged once per shadowed tool.  Tools
+            resolved from a source are executed via ``source.execute(...)``;
+            ``requires_approval`` / ``risk_level`` semantics come from the
+            :class:`~wairu.plugins.base.ToolDefinition` identically for
+            every source.
         approval_callback: Async ``(tool_def, arguments) -> bool`` invoked for
             tools whose ``requires_approval`` is set.  Returning ``True``
             executes the tool now; ``False`` records it as pending.  If
@@ -494,6 +558,7 @@ class ToolDispatcher:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         tools: Optional[list[Any]] = None,
+        sources: Optional[list["ToolSource"]] = None,
         approval_callback: Optional[ApprovalCallback] = None,
         defer_pending_approvals: bool = True,
         retry_policy: Optional[RetryPolicy] = None,
@@ -504,6 +569,8 @@ class ToolDispatcher:
         self._provider = provider
         self._model = model
         self._tools = list(tools or [])
+        # PR-1: additional tool sources aggregated with the direct tool list.
+        self._sources: list[Any] = list(sources or [])
         self._approval_callback = approval_callback
         self._defer_pending_approvals = defer_pending_approvals
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
@@ -513,10 +580,78 @@ class ToolDispatcher:
         self._context_window = context_window
         self._history: list[HistoryTurn] = []
         self._dropped_turns = 0
+        # PR-1: collisions already warned about (one warning per shadowed tool).
+        self._collision_warned: set[str] = set()
 
     def set_tools(self, tools: list[Any]) -> None:
-        """Replace the tool set (e.g. after a plugin is enabled/disabled)."""
+        """Replace the direct tool set (e.g. after a plugin is enabled/disabled)."""
         self._tools = list(tools or [])
+
+    def add_source(self, source: "ToolSource") -> None:
+        """Append a :class:`~wairu.plugins.sources.ToolSource` to the bus.
+
+        The source's tools become visible on the next :meth:`run_turn`.
+        Earlier sources (and the direct ``tools`` list) keep precedence on
+        name collisions.
+        """
+        self._sources.append(source)
+
+    def _aggregate_tools(self) -> list[tuple[Any, Optional["ToolSource"]]]:
+        """Aggregate tool definitions from the direct list and all sources.
+
+        Returns:
+            Ordered ``(tool_definition, source)`` pairs, where ``source`` is
+            ``None`` for tools from the direct ``tools`` list.  On a name
+            collision the first definition wins; shadowed definitions are
+            dropped with a single warning per (source, tool-name) pair.
+        """
+        entries: list[tuple[Any, Optional[Any]]] = [(td, None) for td in self._tools]
+        seen: set[str] = {td.name for td in self._tools}
+
+        for source in self._sources:
+            label = getattr(source, "name", None) or type(source).__name__
+            try:
+                definitions = source.get_tool_definitions()
+            except Exception as e:
+                logger.warning("Tool source %s failed to list tools: %s", label, e)
+                continue
+            for td in definitions:
+                if td.name in seen:
+                    key = f"{label}:{td.name}"
+                    if key not in self._collision_warned:
+                        self._collision_warned.add(key)
+                        logger.warning(
+                            "Tool name collision: %r from source %s is shadowed by an "
+                            "earlier definition — first one wins",
+                            td.name,
+                            label,
+                        )
+                    continue
+                seen.add(td.name)
+                entries.append((td, source))
+
+        return entries
+
+    @staticmethod
+    def _resolve_tool(
+        tool_name: str,
+        entries: list[tuple[Any, Optional["ToolSource"]]],
+    ) -> tuple[Optional[Any], Optional["ToolSource"]]:
+        """Resolve a tool name to its ``(definition, source)`` pair.
+
+        Args:
+            tool_name: Name from an LLM tool call.
+            entries: Aggregated pairs from :meth:`_aggregate_tools`.
+
+        Returns:
+            The first matching ``(tool_definition, source)`` pair
+            (``source`` is ``None`` for direct-list tools), or
+            ``(None, None)`` when unknown.
+        """
+        for td, source in entries:
+            if td.name == tool_name:
+                return td, source
+        return None, None
 
     async def run_turn(
         self,
@@ -536,7 +671,11 @@ class ToolDispatcher:
         Returns:
             A :class:`ToolTurnResult`.
         """
-        llmcore_tools = convert_tools_to_llmcore(self._tools) if self._tools else None
+        # PR-1: aggregate the direct tool list with all tool sources.
+        tool_entries = self._aggregate_tools()
+        llmcore_tools = (
+            convert_tools_to_llmcore([td for td, _src in tool_entries]) if tool_entries else None
+        )
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
 
@@ -554,7 +693,7 @@ class ToolDispatcher:
 
             round_results: list[dict[str, Any]] = []
             for call in tool_calls:
-                tool_def = find_tool_handler(call["name"], self._tools)
+                tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
                 if tool_def is None:
                     logger.warning("LLM called unknown tool: %s", call["name"])
                     round_results.append(
@@ -596,11 +735,19 @@ class ToolDispatcher:
                     call["name"],
                     ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
                 )
-                exec_result = await execute_tool(
-                    tool_def,
-                    call["arguments"],
-                    retry_policy=self._retry_policy,
-                )
+                if tool_source is None:
+                    exec_result = await execute_tool(
+                        tool_def,
+                        call["arguments"],
+                        retry_policy=self._retry_policy,
+                    )
+                else:
+                    exec_result = await execute_source_tool(
+                        tool_source,
+                        call["name"],
+                        call["arguments"],
+                        retry_policy=self._retry_policy,
+                    )
                 if exec_result.get("success"):
                     logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
                 else:
@@ -792,6 +939,7 @@ __all__ = [
     "ToolDispatcher",
     "ToolTurnResult",
     "convert_tools_to_llmcore",
+    "execute_source_tool",
     "execute_tool",
     "extract_tool_calls",
     "find_tool_handler",

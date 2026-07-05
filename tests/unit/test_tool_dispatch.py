@@ -835,6 +835,267 @@ class TestToolDispatcherRetry:
 
 
 # =========================================================================
+# ToolSource support — the unified tool bus (PR-1)
+# =========================================================================
+
+import logging  # noqa: E402
+
+from wairu.plugins.sources import RegistryToolSource, ToolSource  # noqa: E402
+from wairu.sessions.tool_dispatch import execute_source_tool  # noqa: E402
+
+
+class FakeToolSource:
+    """Minimal ToolSource double: lists definitions, executes by name."""
+
+    name = "fake-source"
+
+    def __init__(self, tools: list[ToolDefinition]):
+        self._tools = list(tools)
+        self.executed: list[tuple[str, dict[str, Any]]] = []
+
+    def get_tool_definitions(self) -> list[ToolDefinition]:
+        return list(self._tools)
+
+    async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        self.executed.append((tool_name, dict(arguments)))
+        for td in self._tools:
+            if td.name == tool_name:
+                return await td.handler(**arguments)
+        raise LookupError(f"Tool {tool_name!r} not found")
+
+
+class TestToolSourceProtocol:
+    """The ToolSource protocol is structural (duck-typed)."""
+
+    def test_fake_source_satisfies_protocol(self):
+        src = FakeToolSource([_make_tool()])
+        assert isinstance(src, ToolSource)
+
+    def test_registry_source_satisfies_protocol(self):
+        class _FakeRegistry:
+            def get_all_tools(self):
+                return []
+
+        assert isinstance(RegistryToolSource(_FakeRegistry()), ToolSource)
+
+
+class TestRegistryToolSource:
+    """RegistryToolSource adapts PluginRegistry.get_all_tools() unchanged."""
+
+    def _registry(self, tools: list[ToolDefinition]) -> Any:
+        class _FakeRegistry:
+            def get_all_tools(self_inner):
+                return list(tools)
+
+        return _FakeRegistry()
+
+    def test_get_tool_definitions_delegates_to_registry(self):
+        tool = _make_tool(name="reg_tool")
+        src = RegistryToolSource(self._registry([tool]))
+        assert src.get_tool_definitions() == [tool]
+
+    async def test_execute_awaits_matching_handler(self):
+        handler = AsyncMock(return_value="reg result")
+        tool = _make_tool(name="reg_tool", handler=handler)
+        src = RegistryToolSource(self._registry([tool]))
+        result = await src.execute("reg_tool", {"arg1": "v"})
+        assert result == "reg result"
+        handler.assert_awaited_once_with(arg1="v")
+
+    async def test_execute_unknown_tool_raises_lookup_error(self):
+        src = RegistryToolSource(self._registry([]))
+        with pytest.raises(LookupError, match="nope"):
+            await src.execute("nope", {})
+
+
+class TestExecuteSourceTool:
+    """execute_source_tool mirrors execute_tool's result-dict contract."""
+
+    async def test_success_result_dict(self):
+        src = FakeToolSource([_make_tool(name="t", handler=AsyncMock(return_value="out"))])
+        result = await execute_source_tool(src, "t", {"arg1": "v"})
+        assert result == {"success": True, "result": "out"}
+
+    async def test_handler_exception_becomes_error_dict(self):
+        src = FakeToolSource(
+            [_make_tool(name="t", handler=AsyncMock(side_effect=RuntimeError("boom")))]
+        )
+        result = await execute_source_tool(src, "t", {}, retry_policy=_FAST_RETRY)
+        assert result["success"] is False
+        assert "boom" in result["error"]
+
+    async def test_unknown_tool_becomes_error_dict(self):
+        src = FakeToolSource([])
+        result = await execute_source_tool(src, "ghost", {}, retry_policy=_FAST_RETRY)
+        assert result["success"] is False
+        assert "ghost" in result["error"]
+
+    async def test_transient_source_failure_retried(self):
+        handler = AsyncMock(side_effect=[ConnectionError("blip"), "recovered"])
+        src = FakeToolSource([_make_tool(name="t", handler=handler)])
+        result = await execute_source_tool(src, "t", {}, retry_policy=_FAST_RETRY)
+        assert result == {"success": True, "result": "recovered"}
+        assert handler.await_count == 2
+
+
+class TestToolDispatcherSources:
+    """ToolDispatcher aggregates ToolSources with the direct tool list."""
+
+    async def test_source_tools_are_advertised_to_llm(self):
+        src = FakeToolSource([_make_tool(name="src_tool")])
+        llm = FakeLLMCore(chat_texts=["hi"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", sources=[src])
+        await d.run_turn("hello", "SYS")
+        sent = llm.chat_calls[0]["tools"]
+        assert sent is not None
+        assert [t.name for t in sent] == ["src_tool"]
+
+    async def test_direct_and_source_tools_are_merged(self):
+        src = FakeToolSource([_make_tool(name="from_source")])
+        llm = FakeLLMCore(chat_texts=["hi"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[_make_tool(name="direct")], sources=[src])
+        await d.run_turn("hello", "SYS")
+        assert [t.name for t in llm.chat_calls[0]["tools"]] == ["direct", "from_source"]
+
+    async def test_source_tool_executed_via_source(self):
+        handler = AsyncMock(return_value={"stdout": "from bus"})
+        src = FakeToolSource([_make_tool(name="bus_tool", handler=handler)])
+        llm = FakeLLMCore(
+            chat_texts=["", "final"],
+            raw_seq=[_tool_call_raw("bus_tool", {"arg1": "x"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", sources=[src])
+        result = await d.run_turn("go", "SYS")
+        # Execution went through source.execute, and the handler ran.
+        assert src.executed == [("bus_tool", {"arg1": "x"})]
+        handler.assert_awaited_once_with(arg1="x")
+        assert result.tools_executed[0]["tool_name"] == "bus_tool"
+        assert result.tools_executed[0]["success"] is True
+        assert result.response_text == "final"
+
+    async def test_approval_gated_source_tool_fires_callback_then_executes(self):
+        """A source tool with requires_approval: listed, approved, executed."""
+        handler = AsyncMock(return_value="sensitive done")
+        gated = _make_tool(
+            name="gated_tool", handler=handler, requires_approval=True, risk_level="high"
+        )
+        src = FakeToolSource([gated])
+        approve = AsyncMock(return_value=True)
+        llm = FakeLLMCore(
+            chat_texts=["", "ok"],
+            raw_seq=[_tool_call_raw("gated_tool", {"arg1": "v"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", sources=[src], approval_callback=approve)
+        # Listed: the gated tool is advertised to the LLM.
+        result = await d.run_turn("do the thing", "SYS")
+        assert [t.name for t in llm.chat_calls[0]["tools"]] == ["gated_tool"]
+        # Approval callback fired with the source's ToolDefinition.
+        approve.assert_awaited_once()
+        assert approve.await_args.args[0] is gated
+        assert approve.await_args.args[1] == {"arg1": "v"}
+        # Executed through the source after approval.
+        assert src.executed == [("gated_tool", {"arg1": "v"})]
+        handler.assert_awaited_once_with(arg1="v")
+        assert result.tools_executed[0]["success"] is True
+        assert result.pending_approvals == []
+
+    async def test_approval_denied_source_tool_pends_without_executing(self):
+        handler = AsyncMock()
+        gated = _make_tool(
+            name="gated_tool", handler=handler, requires_approval=True, risk_level="high"
+        )
+        src = FakeToolSource([gated])
+        approve = AsyncMock(return_value=False)
+        llm = FakeLLMCore(
+            chat_texts=["awaiting"],
+            raw_seq=[_tool_call_raw("gated_tool", {"arg1": "v"})],
+        )
+        d = ToolDispatcher(
+            llm, "sid", sources=[src], approval_callback=approve, defer_pending_approvals=True
+        )
+        result = await d.run_turn("do the thing", "SYS")
+        approve.assert_awaited_once()
+        handler.assert_not_awaited()
+        assert src.executed == []
+        assert result.tools_executed == []
+        assert len(result.pending_approvals) == 1
+        assert result.pending_approvals[0]["tool_name"] == "gated_tool"
+        assert result.pending_approvals[0]["risk_level"] == "high"
+
+    async def test_name_collision_first_wins_and_warns_once(self, caplog):
+        """Direct tool shadows a source tool of the same name; one warning."""
+        direct_handler = AsyncMock(return_value="direct wins")
+        source_handler = AsyncMock(return_value="source loses")
+        src = FakeToolSource([_make_tool(name="dup", handler=source_handler)])
+        llm = FakeLLMCore(
+            chat_texts=["", "a", "", "b"],
+            raw_seq=[
+                _tool_call_raw("dup", {"arg1": "1"}),
+                None,
+                _tool_call_raw("dup", {"arg1": "2"}),
+                None,
+            ],
+        )
+        d = ToolDispatcher(
+            llm, "sid", tools=[_make_tool(name="dup", handler=direct_handler)], sources=[src]
+        )
+        with caplog.at_level(logging.WARNING, logger="wairu.sessions.tool_dispatch"):
+            r1 = await d.run_turn("turn one", "SYS")
+            r2 = await d.run_turn("turn two", "SYS")
+        # First definition (direct list) wins; the source never executes.
+        assert direct_handler.await_count == 2
+        source_handler.assert_not_awaited()
+        assert src.executed == []
+        assert r1.tools_executed[0]["result"] == "direct wins"
+        assert r2.tools_executed[0]["result"] == "direct wins"
+        # The shadowed tool is advertised only once.
+        assert [t.name for t in llm.chat_calls[0]["tools"]] == ["dup"]
+        # Exactly one collision warning across both turns.
+        collisions = [rec for rec in caplog.records if "collision" in rec.getMessage()]
+        assert len(collisions) == 1
+
+    async def test_collision_between_two_sources_first_source_wins(self):
+        first_handler = AsyncMock(return_value="first")
+        second_handler = AsyncMock(return_value="second")
+        src_a = FakeToolSource([_make_tool(name="dup", handler=first_handler)])
+        src_b = FakeToolSource([_make_tool(name="dup", handler=second_handler)])
+        llm = FakeLLMCore(
+            chat_texts=["", "done"],
+            raw_seq=[_tool_call_raw("dup", {"arg1": "x"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", sources=[src_a, src_b])
+        result = await d.run_turn("go", "SYS")
+        assert result.tools_executed[0]["result"] == "first"
+        assert src_a.executed == [("dup", {"arg1": "x"})]
+        assert src_b.executed == []
+
+    async def test_failing_source_listing_is_skipped(self):
+        class BrokenSource:
+            name = "broken"
+
+            def get_tool_definitions(self):
+                raise RuntimeError("cannot list")
+
+            async def execute(self, tool_name, arguments):  # pragma: no cover
+                raise AssertionError("never called")
+
+        good = FakeToolSource([_make_tool(name="good_tool")])
+        llm = FakeLLMCore(chat_texts=["hi"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", sources=[BrokenSource(), good])
+        await d.run_turn("hello", "SYS")
+        assert [t.name for t in llm.chat_calls[0]["tools"]] == ["good_tool"]
+
+    async def test_add_source_takes_effect_next_turn(self):
+        llm = FakeLLMCore(chat_texts=["a", "b"], raw_seq=[None, None])
+        d = ToolDispatcher(llm, "sid")
+        await d.run_turn("one", "SYS")
+        assert llm.chat_calls[0]["tools"] is None
+        d.add_source(FakeToolSource([_make_tool(name="late_tool")]))
+        await d.run_turn("two", "SYS")
+        assert [t.name for t in llm.chat_calls[1]["tools"]] == ["late_tool"]
+
+
+# =========================================================================
 # Entry point
 # =========================================================================
 
