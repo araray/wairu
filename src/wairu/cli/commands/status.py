@@ -256,6 +256,8 @@ def _check_ollama_status() -> str:
 
 def _display_storage_status(verbose: bool) -> None:
     """Display storage backend status."""
+    import importlib.util
+
     # Relational storage
     table = Table(title="Session Storage", box=None)
     table.add_column("Backend", style="cyan")
@@ -265,11 +267,9 @@ def _display_storage_status(verbose: bool) -> None:
     table.add_row("SQLite", "✓ Available (built-in)")
 
     # Check PostgreSQL
-    try:
-        import psycopg
-
+    if importlib.util.find_spec("psycopg") is not None:
         table.add_row("PostgreSQL", "✓ Available")
-    except ImportError:
+    else:
         table.add_row("PostgreSQL", "[dim]Not installed[/dim]")
 
     console.print(table)
@@ -281,20 +281,18 @@ def _display_storage_status(verbose: bool) -> None:
     vector_table.add_column("Status", style="green")
 
     # Check ChromaDB
-    try:
-        import chromadb
-
+    if importlib.util.find_spec("chromadb") is not None:
         vector_table.add_row("ChromaDB", "✓ Available")
-    except ImportError:
+    else:
         vector_table.add_row("ChromaDB", "[dim]Not installed[/dim]")
 
     # Check pgvector (requires psycopg + pgvector extension)
-    try:
-        import pgvector  # noqa: F401
-        import psycopg
-
+    if (
+        importlib.util.find_spec("pgvector") is not None
+        and importlib.util.find_spec("psycopg") is not None
+    ):
         vector_table.add_row("pgvector", "✓ Available")
-    except ImportError:
+    else:
         vector_table.add_row("pgvector", "[dim]Not installed[/dim]")
 
     console.print(vector_table)

@@ -13,8 +13,6 @@ Verifies:
 """
 
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -28,10 +26,7 @@ from wairu.sessions.export import (
 )
 from wairu.solvers.base import (
     SolverAction,
-    SolverDecision,
     SolverMode,
-    SolverState,
-    SolverStrategy,
 )
 
 # ---------------------------------------------------------------------------

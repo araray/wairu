@@ -13,6 +13,7 @@ the Darwin cognitive cycle. It handles:
 This is the core of Wairu's interactive mode.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -492,9 +493,13 @@ class REPLSession:
                     tomllib = None
 
             if tomllib:
+
+                def _read_toml(path: Path) -> dict:
+                    with open(path, "rb") as f:
+                        return tomllib.load(f)
+
                 try:
-                    with open(self.config_path, "rb") as f:
-                        self._config = tomllib.load(f)
+                    self._config = await asyncio.to_thread(_read_toml, self.config_path)
                 except Exception as e:
                     logger.debug(f"Failed to load raw config: {e}")
 
@@ -576,9 +581,12 @@ class REPLSession:
 
         session_file = self._session_dir / f"{self.session_id}.json"
 
+        def _read_json(path: Path) -> Any:
+            with open(path) as f:
+                return json.load(f)
+
         try:
-            with open(session_file) as f:
-                data = json.load(f)
+            data = await asyncio.to_thread(_read_json, session_file)
         except Exception as e:
             logger.warning(f"Failed to restore session: {e}")
             return
@@ -668,9 +676,12 @@ class REPLSession:
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        try:
-            with open(session_file, "w") as f:
+        def _write_json(path: Path) -> None:
+            with open(path, "w") as f:
                 json.dump(data, f, indent=2)
+
+        try:
+            await asyncio.to_thread(_write_json, session_file)
 
             logger.info(f"Saved session: {self.session_id}")
 

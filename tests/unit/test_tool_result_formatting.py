@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from wairu.sessions.tool_dispatch import (
     _format_result_value,
     format_tool_results_as_message,

@@ -21,7 +21,7 @@ Configuration keys:
     - ``completion_keywords`` (list[str]): Response keywords signalling
       goal completion.
     - ``min_plan_progress_for_complete`` (float, default 0.25): Minimum
-      plan progress fraction (0.0–1.0) before the solver trusts a
+      plan progress fraction (0.0-1.0) before the solver trusts a
       ``goal_complete`` signal from the model.  Below this threshold,
       the solver overrides the signal, marks the step done, and
       continues with corrective prompt augmentation.

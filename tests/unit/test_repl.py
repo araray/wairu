@@ -306,7 +306,8 @@ class TestSessionPersistence:
 
         import json
 
-        with open(session_file) as f:
+        # Test-only assertion IO; blocking a test's event loop is fine.
+        with open(session_file) as f:  # noqa: ASYNC230
             data = json.load(f)
 
         assert data["session_id"] == session.session_id
@@ -318,9 +319,9 @@ class TestSessionPersistence:
         """Test session state is restored from file."""
         import json
 
-        # Create a session file
+        # Create a session file (test fixture setup; blocking IO is fine).
         session_file = session._session_dir / f"{session.session_id}.json"
-        with open(session_file, "w") as f:
+        with open(session_file, "w") as f:  # noqa: ASYNC230
             json.dump(
                 {
                     "session_id": session.session_id,

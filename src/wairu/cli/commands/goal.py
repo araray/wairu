@@ -114,7 +114,7 @@ async def _set_goal(goal_text: str, config: Optional[Path]) -> None:
 
     except Exception as e:
         console.print(f"[red]Failed to set goal:[/red] {e}")
-        raise GoalError(f"Failed to set goal: {e}")
+        raise GoalError(f"Failed to set goal: {e}") from e
     finally:
         await session_manager.close()
 

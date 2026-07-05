@@ -12,8 +12,7 @@ Validates fixes for:
 All tests use mocks to isolate the wiring logic from real LLM/storage.
 """
 
-from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 

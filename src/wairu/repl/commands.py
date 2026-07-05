@@ -228,8 +228,10 @@ class REPLCommandHandler:
 
         if history_path.exists():
             try:
-                with open(history_path) as f:
-                    lines = f.readlines()[-20:]  # Last 20 entries
+                import asyncio
+
+                text = await asyncio.to_thread(history_path.read_text)
+                lines = text.splitlines()[-20:]  # Last 20 entries
 
                 if lines:
                     console.print("\n[bold]Recent History:[/bold]")

@@ -160,7 +160,9 @@ class ProviderError(WairuError):
         self.provider_name = provider_name
 
 
-class TimeoutError(WairuError):
+# Intentionally shadows the builtin: this is wairu's public, namespaced
+# timeout error (wairu.exceptions.TimeoutError); renaming would break API.
+class TimeoutError(WairuError):  # noqa: A001
     """
     Timeout errors.
 

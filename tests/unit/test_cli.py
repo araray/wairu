@@ -113,7 +113,7 @@ class TestRunCommand:
 
         # Note: This will try to run async code, which may fail in test context
         # We're mainly checking that the command is wired correctly
-        result = runner.invoke(app, ["run", "--no-tui"], catch_exceptions=False)
+        runner.invoke(app, ["run", "--no-tui"], catch_exceptions=False)
         # In a real test, we'd mock the entire async chain
 
 

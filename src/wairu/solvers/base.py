@@ -74,7 +74,7 @@ class SolverDecision:
         prompt_augmentation: Extra text to prepend/append to the next
             iteration's prompt.  Empty string if none.
         reason: Human-readable explanation of the decision.
-        confidence: Solver's confidence in the decision (0.0–1.0).
+        confidence: Solver's confidence in the decision (0.0-1.0).
         metadata: Arbitrary solver-specific data.
     """
 
@@ -167,7 +167,7 @@ class SolverState:
 
     @property
     def plan_progress(self) -> float:
-        """Fraction of plan steps completed (0.0–1.0)."""
+        """Fraction of plan steps completed (0.0-1.0)."""
         if not self.plan:
             return 0.0
         done = sum(1 for s in self.plan if s.status == "done")

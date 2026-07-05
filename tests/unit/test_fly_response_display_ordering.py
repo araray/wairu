@@ -19,8 +19,6 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-import pytest
-
 # ---------------------------------------------------------------
 # Minimal replicas of solver types — avoids package import issues
 # in test environments where wairu is not pip-installed.
@@ -48,7 +46,7 @@ class _Decision:
 
 def _simulate_iteration_loop(
     results: list[dict[str, Any]],
-    solver_decisions: list[SolverDecision],
+    solver_decisions: list[_Decision],
 ) -> tuple[str, list[str]]:
     """Simulate the fixed iteration loop logic.
 
@@ -65,9 +63,7 @@ def _simulate_iteration_loop(
     last_response = ""
     displayed_panels: list[str] = []
 
-    for i, (result, decision) in enumerate(zip(results, solver_decisions)):
-        iteration = i + 1
-
+    for result, decision in zip(results, solver_decisions, strict=False):
         # --- Step 1: Display response BEFORE solver hook ---
         response_text = result.get("response", "")
         if response_text:
