@@ -1,0 +1,115 @@
+# Per-PR CI pipeline for wairu.
+# Pattern follows semantiscan's ci.yml, simplified: no service containers,
+# no bandit. Lint plus a python-version x dependency-footprint test matrix.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ruff
+        run: pip install ruff
+
+      - name: ruff check
+        run: ruff check src/ tests/
+
+  test:
+    name: Test (py${{ matrix.python-version }}, ${{ matrix.deps }} deps)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+        deps: [full, minimal]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # wairu's hard dependency llmcore (and llmcore's own dependency confy)
+      # is NOT published on PyPI — the "llmcore" and "confy" projects there
+      # are unrelated third-party packages. Install both from their public
+      # GitHub repositories before resolving wairu itself.
+      - name: Install ecosystem dependencies from GitHub
+        run: |
+          pip install \
+            "confy @ git+https://github.com/araray/confy.git" \
+            "llmcore @ git+https://github.com/araray/llmcore.git"
+
+      - name: Install wairu (minimal — no optional extras)
+        if: matrix.deps == 'minimal'
+        run: pip install -e ".[test]"
+
+      # The [rag] extra resolves to semantiscan, which is not published on
+      # PyPI either and whose GitHub repository is not publicly accessible
+      # at the time of writing; this leg goes green once semantiscan is
+      # resolvable (published, or its repo made public and installed from
+      # git like llmcore above). grimoire is intentionally NOT installed:
+      # it is not a declared dependency of wairu, and PyPI's "grimoire" is
+      # an unrelated third-party project.
+      - name: Install wairu (full — with [rag] extra)
+        if: matrix.deps == 'full'
+        run: pip install -e ".[test,rag]"
+
+      # Hard deps must actually be importable — fail fast here rather than
+      # letting tests skip politely on a broken install.
+      - name: Guard hard dependencies importable
+        run: python -c "import typer, llmcore, wairu; print('typer/llmcore/wairu importable')"
+
+      - name: Guard rag extra importable (full)
+        if: matrix.deps == 'full'
+        run: python -c "import semantiscan; print('semantiscan importable')"
+
+      - name: Version drift check (__version__ vs distribution metadata)
+        run: |
+          python - <<'EOF'
+          import importlib.metadata
+
+          import wairu
+
+          meta = importlib.metadata.version("wairu")
+          assert wairu.__version__ == meta, (
+              f"version drift: wairu.__version__={wairu.__version__!r} "
+              f"!= importlib.metadata {meta!r}"
+          )
+          print(f"wairu {meta}: __version__ matches distribution metadata")
+          EOF
+
+      # Full run: everything except the one smoke test that imports grimoire
+      # directly (not a declared dependency, see above).
+      - name: Run tests (full)
+        if: matrix.deps == 'full'
+        run: |
+          pytest tests/ -q \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke"
+
+      # Minimal run: additionally deselect the two Darwin cross-repo smoke
+      # tests that import semantiscan directly. Everything else (unit, cli,
+      # daemon, integration) runs against mocks and stays green without the
+      # [rag] extra — verified by blocking semantiscan/grimoire imports and
+      # running the full suite locally.
+      - name: Run tests (minimal)
+        if: matrix.deps == 'minimal'
+        run: |
+          pytest tests/ -q \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_semantiscan_memory_backend_cross_repo_smoke" \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_memory_editable_smoke" \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke"
