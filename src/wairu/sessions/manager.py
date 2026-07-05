@@ -1220,6 +1220,17 @@ class AutonomousSession:
             "risk_level": getattr(tool_def, "risk_level", "unknown"),
             "description": getattr(tool_def, "description", ""),
         }
+        # F3: mutating file tools carry a diff preview for the approval UI.
+        try:
+            from wairu.sessions.mutation_preview import compute_mutation_preview
+
+            preview = compute_mutation_preview(str(tool_def.name), arguments)
+            if preview is not None and preview.diff:
+                pending["diff"] = preview.diff
+                pending["diff_path"] = preview.path
+                pending["diff_is_creation"] = preview.is_creation
+        except Exception as e:
+            logger.debug("Darwin approval preview skipped: %s", e)
 
         for existing in self._darwin_pending_tool_approval:
             if (

@@ -30,6 +30,7 @@ from wairu.repl.commands import REPLCommandHandler
 from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.tui.components import (
     StreamRenderer,
+    create_diff_panel,
     create_todo_panel,
     display_assistant_message,
     display_error,
@@ -421,11 +422,19 @@ class REPLSession:
         if line is not None:
             console.print(line)
 
-    async def _repl_approve_tool(self, tool_def: Any, arguments: dict) -> bool:
+    async def _repl_approve_tool(
+        self,
+        tool_def: Any,
+        arguments: dict,
+        context: Any = None,
+    ) -> bool:
         """Interactively ask the user to approve a high-risk tool call.
 
         The live stream region (if any) is paused while prompting so the
         approval question is not overdrawn by the spinner/stream (F2).
+        For mutating file tools the dispatcher passes an
+        ``ApprovalContext`` whose diff preview is rendered above the
+        prompt (F3).
         """
         renderer = self._stream_renderer
         if renderer is not None:
@@ -436,6 +445,15 @@ class REPLSession:
                 f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]\n"
                 f"  [dim]{arguments}[/dim]"
             )
+            preview = getattr(context, "preview", None)
+            if preview is not None and getattr(preview, "diff", ""):
+                console.print(
+                    create_diff_panel(
+                        preview.diff,
+                        path=getattr(preview, "path", ""),
+                        is_creation=bool(getattr(preview, "is_creation", False)),
+                    )
+                )
             try:
                 answer = await self._prompt_session.prompt_async(
                     f"Approve {tool_def.name}? [y/N] "

@@ -860,6 +860,19 @@ async def _handle_escalation(
             # session whitelist so the next iteration succeeds.
             for tool_info in pending:
                 tool_name = tool_info.get("tool_name", "unknown")
+                # F3: mutating file tools carry a diff preview — show the
+                # exact proposed change before asking.
+                diff = tool_info.get("diff")
+                if diff:
+                    from wairu.tui.components import create_diff_panel
+
+                    console.print(
+                        create_diff_panel(
+                            str(diff),
+                            path=str(tool_info.get("diff_path", "")),
+                            is_creation=bool(tool_info.get("diff_is_creation", False)),
+                        )
+                    )
                 prompt_text = f"[bold]Approve tool '{tool_name}'? (y/n):[/bold] "
                 response = console.input(prompt_text)
                 if response.strip().lower() in ("y", "yes"):

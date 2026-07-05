@@ -53,6 +53,7 @@ from wairu.sessions.context_window import (
     count_text_tokens,
     elision_marker,
 )
+from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.resilience import RetryPolicy, retry_call
 
 logger = logging.getLogger(__name__)
@@ -63,8 +64,12 @@ logger = logging.getLogger(__name__)
 _NO_RETRY_POLICY = RetryPolicy(max_attempts=1)
 
 # Async callback that decides whether a ``requires_approval`` tool may run.
-# Returns True to execute now, False to defer/deny.
-ApprovalCallback = Callable[[Any, dict[str, Any]], Awaitable[bool]]
+# Returns True to execute now, False to defer/deny.  Callbacks may declare a
+# third positional parameter to additionally receive an
+# :class:`ApprovalContext` (F3 diff previews); two-parameter callbacks keep
+# working unchanged — the dispatcher inspects the signature and only passes
+# the context when the callback can accept it.
+ApprovalCallback = Callable[..., Awaitable[bool]]
 
 # Called with each text delta of a streamed response (F2).  May be sync or
 # async; return values are ignored (awaited when awaitable).
@@ -74,6 +79,29 @@ TokenCallback = Callable[[str], Any]
 # ``(tool_name, arguments, status)`` with status one of ``"start"``,
 # ``"success"``, ``"error"``, ``"denied"``.  Sync or async.
 ToolActivityCallback = Callable[[str, dict[str, Any], str], Any]
+
+
+def _callback_accepts_context(callback: Callable[..., Any]) -> bool:
+    """Whether an approval callback can take the third ``context`` argument.
+
+    True for callables declaring at least three positional parameters or a
+    ``*args`` catch-all; false for legacy two-parameter callbacks and
+    whenever the signature cannot be inspected (safe fallback).
+    """
+    try:
+        parameters = inspect.signature(callback).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in parameters:
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 3
 
 
 def convert_tools_to_llmcore(
@@ -505,6 +533,27 @@ def _format_result_value(tool_name: str, result: Any) -> str:
 
 
 @dataclass
+class ApprovalContext:
+    """Extra detail handed to approval callbacks that opt in to it (F3).
+
+    Passed as an optional third positional argument to
+    :data:`ApprovalCallback` implementations that declare a third parameter;
+    legacy two-parameter callbacks never see it.
+
+    Attributes:
+        tool_name: Name of the tool requesting approval.
+        risk_level: The tool's declared risk level.
+        preview: Diff preview for mutating file tools
+            (``patch_file``/``edit_file``/``write_file``), or ``None`` for
+            every other tool or when no preview could be computed.
+    """
+
+    tool_name: str
+    risk_level: str = "unknown"
+    preview: Optional[MutationPreview] = None
+
+
+@dataclass
 class ToolTurnResult:
     """Outcome of one :meth:`ToolDispatcher.run_turn` call.
 
@@ -831,18 +880,22 @@ class ToolDispatcher:
                     continue
 
                 if getattr(tool_def, "requires_approval", False):
-                    approved = False
-                    if self._approval_callback is not None:
-                        approved = await self._approval_callback(tool_def, call["arguments"])
+                    context = await self._build_approval_context(tool_def, call["arguments"])
+                    approved = await self._request_approval(tool_def, call["arguments"], context)
                     if not approved:
                         await self._emit_tool_activity(call["name"], call["arguments"], "denied")
-                        pending_approvals.append(
-                            {
-                                "tool_name": call["name"],
-                                "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
-                                "arguments": call["arguments"],
-                            }
-                        )
+                        pending = {
+                            "tool_name": call["name"],
+                            "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
+                            "arguments": call["arguments"],
+                        }
+                        # F3: carry the diff preview so a deferred approval UI
+                        # (fly's escalation prompt) can render it later.
+                        if context.preview is not None and context.preview.diff:
+                            pending["diff"] = context.preview.diff
+                            pending["diff_path"] = context.preview.path
+                            pending["diff_is_creation"] = context.preview.is_creation
+                        pending_approvals.append(pending)
                         round_results.append(
                             {
                                 "tool_name": call["name"],
@@ -923,6 +976,50 @@ class ToolDispatcher:
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
         )
+
+    async def _build_approval_context(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+    ) -> ApprovalContext:
+        """Assemble the :class:`ApprovalContext` for one gated tool call (F3).
+
+        The diff preview reads the target file, so it runs off the event
+        loop.  Preview failures degrade to a preview-less context — they
+        must never block dispatch.
+        """
+        preview: Optional[MutationPreview] = None
+        try:
+            preview = await asyncio.to_thread(
+                compute_mutation_preview, str(tool_def.name), arguments
+            )
+        except Exception as e:
+            logger.debug("Approval preview failed for %s: %s", tool_def.name, e)
+        return ApprovalContext(
+            tool_name=str(tool_def.name),
+            risk_level=str(getattr(tool_def, "risk_level", "unknown")),
+            preview=preview,
+        )
+
+    async def _request_approval(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+        context: ApprovalContext,
+    ) -> bool:
+        """Invoke the approval callback with signature back-compat (F3).
+
+        Callbacks declaring three or more positional parameters (or
+        ``*args``) receive ``(tool_def, arguments, context)``; legacy
+        two-parameter callbacks receive ``(tool_def, arguments)`` exactly as
+        before.  No callback → denied.
+        """
+        callback = self._approval_callback
+        if callback is None:
+            return False
+        if _callback_accepts_context(callback):
+            return await callback(tool_def, arguments, context)
+        return await callback(tool_def, arguments)
 
     async def _chat(
         self,
@@ -1172,6 +1269,7 @@ class ToolDispatcher:
 
 __all__ = [
     "ApprovalCallback",
+    "ApprovalContext",
     "TokenCallback",
     "ToolActivityCallback",
     "ToolDispatcher",

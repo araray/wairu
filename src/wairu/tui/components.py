@@ -304,6 +304,49 @@ def display_code(code: str, language: str = "python") -> None:
     console.print(syntax)
 
 
+#: Diff lines beyond this cap are elided in approval prompts (F3).
+DIFF_PREVIEW_MAX_LINES = 120
+
+
+def create_diff_panel(
+    diff: str,
+    path: str = "",
+    is_creation: bool = False,
+    max_lines: int = DIFF_PREVIEW_MAX_LINES,
+) -> Panel:
+    """Render a unified diff as a syntax-colored panel for approval prompts (F3).
+
+    Args:
+        diff: Unified diff text (as produced by
+            :func:`wairu.sessions.mutation_preview.unified_diff_text`).
+        path: Target file path shown in the panel title.
+        is_creation: Whether the mutation creates a new file.
+        max_lines: Diffs longer than this are truncated with an elision note.
+
+    Returns:
+        A rich ``Panel`` wrapping the colored diff.
+    """
+    lines = diff.splitlines()
+    elided = 0
+    if len(lines) > max_lines:
+        elided = len(lines) - max_lines
+        lines = lines[:max_lines]
+
+    body = Syntax("\n".join(lines), "diff", theme="ansi_dark", word_wrap=False)
+    renderable: Any = body
+    if elided:
+        renderable = Table.grid()
+        renderable.add_row(body)
+        renderable.add_row(Text(f"... diff truncated ({elided} more lines)", style="dim"))
+
+    title = "Proposed change"
+    if path:
+        title += f": {path}"
+    if is_creation:
+        title += " (new file)"
+    return Panel(renderable, title=title, border_style="yellow", expand=False)
+
+
 def create_progress_panel(
     title: str,
     current: int,
@@ -445,8 +488,10 @@ def create_goal_panel(
 
 
 __all__ = [
+    "DIFF_PREVIEW_MAX_LINES",
     "StreamRenderer",
     "ThinkingSpinner",
+    "create_diff_panel",
     "create_goal_panel",
     "create_progress_panel",
     "create_status_table",

@@ -1,0 +1,239 @@
+# src/wairu/sessions/mutation_preview.py
+"""
+Diff previews for mutating file tools (F3).
+
+Before a mutating file tool (``patch_file`` / ``edit_file`` from the files
+plugin, ``write_file`` from the shell plugin) is approved, the dispatcher
+computes what the tool WOULD write and renders a unified diff of the change.
+The preview is surfaced to the approval flow (see
+:class:`~wairu.sessions.tool_dispatch.ApprovalContext`) so the human sees
+the exact edit — not just the raw arguments — before granting approval.
+
+The preview mirrors each tool's own write logic WITHOUT side effects: it
+never writes, and a preview failure (unreadable file, non-unique
+``old_string``, oversized file) degrades to a diff-less preview carrying an
+``error`` note instead of raising.  The tool itself remains the source of
+truth — a preview is advisory only.
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+#: Tool names whose executions mutate a single target file and support
+#: previews (and pre-image undo snapshots — see :mod:`wairu.sessions.undo`).
+MUTATING_FILE_TOOLS: frozenset[str] = frozenset({"patch_file", "edit_file", "write_file"})
+
+#: Files larger than this are not previewed (the diff would be unwieldy and
+#: reading them on the approval path is wasteful).
+_MAX_PREVIEW_BYTES = 2_000_000
+
+
+@dataclass(frozen=True)
+class MutationPreview:
+    """What a mutating file tool is about to do to its target file.
+
+    Attributes:
+        path: Resolved target file path.
+        is_creation: ``True`` when the target does not currently exist.
+        diff: Unified diff of current vs. proposed content (``""`` when no
+            textual diff could be computed — see ``error`` — or when the
+            proposed content is identical).
+        error: Why no diff could be computed (e.g. the edit's
+            ``old_string`` does not match), or ``None``.  A preview error
+            does NOT block the tool; the tool will surface its own error.
+    """
+
+    path: str
+    is_creation: bool = False
+    diff: str = ""
+    error: Optional[str] = None
+
+
+def mutation_target_path(tool_name: str, arguments: dict[str, Any]) -> Optional[str]:
+    """Resolved target path of a mutating file tool call, else ``None``.
+
+    Args:
+        tool_name: Tool name from the LLM call.
+        arguments: The call's keyword arguments.
+
+    Returns:
+        The expanded/resolved path string for tools in
+        :data:`MUTATING_FILE_TOOLS` with a usable ``path`` argument,
+        ``None`` otherwise.
+    """
+    if tool_name not in MUTATING_FILE_TOOLS:
+        return None
+    raw = arguments.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except (OSError, RuntimeError):
+        return None
+
+
+def compute_mutation_preview(
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> Optional[MutationPreview]:
+    """Compute the diff preview for a mutating file tool call.
+
+    Args:
+        tool_name: Tool name from the LLM call.
+        arguments: The call's keyword arguments.
+
+    Returns:
+        A :class:`MutationPreview` for tools in :data:`MUTATING_FILE_TOOLS`
+        (possibly diff-less with ``error`` set), or ``None`` for any other
+        tool.  Never raises.
+    """
+    target = mutation_target_path(tool_name, arguments)
+    if target is None:
+        return None
+
+    try:
+        return _preview_for(tool_name, Path(target), arguments)
+    except Exception as e:  # never let a preview failure block dispatch
+        logger.debug("Mutation preview failed for %s(%s): %s", tool_name, target, e)
+        return MutationPreview(path=target, error=f"preview unavailable: {e}")
+
+
+def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> MutationPreview:
+    """Build the preview for one tool call (may raise; caller wraps)."""
+    exists = target.is_file()
+    if not exists and target.exists():
+        return MutationPreview(path=str(target), error="target exists and is not a regular file")
+
+    current: Optional[str] = None
+    if exists:
+        if target.stat().st_size > _MAX_PREVIEW_BYTES:
+            return MutationPreview(
+                path=str(target),
+                error="preview skipped: file larger than 2 MB",
+            )
+        try:
+            current = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            return MutationPreview(path=str(target), error=f"could not read file: {e}")
+
+    proposed, error = _propose_content(tool_name, arguments, current)
+    if error is not None:
+        return MutationPreview(path=str(target), is_creation=not exists, error=error)
+
+    return MutationPreview(
+        path=str(target),
+        is_creation=not exists,
+        diff=unified_diff_text(current, proposed, str(target)),
+    )
+
+
+def _propose_content(
+    tool_name: str,
+    arguments: dict[str, Any],
+    current: Optional[str],
+) -> tuple[str, Optional[str]]:
+    """Compute the content the tool would write.
+
+    Mirrors the tools' handlers (``FilesPlugin.patch_file`` /
+    ``FilesPlugin.edit_file`` / ``ShellPlugin.write_file``) without writing.
+
+    Returns:
+        ``(proposed_content, None)`` on success or ``("", reason)`` when the
+        tool would fail / the preview cannot be computed.
+    """
+    if tool_name == "write_file":
+        content = arguments.get("content")
+        if not isinstance(content, str):
+            return "", "content argument missing or not a string"
+        return content, None
+
+    if tool_name == "patch_file":
+        old = arguments.get("old_string")
+        new = arguments.get("new_string")
+        if not isinstance(new, str):
+            return "", "new_string argument missing or not a string"
+        if not old:  # empty/absent old_string → create/overwrite with new_string
+            return new, None
+        if not isinstance(old, str):
+            return "", "old_string argument is not a string"
+        if current is None:
+            return "", "file does not exist (tool will fail)"
+        occurrences = current.count(old)
+        if occurrences == 0:
+            return "", "old_string not found in file (tool will fail)"
+        if occurrences > 1:
+            return "", f"old_string appears {occurrences} times (tool will fail)"
+        return current.replace(old, new, 1), None
+
+    if tool_name == "edit_file":
+        edits = arguments.get("edits")
+        if not isinstance(edits, list) or not edits:
+            return "", "edits argument missing or empty"
+        if current is None:
+            return "", "file does not exist (tool will fail)"
+        content = current
+        applied = 0
+        for edit in edits:
+            if not isinstance(edit, dict):
+                continue
+            old = edit.get("old")
+            new = edit.get("new", "")
+            if not isinstance(old, str) or not old or content.count(old) != 1:
+                continue  # the tool skips this edit too
+            content = content.replace(old, str(new), 1)
+            applied += 1
+        if applied == 0:
+            return "", "no edit applies cleanly (tool will fail)"
+        return content, None
+
+    return "", f"no preview support for tool {tool_name!r}"
+
+
+def unified_diff_text(current: Optional[str], proposed: str, path: str) -> str:
+    """Unified diff between ``current`` and ``proposed`` file content.
+
+    Args:
+        current: Existing content, or ``None`` for a new file.
+        proposed: Content after the mutation.
+        path: File path used in the diff headers.
+
+    Returns:
+        Unified diff text (``"new file"`` header form for creations);
+        ``""`` when nothing changes.
+    """
+    from_label = "/dev/null" if current is None else f"a/{path}"
+    old_lines = [] if current is None else current.splitlines(keepends=True)
+    new_lines = proposed.splitlines(keepends=True)
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=from_label,
+            tofile=f"b/{path}",
+        )
+    )
+    if not diff_lines:
+        return ""
+    header = ["new file\n"] if current is None else []
+    return "".join(header + [_ensure_newline(line) for line in diff_lines])
+
+
+def _ensure_newline(line: str) -> str:
+    """difflib omits the trailing newline on final lines without one."""
+    return line if line.endswith("\n") else line + "\n"
+
+
+__all__ = [
+    "MUTATING_FILE_TOOLS",
+    "MutationPreview",
+    "compute_mutation_preview",
+    "mutation_target_path",
+    "unified_diff_text",
+]
