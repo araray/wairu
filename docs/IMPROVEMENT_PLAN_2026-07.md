@@ -483,7 +483,24 @@ hard-maps `TOOL_RESULT`/`OBSERVATION` → CRITICAL (re-asserted at `:611-612`,
 verifying the window cap; llmcore test that a 500K-char tool result no longer
 lands CRITICAL-uncapped.
 
-#### C-2 — Wire DDS-03 summarizer-as-plannable-step — M 🟨 *(absorbs A4)*
+#### C-2 — Wire DDS-03 summarizer-as-plannable-step — M 🟨 *(absorbs A4)* — ✅ Done (2026-07-05, `16fbd45` + `2c71880`)
+
+> **Status note (2026-07-05):** implemented wairu-only (no llmcore changes
+> needed — its compression API already fit).  New
+> `solvers/summarizer.py`: `DefaultObjectiveAwareSummarizer` delegates to
+> llmcore `ContextCompressor.compress()` with a goal-derived
+> `SummaryObjective`; degrades to llmcore's extractive strategy without an
+> LLM provider and to a dependency-free truncation fallback (single
+> warning) without llmcore.  `ProactiveSolver.after_iteration` inserts the
+> step after tool-executing iterations when the observation crosses the
+> `[wairu.solver.summarize]` budget; the step is dispatched **inline in
+> `before_iteration`** (no LLM iteration consumed) — the summary replaces
+> the raw observation in `state.extra`, lands on the step's trace fields,
+> and rides the next iteration's prompt augmentation.  Hybrid delegates to
+> its proactive leg; `fly.py` now passes the `[wairu.solver]` section into
+> `create_solver`.  **Decision recorded** (module docstring): DDS-03 lives
+> in the lite-solver path; Darwin's PERCEIVE budget covers the darwin
+> engine — solvers survive as the lite fallback once F4 cuts over.
 
 `maybe_insert_summarize_step` (`solvers/base.py:275`, with `SummarizePolicy`
 and `make_summarize_step`) has **only test callers**; llmcore
@@ -811,3 +828,15 @@ installed and degrades with a warning without it.
   `tools=None` chats stream and `run_turn` breaks after a streamed response
   (stale raw-response cache would re-execute tools).  Suite after: wairu
   **1104 passed, 5 skipped**, ruff clean.
+
+- **2026-07-05 (cont.) — C-2 DDS-03 wiring** (wairu `16fbd45` + `2c71880`):
+  `solvers/summarizer.py` with `DefaultObjectiveAwareSummarizer`
+  (llmcore-compression-backed, goal-derived `SummaryObjective`, graceful
+  no-llmcore/no-provider degrade) + `SummarizePolicy.from_config`;
+  proactive/hybrid solvers insert summarize steps past the
+  `[wairu.solver.summarize]` budget and execute them inline in
+  `before_iteration`, feeding the summary into state + prompt
+  augmentation; `fly.py` passes `[wairu.solver]` config into
+  `create_solver`.  Standing decision recorded: DDS-03 stays in the
+  lite-solver path; Darwin's PERCEIVE budget covers the darwin engine.
+  Suite after: wairu **1127 passed, 5 skipped**, ruff clean.
