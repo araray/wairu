@@ -261,16 +261,19 @@ async def _run_autonomous(
                 from wairu.solvers import SolverAction, create_solver
 
                 strategy = "hybrid"
+                solver_config: dict[str, Any] = {}
                 try:
                     cfg = early_config if early_config is not None else _load_early_config(config)
-                    strategy = cfg.get("wairu", {}).get("solver", {}).get(
-                        "default_strategy",
-                        "hybrid",
-                    )
+                    section = cfg.get("wairu", {}).get("solver", {})
+                    if isinstance(section, dict):
+                        solver_config = section
+                    strategy = solver_config.get("default_strategy", "hybrid")
                 except Exception:
                     pass
 
-                solver = create_solver(strategy)
+                # The [wairu.solver] section carries solver tuning knobs,
+                # including the DDS-03 [wairu.solver.summarize] policy (C-2).
+                solver = create_solver(strategy, config=solver_config)
                 solver_state = await solver.prepare(goal)
                 console.print(f"[dim]Solver strategy: {solver.mode.value}[/dim]")
             except Exception as e:

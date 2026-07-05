@@ -49,9 +49,15 @@ class HybridSolver(SolverStrategy):
     reactive.  This prevents oscillation between modes.
     """
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        summarizer: Any | None = None,
+    ) -> None:
         super().__init__(config)
-        self._proactive = ProactiveSolver(config)
+        # The proactive delegate owns the DDS-03 summarize-step wiring
+        # (insertion + inline execution); pass the summarizer through.
+        self._proactive = ProactiveSolver(config, summarizer=summarizer)
         self._reactive = ReactiveSolver(config)
         self._is_reactive = False
         self._switch_iteration: int | None = None
