@@ -70,7 +70,6 @@ class REPLSession:
         # Components initialized in initialize()
         self._llmcore: Optional[Any] = None  # LLMCore instance (handles confy config)
         self._config: Optional[Any] = None
-        self._cognitive_cycle: Optional[Any] = None
         self._agent_state: Optional[Any] = None
         self._goal_manager: Optional[Any] = None
         self._command_handler: Optional[REPLCommandHandler] = None
@@ -94,8 +93,8 @@ class REPLSession:
         Initialize the REPL session.
 
         Loads configuration, initializes llmcore components, and sets up
-        the cognitive cycle. If a session_id was provided, attempts to
-        restore that session.
+        plugins and the tool dispatcher. If a session_id was provided,
+        attempts to restore that session.
         """
         if self._initialized:
             return
@@ -271,37 +270,7 @@ class REPLSession:
                     return str(response)
 
             except Exception as e:
-                logger.warning(f"LLMCore chat failed, trying cognitive cycle: {e}")
-
-        # Try full cognitive cycle if available
-        if self._cognitive_cycle is not None:
-            try:
-                # Update agent state with user message
-                self._agent_state.add_user_message(user_message)
-
-                # Run cognitive cycle iteration
-                result = await self._cognitive_cycle.run_iteration(
-                    agent_state=self._agent_state,
-                    session_id=self.session_id,
-                )
-
-                # Extract response
-                if hasattr(result, "response"):
-                    response = result.response
-                elif isinstance(result, dict):
-                    response = result.get("response", str(result))
-                else:
-                    response = str(result)
-
-                # Track token usage
-                if hasattr(result, "tokens_used"):
-                    self._tokens_used += result.tokens_used
-
-                return response
-
-            except Exception as e:
-                logger.exception("Cognitive cycle error")
-                return f"I encountered an error: {e}"
+                logger.warning(f"LLMCore chat failed, falling back to simple response: {e}")
 
         # Fallback for when nothing is available
         return await self._simple_response(user_message)
@@ -528,15 +497,10 @@ class REPLSession:
         """
         Initialize llmcore cognitive components.
 
-        Sets up the GoalManager with proper storage, AgentState, and
-        prepares the cognitive cycle. Uses the LLMCore instance from
-        _load_config() for provider access.
+        Sets up the GoalManager with proper storage and the AgentState.
+        Uses the LLMCore instance from _load_config() for provider access.
         """
         try:
-            from llmcore.agents.cognitive.phases import (
-                CognitiveCycle,
-                create_default_synthesizer,
-            )
             from llmcore.autonomous.goals import GoalManager, GoalStore
             from llmcore.models import AgentState
 
@@ -548,24 +512,10 @@ class REPLSession:
             # Must call initialize() to load existing goals
             await self._goal_manager.initialize()
 
-            # Create context synthesizer
-            synthesizer = create_default_synthesizer(
-                goal_manager=self._goal_manager,
-            )
-
             # Create agent state with a default goal for interactive mode
             self._agent_state = AgentState(
                 goal="Assist the user in interactive conversation",
             )
-
-            # Initialize CognitiveCycle if we have a working LLMCore instance
-            if self._llmcore is not None:
-                # CognitiveCycle can now use llmcore for completions
-                # Full integration requires provider_manager and storage_manager
-                # which are available from self._llmcore
-                self._cognitive_cycle = None  # TODO: Wire up when CognitiveCycle API is finalized
-            else:
-                self._cognitive_cycle = None
 
             logger.info("llmcore cognitive components initialized")
 
@@ -573,7 +523,6 @@ class REPLSession:
             logger.warning(f"llmcore cognitive modules not available: {e}")
             self._goal_manager = None
             self._agent_state = None
-            self._cognitive_cycle = None
         except Exception as e:
             logger.warning(f"Failed to initialize llmcore: {e}")
 

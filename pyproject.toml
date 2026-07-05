@@ -68,9 +68,6 @@ all = [
 [project.scripts]
 wairu = "wairu.cli.main:main"
 
-[project.entry-points."wairu.plugins"]
-moltbook = "wairu_plugin_moltbook:MoltbookPlugin"
-
 [project.urls]
 Homepage = "https://github.com/araray/wairu"
 Repository = "https://github.com/araray/wairu"
@@ -87,7 +84,7 @@ exclude = [
     ".bzr", ".direnv", ".eggs", ".git", ".hg", ".mypy_cache", ".nox",
     ".pants.d", ".pytype", ".ruff_cache", ".svn", ".tox", ".venv",
     "__pypackages__", "_build", "buck-out", "build", "dist",
-    "node_modules", "venv", "*.egg-info",
+    "node_modules", "venv", "*.egg-info", "examples",
 ]
 line-length = 100
 indent-width = 4

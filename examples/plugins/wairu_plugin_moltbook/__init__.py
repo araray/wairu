@@ -1,4 +1,4 @@
-# src/wairu_plugin_moltbook/__init__.py
+# examples/plugins/wairu_plugin_moltbook/__init__.py
 """
 Moltbook Plugin for Wairu — Reference Implementation.
 

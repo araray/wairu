@@ -363,7 +363,6 @@ class AutonomousSession:
         self._grimoire_procedural_selection: Optional[Any] = None
         self._semantiscan_api: Optional[Any] = None
         self._memory_backend: Optional[Any] = None
-        self._cognitive_cycle: Optional[Any] = None
         self._agent_state: Optional[Any] = None
         self._plan: list[str] = []
         self._runtime_config: Optional[dict[str, Any]] = None
@@ -753,7 +752,12 @@ class AutonomousSession:
         try:
             source = SemanticContextSource(retrieval_fn=_retrieval_fn)
             self._context_synthesizer.add_source("semantic", source, priority=90)
-            logger.info("ContextSynthesizer: semantic (semantiscan) source registered")
+            logger.info(
+                "ContextSynthesizer: semantic (semantiscan) source registered "
+                "(collection=%s, strategy=%s)",
+                collection,
+                strategy,
+            )
         except Exception as e:
             logger.debug(f"SemanticContextSource registration skipped: {e}")
 
