@@ -90,6 +90,9 @@ class REPLSession:
         # F2: live renderer for the turn currently streaming (if any); the
         # dispatcher's on_token/on_tool_activity callbacks route to it.
         self._stream_renderer: Optional[StreamRenderer] = None
+        # F3: project context (WAIRU.md) block, computed once at session
+        # start and appended to every system prompt.
+        self._project_context_block: str = ""
 
         # Session state
         self._initialized = False
@@ -124,6 +127,9 @@ class REPLSession:
 
         # Load configuration
         await self._load_config()
+
+        # F3: load the project context (WAIRU.md) once for this session.
+        self._project_context_block = self._build_project_context_block()
 
         # Restore an existing session BEFORE wiring the dispatcher so it
         # attaches to the recorded llmcore session id (PR-2).
@@ -441,25 +447,48 @@ class REPLSession:
             if renderer is not None:
                 renderer.resume()
 
+    def _build_project_context_block(self) -> str:
+        """Load the F3 project context block (WAIRU.md) for this session.
+
+        Reads the ``[wairu.project]`` config section (missing → defaults)
+        and walks up from the working directory for the context file.
+        Best-effort: any failure degrades to no project context.
+        """
+        try:
+            from wairu.project_context import build_project_context_block
+
+            section: dict[str, Any] = {}
+            if isinstance(self._config, dict):
+                wairu_section = self._config.get("wairu", {})
+                if isinstance(wairu_section, dict):
+                    section = wairu_section.get("project", {})
+            return build_project_context_block(config=section)
+        except Exception as e:
+            logger.debug(f"Project context skipped: {e}")
+            return ""
+
     def _build_repl_system_prompt(self) -> str:
         """Build the interactive system prompt, including the tool list."""
-        base = (
+        prompt = (
             "You are Wairu, an interactive AI coding assistant. Help the user with "
             "coding, analysis, research, and planning. You have tools available — "
             "call them to read files, search code, run commands, or fetch web "
             "content instead of guessing. Gather context before acting, and ask "
             "for clarification when a request is ambiguous."
         )
+        # F3: project context (WAIRU.md), loaded once at session start.
+        if self._project_context_block:
+            prompt = f"{prompt}\n\n{self._project_context_block}"
         if self._plugin_registry is not None:
             try:
                 from wairu.plugins.registry import format_tools_for_prompt
 
                 block = format_tools_for_prompt(self._plugin_registry.get_all_tools())
                 if block:
-                    return f"{base}\n\n{block}"
+                    prompt = f"{prompt}\n\n{block}"
             except Exception as e:
                 logger.debug(f"REPL tool-prompt build failed: {e}")
-        return base
+        return prompt
 
     async def _simple_response(self, message: str) -> str:
         """

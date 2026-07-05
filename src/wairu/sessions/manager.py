@@ -368,6 +368,9 @@ class AutonomousSession:
         self._agent_state: Optional[Any] = None
         self._plan: list[str] = []
         self._runtime_config: Optional[dict[str, Any]] = None
+        # F3: project context (WAIRU.md) block, computed once at
+        # initialization and appended to every system prompt.
+        self._project_context_block: str = ""
 
         # Autonomous infrastructure (all optional, initialised in initialize())
         self._goal_manager: Optional[Any] = None
@@ -434,6 +437,10 @@ class AutonomousSession:
 
         # 1. Initialize LLMCore for actual LLM calls
         await self._init_llmcore()
+
+        # 1b. Load the F3 project context (WAIRU.md) once; it is appended
+        # to every system prompt built for this session.
+        self._project_context_block = self._build_project_context_block()
 
         # 2. Initialize optional Grimoire live-bind facade. This happens before
         # Darwin manager construction so Grimoire can provide the prompt registry.
@@ -962,6 +969,21 @@ class AutonomousSession:
             return {}
         section = wairu_config.get(name, {})
         return section if isinstance(section, dict) else {}
+
+    def _build_project_context_block(self) -> str:
+        """Load the F3 project context block (WAIRU.md) for this session.
+
+        Reads ``[wairu.project]`` (missing → defaults) and walks up from
+        the working directory for the context file.  Best-effort: any
+        failure degrades to no project context.
+        """
+        try:
+            from wairu.project_context import build_project_context_block
+
+            return build_project_context_block(config=self._wairu_config_section("project"))
+        except Exception as e:
+            logger.debug("Project context skipped: %s", e)
+            return ""
 
     def _resilience_policy(self) -> RetryPolicy:
         """Build the retry policy from ``[wairu.resilience]`` (R-1).
@@ -2215,6 +2237,10 @@ class AutonomousSession:
                     prompt = f"{static_prompt}\n\n--- Context ---\n{synthesized}"
             except Exception as e:
                 logger.warning(f"ContextSynthesizer failed, using static prompt: {e}")
+
+        # F3: project context (WAIRU.md), loaded once at initialization.
+        if self._project_context_block:
+            prompt += f"\n\n{self._project_context_block}"
 
         # Append plugin tools summary (shared formatter with REPL mode)
         if self._plugin_registry is not None:

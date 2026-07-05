@@ -146,6 +146,23 @@ base_delay = 1.0
 max_delay = 30.0
 
 # -----------------------------------------------------------------------------
+# Project intelligence (F3): WAIRU.md context injection
+# -----------------------------------------------------------------------------
+[wairu.project]
+# When true, Wairu looks for a project context file (WAIRU.md by default) at
+# session start — in the working directory or any parent up to the git root,
+# nearest wins — and injects its content into the system prompt as a clearly
+# delimited section.
+enabled = true
+
+# Name of the project context file. `wairu init` generates one when missing.
+context_file = "WAIRU.md"
+
+# Maximum number of characters injected from the context file; longer files
+# are truncated with a marker. Set to 0 to disable the cap.
+max_chars = 8000
+
+# -----------------------------------------------------------------------------
 # Optional Grimoire Live-Bind Integration
 # -----------------------------------------------------------------------------
 [wairu.grimoire]
