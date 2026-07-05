@@ -165,7 +165,7 @@ free function. `__init__.py` hardcodes 0.4.0 vs pyproject 0.4.2. No CI.
 
 Two S-sized enablers that several flagships depend on.
 
-### PR-1 — Unified Tool Bus 🟦 S
+### PR-1 — Unified Tool Bus 🟦 S — ✅ Done (2026-07-05, `9e75957`)
 
 `ToolDispatcher` (`src/wairu/sessions/tool_dispatch.py`) only consumes
 `ToolDefinition`s from `PluginRegistry.get_all_tools()`. Introduce a
@@ -174,7 +174,7 @@ Two S-sized enablers that several flagships depend on.
 `risk_level`/`requires_approval` semantics and one approval/hook interception
 point (also used by F3 hooks and SF-1 moderation).
 
-### PR-2 — Real REPL transcripts 🟦 S
+### PR-2 — Real REPL transcripts 🟦 S — ✅ Done (2026-07-05, `bf3a0f5`)
 
 Make the REPL treat the llmcore session as the source of truth instead of its
 own `{turn_count, tokens_used}` JSON (`repl/session.py:604-626`). llmcore
@@ -438,7 +438,15 @@ A4→C-2, B1→S-3, B2→SF-1, B3→S-2, B4→S-4, C2→R-1/R-2).
 
 ### 5.1 Correctness
 
-#### C-1 — P1 context explosion, layered fix — M 🟨 *(absorbs A1)*
+#### C-1 — P1 context explosion, layered fix — M 🟨 *(absorbs A1)* — 🟡 Layers 1–2 done (2026-07-05, `c40f5e8` + `391f6ed`); layer 3 open
+
+> **Status note (2026-07-05):** the lite loop is now bounded (sliding window
+> under `[wairu.context]` caps, windowed chats use a suffixed llmcore session
+> id so resumed legacy history is not replayed). The originally proposed
+> llmcore-side `autonomous.context.max_context_tokens` override turned out to
+> be a **silent no-op** (llmcore never reads it at runtime) and was removed —
+> the config cap bounds only wairu-assembled payloads. Layer 3 (llmcore
+> CRITICAL-priority demotion + pre-insertion cap) remains open.
 
 The most important supporting fix; blocks F4 credibility and long F9 runs.
 Verified mechanics: `sessions/tool_dispatch.py:598-618` replays full history
@@ -474,7 +482,12 @@ strand the effort.
 **Acceptance:** crossing the policy budget inserts + executes exactly one
 summarize step; solver unit test with a fake summarizer.
 
-#### C-3 — reasoning_effort top tier — S 🟥 *(absorbs A3)*
+#### C-3 — reasoning_effort top tier — S 🟥 *(absorbs A3)* — ✅ Done (2026-07-05, llmcore `fd4dfbd` + `4d0b2a4`)
+
+> **Status note:** canonical value is `xhigh` and it is sent **unchanged** on
+> the OpenAI wire — the openai SDK's `ReasoningEffort` Literal already
+> includes `xhigh`; an intermediate `x-high` wire mapping was reviewed as
+> wrong and removed.
 
 Extend the Literal at `llmcore/model_cards/schema.py:321` and the enum at
 `providers/openai_provider.py:308` to include `xhigh` (canonical internal
@@ -485,7 +498,7 @@ round-trip validation test. **Bonus (S):** document one canonical
 cross-provider effort vocabulary (`none|minimal|low|medium|high|xhigh|max`) —
 three providers currently spell it three ways.
 
-#### C-4 — Dead code / bad defaults sweep — S 🟦 (one 🟨 edge)
+#### C-4 — Dead code / bad defaults sweep — S 🟦 (one 🟨 edge) — ✅ Done (2026-07-05, `79a6f76` + llmcore `1824bd0`; strategy vocabulary translation hardened in `391f6ed`)
 
 - Delete dead `self._cognitive_cycle = None` (`sessions/manager.py:366`,
   `repl/session.py:73`) — pre-work for F4, zero-risk.
@@ -501,7 +514,7 @@ three providers currently spell it three ways.
 
 ### 5.2 Integration seams
 
-#### S-1 — `SemantiscanAPI.from_llmcore` reconcile + auto-MemoryService — S/M 🟨 *(absorbs A2; hard prereq for F6)*
+#### S-1 — `SemantiscanAPI.from_llmcore` reconcile + auto-MemoryService — S/M 🟨 *(absorbs A2; hard prereq for F6)* — ✅ Done (2026-07-05, semantiscan `d477805` + `02f86f5`; spec synced in docs repo `5107ad0`)
 
 Canonicalize on the **implemented** kwargs (`meta_store, graph_store,
 memory_service, config` — the v0.40 spec's signature never existed in code);
@@ -536,7 +549,7 @@ and injects it into both clients.
 **Acceptance:** one `wairu fly` run yields a correlated event stream across
 llmcore + semantiscan with per-query cost totals.
 
-#### S-4 — semantiscan async retrieval parallelism — S 🟨 *(absorbs B4; best ROI-per-line in the plan)*
+#### S-4 — semantiscan async retrieval parallelism — S 🟨 *(absorbs B4; best ROI-per-line in the plan)* — ✅ Done (2026-07-05, semantiscan `745f5d2`)
 
 Port the sequential loops (`retrieval/hyde.py:92`, `multi_query.py:108`,
 `graph_fusion.py:104`) to `asyncio.gather` + `Semaphore(4)`, mirroring
@@ -546,7 +559,11 @@ demonstrated in a non-gating benchmark test (~40–67% expected).
 
 ### 5.3 Resilience
 
-#### R-1 — Retry/backoff/error classification in wairu — M 🟦 *(absorbs C2 first half; prereq for F1/F2)*
+#### R-1 — Retry/backoff/error classification in wairu — M 🟦 *(absorbs C2 first half; prereq for F1/F2)* — ✅ Done (2026-07-05, `d2770f4` + `391f6ed`)
+
+> **Status note:** LLM chat retries are on by default; **tool-handler retries
+> are opt-in** per tool via `ToolDefinition.idempotent` (default False) so a
+> handler that raised after side-effecting is never silently re-executed.
 
 New `sessions/resilience.py`: `classify(exc) →
 TRANSIENT|RATE_LIMIT|FATAL|TOOL_ERROR` keyed on llmcore exception types, and
@@ -575,7 +592,13 @@ OpenAI + Anthropic; old-wairu/new-llmcore and vice versa still work.
 
 ### 5.4 Quality infrastructure *(new — not in the prior roadmaps)*
 
-#### Q-1 — CI bootstrap for wairu, llmcore, grimoire, confy — M total (S each) 🟨 *(position zero — land first)*
+#### Q-1 — CI bootstrap for wairu, llmcore, grimoire, confy — M total (S each) 🟨 *(position zero — land first)* — ✅ Done (2026-07-05, wairu `5c8adfb`+`6cc2262`, llmcore `a058917`+`76a4b60`, grimoire `0052f6c`+`5445471`, confy `7565408`)
+
+> **Status note:** confy is **not on PyPI** (the PyPI `confy` is an unrelated
+> package capped at 0.3.8) — llmcore's CI installs it from
+> `git+https://github.com/araray/confy.git@v0.4.2`. llmcore's lint job blocks
+> only on ruff E9/F63/F7 (advisory full run) until its ~990-finding backlog —
+> including 11 real F821 undefined names — is cleaned up.
 
 Only semantiscan has workflows (`ci.yml`/`nightly.yml`/`phase-gate.yml`) —
 clone that pattern per repo: ruff + (mypy where configured) + pytest on
@@ -585,21 +608,21 @@ S-2's degrade guarantees forever; **llmcore** unit-only in CI (keyed e2e
 stays nightly-optional); **confy** adds a public-API-surface snapshot test
 given its external reuse.
 
-#### Q-2 — Coverage measurement + ratchet — S 🟨
+#### Q-2 — Coverage measurement + ratchet — S 🟨 — ✅ Done for wairu (2026-07-05, `34dfc7c`; baseline 76.3%, floor 76)
 
 `pytest-cov` is already configured in wairu's pyproject — just never run.
 Add `--cov --cov-fail-under=<current>` to CI with a ratchet policy (floor
 only rises). Publish per-repo baselines in the CI summary. Visibility, not
 target-chasing.
 
-#### Q-3 — Skip visibility + hermetic fixtures — S/M 🟦-per-repo
+#### Q-3 — Skip visibility + hermetic fixtures — S/M 🟦-per-repo — ✅ Done for wairu (2026-07-05, `34dfc7c` + `5b915ac`)
 
 CI prints `pytest -rs` skip summaries and **fails if unit tests skip on
 missing first-party deps** (typer/llmcore skips mask broken envs). Shared
 `MockLLMCore` fixture in wairu `tests/conftest.py` so integration-shaped
 tests stop needing real llmcore. Keyed e2e stays skipif (legitimate).
 
-#### Q-4 — Version/doc hygiene + drift guard — S 🟨
+#### Q-4 — Version/doc hygiene + drift guard — S 🟨 — ✅ Done (2026-07-05, wairu `ecd5f70`, confy `abcbe49`, grimoire `c1e8738`, llmcore `df0608b` — which also removed a nonexistent `pytes` dep that broke fresh installs)
 
 Single-source versions via `importlib.metadata.version()` in each
 `__init__.py` (kills the wairu 0.1.0/0.2.0, confy 0.4.0/0.4.2 class of drift
@@ -626,7 +649,11 @@ default; per-session opt-in. Emit decisions as spine events (soft-dep S-3).
 **Acceptance:** flagged input blocked with a typed error; gateway-down +
 enabled ⇒ block; disabled-by-default verified.
 
-#### SF-2 — confy v1 contract completion — S 🟥 *(strictly additive)*
+#### SF-2 — confy v1 contract completion — S 🟥 *(strictly additive)* — ✅ Done (2026-07-05, confy `52a99ab` + `fa170eb`)
+
+> **Status note:** the review caught a real precedence regression (overrides/
+> env vars silently dropped when `set_by_dot` refused a list write) — fixed
+> in `fa170eb`; full confy suite now 846 passed.
 
 Teach `get_by_dot`/`set_by_dot` to treat an all-digit segment as a list index
 when the current node is a Sequence (dict lookup still wins on dicts — zero
@@ -729,3 +756,29 @@ installed and degrades with a warning without it.
   llmcore, semantiscan/grimoire/confy), the 2026-07-01 ecosystem audit +
   follow-up roadmap, and two design passes (capabilities; fixes/hardening).
   No code changed.
+
+- **2026-07-05 (cont.) — First slice implemented** via a 72-agent workflow
+  (parallel per-repo chains → verification → adversarial review with 3-lens
+  verdicts → fix agents). Shipped: **PR-1, PR-2, C-1 (layers 1–2), C-3, C-4,
+  S-1 (+spec sync), S-4, R-1, Q-1 (all four repos), Q-2, Q-3, Q-4, SF-2** —
+  27 commits across the five repos on `av/26-july_improvements` (none
+  pushed). Test state after: wairu **951 passed, 5 skipped** + `ruff check
+  src/ tests/` fully clean (was 862 passed + 52 lint errors at branch
+  baseline); semantiscan unit 3514+; grimoire 647; confy 846; llmcore
+  targeted subsets green (full suite ~9 min+, CI-mirror venv: 4573 passed
+  after fixes). Review confirmed 15 findings, all fixed — highlights: the
+  OpenAI `xhigh` wire mapping corrected (sent unchanged; `x-high` was
+  invalid), llmcore CI could never install (confy not on PyPI) — now
+  installs from GitHub, confy override/env precedence regression on refused
+  list writes, semantiscan postgres pool bound to a throwaway event loop in
+  the auto_memory build, wairu windowed chats now isolated from legacy
+  saved history via suffixed session ids, tool retries made opt-in via
+  `ToolDefinition.idempotent`, REPL restore tolerates corrupt session
+  files, strategy vocabulary translated before config injection.
+  Discovered for follow-up: llmcore has ~990 ruff findings incl. **11 real
+  F821 undefined names** (e.g. `agents/cognitive_cycle.py:387`,
+  `tracing.py:256`); the docs-repo part14 §187.5 shows a `tenant=` kwarg on
+  `from_llmcore` that does not exist in code; llmcore full-suite runtime
+  justifies pytest-xdist. Next unblocked work: Phase 1/2 flagship MVPs
+  (F1 MCP client, F2 streaming, F11 headless), C-2 DDS-03 wiring, S-2
+  optional-dep degrade, C-1 layer 3.
