@@ -1,6 +1,15 @@
 # Per-PR CI pipeline for wairu.
 # Pattern follows semantiscan's ci.yml, simplified: no service containers,
-# no bandit. Lint plus a python-version x dependency-footprint test matrix.
+# no bandit. Lint plus a python-version test matrix.
+#
+# There is deliberately NO "full deps" leg: the [rag] extra resolves to
+# semantiscan, which is not published on PyPI (the "semantiscan" project
+# there is unrelated) and whose GitHub repository is not publicly
+# accessible at the time of writing. A leg that pip-installs ".[test,rag]"
+# fails resolution on every run. Re-add a full leg (and move the three
+# semantiscan/grimoire cross-repo smoke tests plus an importability guard
+# into it) once semantiscan is installable — published, or its repo made
+# public and installed from git like llmcore below.
 name: CI
 
 on:
@@ -23,20 +32,22 @@ jobs:
         with:
           python-version: "3.11"
 
+      # Pinned so a new ruff release adding rules to the selected families
+      # (E,W,F,I,C,B,A,RUF,ASYNC) cannot redden the gate out of the blue.
+      # Bump deliberately, together with any new cleanup it requires.
       - name: Install ruff
-        run: pip install ruff
+        run: pip install "ruff==0.15.12"
 
       - name: ruff check
         run: ruff check src/ tests/
 
   test:
-    name: Test (py${{ matrix.python-version }}, ${{ matrix.deps }} deps)
+    name: Test (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
-        deps: [full, minimal]
     steps:
       - uses: actions/checkout@v4
 
@@ -54,29 +65,17 @@ jobs:
             "confy @ git+https://github.com/araray/confy.git" \
             "llmcore @ git+https://github.com/araray/llmcore.git"
 
-      - name: Install wairu (minimal — no optional extras)
-        if: matrix.deps == 'minimal'
+      # No optional extras: see the header comment for why [rag] cannot be
+      # installed here. grimoire is intentionally NOT installed either: it
+      # is not a declared dependency of wairu, and PyPI's "grimoire" is an
+      # unrelated third-party project.
+      - name: Install wairu
         run: pip install -e ".[test]"
-
-      # The [rag] extra resolves to semantiscan, which is not published on
-      # PyPI either and whose GitHub repository is not publicly accessible
-      # at the time of writing; this leg goes green once semantiscan is
-      # resolvable (published, or its repo made public and installed from
-      # git like llmcore above). grimoire is intentionally NOT installed:
-      # it is not a declared dependency of wairu, and PyPI's "grimoire" is
-      # an unrelated third-party project.
-      - name: Install wairu (full — with [rag] extra)
-        if: matrix.deps == 'full'
-        run: pip install -e ".[test,rag]"
 
       # Hard deps must actually be importable — fail fast here rather than
       # letting tests skip politely on a broken install.
       - name: Guard hard dependencies importable
         run: python -c "import typer, llmcore, wairu; print('typer/llmcore/wairu importable')"
-
-      - name: Guard rag extra importable (full)
-        if: matrix.deps == 'full'
-        run: python -c "import semantiscan; print('semantiscan importable')"
 
       - name: Version drift check (__version__ vs distribution metadata)
         run: |
@@ -93,37 +92,26 @@ jobs:
           print(f"wairu {meta}: __version__ matches distribution metadata")
           EOF
 
-      # Full run: everything except the one smoke test that imports grimoire
-      # directly (not a declared dependency, see above).
+      # Deselects: the three Darwin cross-repo smoke tests that import
+      # semantiscan/grimoire directly (not installable here, see header).
+      # Everything else (unit, cli, daemon, integration) runs against mocks
+      # and stays green without the [rag] extra — verified by blocking
+      # semantiscan/grimoire imports and running the suite locally.
       #
-      # Coverage ratchet: the full suite measured 76.308% total coverage on
-      # 2026-07-05, so the floor is that rounded down to a whole percent.
-      # Raise the floor when coverage rises; never lower it to make CI pass.
-      # Bare --cov picks up [tool.coverage.run] source from pyproject.toml.
+      # Coverage ratchet: this exact invocation measured 76.404% total
+      # coverage on 2026-07-05 with semantiscan/grimoire imports blocked,
+      # so the floor is that rounded down to a whole percent. Raise the
+      # floor when coverage rises; never lower it to make CI pass. Bare
+      # --cov picks up [tool.coverage.run] source from pyproject.toml.
       #
       # -rs + tee: the skip report is captured for the skip-visibility guard
       # below. shell: bash gives pipefail, so pytest failures still fail the
       # step despite the pipe.
-      - name: Run tests (full)
-        if: matrix.deps == 'full'
+      - name: Run tests
         shell: bash
         run: |
           pytest tests/ -q -rs \
             --cov --cov-fail-under=76 \
-            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke" \
-            | tee pytest-output.txt
-
-      # Minimal run: additionally deselect the two Darwin cross-repo smoke
-      # tests that import semantiscan directly. Everything else (unit, cli,
-      # daemon, integration) runs against mocks and stays green without the
-      # [rag] extra — verified by blocking semantiscan/grimoire imports and
-      # running the full suite locally. No coverage gate here: the deselects
-      # would make the number a moving target; the full leg owns the ratchet.
-      - name: Run tests (minimal)
-        if: matrix.deps == 'minimal'
-        shell: bash
-        run: |
-          pytest tests/ -q -rs \
             --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_semantiscan_memory_backend_cross_repo_smoke" \
             --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_memory_editable_smoke" \
             --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke" \
