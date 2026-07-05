@@ -222,6 +222,34 @@ filters = {}
 retrieval_config = {}
 
 # -----------------------------------------------------------------------------
+# MCP Servers (Model Context Protocol tool bridges, F1)
+# -----------------------------------------------------------------------------
+# Each [wairu.mcp.servers.<name>] block launches one MCP server as a stdio
+# subprocess and exposes its tools on the agent tool bus (REPL and fly) under
+# the name "<name>__<tool>". Servers connect lazily on first use; a server
+# that fails to start is skipped with a warning and never breaks a session.
+#
+# Safety: every MCP tool defaults to requires_approval = true with risk level
+# "high". List tool names (bare "tool" or qualified "<name>__<tool>") in
+# `allow` to downgrade them to auto-approved / risk "low".
+#
+# Manage entries with: wairu mcp list | add | remove | test
+# Requires the mcp SDK:  pip install "wairu[mcp]"
+#
+# Example (disabled — uncomment and adjust to enable):
+# [wairu.mcp.servers.semantiscan]
+# # Executable that speaks MCP over stdio.
+# command = "semantiscan-mcp"
+# # Command-line arguments.
+# args = []
+# # Extra environment variables (merged over a minimal safe environment).
+# env = {}
+# # Set to false to keep the entry but skip the server.
+# enabled = true
+# # Tool names exempt from HITL approval (risk downgraded to "low").
+# allow = []
+
+# -----------------------------------------------------------------------------
 # Daemon Mode (wairu daemon)
 # -----------------------------------------------------------------------------
 [wairu.daemon]

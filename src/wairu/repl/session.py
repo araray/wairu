@@ -82,6 +82,9 @@ class REPLSession:
         self._prompt_session: Optional[PromptSession] = None
         self._plugin_registry: Optional[Any] = None
         self._tool_dispatcher: Optional[ToolDispatcher] = None
+        # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
+        # lazily on first dispatcher turn and closed in cleanup().
+        self._mcp_sources: list[Any] = []
 
         # Session state
         self._initialized = False
@@ -314,6 +317,8 @@ class REPLSession:
                 provider=self.provider,
                 model=self.model,
                 tools=tools,
+                # F1: MCP-backed tools join the bus as PR-1 sources.
+                sources=self._build_mcp_sources() or None,
                 approval_callback=self._repl_approve_tool,
                 # Interactive mode: feed a denial back so the model can respond
                 # within the same turn (no cross-iteration deferral like fly).
@@ -324,6 +329,23 @@ class REPLSession:
             logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
             self._plugin_registry = None
             self._tool_dispatcher = None
+
+    def _build_mcp_sources(self) -> list[Any]:
+        """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).
+
+        Sources connect lazily on their first dispatcher turn, so this never
+        spawns a process; with zero MCP config it returns ``[]`` and the
+        REPL behaves exactly as before.  Never raises — a broken MCP config
+        degrades to no MCP tools with a warning.
+        """
+        try:
+            from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
+
+            self._mcp_sources = list(build_mcp_sources(load_mcp_config(self.config_path)))
+        except Exception as e:
+            logger.warning(f"MCP tool sources skipped: {e}")
+            self._mcp_sources = []
+        return list(self._mcp_sources)
 
     async def _repl_approve_tool(self, tool_def: Any, arguments: dict) -> bool:
         """Interactively ask the user to approve a high-risk tool call."""
@@ -390,6 +412,14 @@ class REPLSession:
 
         # Save session state
         await self._save_session()
+
+        # Disconnect MCP servers (F1)
+        for source in self._mcp_sources:
+            try:
+                await source.close()
+            except Exception as e:
+                logger.debug(f"Error closing MCP source {source!r}: {e}")
+        self._mcp_sources = []
 
         # Shut down plugins (notify + release resources)
         self._tool_dispatcher = None

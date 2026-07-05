@@ -378,6 +378,9 @@ class AutonomousSession:
         self._current_subgoal: Optional[Any] = None
         self._plugin_registry: Optional[Any] = None
         self._tool_dispatcher: Optional[ToolDispatcher] = None
+        # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
+        # lazily on first dispatcher turn and closed in close().
+        self._mcp_sources: list[Any] = []
 
         # Tool approval whitelist — populated by ``approve_tool()`` when
         # the user grants permission through the escalation UI.
@@ -502,12 +505,31 @@ class AutonomousSession:
             provider=self.provider,
             model=self.model,
             tools=tools,
+            # F1: MCP-backed tools join the bus as PR-1 sources.
+            sources=self._build_mcp_sources() or None,
             approval_callback=self._request_tool_approval,
             defer_pending_approvals=True,
             retry_policy=self._resilience_policy(),
             # C-1: bound what the lite loop replays per iteration.
             context_window=self._context_window_policy(),
         )
+
+    def _build_mcp_sources(self) -> list[Any]:
+        """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).
+
+        Sources connect lazily on their first dispatcher turn, so this never
+        spawns a process; with zero MCP config it returns ``[]`` and the
+        session behaves exactly as before.  Never raises — a broken MCP
+        config degrades to no MCP tools with a warning.
+        """
+        try:
+            from wairu.plugins.mcp_bridge import build_mcp_sources
+
+            self._mcp_sources = list(build_mcp_sources(self._wairu_config_section("mcp")))
+        except Exception as e:
+            logger.warning("MCP tool sources skipped: %s", e)
+            self._mcp_sources = []
+        return list(self._mcp_sources)
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls."""
@@ -2417,6 +2439,14 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"Error stopping ResourceMonitor: {e}")
             self._resource_monitor = None
+
+        # Disconnect MCP servers (F1)
+        for source in self._mcp_sources:
+            try:
+                await source.close()
+            except Exception as e:
+                logger.debug(f"Error closing MCP source {source!r}: {e}")
+        self._mcp_sources = []
 
         # Shutdown plugins
         if self._plugin_registry is not None:
