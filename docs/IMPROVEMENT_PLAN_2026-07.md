@@ -193,7 +193,16 @@ Blast radius: 🟦 wairu-only · 🟨 cross-repo · 🟥 shared-lib (conservativ
 > **F1** MCP client · **F2+F3 MVP** streaming REPL + WAIRU.md/diff preview ·
 > **F6** long-term memory (the beyond-parity differentiator).
 
-### F1 — MCP everywhere (client + server) — M 🟦
+### F1 — MCP everywhere (client + server) — M 🟦 — 🟡 Client MVP done (2026-07-05, `084a7b0`+`6b06c1a`+`b0229de`+`438b346`+`2e6a134`+`e3253cb`)
+
+> **Status note (2026-07-05):** stdio client shipped — `MCPToolSource` on the
+> PR-1 tool bus (dedicated worker thread per server; lazy connect off the
+> event loop; server subprocess terminated on connect timeout),
+> `[wairu.mcp.servers.*]` config wired into fly + REPL dispatchers,
+> `wairu mcp list/add/remove/test` (comment-preserving config splicing), tools
+> default `requires_approval`/high with per-server allowlist downgrade, e2e
+> stdio smoke against an in-repo FastMCP echo server. Still open: SSE/HTTP
+> transports, MCP resources/prompts, `wairu mcp serve` server mode.
 
 **Delivers:** `wairu mcp add/list/remove`; any MCP server's tools appear in
 REPL/fly with HITL approval. Day one, semantiscan's 14+ tools (memory,
@@ -411,7 +420,13 @@ per-child budget accounting.
 **Deps:** PR-1, F2 rendering, **S-3 event spine** (correlation), **SF-1**
 (release gate).
 
-### F11 — Headless/CI mode & scripting — S/M 🟦
+### F11 — Headless/CI mode & scripting — S/M 🟦 — 🟡 MVP done (2026-07-05, `22d4469`+`9c368fa`+`d91c945`)
+
+> **Status note (2026-07-05):** `wairu -p "…"` one-turn headless mode with
+> stdin piping, `--output-format text|json`, `--allowed-tools` +
+> `--permission-mode default|allow-low|deny-all|approve-all` policy approval
+> (`sessions/approval_policy.py`), exit codes 0/1/3; documented in USAGE.md.
+> Still open: `--stream-json`, daemon `/v1/turn`, GitHub Action recipe.
 
 **Delivers:** `wairu -p "fix the failing test" --json`, `--stream-json`,
 stdin piping, `--allowed-tools`/`--permission-mode` policy flags, meaningful
@@ -453,15 +468,18 @@ A4→C-2, B1→S-3, B2→SF-1, B3→S-2, B4→S-4, C2→R-1/R-2).
 
 ### 5.1 Correctness
 
-#### C-1 — P1 context explosion, layered fix — M 🟨 *(absorbs A1)* — 🟡 Layers 1–2 done (2026-07-05, `c40f5e8` + `391f6ed`); layer 3 open
+#### C-1 — P1 context explosion, layered fix — M 🟨 *(absorbs A1)* — ✅ All 3 layers done (2026-07-05; L1–2 `c40f5e8`+`391f6ed`, L3 llmcore `b931e9a`+`399405d`)
 
 > **Status note (2026-07-05):** the lite loop is now bounded (sliding window
 > under `[wairu.context]` caps, windowed chats use a suffixed llmcore session
 > id so resumed legacy history is not replayed). The originally proposed
 > llmcore-side `autonomous.context.max_context_tokens` override turned out to
 > be a **silent no-op** (llmcore never reads it at runtime) and was removed —
-> the config cap bounds only wairu-assembled payloads. Layer 3 (llmcore
-> CRITICAL-priority demotion + pre-insertion cap) remains open.
+> the config cap bounds only wairu-assembled payloads. Layer 3 landed
+> 2026-07-05 in llmcore: per-item component cap (`max_component_tokens`,
+> generous default, `<=0` disables) truncates oversized TOOL_RESULT blocks
+> (head-keep, demoted CRITICAL→HIGH) and OBSERVATION blocks (tail-keep —
+> newest survive — staying CRITICAL since bounded).
 
 The most important supporting fix; blocks F4 credibility and long F9 runs.
 Verified mechanics: `sessions/tool_dispatch.py:598-618` replays full history
@@ -558,7 +576,7 @@ or logs loudly.
 **Acceptance:** fresh wairu init with semantiscan installed gets working
 `retrieve` + `memory_consolidate` with zero extra kwargs; warn-path test.
 
-#### S-2 — Optional-dependency degrade + grimoire contract — S 🟨 *(absorbs B3)*
+#### S-2 — Optional-dependency degrade + grimoire contract — S 🟨 *(absorbs B3)* — ✅ Done (2026-07-05, llmcore `eda7d9d`+`efa8594`; grimoire surfaces documented in docs repo `fd6e2f2`)
 
 Keep constructors strict; fix one level up — the factory/init call sites
 (llmcore backend factory, wairu `_init_semantiscan_memory_backend`,
@@ -840,3 +858,28 @@ installed and degrades with a warning without it.
   `create_solver`.  Standing decision recorded: DDS-03 stays in the
   lite-solver path; Darwin's PERCEIVE budget covers the darwin engine.
   Suite after: wairu **1127 passed, 5 skipped**, ruff clean.
+
+- **2026-07-05 (cont. 3) — Phase-2 slice completed** via a 25-agent workflow
+  (wairu chain F11→F1→F2→C-2 parallel with llmcore chain C-1L3→S-2→F821;
+  verify → adversarial review → fixes). 25 new commits (17 wairu, 10 llmcore,
+  1 docs repo). Shipped: **F11 headless MVP**, **F1 MCP client MVP**,
+  **F2 REPL UX MVP**, **C-2 DDS-03 wiring** (all four already noted above),
+  **C-1 layer 3**, **S-2**, and 4 real F821 `NameError` fixes in llmcore
+  (`tracing`, `cognitive_cycle` act path, `BaseProvider` metrics hook,
+  sandbox config annotation). Review confirmed 5 findings, all fixed:
+  MCP server subprocess leak on connect timeout, blocking MCP lazy-connect
+  on the event loop (moved to `asyncio.to_thread`), llmcore observation
+  capping kept oldest instead of newest (recency inversion), whole
+  `[wairu.solver]` section leaking into proactive/hybrid failure thresholds
+  (scoped to the summarize policy), and — root-caused from a hung verify —
+  Ollama model discovery running one sequential `show()` per local model on
+  every chat (91 models ≈ 18-minute stalls): now `asyncio.gather` + 60s TTL
+  cache (`31ae696`). Suite after fixes: wairu **1134 passed, 5 skipped**,
+  ruff clean, CI minimal-leg rehearsal green above the 76% coverage floor.
+  Follow-ups discovered: llmcore live `tests/api` writes to the real
+  `~/.config/llmcore` storage and a literal `:memory:/` directory during
+  test runs (path-handling quirk — session/chroma files landed in the repo
+  root; cleaned up, unfixed); llmcore full keyword suite depends on local
+  Ollama responsiveness. Next unblocked: F3 project intelligence, F5 smart
+  router, F6 long-term memory (S-1 prereq done), F12 cost slice, R-2
+  tool-role protocol, S-3 event spine.
