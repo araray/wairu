@@ -313,6 +313,12 @@ class TestDetectProjectInfo:
         info = detect_project_info(tmp_path)
         assert info.name == tmp_path.resolve().name
 
+    def test_non_dict_manifest_sections_are_ignored(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text('project = "not-a-table"\ntool = 5\n')
+        info = detect_project_info(tmp_path)
+        assert info.name == tmp_path.resolve().name
+        assert "Python" in info.languages
+
 
 class TestGenerateWairuMd:
     """`wairu init` WAIRU.md generation."""

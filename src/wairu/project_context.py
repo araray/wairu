@@ -277,16 +277,18 @@ def detect_project_info(root: Path) -> ProjectInfo:
     pyproject = _load_toml(root / "pyproject.toml") if (root / "pyproject.toml").is_file() else {}
     if pyproject or (root / "setup.py").is_file() or (root / "setup.cfg").is_file():
         info.languages.append("Python")
+        tool = pyproject.get("tool", {}) if isinstance(pyproject.get("tool"), dict) else {}
         if pyproject:
             info.tooling.append("pyproject.toml")
             project = pyproject.get("project", {})
-            poetry = pyproject.get("tool", {}).get("poetry", {})
+            project = project if isinstance(project, dict) else {}
+            poetry = tool.get("poetry", {})
+            poetry = poetry if isinstance(poetry, dict) else {}
             name = project.get("name") or poetry.get("name")
             if isinstance(name, str) and name.strip():
                 info.name = name.strip()
         else:
             info.tooling.append("setup.py/setup.cfg")
-        tool = pyproject.get("tool", {}) if isinstance(pyproject.get("tool"), dict) else {}
         blob = str(pyproject)
         if "pytest" in tool or "pytest" in blob or (root / "tests").is_dir():
             info.test_command = "pytest"
