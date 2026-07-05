@@ -36,6 +36,7 @@ encapsulating all tool-related logic here.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -783,8 +784,12 @@ class ToolDispatcher:
         Returns:
             A :class:`ToolTurnResult`.
         """
-        # PR-1: aggregate the direct tool list with all tool sources.
-        tool_entries = self._aggregate_tools()
+        # PR-1: aggregate the direct tool list with all tool sources.  Run
+        # off the event loop: a source may lazily connect on first listing
+        # (e.g. an MCP spawn + handshake, up to its connect timeout), and
+        # blocking here would freeze the REPL and every other task sharing
+        # the loop (fly/daemon heartbeats, monitors) for the whole connect.
+        tool_entries = await asyncio.to_thread(self._aggregate_tools)
         llmcore_tools = (
             convert_tools_to_llmcore([td for td, _src in tool_entries]) if tool_entries else None
         )

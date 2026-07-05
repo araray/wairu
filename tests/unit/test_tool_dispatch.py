@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock
@@ -1004,6 +1005,28 @@ class TestToolDispatcherSources:
         d = ToolDispatcher(llm, "sid", tools=[_make_tool(name="direct")], sources=[src])
         await d.run_turn("hello", "SYS")
         assert [t.name for t in llm.chat_calls[0]["tools"]] == ["direct", "from_source"]
+
+    async def test_aggregation_runs_off_the_event_loop(self):
+        """run_turn lists source tools off the loop thread.
+
+        A source's first ``get_tool_definitions()`` may perform a blocking
+        lazy connect (e.g. an MCP spawn + handshake, up to its connect
+        timeout); running it on the loop would freeze the REPL and every
+        concurrent task for the whole connect.
+        """
+        listing_threads: list[int] = []
+
+        class RecordingSource(FakeToolSource):
+            def get_tool_definitions(self) -> list[ToolDefinition]:
+                listing_threads.append(threading.get_ident())
+                return super().get_tool_definitions()
+
+        src = RecordingSource([_make_tool(name="src_tool")])
+        llm = FakeLLMCore(chat_texts=["hi"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", sources=[src])
+        await d.run_turn("hello", "SYS")
+        assert listing_threads
+        assert threading.get_ident() not in listing_threads
 
     async def test_source_tool_executed_via_source(self):
         handler = AsyncMock(return_value={"stdout": "from bus"})

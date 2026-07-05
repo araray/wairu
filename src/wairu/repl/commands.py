@@ -13,6 +13,7 @@ at REPL init through :meth:`REPLCommandHandler.register_plugin_commands`.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from dataclasses import dataclass, field, replace
@@ -601,7 +602,9 @@ class REPLCommandHandler:
             console.print("[yellow]Tool dispatcher not available — no tools loaded[/yellow]")
             return True
         try:
-            entries = dispatcher.list_tool_entries()
+            # Off the event loop: listing may lazily connect a tool source
+            # (e.g. an MCP server spawn + handshake) and block for seconds.
+            entries = await asyncio.to_thread(dispatcher.list_tool_entries)
         except Exception as e:
             console.print(f"[red]Failed to list tools: {e}[/red]")
             return True
