@@ -388,7 +388,28 @@ pre-turn recall injection. Full = scheduled consolidation, importance
 feedback (`update_importance`), per-project namespaces, memory panel in TUI.
 **Deps:** **S-1 (hard prereq)**, PR-2; S-4 helps its latency budget.
 
-### F7 — Personas & profiles — S/M 🟨 (grimoire minor)
+### F7 — Personas & profiles — S/M 🟨 (grimoire minor) — 🟡 MVP done (2026-07-06)
+
+> **Status note (2026-07-06):** shipped — `src/wairu/personas.py`
+> `PersonaProfile` (name, description, system_prompt, grimoire_spell, tier,
+> tool_allow, llmcore_persona) parsed from `[wairu.personas.<name>]`, resolved
+> with precedence config profile > llmcore builtin (wrapping
+> `apply_persona_to_prompt`) > `PersonaError` with the available list;
+> `[wairu.persona] default=""` (off).  REPL `/persona list|show|use|off`
+> applies immediately (prompt overlay ridden on the user message past the
+> one-shot system prompt, dispatcher tool filtering, router tier override);
+> `wairu run --persona` / `wairu fly --persona` + the config default.  The
+> dispatcher tool allowlist is a **security boundary** — disallowed tools are
+> hidden from the advertised list AND blocked at execution with a typed error
+> (`ToolDispatcher.set_tool_allowlist`).  Darwin path: `persona=` threaded
+> through `stream_cognitive_updates`/`prepare_streaming_state` (premise
+> correction: `CognitiveCycle.run_streaming` has no `persona=` param, so the
+> persona is applied to the caller-owned `agent_state` — same effect as
+> `run(persona=)`, which the bounded escape hatch uses directly).  grimoire
+> spells render via the live `[wairu.grimoire]` facade, degrading to
+> `system_prompt`/none with a warning otherwise.  Full = per-project default
+> in WAIRU.md, per-persona F5 tier hookup beyond the override, richer builtin
+> catalog.
 
 **Delivers:** `/persona reviewer`, `wairu fly --persona architect`; personas
 bundle system prompt, model tier, and toolset; per-project default persona in
