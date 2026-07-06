@@ -1,0 +1,231 @@
+# src/wairu/sessions/usage.py
+"""
+Session usage accounting — token/cost tally and budget warnings (F12).
+
+:class:`UsageTally` accumulates per-call token usage (and best-effort USD
+cost) across a session's LLM calls.  The
+:class:`~wairu.sessions.tool_dispatch.ToolDispatcher` owns one tally per
+session and records into it from llmcore's ``chat_with_usage`` return value
+(or, for calls that bypass it, from the per-session introspection cache);
+UIs read it back for the per-turn REPL footer, ``/cost``, and the fly
+completion summary.
+
+:class:`BudgetWatcher` implements ``[wairu.budget]``: when the tally
+crosses ``warn_tokens`` / ``warn_usd`` it yields ONE warning message per
+threshold (never repeated).  Both thresholds default to 0 = off, so
+nothing warns unless the user opts in.
+
+This module is dependency-free (no llmcore import) so it can be used from
+tests and UIs without the full stack.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+__all__ = [
+    "BudgetWatcher",
+    "UsageTally",
+    "build_budget_watcher",
+    "format_usage_footer",
+]
+
+
+@dataclass
+class UsageTally:
+    """Accumulated LLM token/cost usage for one session (F12).
+
+    Two granularities are tracked: session totals (``input_tokens`` /
+    ``output_tokens`` / ``calls`` / ``cost_usd``) and a "current turn"
+    slice (``turn_*``) reset by :meth:`begin_turn` — one turn corresponds
+    to one ``ToolDispatcher.run_turn`` invocation, which may issue several
+    LLM calls (tool rounds).
+
+    Cost is best-effort: calls whose model has no pricing data (local
+    models) or whose usage could not be read count toward the token totals
+    (or ``unmetered_calls``) but not toward ``cost_usd``;
+    :attr:`cost_available` is only true once at least one call was priced.
+
+    Attributes:
+        input_tokens: Total prompt tokens across metered calls.
+        output_tokens: Total completion tokens across metered calls.
+        calls: Number of metered LLM calls (usage was reported).
+        unmetered_calls: Calls that completed without usage information.
+        cost_usd: Accumulated estimated cost over priced calls only.
+        priced_calls: Number of calls that contributed to ``cost_usd``.
+        turns: Number of :meth:`begin_turn` invocations.
+        turn_*: Same counters, for the current turn only.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    calls: int = 0
+    unmetered_calls: int = 0
+    cost_usd: float = 0.0
+    priced_calls: int = 0
+    turns: int = 0
+    turn_input_tokens: int = 0
+    turn_output_tokens: int = 0
+    turn_calls: int = 0
+    turn_unmetered_calls: int = 0
+    turn_cost_usd: float = 0.0
+    turn_priced_calls: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        """Session input + output tokens across metered calls."""
+        return self.input_tokens + self.output_tokens
+
+    @property
+    def turn_total_tokens(self) -> int:
+        """Current-turn input + output tokens across metered calls."""
+        return self.turn_input_tokens + self.turn_output_tokens
+
+    @property
+    def cost_available(self) -> bool:
+        """Whether ``cost_usd`` is meaningful (>= 1 priced call)."""
+        return self.priced_calls > 0
+
+    @property
+    def turn_cost_available(self) -> bool:
+        """Whether ``turn_cost_usd`` is meaningful (>= 1 priced call)."""
+        return self.turn_priced_calls > 0
+
+    def begin_turn(self) -> None:
+        """Start a new turn: bump ``turns`` and reset the ``turn_*`` slice."""
+        self.turns += 1
+        self.turn_input_tokens = 0
+        self.turn_output_tokens = 0
+        self.turn_calls = 0
+        self.turn_unmetered_calls = 0
+        self.turn_cost_usd = 0.0
+        self.turn_priced_calls = 0
+
+    def record_call(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        cost_usd: Optional[float] = None,
+    ) -> None:
+        """Fold one metered LLM call into the tally.
+
+        Args:
+            input_tokens: Prompt tokens of the call.
+            output_tokens: Completion tokens of the call.
+            cost_usd: Estimated USD cost of the call, or ``None`` when no
+                pricing was available (the call still counts its tokens).
+        """
+        input_tokens = max(0, int(input_tokens))
+        output_tokens = max(0, int(output_tokens))
+        self.input_tokens += input_tokens
+        self.output_tokens += output_tokens
+        self.calls += 1
+        self.turn_input_tokens += input_tokens
+        self.turn_output_tokens += output_tokens
+        self.turn_calls += 1
+        if cost_usd is not None:
+            self.cost_usd += float(cost_usd)
+            self.priced_calls += 1
+            self.turn_cost_usd += float(cost_usd)
+            self.turn_priced_calls += 1
+
+    def record_unmetered(self) -> None:
+        """Count one LLM call that completed without usage information."""
+        self.unmetered_calls += 1
+        self.turn_unmetered_calls += 1
+
+
+def format_usage_footer(tally: UsageTally, turn: int) -> Optional[str]:
+    """Render the dim one-line per-turn usage footer (F12).
+
+    Format: ``tokens: in 1,234 / out 56 · turn 3 · est $0.0123`` — token
+    counts are session totals; the cost segment appears only when at least
+    one call was priced.  Returns ``None`` when the tally holds no metered
+    usage at all (footer suppressed rather than showing zeros).
+
+    Args:
+        tally: The session :class:`UsageTally`.
+        turn: The UI's turn counter (1-based).
+
+    Returns:
+        The footer line without any markup, or ``None`` to skip it.
+    """
+    if tally.calls <= 0:
+        return None
+    parts = [
+        f"tokens: in {tally.input_tokens:,} / out {tally.output_tokens:,}",
+        f"turn {turn}",
+    ]
+    if tally.cost_available:
+        parts.append(f"est ${tally.cost_usd:.4f}")
+    return " · ".join(parts)
+
+
+@dataclass
+class BudgetWatcher:
+    """One-shot ``[wairu.budget]`` threshold watcher (F12).
+
+    :meth:`check` compares a :class:`UsageTally` against the configured
+    thresholds and returns the warning messages for thresholds crossed for
+    the FIRST time — each threshold warns at most once per watcher
+    lifetime.  A threshold <= 0 is off.
+
+    Attributes:
+        warn_tokens: Warn once when ``tally.total_tokens`` reaches this.
+        warn_usd: Warn once when ``tally.cost_usd`` reaches this (only
+            meaningful when cost was computable for >= 1 call).
+    """
+
+    warn_tokens: int = 0
+    warn_usd: float = 0.0
+    _tokens_warned: bool = field(default=False, init=False, repr=False)
+    _usd_warned: bool = field(default=False, init=False, repr=False)
+
+    def check(self, tally: UsageTally) -> list[str]:
+        """Return the warnings newly triggered by ``tally`` (possibly empty)."""
+        warnings: list[str] = []
+        if self.warn_tokens > 0 and not self._tokens_warned:
+            total = tally.total_tokens
+            if total >= self.warn_tokens:
+                self._tokens_warned = True
+                warnings.append(
+                    f"Budget warning: session tokens {total:,} reached the "
+                    f"warn_tokens={self.warn_tokens:,} threshold ([wairu.budget])"
+                )
+        if self.warn_usd > 0 and not self._usd_warned and tally.cost_available:
+            if tally.cost_usd >= self.warn_usd:
+                self._usd_warned = True
+                warnings.append(
+                    f"Budget warning: estimated session cost ${tally.cost_usd:.4f} "
+                    f"reached the warn_usd=${self.warn_usd:.2f} threshold ([wairu.budget])"
+                )
+        return warnings
+
+
+def build_budget_watcher(section: Any) -> Optional[BudgetWatcher]:
+    """Build a :class:`BudgetWatcher` from a ``[wairu.budget]`` section.
+
+    Args:
+        section: The raw config mapping (missing/non-dict tolerated).
+
+    Returns:
+        A watcher when at least one threshold is > 0, else ``None``
+        (budget warnings disabled — the default).
+    """
+    if not isinstance(section, dict):
+        return None
+
+    def _as_number(key: str) -> float:
+        try:
+            value = float(section.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        return value if value > 0 else 0.0
+
+    warn_tokens = int(_as_number("warn_tokens"))
+    warn_usd = _as_number("warn_usd")
+    if warn_tokens <= 0 and warn_usd <= 0:
+        return None
+    return BudgetWatcher(warn_tokens=warn_tokens, warn_usd=warn_usd)

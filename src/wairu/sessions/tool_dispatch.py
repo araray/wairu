@@ -62,6 +62,7 @@ from wairu.sessions.mutation_preview import (
     mutation_target_path,
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
+from wairu.sessions.usage import UsageTally
 
 logger = logging.getLogger(__name__)
 
@@ -737,6 +738,15 @@ class ToolDispatcher:
         self._hooks = hooks
         # Set when the backend rejects stream= (TypeError) — never retried.
         self._stream_unsupported = False
+        # F12: per-session usage accounting.  Every chat call records into
+        # the tally — via llmcore's chat_with_usage when available, else
+        # best-effort from the per-session introspection cache.  The tally
+        # deliberately survives attach_session(): it meters THIS process
+        # run, not any one llmcore session.
+        self._usage_tally = UsageTally()
+        # Set when the backend rejects chat_with_usage (TypeError) — the
+        # dispatcher then permanently falls back to plain chat().
+        self._usage_unsupported = False
         # True when the most recent chat() was consumed as a stream; a
         # streamed response never carries tool calls (tools=None) and the
         # raw-response cache is stale after it, so run_turn must not
@@ -755,6 +765,16 @@ class ToolDispatcher:
         this id.
         """
         return self._session_id
+
+    @property
+    def usage_tally(self) -> UsageTally:
+        """Accumulated token/cost usage for this dispatcher's LLM calls (F12).
+
+        Best-effort: calls whose usage llmcore cannot report count as
+        ``unmetered_calls`` only.  UIs read this for the per-turn footer,
+        ``/cost``, and budget warnings.
+        """
+        return self._usage_tally
 
     def set_tools(self, tools: list[Any]) -> None:
         """Replace the direct tool set (e.g. after a plugin is enabled/disabled)."""
@@ -883,6 +903,9 @@ class ToolDispatcher:
         Returns:
             A :class:`ToolTurnResult`.
         """
+        # F12: one run_turn == one usage turn (may span several LLM calls).
+        self._usage_tally.begin_turn()
+
         # PR-1: aggregate the direct tool list with all tool sources.  Run
         # off the event loop: a source may lazily connect on first listing
         # (e.g. an MCP spawn + handshake, up to its connect timeout), and
@@ -1267,9 +1290,135 @@ class ToolDispatcher:
                 self._stream_unsupported = True
             else:
                 if hasattr(response, "__aiter__"):
-                    return await self._consume_stream(response)
-                return response  # backend ignored stream=True → full response
-        return await self._llmcore.chat(**kwargs)
+                    text = await self._consume_stream(response)
+                    # F12: streamed chats bypass chat_with_usage (it is
+                    # non-streaming only); llmcore populates the per-session
+                    # introspection cache after the stream drains, so usage
+                    # is read back from there.
+                    await self._record_usage_from_context_info()
+                    return text
+                # Backend ignored stream=True → full non-streamed response.
+                await self._record_usage_from_context_info()
+                return response
+        return await self._chat_nonstreaming(kwargs)
+
+    async def _chat_nonstreaming(self, kwargs: dict[str, Any]) -> Any:
+        """Non-streaming chat, preferring llmcore's usage-returning API (F12).
+
+        ``chat_with_usage`` runs the exact same code path as ``chat()``
+        (tools, session id, staged items, ``save_session`` all compose) but
+        additionally returns the per-call :class:`llmcore.usage.ChatUsage`,
+        which is folded into :attr:`usage_tally`.  Backends without it
+        (older llmcore, simple test doubles) permanently fall back to plain
+        ``chat()`` with best-effort usage from the introspection cache.
+        """
+        if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
+            try:
+                result = await self._llmcore.chat_with_usage(**kwargs)
+            except TypeError as e:
+                # Signature mismatch — mirror the stream= fallback pattern.
+                logger.debug("chat_with_usage unsupported by llmcore backend: %s", e)
+                self._usage_unsupported = True
+            else:
+                if isinstance(result, tuple) and len(result) == 2:
+                    text, usage = result
+                    self._record_usage(usage)
+                    return text
+                # Not the (text, usage) contract — e.g. a bare AsyncMock
+                # double auto-creating the attribute.  Treat the backend as
+                # usage-incapable and serve THIS call via plain chat() too.
+                logger.debug(
+                    "chat_with_usage returned unexpected shape (%s) — falling back to chat()",
+                    type(result).__name__,
+                )
+                self._usage_unsupported = True
+        response = await self._llmcore.chat(**kwargs)
+        await self._record_usage_from_context_info()
+        return response
+
+    def _record_usage(self, usage: Any) -> None:
+        """Fold one ``ChatUsage``-shaped object into the tally (F12).
+
+        Duck-typed (``prompt_tokens`` / ``completion_tokens`` / ``provider``
+        / ``model`` attributes) so llmcore's ``ChatUsage`` and its
+        ``ContextPreparationDetails`` both work.  All-``None`` counts record
+        as an unmetered call.
+        """
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+        if prompt is None and completion is None:
+            self._usage_tally.record_unmetered()
+            return
+        try:
+            prompt_tokens = int(prompt or 0)
+            completion_tokens = int(completion or 0)
+        except (TypeError, ValueError):
+            self._usage_tally.record_unmetered()
+            return
+        cost = self._estimate_call_cost(
+            prompt_tokens,
+            completion_tokens,
+            getattr(usage, "provider", None),
+            getattr(usage, "model", None),
+        )
+        self._usage_tally.record_call(prompt_tokens, completion_tokens, cost_usd=cost)
+
+    async def _record_usage_from_context_info(self) -> None:
+        """Record usage from llmcore's per-session introspection cache (F12).
+
+        Fallback for calls that bypass ``chat_with_usage`` (streamed
+        responses, or llmcore versions without it).  Missing/broken details
+        degrade to an unmetered call; never raises.
+        """
+        details: Any = None
+        getter = getattr(self._llmcore, "get_last_interaction_context_info", None)
+        if callable(getter):
+            try:
+                details = getter(self._session_id)
+                if details is not None and inspect.isawaitable(details):
+                    details = await details  # guard against mocks
+            except Exception as e:
+                logger.debug("Usage introspection failed: %s", e)
+                details = None
+        if details is None:
+            self._usage_tally.record_unmetered()
+            return
+        self._record_usage(details)
+
+    def _estimate_call_cost(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        provider: Optional[str],
+        model: Optional[str],
+    ) -> Optional[float]:
+        """Best-effort USD cost of one call via llmcore model-card pricing.
+
+        Returns ``None`` (call counts as unpriced) when llmcore does not
+        expose ``estimate_cost``, the serving provider/model is unknown, or
+        the model card has no pricing data (local models).
+        """
+        provider = provider or self._provider
+        model = model or self._model
+        estimator = getattr(self._llmcore, "estimate_cost", None)
+        if not callable(estimator) or not provider or not model:
+            return None
+        try:
+            estimate = estimator(
+                provider_name=str(provider),
+                model_name=str(model),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+        except Exception as e:
+            logger.debug("Cost estimate failed: %s", e)
+            return None
+        if getattr(estimate, "pricing_source", "unavailable") == "unavailable":
+            return None
+        try:
+            return float(getattr(estimate, "total_cost", 0.0))
+        except (TypeError, ValueError):
+            return None
 
     async def _consume_stream(self, chunks: Any) -> str:
         """Drain a streamed response, emitting each delta to ``on_token``."""
