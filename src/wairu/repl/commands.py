@@ -749,6 +749,103 @@ class REPLCommandHandler:
         console.print()
         return True
 
+    @command(
+        "memory",
+        help=(
+            "Inspect long-term memory (F6)\n"
+            "/memory search <query>  Search stored memories\n"
+            "/memory recent          Show the most recent memories\n"
+            "/memory forget <id>     Forget a memory by id"
+        ),
+    )
+    async def _cmd_memory(self, args: str) -> bool:
+        """Search / list / forget long-term memories (F6).
+
+        Requires ``[wairu.memory] long_term = true`` (and semantiscan); when
+        disabled, prints how to enable instead of failing.
+        """
+        parts = args.strip().split(maxsplit=1)
+        action = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if action not in ("search", "recent", "forget"):
+            console.print(
+                "[dim]Usage: /memory search <query> | /memory recent | /memory forget <id>[/dim]"
+            )
+            return True
+
+        memory = await self._get_long_term_memory()
+        if memory is None:
+            console.print(
+                "[yellow]Long-term memory is disabled.[/yellow] Enable it with "
+                "[cyan]long_term = true[/cyan] under [cyan]\\[wairu.memory][/cyan] "
+                "in your config (requires the semantiscan package)."
+            )
+            return True
+
+        try:
+            if action == "search":
+                if not rest:
+                    console.print("[dim]Usage: /memory search <query>[/dim]")
+                    return True
+                memories = await memory.recall(rest, top_k=10)
+                if not memories:
+                    console.print("[dim]No memories matched.[/dim]")
+                    return True
+                self._render_memories(memories, title=f"Memories matching {rest!r}")
+            elif action == "recent":
+                memories = await memory.recent(limit=10)
+                if not memories:
+                    console.print("[dim]No memories stored yet.[/dim]")
+                    return True
+                self._render_memories(memories, title="Recent memories")
+            else:  # forget
+                if not rest:
+                    console.print("[dim]Usage: /memory forget <id>[/dim]")
+                    return True
+                if await memory.forget(rest):
+                    console.print(f"[green]✓ Forgot memory {rest}[/green]")
+                else:
+                    console.print(f"[yellow]No memory found with id '{rest}'[/yellow]")
+        except Exception as e:
+            console.print(f"[red]Memory operation failed: {e}[/red]")
+        return True
+
+    async def _get_long_term_memory(self) -> Any:
+        """The session-shared LongTermMemory, or ``None`` when disabled."""
+        try:
+            from wairu.long_term_memory import long_term_memory_from_registry
+
+            registry = getattr(self.session, "_plugin_registry", None)
+            return await long_term_memory_from_registry(registry)
+        except Exception as e:
+            logger.debug("Long-term memory unavailable: %s", e)
+            return None
+
+    @staticmethod
+    def _render_memories(memories: list[dict[str, Any]], title: str) -> None:
+        """Render memory dicts (from recall/recent) as a compact table."""
+        has_score = any("score" in m for m in memories)
+        table = Table(title=title, box=None)
+        table.add_column("Id", style="cyan", no_wrap=True)
+        table.add_column("Memory")
+        table.add_column("Tags", style="dim")
+        table.add_column("Score" if has_score else "Created", style="dim", justify="right")
+        for m in memories:
+            text = " ".join(str(m.get("text", "")).split())
+            if len(text) > 80:
+                text = text[:77] + "..."
+            tags = ", ".join(str(t) for t in (m.get("tags") or []))
+            last = (
+                f"{float(m.get('score', 0.0)):.2f}"
+                if has_score
+                else _format_timestamp(m.get("created_at"))
+            )
+            table.add_row(str(m.get("id", "")), text, tags, last)
+        console.print()
+        console.print(table)
+        console.print()
+
 
 # ---------------------------------------------------------------------------
 # /resume display helpers
