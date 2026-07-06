@@ -970,6 +970,102 @@ class TestReplDarwinRouting:
             await handler()
 
 
+class _StubGuard:
+    """Stub ModerationGuard: BLOCKs any text containing ``FLAG`` (SF-1)."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def check(self, text: str, *, context: str) -> Any:
+        self.calls.append((text, context))
+        flagged = "FLAG" in text
+        return SimpleNamespace(allowed=not flagged, reason="flagged" if flagged else None)
+
+
+def _repl_tool(name: str):
+    from wairu.plugins.base import ToolDefinition
+
+    async def tool_handler(**kwargs: Any) -> str:
+        return "output"
+
+    return ToolDefinition(
+        name=name,
+        description="",
+        parameters={},
+        handler=tool_handler,
+        requires_approval=False,
+        risk_level="low",
+    )
+
+
+class TestReplDarwinModeration:
+    """SF-1 moderation + F7 persona allowlist on the REPL Darwin routing path,
+    which bypasses the ToolDispatcher's seam."""
+
+    async def test_flagged_input_blocked_and_not_routed(self):
+        session = make_repl_session(repl_routing=True)
+        session._moderation_guard = _StubGuard()
+        session._llmcore.create_enhanced_agent_manager = MagicMock()
+
+        response = await session._maybe_run_darwin_turn("please FLAG this")
+
+        assert response is not None
+        assert response.startswith("Blocked by moderation")
+        session._llmcore.create_enhanced_agent_manager.assert_not_called()
+
+    async def test_clean_input_still_routes(self):
+        session = make_repl_session(repl_routing=True, repl_max_iterations=2)
+        session._moderation_guard = _StubGuard()
+        cycle = FakeCycle(
+            [make_update(is_final=True, status="complete", message="darwin answer")]
+        )
+        manager = make_darwin_manager(cycle)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+
+        assert await session._maybe_run_darwin_turn("clean complex ask") == "darwin answer"
+
+    async def test_disabled_guard_input_is_no_op(self):
+        session = make_repl_session(repl_routing=True)
+        cycle = FakeCycle(
+            [make_update(is_final=True, status="complete", message="answer")]
+        )
+        manager = make_darwin_manager(cycle)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+
+        # No guard set (None default) -> "FLAG" text is not moderated at all.
+        assert await session._maybe_run_darwin_turn("FLAG but no guard") == "answer"
+
+    async def test_tool_handler_moderates_flagged_call(self):
+        session = make_repl_session(repl_routing=True)
+        session._moderation_guard = _StubGuard()
+        handler = session._make_repl_darwin_tool_handler(_repl_tool("run"))
+
+        with pytest.raises(RuntimeError, match="blocked by moderation"):
+            await handler(cmd="FLAG")
+
+    async def test_tool_handler_clean_call_executes(self):
+        session = make_repl_session(repl_routing=True)
+        session._moderation_guard = _StubGuard()
+        handler = session._make_repl_darwin_tool_handler(_repl_tool("run"))
+
+        assert await handler(cmd="ok") == "output"
+
+    async def test_tool_handler_enforces_persona_allowlist(self):
+        session = make_repl_session(repl_routing=True)
+        session._active_persona = SimpleNamespace(tool_allow=["read_file"])
+        handler = session._make_repl_darwin_tool_handler(_repl_tool("write_file"))
+
+        with pytest.raises(PermissionError, match="not permitted by the active persona"):
+            await handler(path="x")
+
+    async def test_tool_handler_persona_allows_listed_tool(self):
+        session = make_repl_session(repl_routing=True)
+        session._active_persona = SimpleNamespace(tool_allow=["read_file"])
+        handler = session._make_repl_darwin_tool_handler(_repl_tool("read_file"))
+
+        assert await handler(path="x") == "output"
+
+
 # ---------------------------------------------------------------------------
 # format_darwin_stream_line
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ This is the core of Wairu's interactive mode.
 """
 
 import asyncio
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -789,6 +790,17 @@ class REPLSession:
             logger.debug(f"Darwin routing classification skipped: {e}")
             return None
 
+        # SF-1: the Darwin path drives llmcore's cognitive cycle directly and
+        # returns before ToolDispatcher.run_turn, so the dispatcher's pre-flight
+        # INPUT moderation never runs for a routed turn.  Moderate the input
+        # HERE — otherwise exactly the higher-risk COMPLEX turns the operator
+        # routed to Darwin would go unmoderated.  A BLOCK is surfaced to the
+        # user and the turn is NOT run (matching the dispatcher's block text);
+        # disabled ([wairu.moderation] default OFF) is a no-op.
+        blocked = await self._moderate_darwin_input(message)
+        if blocked is not None:
+            return f"Blocked by moderation: {blocked}"
+
         manager = await self._ensure_repl_darwin_manager()
         if manager is None:
             return None
@@ -797,6 +809,24 @@ class REPLSession:
         except Exception as e:
             logger.warning(f"Darwin turn failed — falling back to chat: {e}")
             return None
+
+    async def _moderate_darwin_input(self, message: str) -> Optional[str]:
+        """Pre-flight moderation of a REPL-Darwin turn input (SF-1).
+
+        The Darwin routing path bypasses the ToolDispatcher's moderation seam,
+        so this is the wairu-owned input-moderation boundary for routed turns.
+
+        Returns:
+            The block reason when moderation is enabled and the input is
+            BLOCKED; ``None`` when moderation is disabled (the default) or the
+            input is allowed/empty.  Fail-safe (gateway error while enabled ⇒
+            BLOCK) is preserved by the guard's ``moderate()`` delegate.
+        """
+        guard = self._moderation_guard
+        if guard is None or not message or not message.strip():
+            return None
+        decision = await guard.check(message, context="input")
+        return None if decision.allowed else decision.reason
 
     async def _ensure_repl_darwin_manager(self) -> Optional[Any]:
         """Lazily build the Darwin manager for REPL routing (once per session).
@@ -897,13 +927,32 @@ class REPLSession:
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
 
-        Enforces the same runtime boundary as the dispatcher path: the F3
-        ``pre_tool`` hook can veto (non-zero exit), ``requires_approval``
-        tools prompt interactively (with the F3 diff preview), and the
-        ``post_tool`` hook observes the result.
+        Enforces the same runtime boundary as the dispatcher path: the F7
+        persona tool allowlist blocks a forbidden tool at execution, SF-1
+        moderation gates the tool call, the F3 ``pre_tool`` hook can veto
+        (non-zero exit), ``requires_approval`` tools prompt interactively
+        (with the F3 diff preview), and the ``post_tool`` hook observes the
+        result.
         """
 
         async def handler(**arguments: Any) -> Any:
+            # F7 security boundary: enforce the active persona's tool allowlist
+            # at EXECUTION.  The ToolDispatcher applies this for the lite
+            # engine, but the Darwin routing path drives llmcore's cognitive
+            # cycle directly through this bridged handler, so a persona-
+            # forbidden tool must be blocked HERE too — before hooks,
+            # moderation, or approval.  No persona ⇒ no restriction.
+            persona = self._active_persona
+            allow = getattr(persona, "tool_allow", None) if persona is not None else None
+            if allow is not None and tool_def.name not in allow:
+                logger.warning(
+                    "Blocked disallowed Darwin tool call %r (not in active persona allowlist)",
+                    tool_def.name,
+                )
+                raise PermissionError(
+                    f"Tool {tool_def.name!r} is not permitted by the active persona"
+                )
+
             runner = self._hook_runner
             if runner is not None and getattr(runner, "has_pre_tool", False):
                 try:
@@ -920,6 +969,14 @@ class REPLSession:
                     from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
 
                     raise RuntimeError(f"Tool '{tool_def.name}' {PRE_TOOL_BLOCKED_ERROR}")
+
+            # SF-1: the Darwin routing path bypasses the ToolDispatcher's
+            # moderation seam, so this bridged handler is the wairu-owned
+            # tool-execution boundary where OUTPUT moderation applies.  A BLOCK
+            # stops the tool exactly like a pre_tool veto; disabled = no-op.
+            moderation_reason = await self._moderate_darwin_tool(tool_def, arguments)
+            if moderation_reason is not None:
+                raise RuntimeError(f"blocked by moderation: {moderation_reason}")
 
             if getattr(tool_def, "requires_approval", False):
                 approved = await self._repl_approve_tool(
@@ -952,6 +1009,30 @@ class REPLSession:
             raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
 
         return handler
+
+    async def _moderate_darwin_tool(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+    ) -> Optional[str]:
+        """Moderate a REPL-Darwin tool call before execution (SF-1).
+
+        Mirrors the fly Darwin handler: the Darwin routing path bypasses the
+        ToolDispatcher, so this bridged handler moderates the tool call
+        (``name(json-args)`` — the actionable output being gated).
+
+        Returns:
+            The block reason when moderation is enabled and the tool call is
+            BLOCKED; ``None`` when disabled (the default) or allowed.
+            Fail-safe (gateway error while enabled ⇒ BLOCK) is preserved by
+            the guard's ``moderate()`` delegate.
+        """
+        guard = self._moderation_guard
+        if guard is None:
+            return None
+        text = f"{tool_def.name}({json.dumps(arguments, default=str, sort_keys=True)})"
+        decision = await guard.check(text, context="output")
+        return None if decision.allowed else decision.reason
 
     def _darwin_approval_context(self, tool_def: Any, arguments: dict) -> Optional[Any]:
         """``ApprovalContext`` with the F3 diff preview for mutating tools."""
