@@ -100,6 +100,9 @@ minversion = "7.0"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "--tb=short"
+markers = [
+    "sandbox_e2e: end-to-end sandbox test needing a live Docker backend + image (nightly only; auto-skips when unavailable)",
+]
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::PendingDeprecationWarning",
