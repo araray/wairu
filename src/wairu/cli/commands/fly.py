@@ -20,6 +20,7 @@ import asyncio
 import logging
 import re
 import signal
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -422,283 +423,311 @@ async def _run_autonomous(
             )
 
         try:
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                TaskProgressColumn(),
-                console=console,
-            ) as progress:
-                task = progress.add_task(
-                    f"[cyan]Working on: {goal[:50]}...",
-                    total=max_iterations,
+            if _use_darwin_streaming(session):
+                # F4: live streaming cognitive loop ([wairu.darwin]
+                # streaming=true, the default for the opt-in darwin engine).
+                console.print(
+                    "[dim]Darwin streaming: live cognitive-phase updates enabled[/dim]"
                 )
-
-                while iteration < max_iterations and not shutdown_requested:
-                    # Check deadline
-                    if datetime.now(timezone.utc) >= deadline:
-                        stop_reason = "deadline"
-                        console.print("[yellow]Deadline reached[/yellow]")
-                        break
-
-                    # Check cost
-                    if total_cost >= max_cost:
-                        stop_reason = "cost_limit"
-                        console.print("[yellow]Cost limit reached[/yellow]")
-                        break
-
-                    if state_mgr is not None:
-                        await _checkpoint_autonomous_state(
-                            state_mgr,
-                            session=session,
-                            iteration=iteration,
-                            phase="iteration_start",
-                            goal=goal,
-                            solver=solver,
-                            result=None,
-                        )
-
-                    # --- Solver pre-iteration hook ---
-                    prompt_augmentation = ""
-                    if solver is not None and solver_state is not None:
-                        try:
-                            pre_decision = await solver.before_iteration(
-                                solver_state,
-                                iteration + 1,
-                            )
-                            prompt_augmentation = pre_decision.prompt_augmentation or ""
-                            # Handle pre-iteration abort/complete signals
-                            if pre_decision.action == SolverAction.COMPLETE:
-                                stop_reason = "goal_complete"
-                                console.print(
-                                    f"\n[green]✓ Solver: goal complete — {pre_decision.reason}[/green]"
-                                )
-                                if state_mgr is not None:
-                                    try:
-                                        await state_mgr.reset()
-                                    except Exception as exc:
-                                        logger.debug(
-                                            "State reset failed (non-fatal): %s",
-                                            exc,
-                                        )
-                                break
-                            if pre_decision.action == SolverAction.ABORT:
-                                stop_reason = "solver_abort"
-                                console.print(
-                                    f"\n[red]✗ Solver abort — {pre_decision.reason}[/red]"
-                                )
-                                break
-                        except Exception as e:
-                            logger.debug(f"Solver before_iteration failed (non-fatal): {e}")
-
-                    # Prepend tool-retry augmentation if tools were just
-                    # approved — ensures the LLM knows to re-call the tool.
-                    if _tool_retry_augmentation:
-                        prompt_augmentation = (
-                            _tool_retry_augmentation + "\n\n" + prompt_augmentation
-                            if prompt_augmentation
-                            else _tool_retry_augmentation
-                        )
-                        _tool_retry_augmentation = ""
-
-                    # Run one iteration
-                    result = await session.run_iteration(
-                        prompt_augmentation=prompt_augmentation,
+                outcome = await _run_darwin_streaming_loop(
+                    session=session,
+                    goal=goal,
+                    max_iterations=max_iterations,
+                    max_cost=max_cost,
+                    deadline=deadline,
+                    state_mgr=state_mgr,
+                    solver=solver,
+                    is_shutdown_requested=lambda: shutdown_requested,
+                    original_sigint=original_sigint,
+                    original_sigterm=original_sigterm,
+                    handle_signal=handle_signal,
+                    start_iteration=iteration,
+                    start_cost=total_cost,
+                )
+                iteration = outcome["iteration"]
+                total_cost = outcome["total_cost"]
+                last_response = outcome["last_response"]
+                pricing_available = outcome["pricing_available"]
+                iteration_results = outcome["iteration_results"]
+                stop_reason = outcome["stop_reason"]
+            else:
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    TaskProgressColumn(),
+                    console=console,
+                ) as progress:
+                    task = progress.add_task(
+                        f"[cyan]Working on: {goal[:50]}...",
+                        total=max_iterations,
                     )
 
-                    iteration += 1
-                    total_cost += result.get("cost", 0.0)
-                    if not result.get("pricing_available", True):
-                        pricing_available = False
-                    iteration_results.append(result)
+                    while iteration < max_iterations and not shutdown_requested:
+                        # Check deadline
+                        if datetime.now(timezone.utc) >= deadline:
+                            stop_reason = "deadline"
+                            console.print("[yellow]Deadline reached[/yellow]")
+                            break
 
-                    # Display the LLM's response BEFORE the solver hook.
-                    # The solver may return COMPLETE/ABORT which breaks
-                    # out of the loop — if we display after the hook,
-                    # the user never sees the response from the iteration
-                    # that finished the goal.
-                    response_text = result.get("response") or ""
-                    display_text = _strip_think_blocks(response_text)
-                    if display_text:
-                        progress.print(
-                            Panel(
-                                display_text,
-                                title=f"[bold]Iteration {iteration}[/bold]",
-                                border_style="blue",
-                            )
-                        )
-                        last_response = display_text
+                        # Check cost
+                        if total_cost >= max_cost:
+                            stop_reason = "cost_limit"
+                            console.print("[yellow]Cost limit reached[/yellow]")
+                            break
 
-                    # --- Solver post-iteration hook ---
-                    if solver is not None and solver_state is not None:
-                        try:
-                            post_decision = await solver.after_iteration(
-                                solver_state,
-                                iteration,
-                                result,
-                            )
-                            solver_state.last_action = post_decision.action
-                            solver_state.iteration_count = iteration
-
-                            if post_decision.action == SolverAction.COMPLETE:
-                                progress.update(task, advance=1)
-                                result["goal_complete"] = True
-                                stop_reason = "goal_complete"
-                                console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
-                                if state_mgr is not None:
-                                    try:
-                                        await state_mgr.reset()
-                                    except Exception as exc:
-                                        logger.debug(
-                                            "State reset failed (non-fatal): %s",
-                                            exc,
-                                        )
-                                break
-
-                            # Solver did NOT accept completion — clear the
-                            # flag so the fallback check below doesn't
-                            # short-circuit the loop.
-                            result["goal_complete"] = False
-
-                            if post_decision.action == SolverAction.ABORT:
-                                progress.update(task, advance=1)
-                                stop_reason = "solver_abort"
-                                console.print(
-                                    f"\n[red]✗ Solver abort: {post_decision.reason}[/red]"
-                                )
-                                break
-                            elif post_decision.action == SolverAction.REPLAN:
-                                try:
-                                    new_steps = await solver.on_replan(
-                                        solver_state,
-                                        post_decision.reason,
-                                    )
-                                    if new_steps:
-                                        solver_state.set_plan(new_steps)
-                                        progress.print(
-                                            f"[dim]Solver replanned: {len(new_steps)} steps[/dim]"
-                                        )
-                                except Exception as e:
-                                    logger.debug(f"Solver replan failed: {e}")
-                            elif post_decision.action == SolverAction.ESCALATE:
-                                result["needs_escalation"] = True
-                                result["escalation_message"] = (
-                                    post_decision.reason or "Solver requests human input"
-                                )
-                        except Exception as e:
-                            logger.debug(f"Solver after_iteration failed (non-fatal): {e}")
-
-                    # Update progress
-                    progress.update(
-                        task,
-                        advance=1,
-                        description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
-                    )
-
-                    # Display resource warning if any
-                    resource_warning = result.get("resource_warning")
-                    if resource_warning:
-                        progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
-                        # Apply actual backoff when throttling is active.
-                        # Progressive delay: starts at 5s, scales with iteration,
-                        # capped at 30s.  Prevents burning through token/cost
-                        # budgets without meaningful progress.
-                        if "Throttling" in resource_warning:
-                            backoff_secs = min(30, 5 * (1 + iteration // 10))
-                            progress.print(
-                                f"[dim]Backing off {backoff_secs}s due to resource pressure[/dim]"
-                            )
-                            await asyncio.sleep(backoff_secs)
-
-                    # Checkpoint state for recovery
-                    if state_mgr is not None:
-                        await _checkpoint_autonomous_state(
-                            state_mgr,
-                            session=session,
-                            iteration=iteration,
-                            phase=result.get("phase", "unknown"),
-                            goal=goal,
-                            solver=solver,
-                            result=result,
-                            tokens_used=_checkpoint_tokens(result),
-                            cost_usd=result.get("cost", 0.0),
-                            error=result.get("phase") == "error",
-                        )
-
-                    # Check if goal is complete
-                    if result.get("goal_complete", False):
-                        stop_reason = "goal_complete"
-                        console.print("\n[green]✓ Goal completed![/green]")
-                        # Reset state on successful completion
                         if state_mgr is not None:
-                            try:
-                                await state_mgr.reset()
-                            except Exception as exc:
-                                logger.debug("State reset failed (non-fatal): %s", exc)
-                        break
-
-                    # Check if escalation needed
-                    if result.get("needs_escalation", False):
-                        # Stop the Progress spinner before prompting — Rich's
-                        # Live display fights with console.input() for terminal
-                        # control, causing the input to hang.
-                        progress.stop()
-                        try:
-                            await _handle_escalation(
-                                result,
-                                original_sigint,
-                                original_sigterm,
-                                handle_signal,
+                            await _checkpoint_autonomous_state(
+                                state_mgr,
                                 session=session,
+                                iteration=iteration,
+                                phase="iteration_start",
+                                goal=goal,
+                                solver=solver,
+                                result=None,
                             )
-                            # If tools were just approved, build a retry
-                            # augmentation so the LLM knows they're available.
-                            pending = result.get("pending_tool_approval")
-                            if pending and session is not None:
-                                approved = [
-                                    pa["tool_name"]
-                                    for pa in pending
-                                    if pa["tool_name"] in session._approved_tools
-                                ]
-                                if approved:
-                                    _tool_retry_augmentation = (
-                                        "IMPORTANT: The following tools have been "
-                                        "approved and are now available for use: "
-                                        + ", ".join(approved)
-                                        + ". Call the appropriate tool to proceed "
-                                        "with the goal. Do NOT merely describe "
-                                        "what you would do — invoke the tool."
-                                    )
-                            if state_mgr is not None:
-                                await _checkpoint_autonomous_state(
-                                    state_mgr,
-                                    session=session,
-                                    iteration=iteration,
-                                    phase="approval_resolved",
-                                    goal=goal,
-                                    solver=solver,
-                                    result=result,
+
+                        # --- Solver pre-iteration hook ---
+                        prompt_augmentation = ""
+                        if solver is not None and solver_state is not None:
+                            try:
+                                pre_decision = await solver.before_iteration(
+                                    solver_state,
+                                    iteration + 1,
                                 )
-                        finally:
-                            progress.start()
+                                prompt_augmentation = pre_decision.prompt_augmentation or ""
+                                # Handle pre-iteration abort/complete signals
+                                if pre_decision.action == SolverAction.COMPLETE:
+                                    stop_reason = "goal_complete"
+                                    console.print(
+                                        f"\n[green]✓ Solver: goal complete — {pre_decision.reason}[/green]"
+                                    )
+                                    if state_mgr is not None:
+                                        try:
+                                            await state_mgr.reset()
+                                        except Exception as exc:
+                                            logger.debug(
+                                                "State reset failed (non-fatal): %s",
+                                                exc,
+                                            )
+                                    break
+                                if pre_decision.action == SolverAction.ABORT:
+                                    stop_reason = "solver_abort"
+                                    console.print(
+                                        f"\n[red]✗ Solver abort — {pre_decision.reason}[/red]"
+                                    )
+                                    break
+                            except Exception as e:
+                                logger.debug(f"Solver before_iteration failed (non-fatal): {e}")
 
-                if stop_reason is None:
-                    if shutdown_requested:
-                        stop_reason = "shutdown_requested"
-                    elif iteration >= max_iterations:
-                        stop_reason = "max_iterations"
+                        # Prepend tool-retry augmentation if tools were just
+                        # approved — ensures the LLM knows to re-call the tool.
+                        if _tool_retry_augmentation:
+                            prompt_augmentation = (
+                                _tool_retry_augmentation + "\n\n" + prompt_augmentation
+                                if prompt_augmentation
+                                else _tool_retry_augmentation
+                            )
+                            _tool_retry_augmentation = ""
 
-                if state_mgr is not None and stop_reason != "goal_complete":
-                    await _checkpoint_autonomous_state(
-                        state_mgr,
-                        session=session,
-                        iteration=iteration,
-                        phase="stopped",
-                        goal=goal,
-                        solver=solver,
-                        result=iteration_results[-1] if iteration_results else None,
-                        stop_reason=stop_reason,
-                    )
+                        # Run one iteration
+                        result = await session.run_iteration(
+                            prompt_augmentation=prompt_augmentation,
+                        )
+
+                        iteration += 1
+                        total_cost += result.get("cost", 0.0)
+                        if not result.get("pricing_available", True):
+                            pricing_available = False
+                        iteration_results.append(result)
+
+                        # Display the LLM's response BEFORE the solver hook.
+                        # The solver may return COMPLETE/ABORT which breaks
+                        # out of the loop — if we display after the hook,
+                        # the user never sees the response from the iteration
+                        # that finished the goal.
+                        response_text = result.get("response") or ""
+                        display_text = _strip_think_blocks(response_text)
+                        if display_text:
+                            progress.print(
+                                Panel(
+                                    display_text,
+                                    title=f"[bold]Iteration {iteration}[/bold]",
+                                    border_style="blue",
+                                )
+                            )
+                            last_response = display_text
+
+                        # --- Solver post-iteration hook ---
+                        if solver is not None and solver_state is not None:
+                            try:
+                                post_decision = await solver.after_iteration(
+                                    solver_state,
+                                    iteration,
+                                    result,
+                                )
+                                solver_state.last_action = post_decision.action
+                                solver_state.iteration_count = iteration
+
+                                if post_decision.action == SolverAction.COMPLETE:
+                                    progress.update(task, advance=1)
+                                    result["goal_complete"] = True
+                                    stop_reason = "goal_complete"
+                                    console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
+                                    if state_mgr is not None:
+                                        try:
+                                            await state_mgr.reset()
+                                        except Exception as exc:
+                                            logger.debug(
+                                                "State reset failed (non-fatal): %s",
+                                                exc,
+                                            )
+                                    break
+
+                                # Solver did NOT accept completion — clear the
+                                # flag so the fallback check below doesn't
+                                # short-circuit the loop.
+                                result["goal_complete"] = False
+
+                                if post_decision.action == SolverAction.ABORT:
+                                    progress.update(task, advance=1)
+                                    stop_reason = "solver_abort"
+                                    console.print(
+                                        f"\n[red]✗ Solver abort: {post_decision.reason}[/red]"
+                                    )
+                                    break
+                                elif post_decision.action == SolverAction.REPLAN:
+                                    try:
+                                        new_steps = await solver.on_replan(
+                                            solver_state,
+                                            post_decision.reason,
+                                        )
+                                        if new_steps:
+                                            solver_state.set_plan(new_steps)
+                                            progress.print(
+                                                f"[dim]Solver replanned: {len(new_steps)} steps[/dim]"
+                                            )
+                                    except Exception as e:
+                                        logger.debug(f"Solver replan failed: {e}")
+                                elif post_decision.action == SolverAction.ESCALATE:
+                                    result["needs_escalation"] = True
+                                    result["escalation_message"] = (
+                                        post_decision.reason or "Solver requests human input"
+                                    )
+                            except Exception as e:
+                                logger.debug(f"Solver after_iteration failed (non-fatal): {e}")
+
+                        # Update progress
+                        progress.update(
+                            task,
+                            advance=1,
+                            description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
+                        )
+
+                        # Display resource warning if any
+                        resource_warning = result.get("resource_warning")
+                        if resource_warning:
+                            progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
+                            # Apply actual backoff when throttling is active.
+                            # Progressive delay: starts at 5s, scales with iteration,
+                            # capped at 30s.  Prevents burning through token/cost
+                            # budgets without meaningful progress.
+                            if "Throttling" in resource_warning:
+                                backoff_secs = min(30, 5 * (1 + iteration // 10))
+                                progress.print(
+                                    f"[dim]Backing off {backoff_secs}s due to resource pressure[/dim]"
+                                )
+                                await asyncio.sleep(backoff_secs)
+
+                        # Checkpoint state for recovery
+                        if state_mgr is not None:
+                            await _checkpoint_autonomous_state(
+                                state_mgr,
+                                session=session,
+                                iteration=iteration,
+                                phase=result.get("phase", "unknown"),
+                                goal=goal,
+                                solver=solver,
+                                result=result,
+                                tokens_used=_checkpoint_tokens(result),
+                                cost_usd=result.get("cost", 0.0),
+                                error=result.get("phase") == "error",
+                            )
+
+                        # Check if goal is complete
+                        if result.get("goal_complete", False):
+                            stop_reason = "goal_complete"
+                            console.print("\n[green]✓ Goal completed![/green]")
+                            # Reset state on successful completion
+                            if state_mgr is not None:
+                                try:
+                                    await state_mgr.reset()
+                                except Exception as exc:
+                                    logger.debug("State reset failed (non-fatal): %s", exc)
+                            break
+
+                        # Check if escalation needed
+                        if result.get("needs_escalation", False):
+                            # Stop the Progress spinner before prompting — Rich's
+                            # Live display fights with console.input() for terminal
+                            # control, causing the input to hang.
+                            progress.stop()
+                            try:
+                                await _handle_escalation(
+                                    result,
+                                    original_sigint,
+                                    original_sigterm,
+                                    handle_signal,
+                                    session=session,
+                                )
+                                # If tools were just approved, build a retry
+                                # augmentation so the LLM knows they're available.
+                                pending = result.get("pending_tool_approval")
+                                if pending and session is not None:
+                                    approved = [
+                                        pa["tool_name"]
+                                        for pa in pending
+                                        if pa["tool_name"] in session._approved_tools
+                                    ]
+                                    if approved:
+                                        _tool_retry_augmentation = (
+                                            "IMPORTANT: The following tools have been "
+                                            "approved and are now available for use: "
+                                            + ", ".join(approved)
+                                            + ". Call the appropriate tool to proceed "
+                                            "with the goal. Do NOT merely describe "
+                                            "what you would do — invoke the tool."
+                                        )
+                                if state_mgr is not None:
+                                    await _checkpoint_autonomous_state(
+                                        state_mgr,
+                                        session=session,
+                                        iteration=iteration,
+                                        phase="approval_resolved",
+                                        goal=goal,
+                                        solver=solver,
+                                        result=result,
+                                    )
+                            finally:
+                                progress.start()
+
+                    if stop_reason is None:
+                        if shutdown_requested:
+                            stop_reason = "shutdown_requested"
+                        elif iteration >= max_iterations:
+                            stop_reason = "max_iterations"
+
+                    if state_mgr is not None and stop_reason != "goal_complete":
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase="stopped",
+                            goal=goal,
+                            solver=solver,
+                            result=iteration_results[-1] if iteration_results else None,
+                            stop_reason=stop_reason,
+                        )
         finally:
             # Restore signal handlers so Ctrl+C works normally again
             signal.signal(signal.SIGINT, original_sigint)
@@ -985,6 +1014,287 @@ async def _handle_escalation(
         # Re-install the custom handler for the next iteration
         if custom_handler is not None:
             signal.signal(signal.SIGINT, custom_handler)
+
+
+def _use_darwin_streaming(session: Any) -> bool:
+    """Whether this session takes the F4 streaming Darwin path.
+
+    Requires the darwin engine plus the real session gates.  The
+    ``is True`` check is deliberate: test doubles / mocks without the
+    actual ``[wairu.darwin] streaming`` gate must keep the bounded loop.
+    """
+    if getattr(session, "execution_engine", "lite") != "darwin":
+        return False
+    enabled = getattr(session, "darwin_streaming_enabled", None)
+    stream = getattr(session, "run_darwin_streaming", None)
+    if not callable(enabled) or not callable(stream):
+        return False
+    try:
+        return enabled() is True
+    except Exception:
+        return False
+
+
+def _render_darwin_stream_update(progress: Progress, result: dict[str, Any]) -> None:
+    """Print one permanent live-activity line for a streaming update (F4)."""
+    from wairu.tui.components import format_darwin_stream_line
+
+    try:
+        line = format_darwin_stream_line(result)
+    except Exception as exc:
+        logger.debug("Darwin stream line skipped: %s", exc)
+        return
+    if line:
+        progress.print(line)
+
+
+async def _run_darwin_streaming_loop(
+    *,
+    session: Any,
+    goal: str,
+    max_iterations: int,
+    max_cost: float,
+    deadline: datetime,
+    state_mgr: Any,
+    solver: Optional[Any],
+    is_shutdown_requested: Any,
+    original_sigint: Any,
+    original_sigterm: Any,
+    handle_signal: Any,
+    start_iteration: int = 0,
+    start_cost: float = 0.0,
+) -> dict[str, Any]:
+    """Drive the goal via the F4 streaming Darwin path with live rendering.
+
+    Runs the goal in stream *segments*: one ``session.run_darwin_streaming``
+    call streams Darwin iterations live until the goal completes, an
+    escalation is required (→ prompt, then a fresh segment continues the
+    same agent state), an error stops it, or the iteration budget runs out.
+    Wairu-side limits (deadline / cost / max_iterations / Ctrl+C) are
+    enforced at update boundaries — llmcore has no mid-iteration hook.
+
+    Returns:
+        Outcome dict with ``iteration``, ``total_cost``, ``last_response``,
+        ``pricing_available``, ``iteration_results``, ``stop_reason``.
+    """
+    iteration = start_iteration
+    total_cost = start_cost
+    last_response = ""
+    pricing_available = True
+    iteration_results: list[dict] = []
+    stop_reason: str | None = None
+    prompt_augmentation = ""
+
+    def approval_callback(prompt: str) -> bool:
+        """Interactive HITL prompt for llmcore's activity-fallback path."""
+        progress.stop()
+        try:
+            console.print(
+                Panel(str(prompt), title="Darwin approval", border_style="yellow")
+            )
+            answer = console.input("[bold]Approve? (y/n):[/bold] ")
+            return answer.strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        finally:
+            progress.start()
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task(
+            f"[cyan]Working on: {goal[:50]}...",
+            total=max_iterations,
+            completed=iteration,
+        )
+
+        while iteration < max_iterations and not is_shutdown_requested():
+            if datetime.now(timezone.utc) >= deadline:
+                stop_reason = "deadline"
+                console.print("[yellow]Deadline reached[/yellow]")
+                break
+            if total_cost >= max_cost:
+                stop_reason = "cost_limit"
+                console.print("[yellow]Cost limit reached[/yellow]")
+                break
+
+            if state_mgr is not None:
+                await _checkpoint_autonomous_state(
+                    state_mgr,
+                    session=session,
+                    iteration=iteration,
+                    phase="iteration_start",
+                    goal=goal,
+                    solver=solver,
+                    result=None,
+                )
+
+            segment_final: Optional[dict[str, Any]] = None
+            stream = session.run_darwin_streaming(
+                prompt_augmentation=prompt_augmentation,
+                max_iterations=max_iterations - iteration,
+                approval_callback=approval_callback,
+            )
+            # aclosing → breaking on a limit deterministically closes the
+            # stream (and llmcore's generator underneath) instead of
+            # leaving it to garbage collection.
+            async with aclosing(stream):
+                async for result in stream:
+                    prompt_augmentation = ""
+                    iteration += 1
+                    total_cost += result.get("cost", 0.0)
+                    if not result.get("pricing_available", True):
+                        pricing_available = False
+                    iteration_results.append(result)
+                    segment_final = result
+
+                    _render_darwin_stream_update(progress, result)
+                    progress.update(
+                        task,
+                        advance=1,
+                        description=(
+                            f"[cyan]Iteration {iteration}: {result.get('phase', 'darwin')}"
+                        ),
+                    )
+                    resource_warning = result.get("resource_warning")
+                    if resource_warning:
+                        progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
+
+                    if state_mgr is not None:
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase=result.get("phase", "darwin"),
+                            goal=goal,
+                            solver=solver,
+                            result=result,
+                            tokens_used=_checkpoint_tokens(result),
+                            cost_usd=result.get("cost", 0.0),
+                            error=result.get("phase") == "error",
+                        )
+
+                    # Wairu-side limits at the update boundary: breaking out
+                    # closes the stream generator (and llmcore's underneath).
+                    if datetime.now(timezone.utc) >= deadline:
+                        stop_reason = "deadline"
+                        console.print("[yellow]Deadline reached[/yellow]")
+                        break
+                    if total_cost >= max_cost:
+                        stop_reason = "cost_limit"
+                        console.print("[yellow]Cost limit reached[/yellow]")
+                        break
+                    if is_shutdown_requested():
+                        break
+
+            if stop_reason in ("deadline", "cost_limit"):
+                break
+            if segment_final is None:
+                # Stream yielded nothing — never spin on an empty segment.
+                stop_reason = "darwin_stream_empty"
+                break
+
+            response_text = _strip_think_blocks(segment_final.get("response") or "")
+            if segment_final.get("is_final") and response_text:
+                progress.print(
+                    Panel(
+                        response_text,
+                        title=f"[bold]Iteration {iteration}[/bold]",
+                        border_style="blue",
+                    )
+                )
+                last_response = response_text
+
+            if segment_final.get("goal_complete", False):
+                stop_reason = "goal_complete"
+                console.print("\n[green]✓ Goal completed![/green]")
+                if state_mgr is not None:
+                    try:
+                        await state_mgr.reset()
+                    except Exception as exc:
+                        logger.debug("State reset failed (non-fatal): %s", exc)
+                break
+
+            if segment_final.get("needs_escalation", False):
+                progress.stop()
+                try:
+                    await _handle_escalation(
+                        segment_final,
+                        original_sigint,
+                        original_sigterm,
+                        handle_signal,
+                        session=session,
+                    )
+                    pending = segment_final.get("pending_tool_approval")
+                    if pending:
+                        approved = [
+                            pa["tool_name"]
+                            for pa in pending
+                            if pa["tool_name"] in session._approved_tools
+                        ]
+                        if approved:
+                            prompt_augmentation = (
+                                "IMPORTANT: The following tools have been "
+                                "approved and are now available for use: "
+                                + ", ".join(approved)
+                                + ". Call the appropriate tool to proceed "
+                                "with the goal. Do NOT merely describe "
+                                "what you would do — invoke the tool."
+                            )
+                    if state_mgr is not None:
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase="approval_resolved",
+                            goal=goal,
+                            solver=solver,
+                            result=segment_final,
+                        )
+                finally:
+                    progress.start()
+                continue
+
+            segment_stop = segment_final.get("stop_reason")
+            if segment_stop and segment_stop != "max_iterations":
+                # llmcore stopped without escalation (circuit breaker,
+                # UPDATE said stop, …) — record it rather than spinning.
+                stop_reason = str(segment_stop)
+                console.print(f"[yellow]Darwin stopped: {stop_reason}[/yellow]")
+                break
+            # Segment budget exhausted — the while-guard decides whether
+            # a new segment starts.
+
+    if stop_reason is None:
+        if is_shutdown_requested():
+            stop_reason = "shutdown_requested"
+        elif iteration >= max_iterations:
+            stop_reason = "max_iterations"
+
+    if state_mgr is not None and stop_reason != "goal_complete":
+        await _checkpoint_autonomous_state(
+            state_mgr,
+            session=session,
+            iteration=iteration,
+            phase="stopped",
+            goal=goal,
+            solver=solver,
+            result=iteration_results[-1] if iteration_results else None,
+            stop_reason=stop_reason,
+        )
+
+    return {
+        "iteration": iteration,
+        "total_cost": total_cost,
+        "last_response": last_response,
+        "pricing_available": pricing_available,
+        "iteration_results": iteration_results,
+        "stop_reason": stop_reason,
+    }
 
 
 def _iteration_attribution_lines(iteration_results: list[dict]) -> list[str]:

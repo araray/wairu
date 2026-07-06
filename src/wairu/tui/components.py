@@ -108,6 +108,54 @@ def format_tool_activity_line(
     return f"[dim]⚒ {name}({escape(args_str)})[/dim]"
 
 
+def format_darwin_stream_line(update: dict, max_args_width: int = 60) -> Optional[str]:
+    """One-line live entry for a streaming Darwin iteration (F4).
+
+    Renders e.g. ``◆ iter 3 · act — run_command(cmd='ls') → 12 files`` as a
+    dim line (red when the update carries an error).  Accepts both the
+    Wairu iteration-result shape (``darwin_iterations``) and the raw
+    normalized-update shape (``darwin_iteration``).
+
+    Args:
+        update: A streaming Darwin update/result dict.
+        max_args_width: Truncation width for the action-argument summary.
+
+    Returns:
+        A rich-markup string, or ``None`` when the update has nothing
+        worth a line (no phase/action/observation/error).
+    """
+    iteration = (
+        update.get("darwin_iterations")
+        or update.get("darwin_iteration")
+        or update.get("iteration")
+        or "?"
+    )
+    phase = str(update.get("phase") or "")
+    action = update.get("action")
+    observation = update.get("observation")
+    error = update.get("error")
+    if not (phase or action or observation or error):
+        return None
+
+    parts = [f"◆ iter {iteration}"]
+    if phase:
+        parts.append(f"· {phase}")
+    if action:
+        args = str(update.get("action_args") or "")
+        if len(args) > max_args_width:
+            args = args[: max_args_width - 3] + "..."
+        parts.append(f"— {action}({args})")
+    if observation:
+        obs = " ".join(str(observation).split())
+        if len(obs) > 80:
+            obs = obs[:77] + "..."
+        parts.append(f"→ {obs}")
+    text = escape(" ".join(parts))
+    if error:
+        return f"[red]{text} ✗ {escape(str(error)[:120])}[/red]"
+    return f"[dim]{text}[/dim]"
+
+
 class StreamRenderer:
     """Incremental renderer for one streaming assistant turn (F2).
 
@@ -503,5 +551,6 @@ __all__ = [
     "display_user_message",
     "display_warning",
     "display_welcome",
+    "format_darwin_stream_line",
     "format_tool_activity_line",
 ]
