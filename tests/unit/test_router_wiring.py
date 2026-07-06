@@ -283,6 +283,76 @@ class TestFlySmartRouter:
         assert decision is None
         assert (provider, model) == ("openai", None)
 
+
+# ---------------------------------------------------------------------------
+# run (REPL front-end): --provider/--model pinning at session intake
+# ---------------------------------------------------------------------------
+
+
+class TestRunProviderPinning:
+    """`wairu run` pins the session for --provider OR --model, like fly."""
+
+    async def _capture_repl_kwargs(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        provider: Any,
+        model: Any,
+    ) -> dict[str, Any]:
+        from wairu.cli.commands import run as run_module
+
+        captured: dict[str, Any] = {}
+
+        class _FakeREPL:
+            def __init__(self, **kwargs: Any) -> None:
+                captured.update(kwargs)
+
+            async def initialize(self) -> None:
+                pass
+
+            async def run(self) -> None:
+                pass
+
+            async def cleanup(self) -> None:
+                pass
+
+        monkeypatch.setattr(run_module, "REPLSession", _FakeREPL)
+        monkeypatch.setattr(run_module, "display_welcome", lambda **kwargs: None)
+        await run_module._run_interactive(
+            config=None,
+            provider=provider,
+            model=model,
+            session_id=None,
+            enable_tui=False,
+            early_config={},
+        )
+        return captured
+
+    @pytest.mark.asyncio
+    async def test_explicit_provider_pins_session(self, monkeypatch):
+        """--provider alone must disable routing (parity with fly)."""
+        kwargs = await self._capture_repl_kwargs(monkeypatch, provider="ollama", model=None)
+        assert kwargs["explicit_model"] is True
+        assert kwargs["router_enabled"] is None
+
+    @pytest.mark.asyncio
+    async def test_explicit_model_pins_session(self, monkeypatch):
+        kwargs = await self._capture_repl_kwargs(monkeypatch, provider=None, model="pinned")
+        assert kwargs["explicit_model"] is True
+
+    @pytest.mark.asyncio
+    async def test_model_auto_opts_in_even_with_provider(self, monkeypatch):
+        """--model auto force-enables routing, exactly like fly."""
+        kwargs = await self._capture_repl_kwargs(monkeypatch, provider="ollama", model="auto")
+        assert kwargs["explicit_model"] is False
+        assert kwargs["router_enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_no_pins_defer_to_config(self, monkeypatch):
+        kwargs = await self._capture_repl_kwargs(monkeypatch, provider=None, model=None)
+        assert kwargs["explicit_model"] is False
+        assert kwargs["router_enabled"] is None
+
     def test_model_auto_force_enables_and_strips_sentinel(self):
         provider, model, decision = _apply_smart_router(
             "hello", None, "auto", router_config(enabled=False)

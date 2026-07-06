@@ -649,20 +649,22 @@ class REPLSession:
     def _build_router(self) -> Optional[Any]:
         """Build the F5 smart router from ``[wairu.router]``/``[wairu.model_tiers]``.
 
-        Disabled by default (config gate).  An explicitly pinned CLI model
-        always wins: the router starts disabled regardless of config, unless
-        the user opted in with ``--model auto`` (``router_enabled=True``).
-        Best-effort — any failure degrades to no router.
+        Disabled by default (config gate).  An explicitly pinned CLI
+        provider or model always wins: the router starts disabled regardless
+        of config, unless the user opted in with ``--model auto``
+        (``router_enabled=True``).  Best-effort — any failure degrades to no
+        router.
         """
         try:
             from wairu.router import build_router
 
             enabled_override = self._router_enabled_override
             if self._explicit_model and enabled_override is None:
-                # Never route over an explicit --model (config can't re-enable;
-                # the /model auto command still can, as an explicit user act).
+                # Never route over an explicit --provider/--model (config
+                # can't re-enable; the /model auto command still can, as an
+                # explicit user act).
                 enabled_override = False
-                logger.debug("Smart router disabled: explicit --model was passed")
+                logger.debug("Smart router disabled: explicit --provider/--model was passed")
             return build_router(self._config, enabled_override=enabled_override)
         except Exception as e:
             logger.debug(f"Smart router unavailable: {e}")

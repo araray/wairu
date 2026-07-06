@@ -137,10 +137,11 @@ async def _run_interactive(
     from wairu import __version__
     from wairu.router import is_auto_model
 
-    # F5 smart router: an explicit CLI --model pins the model (never routed);
-    # the special value "auto" instead opts in to routing for this session.
+    # F5 smart router: an explicit CLI --provider or --model pins the session
+    # (never routed — same rule as `wairu fly`); the special value
+    # `--model auto` instead opts in to routing for this session.
     router_enabled: Optional[bool] = None
-    explicit_model = model is not None
+    explicit_model = model is not None or provider is not None
     if is_auto_model(model):
         model = None
         explicit_model = False

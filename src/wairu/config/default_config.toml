@@ -231,7 +231,8 @@ git = true
 # Runtime controls:
 #   REPL: /model auto toggles routing for the session.
 #   fly:  --model auto enables routing for the run.
-# An explicit --model NAME always wins — routing is never applied over it.
+# An explicit --provider or --model NAME always wins — routing is never
+# applied over either pin.
 enabled = false
 
 [wairu.model_tiers]
