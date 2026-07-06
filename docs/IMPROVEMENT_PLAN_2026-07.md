@@ -588,7 +588,18 @@ as supported surfaces (doc-only).
 uninstalled (warning, degraded features); enforced forever by Q-1's
 minimal-deps CI leg.
 
-#### S-3 — P-01 federated event spine — M/L 🟨 *(absorbs B1; schedule before F10 and F9 cost views)*
+#### S-3 — P-01 federated event spine — M/L 🟨 *(absorbs B1; schedule before F10 and F9 cost views)* — ✅ Done (2026-07-06, llmcore `2865e13`+`3d2bf04`+`8ac28a8`, semantiscan `4474562`, wairu `fde23fd`+`d3062f1`)
+
+> **Status note (2026-07-06):** landed as `llmcore.shared_events` (stdlib-only
+> spine module, not a separate package — every repo already depends on
+> llmcore, so no cycle). llmcore observability/agent events and semantiscan
+> bus events forward into it; `CostTracker` captures the ambient correlation
+> id and aggregates via `summary_by_correlation()`. Wairu scopes every fly
+> iteration (`fly-<session>-i<n>`) and REPL turn (`repl-<session>-t<n>`)
+> via `sessions/correlation.py` (soft-imported; older llmcore → no-op),
+> attributes metered dispatcher calls into an in-memory CostTracker, and
+> surfaces per-iteration cost in the fly completion summary plus a per-turn
+> line in `/cost` — only when data exists.
 
 Minimal dependency-free `shared_events` micro-package (`UnifiedEvent` +
 correlation-context contextvar) so all repos can depend on it without
