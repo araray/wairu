@@ -227,3 +227,59 @@ class TestAutonomousSessionPersona:
         session._plugin_registry = None  # skip the tool-list formatting path
         prompt = await session._build_system_prompt()
         assert "Review carefully." in prompt
+
+
+# ---------------------------------------------------------------------------
+# Darwin engine: persona tool-allowlist enforced at EXECUTION (F7)
+# ---------------------------------------------------------------------------
+
+
+def _darwin_persona_session(tool_allow: list[str] | None):
+    """Minimal AutonomousSession carrying only what the bridged handler needs."""
+    from wairu.sessions.manager import AutonomousSession
+
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._approved_tools = set()
+    session._hook_runner = None
+    session._darwin_pending_tool_approval = []
+    session._moderation_guard = None
+    session._persona_profile = (
+        None if tool_allow is None else SimpleNamespace(tool_allow=tool_allow)
+    )
+    return session
+
+
+def _plain_tool(name: str):
+    from wairu.plugins.base import ToolDefinition
+
+    async def handler(**kwargs: Any) -> str:
+        return "ran"
+
+    return ToolDefinition(name=name, description="", parameters={}, handler=handler)
+
+
+class TestDarwinPersonaAllowlist:
+    """The Darwin bridged handler must block persona-forbidden tools too — the
+    ToolDispatcher enforces the allowlist only for the lite engine (F7)."""
+
+    async def test_forbidden_tool_blocked_before_execution(self):
+        session = _darwin_persona_session(["read_file"])
+        handler = session._make_darwin_tool_handler(_plain_tool("write_file"))
+        with pytest.raises(PermissionError, match="not permitted by the active persona"):
+            await handler(path="x")
+
+    async def test_allowed_tool_executes(self):
+        session = _darwin_persona_session(["read_file"])
+        handler = session._make_darwin_tool_handler(_plain_tool("read_file"))
+        assert await handler(path="x") == "ran"
+
+    async def test_no_persona_allows_all(self):
+        session = _darwin_persona_session(None)
+        handler = session._make_darwin_tool_handler(_plain_tool("write_file"))
+        assert await handler(path="x") == "ran"
+
+    async def test_empty_allowlist_denies_every_tool(self):
+        session = _darwin_persona_session([])
+        handler = session._make_darwin_tool_handler(_plain_tool("read_file"))
+        with pytest.raises(PermissionError, match="not permitted by the active persona"):
+            await handler(path="x")

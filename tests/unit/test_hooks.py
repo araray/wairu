@@ -338,6 +338,8 @@ def _darwin_session(hooks: Any) -> Any:
     session._darwin_pending_tool_approval = []
     # SF-1: the bridged handler also consults the moderation guard (None here).
     session._moderation_guard = None
+    # F7: the bridged handler also consults the persona allowlist (None here).
+    session._persona_profile = None
     return session
 
 

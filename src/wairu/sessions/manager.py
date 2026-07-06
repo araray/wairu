@@ -28,6 +28,7 @@ from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
+    TOOL_NOT_ALLOWED_ERROR,
     ToolDispatcher,
     convert_tools_to_llmcore,
     execute_tool,
@@ -1417,6 +1418,22 @@ class AutonomousSession:
         """Create a llmcore ToolManager implementation for a Wairu tool."""
 
         async def handler(**arguments: Any) -> Any:
+            # F7 security boundary: enforce the active persona's tool
+            # allowlist at EXECUTION on the Darwin path too.  The
+            # ToolDispatcher applies this for the lite engine, but Darwin
+            # drives llmcore's cognitive cycle directly through this bridged
+            # handler — the wairu-owned tool-execution boundary — so a
+            # persona-forbidden tool must be blocked HERE as well, before
+            # approval, hooks, or moderation, or the persona's documented
+            # "blocked at execution" boundary is a no-op on this engine.
+            allow = self._persona_tool_allow()
+            if allow is not None and tool_def.name not in allow:
+                logger.warning(
+                    "Blocked disallowed Darwin tool call %r (not in active persona allowlist)",
+                    tool_def.name,
+                )
+                raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=tool_def.name))
+
             requires_approval = (
                 getattr(tool_def, "requires_approval", False)
                 and tool_def.name not in self._approved_tools

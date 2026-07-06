@@ -399,6 +399,7 @@ def _darwin_session(moderation: Any) -> Any:
     session._hook_runner = None
     session._darwin_pending_tool_approval = []
     session._moderation_guard = moderation
+    session._persona_profile = None
     return session
 
 
