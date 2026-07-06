@@ -625,7 +625,15 @@ Emit retry events (spine-compatible once S-3 lands).
 **Acceptance:** flaky-mock test — two transient failures then success
 completes the iteration; FATAL aborts immediately; budgets respected.
 
-#### R-2 — Tool-role message protocol — M 🟥 llmcore + 🟦 wairu *(absorbs C2 second half; do before F1 GA)*
+#### R-2 — Tool-role message protocol — M 🟥 llmcore + 🟦 wairu *(absorbs C2 second half; do before F1 GA)* — ✅ Done (2026-07-06, llmcore `617d59c`+`94e7738`+`c2d7ed8`+`0b4b078`, wairu `40baed2`+`7907a2f`)
+
+> **Status note:** wairu detection requires the chat entries to *explicitly*
+> declare `extra_messages` (a `**provider_kwargs` catch-all does not count)
+> plus the `Message.tool_call_id`/`.tool_calls` fields — pydantic v2 removes
+> field defaults from the class namespace, so the probe reads
+> `Message.model_fields`, not `hasattr`. Guarded by `[wairu.protocol]
+> tool_role = "auto"|"off"` (default auto); legacy backends keep the
+> byte-identical user-role text path.
 
 Gate: `llmcore/models.py:80` `Message.content: str`; wairu feeds results back
 as a user message (`format_tool_results_as_message`,
