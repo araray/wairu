@@ -726,6 +726,18 @@ class REPLCommandHandler:
                 last_turn += f" · est ${tally.turn_cost_usd:.4f}"
             table.add_row("Last turn", last_turn)
 
+        # S-3: per-turn attributed cost from the correlation tracker —
+        # shown only when attribution data exists for the latest turn.
+        attributed = self._last_turn_attribution()
+        if attributed is not None:
+            turn_no, stats = attributed
+            table.add_row(
+                f"Turn {turn_no} — attributed",
+                f"{stats.get('call_count', 0)} call(s) · "
+                f"{stats.get('total_tokens') or 0:,} tokens · "
+                f"${stats.get('total_cost_usd') or 0.0:.4f}",
+            )
+
         llmcore = getattr(self.session, "_llmcore", None)
         session_id = getattr(self.session, "llmcore_session_id", None)
 
@@ -841,6 +853,32 @@ class REPLCommandHandler:
         dispatcher = getattr(self.session, "_tool_dispatcher", None)
         tally = getattr(dispatcher, "usage_tally", None)
         return tally if isinstance(tally, UsageTally) else None
+
+    def _last_turn_attribution(self) -> Optional[tuple[int, dict[str, Any]]]:
+        """S-3 attributed stats for the latest turn, or ``None``.
+
+        ``None`` unless the session tracked turn correlation ids AND the
+        correlation cost tracker holds data for the latest turn's id.
+        Type-checked so ``MagicMock`` session doubles degrade to no row;
+        never raises.
+        """
+        try:
+            from wairu.sessions.correlation import cost_summary_by_correlation
+
+            turn_ids = getattr(self.session, "_turn_correlation_ids", None)
+            if not isinstance(turn_ids, dict) or not turn_ids:
+                return None
+            summary = cost_summary_by_correlation()
+            if not summary:
+                return None
+            turn_no = max(turn_ids)
+            stats = summary.get(turn_ids[turn_no])
+            if not isinstance(stats, dict):
+                return None
+            return turn_no, stats
+        except Exception as e:
+            logger.debug("Correlation attribution unavailable: %s", e)
+            return None
 
     async def _get_long_term_memory(self) -> Any:
         """The session-shared LongTermMemory, or ``None`` when disabled."""

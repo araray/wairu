@@ -11,11 +11,15 @@ Covers:
   iteration's correlation id (fly-<session>-i<n>) and the result dict
   records it.
 - No-llmcore-support path: everything still works as a no-op.
+- Cost attribution: record_attribution / cost_summary_by_correlation
+  round-trips through llmcore's in-memory CostTracker; the dispatcher
+  attributes metered calls; fly and /cost surface the totals.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -283,3 +287,174 @@ class TestFlyIterationCorrelation:
 
         assert result["phase"] == "stub"
         assert result["correlation_id"] == "fly-corr-test-i1"
+
+
+# ---------------------------------------------------------------------------
+# Cost attribution (S-3 part 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fresh_tracker(monkeypatch):
+    """Reset the module-level attribution tracker to a fresh in-memory one."""
+    monkeypatch.setattr(correlation, "_tracker", correlation._TRACKER_UNSET)
+
+
+class TestCostAttribution:
+    def test_roundtrip_by_correlation_id(self, fresh_tracker):
+        with correlation_scope("corr-a"):
+            correlation.record_attribution(
+                provider="openai",
+                model="gpt-4o",
+                input_tokens=1000,
+                output_tokens=500,
+                session_id="s1",
+            )
+        with correlation_scope("corr-b"):
+            correlation.record_attribution(
+                provider="openai",
+                model="gpt-4o",
+                input_tokens=200,
+                output_tokens=100,
+            )
+
+        summary = correlation.cost_summary_by_correlation()
+        assert summary["corr-a"]["call_count"] == 1
+        assert summary["corr-a"]["total_tokens"] == 1500
+        assert summary["corr-a"]["total_cost_usd"] > 0
+        assert summary["corr-b"]["total_tokens"] == 300
+
+    def test_noop_without_active_correlation_id(self, fresh_tracker):
+        correlation.record_attribution(
+            provider="openai", model="gpt-4o", input_tokens=10, output_tokens=5
+        )
+        assert correlation.cost_summary_by_correlation() == {}
+
+    def test_noop_without_s3_capable_llmcore(self, monkeypatch):
+        """Older llmcore (no summary_by_correlation) → everything no-ops."""
+        monkeypatch.setattr(correlation, "_tracker", None)
+        with correlation_scope("corr-x"):
+            correlation.record_attribution(
+                provider="p", model="m", input_tokens=1, output_tokens=1
+            )
+        assert correlation.cost_summary_by_correlation() == {}
+
+    def test_dispatcher_metered_call_is_attributed(self, fresh_tracker, make_mock_llmcore):
+        """ToolDispatcher._record_usage feeds the correlation tracker."""
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+
+        dispatcher = ToolDispatcher(
+            make_mock_llmcore(), "sess-1", provider="openai", model="gpt-4o"
+        )
+        usage = SimpleNamespace(
+            prompt_tokens=100, completion_tokens=50, provider="openai", model="gpt-4o"
+        )
+        with correlation_scope("corr-disp"):
+            dispatcher._record_usage(usage)
+
+        summary = correlation.cost_summary_by_correlation()
+        assert summary["corr-disp"]["call_count"] == 1
+        assert summary["corr-disp"]["total_tokens"] == 150
+
+    def test_dispatcher_unmetered_call_is_not_attributed(
+        self, fresh_tracker, make_mock_llmcore
+    ):
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+
+        dispatcher = ToolDispatcher(make_mock_llmcore(), "sess-1")
+        with correlation_scope("corr-disp"):
+            dispatcher._record_usage(SimpleNamespace(prompt_tokens=None, completion_tokens=None))
+
+        assert correlation.cost_summary_by_correlation() == {}
+
+
+class TestFlyAttributionSurfacing:
+    def test_iteration_lines_join_results_to_summary(self, fresh_tracker):
+        from wairu.cli.commands.fly import _iteration_attribution_lines
+
+        with correlation_scope("fly-s-i1"):
+            correlation.record_attribution(
+                provider="openai", model="gpt-4o", input_tokens=1000, output_tokens=500
+            )
+
+        lines = _iteration_attribution_lines(
+            [
+                {"iteration": 1, "correlation_id": "fly-s-i1"},
+                {"iteration": 2, "correlation_id": "fly-s-i2"},  # no data → no line
+                {"iteration": 3},  # no id → no line
+            ]
+        )
+        assert len(lines) == 1
+        assert lines[0].startswith("Iteration 1: 1 call(s)")
+        assert "1,500 tokens" in lines[0]
+
+    def test_iteration_lines_empty_without_tracker(self, monkeypatch):
+        from wairu.cli.commands.fly import _iteration_attribution_lines
+
+        monkeypatch.setattr(correlation, "_tracker", None)
+        assert _iteration_attribution_lines([{"iteration": 1, "correlation_id": "x"}]) == []
+
+    def test_display_completion_shows_lines_only_when_present(self, capsys):
+        from datetime import datetime, timezone
+
+        from wairu.cli.commands.fly import _display_completion
+
+        _display_completion(
+            1,
+            0.01,
+            datetime.now(timezone.utc),
+            attribution_lines=["Iteration 1: 2 call(s) · 1,500 tokens · $0.0100"],
+        )
+        out = capsys.readouterr().out
+        assert "Per-iteration cost" in out
+        assert "Iteration 1: 2 call(s)" in out
+
+        _display_completion(1, 0.01, datetime.now(timezone.utc), attribution_lines=[])
+        assert "Per-iteration cost" not in capsys.readouterr().out
+
+
+class TestCostCommandAttributionLine:
+    @staticmethod
+    def _handler(session_extra: dict[str, Any]) -> Any:
+        from wairu.repl.commands import REPLCommandHandler
+
+        session = MagicMock()
+        session.get_session_info.return_value = {
+            "session_id": "s",
+            "turn_count": 2,
+            "tokens_used": 0,
+            "provider": "mock",
+            "model": "mock-model",
+        }
+        session._llmcore = None
+        for key, value in session_extra.items():
+            setattr(session, key, value)
+        return REPLCommandHandler(session)
+
+    @pytest.mark.asyncio
+    async def test_cost_shows_attributed_turn_line(self, fresh_tracker, capsys):
+        with correlation_scope("repl-s-t2"):
+            correlation.record_attribution(
+                provider="openai", model="gpt-4o", input_tokens=100, output_tokens=50
+            )
+        handler = self._handler({"_turn_correlation_ids": {1: "repl-s-t1", 2: "repl-s-t2"}})
+
+        assert await handler.handle("/cost") is True
+        out = capsys.readouterr().out
+        assert "Turn 2 — attributed" in out
+        assert "150 tokens" in out
+
+    @pytest.mark.asyncio
+    async def test_cost_omits_line_without_attribution_data(self, fresh_tracker, capsys):
+        handler = self._handler({"_turn_correlation_ids": {1: "repl-s-t1"}})
+
+        assert await handler.handle("/cost") is True
+        assert "attributed" not in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_cost_tolerates_mock_session_without_turn_ids(self, fresh_tracker, capsys):
+        """MagicMock _turn_correlation_ids (not a dict) degrades to no row."""
+        handler = self._handler({})
+
+        assert await handler.handle("/cost") is True
+        assert "attributed" not in capsys.readouterr().out

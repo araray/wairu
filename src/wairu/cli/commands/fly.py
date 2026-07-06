@@ -721,6 +721,10 @@ async def _run_autonomous(
             goal_status=goal_status,
             solver=solver,
             usage=usage_tally,
+            # S-3: best-effort per-iteration cost attribution (empty unless
+            # llmcore's CostTracker supports summary_by_correlation AND
+            # attributed usage was recorded this run).
+            attribution_lines=_iteration_attribution_lines(iteration_results),
         )
 
         # Export transcript
@@ -983,6 +987,42 @@ async def _handle_escalation(
             signal.signal(signal.SIGINT, custom_handler)
 
 
+def _iteration_attribution_lines(iteration_results: list[dict]) -> list[str]:
+    """Best-effort per-iteration cost lines from S-3 correlation attribution.
+
+    Joins each iteration's ``correlation_id`` (stamped by
+    ``AutonomousSession.run_iteration``) against the correlation cost
+    summary.  Empty when llmcore's ``CostTracker`` lacks
+    ``summary_by_correlation`` or when no attributed usage was recorded —
+    the completion summary then renders exactly as before.
+    """
+    try:
+        from wairu.sessions.correlation import cost_summary_by_correlation
+
+        summary = cost_summary_by_correlation()
+    except Exception as exc:
+        logger.debug("Correlation attribution unavailable: %s", exc)
+        return []
+    if not summary:
+        return []
+
+    lines: list[str] = []
+    for result in iteration_results:
+        if not isinstance(result, dict):
+            continue
+        correlation_id = result.get("correlation_id")
+        stats = summary.get(correlation_id) if correlation_id else None
+        if not stats:
+            continue
+        lines.append(
+            f"Iteration {result.get('iteration', '?')}: "
+            f"{stats.get('call_count', 0)} call(s) · "
+            f"{stats.get('total_tokens') or 0:,} tokens · "
+            f"${stats.get('total_cost_usd') or 0.0:.4f}"
+        )
+    return lines
+
+
 def _display_completion(
     iterations: int,
     total_cost: float,
@@ -993,6 +1033,7 @@ def _display_completion(
     goal_status: Optional[dict[str, Any]] = None,
     solver: Optional[Any] = None,
     usage: Optional[Any] = None,
+    attribution_lines: Optional[list[str]] = None,
 ) -> None:
     """Display completion summary.
 
@@ -1007,6 +1048,8 @@ def _display_completion(
         usage: Optional :class:`~wairu.sessions.usage.UsageTally` with the
             session's accumulated token usage (F12); anything else (or no
             metered calls) is ignored.
+        attribution_lines: Optional S-3 per-iteration cost lines (see
+            :func:`_iteration_attribution_lines`); empty/None adds nothing.
     """
     duration = datetime.now(timezone.utc) - start_time
 
@@ -1064,6 +1107,14 @@ def _display_completion(
             pass
 
     console.print(table)
+
+    # S-3: per-iteration cost attribution — shown (and logged) only when
+    # correlation-attributed usage exists for this run.
+    if attribution_lines:
+        console.print("\n[bold]Per-iteration cost (correlation attribution)[/bold]")
+        for line in attribution_lines:
+            logger.info(line)
+            console.print(f"[dim]{line}[/dim]")
 
 
 def _load_early_config(config_path: Optional[Path]) -> dict:

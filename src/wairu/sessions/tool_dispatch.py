@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from wairu.sessions.hooks import HookRunner
     from wairu.sessions.undo import UndoManager
 
+from wairu.sessions import correlation
 from wairu.sessions.context_window import (
     ContextWindowPolicy,
     HistoryTurn,
@@ -1579,6 +1580,16 @@ class ToolDispatcher:
             getattr(usage, "model", None),
         )
         self._usage_tally.record_call(prompt_tokens, completion_tokens, cost_usd=cost)
+        # S-3: best-effort per-correlation attribution.  No-op unless a
+        # correlation scope is active (fly iteration / REPL turn) AND
+        # llmcore ships the S-3-capable CostTracker; never raises.
+        correlation.record_attribution(
+            provider=getattr(usage, "provider", None) or self._provider,
+            model=getattr(usage, "model", None) or self._model,
+            input_tokens=prompt_tokens,
+            output_tokens=completion_tokens,
+            session_id=self._session_id,
+        )
 
     async def _record_usage_from_context_info(self) -> None:
         """Record usage from llmcore's per-session introspection cache (F12).
