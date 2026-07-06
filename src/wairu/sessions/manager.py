@@ -396,6 +396,9 @@ class AutonomousSession:
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
         # lazily on first dispatcher turn and closed in close().
         self._mcp_sources: list[Any] = []
+        # F8: Grimoire rune tool sources built from [wairu.grimoire.skills];
+        # loaded lazily on first dispatcher turn and closed in close().
+        self._grimoire_sources: list[Any] = []
 
         # Tool approval whitelist — populated by ``approve_tool()`` when
         # the user grants permission through the escalation UI.
@@ -588,8 +591,9 @@ class AutonomousSession:
             provider=self.provider,
             model=self.model,
             tools=tools,
-            # F1: MCP-backed tools join the bus as PR-1 sources.
-            sources=self._build_mcp_sources() or None,
+            # F1 + F8: MCP-backed tools and Grimoire rune skills join the bus
+            # as PR-1 sources.
+            sources=(self._build_mcp_sources() + self._build_grimoire_sources()) or None,
             approval_callback=self._request_tool_approval,
             defer_pending_approvals=True,
             retry_policy=self._resilience_policy(),
@@ -646,6 +650,25 @@ class AutonomousSession:
             logger.warning("MCP tool sources skipped: %s", e)
             self._mcp_sources = []
         return list(self._mcp_sources)
+
+    def _build_grimoire_sources(self) -> list[Any]:
+        """Construct Grimoire rune tool sources from ``[wairu.grimoire.skills]`` (F8).
+
+        Sources load their repo lazily on the first dispatcher turn, so this
+        never touches disk; with skills disabled (the default) it returns
+        ``[]`` and the session behaves exactly as before.  Never raises — a
+        broken grimoire config degrades to no rune tools with a warning.
+        """
+        try:
+            from wairu.plugins.grimoire_runes import build_rune_sources
+
+            self._grimoire_sources = list(
+                build_rune_sources(self._wairu_config_section("grimoire"))
+            )
+        except Exception as e:
+            logger.warning("Grimoire rune tool sources skipped: %s", e)
+            self._grimoire_sources = []
+        return list(self._grimoire_sources)
 
     async def _init_llmcore(self) -> None:
         """Initialize LLMCore for LLM calls."""
@@ -3023,13 +3046,14 @@ class AutonomousSession:
                 logger.debug(f"Error stopping ResourceMonitor: {e}")
             self._resource_monitor = None
 
-        # Disconnect MCP servers (F1)
-        for source in self._mcp_sources:
+        # Disconnect MCP servers (F1) and release Grimoire rune sources (F8)
+        for source in (*self._mcp_sources, *getattr(self, "_grimoire_sources", [])):
             try:
                 await source.close()
             except Exception as e:
-                logger.debug(f"Error closing MCP source {source!r}: {e}")
+                logger.debug(f"Error closing tool source {source!r}: {e}")
         self._mcp_sources = []
+        self._grimoire_sources = []
 
         # Shutdown plugins
         if self._plugin_registry is not None:

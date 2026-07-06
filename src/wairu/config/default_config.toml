@@ -360,6 +360,17 @@ procedural_max_tool_risk = ""
 procedural_tags = []
 procedural_prompt_context = true
 
+# F8 skills & recipes: consume Grimoire runes as tools and rituals as recipes.
+# This is the reverse of register_plugin_tools — Wairu reads the skill contracts
+# defined in the Grimoire repo above. Runes are CONTRACT-ONLY (no executable
+# binding), so they are surfaced as descriptions via a read-only "skill_describe"
+# tool and the /skills REPL command — never as executable per-command tools.
+# Requires [wairu.grimoire] enabled AND a repo_path. Disabled by default.
+[wairu.grimoire.skills]
+enabled = false
+# Optional rune tag filter (empty = all runes in the repo).
+tags = []
+
 # -----------------------------------------------------------------------------
 # Personas & profiles (F7): named bundles of prompt, model tier, and toolset
 # -----------------------------------------------------------------------------
