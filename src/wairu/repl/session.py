@@ -43,6 +43,18 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 
+def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge TOML config dictionaries."""
+    merged = dict(base)
+    for key, value in override.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _merge_config(existing, value)
+        else:
+            merged[key] = value
+    return merged
+
+
 class REPLSession:
     """
     REPL Session Manager.
@@ -931,27 +943,13 @@ class REPLSession:
         LLMCore handles all configuration loading internally via confy,
         supporting multiple sources (defaults, files, environment variables).
         """
-        # First, load raw config for session info and logging
-        self._config = {}
-        if self.config_path and self.config_path.exists():
-            try:
-                import tomllib
-            except ImportError:
-                try:
-                    import tomli as tomllib
-                except ImportError:
-                    tomllib = None
-
-            if tomllib:
-
-                def _read_toml(path: Path) -> dict:
-                    with open(path, "rb") as f:
-                        return tomllib.load(f)
-
-                try:
-                    self._config = await asyncio.to_thread(_read_toml, self.config_path)
-                except Exception as e:
-                    logger.debug(f"Failed to load raw config: {e}")
+        # First, load the effective wairu config for session info and the
+        # [wairu.hooks]/[wairu.router]/[wairu.budget]/... feature seams.
+        # Mirrors AutonomousSession._load_runtime_config: packaged defaults
+        # overlaid with the explicit --config file, or with the user config
+        # (~/.config/wairu/config.toml — created by `wairu init`) when no
+        # --config was given, so the REPL honors the same settings as fly.
+        self._config = await asyncio.to_thread(self._read_effective_config)
 
         try:
             from llmcore.api import LLMCore
@@ -979,6 +977,28 @@ class REPLSession:
             logger.warning(f"Failed to initialize LLMCore: {e}")
             self._llmcore = None
             self._config = {}
+
+    def _read_effective_config(self) -> dict[str, Any]:
+        """Resolve the effective wairu config dict (never raises).
+
+        Packaged defaults overlaid with the explicit ``--config`` file when
+        one was given, otherwise with the user config file — the same
+        resolution chain as ``AutonomousSession._load_runtime_config``.
+        """
+        config: dict[str, Any] = {}
+        try:
+            import tomllib
+
+            from wairu.config import get_user_config_path, load_default_config
+
+            config = load_default_config()
+            config_path = self.config_path or get_user_config_path()
+            if config_path and Path(config_path).exists():
+                with Path(config_path).open("rb") as file:
+                    config = _merge_config(config, tomllib.load(file))
+        except Exception as e:
+            logger.debug(f"Failed to load raw config: {e}")
+        return config
 
     async def _init_llmcore(self) -> None:
         """

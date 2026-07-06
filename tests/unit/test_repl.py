@@ -138,6 +138,46 @@ class TestREPLSession:
         session._chat.assert_called_once_with("Hello, how are you?")
 
 
+class TestREPLConfigResolution:
+    """The REPL resolves config exactly like fly: defaults + (--config OR
+    the user config file created by `wairu init`)."""
+
+    def test_no_cli_config_falls_back_to_user_config(self, tmp_path, monkeypatch):
+        user_cfg = tmp_path / "config.toml"
+        user_cfg.write_text('[wairu.hooks]\npre_tool = "exit 1"\n', encoding="utf-8")
+        monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user_cfg)
+
+        session = REPLSession(config_path=None, enable_tui=False)
+        config = session._read_effective_config()
+
+        # The user config's hooks section is honored without --config …
+        assert config["wairu"]["hooks"]["pre_tool"] == "exit 1"
+        # … layered on top of the packaged defaults.
+        assert config["wairu"]["memory"]["long_term"] is False
+
+    def test_explicit_cli_config_replaces_user_config(self, tmp_path, monkeypatch):
+        user_cfg = tmp_path / "user.toml"
+        user_cfg.write_text('[wairu.hooks]\npre_tool = "exit 1"\n', encoding="utf-8")
+        cli_cfg = tmp_path / "cli.toml"
+        cli_cfg.write_text("[wairu.budget]\nwarn_usd = 5.0\n", encoding="utf-8")
+        monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user_cfg)
+
+        session = REPLSession(config_path=cli_cfg, enable_tui=False)
+        config = session._read_effective_config()
+
+        assert config["wairu"]["budget"]["warn_usd"] == 5.0
+        # An explicit --config replaces (not layers over) the user config.
+        assert "pre_tool" not in config["wairu"]["hooks"]
+
+    def test_missing_files_degrade_to_packaged_defaults(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "wairu.config.get_user_config_path", lambda: tmp_path / "nope.toml"
+        )
+        session = REPLSession(config_path=None, enable_tui=False)
+        config = session._read_effective_config()
+        assert config["wairu"]["default_provider"] == "ollama"
+
+
 class TestREPLCommandHandler:
     """Test REPL command handler."""
 
