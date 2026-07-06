@@ -37,7 +37,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from wairu.sessions.approval_policy import build_approval_callback
-from wairu.sessions.tool_dispatch import ApprovalCallback, ToolDispatcher, ToolTurnResult
+from wairu.sessions.tool_dispatch import (
+    ApprovalCallback,
+    ToolDispatcher,
+    ToolTurnResult,
+    tool_role_mode_from_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +121,12 @@ def print_command(
         model or wairu_config.get("default_model") or llmcore_config.get("default_model")
     )
 
+    # R-2: [wairu.protocol] tool_role guard ("auto" default).
+    protocol_section = (
+        wairu_config.get("protocol", {}) if isinstance(wairu_config, dict) else {}
+    )
+    tool_role = tool_role_mode_from_config(protocol_section)
+
     try:
         return asyncio.run(
             _run_headless(
@@ -125,6 +136,7 @@ def print_command(
                 model=effective_model,
                 output_format=output_format,
                 approval_callback=approval_callback,
+                tool_role=tool_role,
             )
         )
     except KeyboardInterrupt:
@@ -143,6 +155,7 @@ async def _run_headless(
     model: Optional[str],
     output_format: str,
     approval_callback: ApprovalCallback,
+    tool_role: str = "auto",
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -170,6 +183,8 @@ async def _run_headless(
             # Single-turn mode: feed denials back so the model can still
             # produce a final answer within this turn (REPL semantics).
             defer_pending_approvals=False,
+            # R-2: [wairu.protocol] tool_role guard ("auto" default).
+            tool_role=tool_role,
         )
 
         try:

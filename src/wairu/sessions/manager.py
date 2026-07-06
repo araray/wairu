@@ -28,6 +28,7 @@ from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     convert_tools_to_llmcore,
     execute_tool,
+    tool_role_mode_from_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -563,6 +564,8 @@ class AutonomousSession:
             context_window=self._context_window_policy(),
             # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
             hooks=self._hook_runner,
+            # R-2: [wairu.protocol] tool_role guard ("auto" default).
+            tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
         )
 
     def get_usage_tally(self) -> Optional[Any]:

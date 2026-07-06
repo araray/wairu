@@ -27,7 +27,7 @@ from rich.console import Console
 
 from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
-from wairu.sessions.tool_dispatch import ToolDispatcher
+from wairu.sessions.tool_dispatch import ToolDispatcher, tool_role_mode_from_config
 from wairu.tui.components import (
     StreamRenderer,
     create_diff_panel,
@@ -428,6 +428,8 @@ class REPLSession:
                 undo_manager=self._undo_manager,
                 # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
                 hooks=self._hook_runner,
+                # R-2: [wairu.protocol] tool_role guard ("auto" default).
+                tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
             )
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:
@@ -567,6 +569,16 @@ class REPLSession:
                     console.print(f"[yellow]⚠ {message}[/yellow]")
         except Exception as e:
             logger.debug(f"Usage footer skipped: {e}")
+
+    def _wairu_config_section(self, name: str) -> dict[str, Any]:
+        """Return a nested ``[wairu.<name>]`` config section (missing → ``{}``)."""
+        if not isinstance(self._config, dict):
+            return {}
+        wairu_section = self._config.get("wairu", {})
+        if not isinstance(wairu_section, dict):
+            return {}
+        section = wairu_section.get(name, {})
+        return section if isinstance(section, dict) else {}
 
     def _build_budget_watcher(self) -> Optional[Any]:
         """Build the ``[wairu.budget]`` watcher (F12); ``None`` = disabled.

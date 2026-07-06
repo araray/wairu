@@ -146,6 +146,19 @@ base_delay = 1.0
 max_delay = 30.0
 
 # -----------------------------------------------------------------------------
+# LLM message protocol (R-2)
+# -----------------------------------------------------------------------------
+[wairu.protocol]
+# How tool results are fed back to the model after tool execution.
+#   "auto" (default): use native tool-role messages (an assistant message
+#           carrying the round's tool_calls plus one role="tool" result per
+#           call, paired by tool_call_id) whenever the installed llmcore
+#           supports them; otherwise fall back to the legacy user-role text
+#           block automatically.
+#   "off":  always use the legacy user-role text block.
+tool_role = "auto"
+
+# -----------------------------------------------------------------------------
 # Budget warnings (F12): one-shot alerts when session usage crosses a threshold
 # -----------------------------------------------------------------------------
 [wairu.budget]
