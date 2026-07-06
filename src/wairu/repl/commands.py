@@ -967,6 +967,296 @@ class REPLCommandHandler:
             console.print(f"[red]Memory operation failed: {e}[/red]")
         return True
 
+    @command(
+        "skills",
+        help=(
+            "List Grimoire skills (runes) & recipes (rituals) (F8)\n"
+            "/skills               List available skills and recipes\n"
+            "/skills show <rune>   Show a skill's command contracts\n"
+            "/skills run <ritual>  Run a recipe (per-step, with confirmation)"
+        ),
+    )
+    async def _cmd_skills(self, args: str) -> bool:
+        """List / inspect / run Grimoire skills & recipes (F8).
+
+        Requires ``[wairu.grimoire.skills] enabled = true`` (which needs
+        ``[wairu.grimoire]`` enabled with a ``repo_path``); when disabled,
+        prints how to enable instead of failing.
+        """
+        source = self._grimoire_skill_source()
+        if source is None:
+            console.print(
+                "[yellow]Grimoire skills are disabled.[/yellow] Enable them with "
+                "[cyan]enabled = true[/cyan] under "
+                "[cyan]\\[wairu.grimoire.skills][/cyan] (needs "
+                "[cyan]\\[wairu.grimoire][/cyan] enabled + a repo_path)."
+            )
+            return True
+
+        parts = args.strip().split(maxsplit=1)
+        action = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        # Trigger the source's lazy repo load off the event loop.
+        try:
+            await asyncio.to_thread(source.get_tool_definitions)
+        except Exception as e:
+            console.print(f"[red]Failed to load grimoire skills: {e}[/red]")
+            return True
+
+        if not action:
+            return self._skills_list(source)
+        if action == "show":
+            return self._skills_show(source, rest)
+        if action == "run":
+            return await self._skills_run(source, rest)
+        console.print(
+            "[dim]Usage: /skills | /skills show <rune> | /skills run <ritual>[/dim]"
+        )
+        return True
+
+    def _grimoire_skill_source(self) -> Any:
+        """The session's grimoire rune source, or ``None`` when unavailable."""
+        sources = getattr(self.session, "_grimoire_sources", None) or []
+        for source in sources:
+            if getattr(source, "name", "") == "grimoire-skills":
+                return source
+        return None
+
+    def _skills_list(self, source: Any) -> bool:
+        """Render the runes + rituals catalog for ``/skills`` with no args."""
+        runes = source.list_runes()
+        rituals = source.list_rituals()
+        if not runes and not rituals:
+            console.print(
+                "[dim]No skills or recipes found in the grimoire repo "
+                f"(state: {getattr(source, 'state', 'unknown')})[/dim]"
+            )
+            return True
+
+        risk_styles = {"medium": "yellow", "high": "red"}
+        if runes:
+            table = Table(title=f"Skills — runes ({len(runes)})", box=None)
+            table.add_column("Skill", style="cyan")
+            table.add_column("Name")
+            table.add_column("Cmds", justify="right")
+            table.add_column("Risk")
+            table.add_column("Description")
+            from wairu.plugins.grimoire_runes import rune_risk_floor
+
+            for rune in runes:
+                risk = rune_risk_floor(getattr(rune, "risk_level", None))
+                style = risk_styles.get(risk, "white")
+                description = " ".join(str(getattr(rune, "description", "") or "").split())
+                if len(description) > 50:
+                    description = description[:47] + "..."
+                table.add_row(
+                    str(rune.id),
+                    str(rune.name),
+                    str(len(getattr(rune, "commands", []))),
+                    f"[{style}]{risk}[/{style}]",
+                    description,
+                )
+            console.print()
+            console.print(table)
+
+        if rituals:
+            table = Table(title=f"Recipes — rituals ({len(rituals)})", box=None)
+            table.add_column("Recipe", style="cyan")
+            table.add_column("Name")
+            table.add_column("Steps", justify="right")
+            table.add_column("Description")
+            for ritual in rituals:
+                description = " ".join(str(getattr(ritual, "description", "") or "").split())
+                if len(description) > 50:
+                    description = description[:47] + "..."
+                table.add_row(
+                    str(ritual.id),
+                    str(ritual.name),
+                    str(len(getattr(ritual, "steps", []))),
+                    description,
+                )
+            console.print()
+            console.print(table)
+
+        console.print(
+            "[dim]Contract-only: skills describe capabilities — act via your "
+            "tools. /skills show <rune> · /skills run <ritual>[/dim]\n"
+        )
+        return True
+
+    def _skills_show(self, source: Any, rune_id: str) -> bool:
+        """Render one rune's command contracts for ``/skills show``."""
+        if not rune_id:
+            console.print("[dim]Usage: /skills show <rune>[/dim]")
+            return True
+        rune = source.get_rune(rune_id)
+        if rune is None:
+            available = ", ".join(str(r.id) for r in source.list_runes()) or "(none)"
+            console.print(f"[red]Unknown skill '{rune_id}'[/red]")
+            console.print(f"[dim]Available: {available}[/dim]")
+            return True
+
+        from wairu.plugins.grimoire_runes import rune_command_to_definition
+
+        async def _noop(**_kwargs: Any) -> Any:  # handler placeholder (never run)
+            return None
+
+        header = [f"[bold]{rune.name}[/bold] [dim]({rune.id})[/dim]"]
+        if getattr(rune, "description", None):
+            header.append(str(rune.description))
+        perms = [str(getattr(p, "value", p)) for p in (getattr(rune, "permissions", None) or [])]
+        if perms:
+            header.append(f"[dim]permissions: {', '.join(perms)}[/dim]")
+        console.print(Panel("\n".join(header), border_style="blue"))
+
+        commands = list(getattr(rune, "commands", []))
+        if not commands:
+            console.print("[dim]This skill declares no commands[/dim]")
+            return True
+
+        table = Table(title=f"Commands ({len(commands)})", box=None)
+        table.add_column("Tool", style="cyan")
+        table.add_column("Risk")
+        table.add_column("Approval")
+        table.add_column("Params")
+        table.add_column("Summary")
+        risk_styles = {"medium": "yellow", "high": "red"}
+        for command_spec in commands:
+            definition = rune_command_to_definition(rune, command_spec, _noop)
+            style = risk_styles.get(definition.risk_level, "white")
+            params = ", ".join(
+                (definition.parameters.get("properties") or {}).keys()
+            ) or "(none)"
+            summary = " ".join(str(getattr(command_spec, "summary", "") or "").split())
+            if len(summary) > 44:
+                summary = summary[:41] + "..."
+            approval = (
+                "[yellow]⚠ ask[/yellow]"
+                if definition.requires_approval
+                else "[green]auto[/green]"
+            )
+            table.add_row(
+                str(definition.name),
+                f"[{style}]{definition.risk_level}[/{style}]",
+                approval,
+                params,
+                summary,
+            )
+        console.print()
+        console.print(table)
+        console.print(
+            "[dim]Contract-only: these are capability descriptions, not "
+            "executable tools.[/dim]\n"
+        )
+        return True
+
+    async def _skills_run(self, source: Any, ritual_id: str) -> bool:
+        """Run a ritual recipe step-by-step for ``/skills run`` (F8).
+
+        Rituals *conjure* spells (they produce prompt text) — no ritual step
+        maps to a tool execution, so there is nothing here to approval-gate at
+        the tool level.  A single confirmation gates the whole run; each step's
+        conjured output is then displayed.
+        """
+        if not ritual_id:
+            console.print("[dim]Usage: /skills run <ritual>[/dim]")
+            return True
+        ritual = source.get_ritual(ritual_id)
+        if ritual is None:
+            available = ", ".join(str(r.id) for r in source.list_rituals()) or "(none)"
+            console.print(f"[red]Unknown recipe '{ritual_id}'[/red]")
+            console.print(f"[dim]Available: {available}[/dim]")
+            return True
+        evaluator = source.ritual_evaluator()
+        if evaluator is None:
+            console.print("[red]Ritual evaluator unavailable[/red]")
+            return True
+
+        try:
+            plan = await asyncio.to_thread(evaluator.dry_run, ritual)
+        except Exception as e:
+            console.print(f"[red]Failed to inspect recipe: {e}[/red]")
+            return True
+
+        table = Table(title=f"Recipe plan — {ritual.name} ({len(plan.steps)} steps)", box=None)
+        table.add_column("#", style="cyan", justify="right")
+        table.add_column("Step")
+        table.add_column("Spell")
+        table.add_column("When", style="dim")
+        table.add_column("Capture", style="dim")
+        for i, step in enumerate(plan.steps, 1):
+            spell = step.spell_id or "[dim](none)[/dim]"
+            if step.spell_id and not step.spell_found:
+                spell = f"[red]{step.spell_id} (missing)[/red]"
+            table.add_row(
+                str(i),
+                str(step.step_id),
+                spell,
+                str(step.condition or ""),
+                str(step.output_capture or ""),
+            )
+        console.print()
+        console.print(table)
+
+        if not plan.ok:
+            console.print(
+                f"[red]Cannot run: missing spell(s) {', '.join(plan.missing_spells)}[/red]\n"
+            )
+            return True
+
+        if not await self._confirm(f"Run recipe '{ritual.id}' ({len(plan.steps)} steps)?"):
+            console.print("[dim]Recipe run cancelled[/dim]\n")
+            return True
+
+        defaults: dict[str, Any] = {}
+        repo = getattr(source, "repo", None)
+        if repo is not None:
+            try:
+                defaults = dict(repo.default_vars())
+            except Exception:
+                defaults = {}
+        try:
+            results = await asyncio.to_thread(evaluator.evaluate, ritual, {}, defaults)
+        except Exception as e:
+            console.print(f"[red]Recipe run failed: {e}[/red]\n")
+            return True
+
+        console.print()
+        for step in results:
+            if step.skipped:
+                console.print(
+                    f"[dim]• {step.step_id}: skipped ({step.skip_reason})[/dim]"
+                )
+                continue
+            if step.conjured is None:
+                console.print(f"[dim]• {step.step_id}: no spell (no-op)[/dim]")
+                continue
+            console.print(f"[green]• {step.step_id}[/green] → spell [cyan]{step.spell_id}[/cyan]")
+            try:
+                text = step.conjured.to_text()
+            except Exception:
+                text = ""
+            preview = "\n".join(text.splitlines()[:8])
+            if preview.strip():
+                console.print(Panel(preview, border_style="dim", expand=False))
+        console.print(
+            "[dim]Recipe conjured prompt text only (no tools ran).[/dim]\n"
+        )
+        return True
+
+    async def _confirm(self, question: str) -> bool:
+        """Ask a yes/no question via the session prompt; ``False`` when unavailable."""
+        prompt_session = getattr(self.session, "_prompt_session", None)
+        if prompt_session is None or not hasattr(prompt_session, "prompt_async"):
+            console.print("[yellow]Cannot confirm interactively — aborting[/yellow]")
+            return False
+        try:
+            answer = await prompt_session.prompt_async(f"{question} [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return str(answer).strip().lower() in ("y", "yes")
+
     def _dispatcher_usage_tally(self) -> Any:
         """The live dispatcher's :class:`UsageTally`, or ``None`` (F12).
 
