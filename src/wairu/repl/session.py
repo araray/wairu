@@ -27,6 +27,7 @@ from rich.console import Console
 
 from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
+from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.tool_dispatch import ToolDispatcher, tool_role_mode_from_config
 from wairu.tui.components import (
     StreamRenderer,
@@ -121,6 +122,9 @@ class REPLSession:
         self._running = False
         self._turn_count = 0
         self._tokens_used = 0
+        # S-3: correlation id of each turn this run (turn number → id);
+        # read back by /cost for per-turn attribution.
+        self._turn_correlation_ids: dict[int, str] = {}
         # F6: tool names used this run (for the episodic memory) and the
         # once-only guard for session-end capture.
         self._tools_used: set[str] = set()
@@ -295,8 +299,15 @@ class REPLSession:
             renderer.start()
 
         try:
-            # Run cognitive cycle iteration
-            response = await self._run_cognitive_cycle(message, route=route)
+            # S-3: scope this turn under ONE correlation id so events and
+            # cost records emitted anywhere inside it (llmcore, semantiscan,
+            # tool execution) can be attributed back to the turn.  No-op on
+            # environments without llmcore.shared_events.
+            correlation_id = f"repl-{self.session_id}-t{self._turn_count}"
+            self._turn_correlation_ids[self._turn_count] = correlation_id
+            with correlation_scope(correlation_id):
+                # Run cognitive cycle iteration
+                response = await self._run_cognitive_cycle(message, route=route)
 
             if renderer is not None:
                 renderer.stop()

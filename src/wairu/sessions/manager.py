@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from wairu.sessions.context_window import ContextWindowPolicy
+from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
@@ -1547,31 +1548,39 @@ class AutonomousSession:
         # Resource check (non-blocking; warns but does not hard-block)
         resource_warning = await self._check_resources()
 
-        if self._execution_engine == "darwin":
-            result = await self._run_darwin_iteration(
-                prompt_augmentation=prompt_augmentation,
-            )
-        elif self._llmcore is not None:
-            result = await self._run_llmcore_iteration(
-                prompt_augmentation=prompt_augmentation,
-            )
-        else:
-            # Fallback: stub iteration (no LLM available)
-            logger.warning("LLMCore unavailable, running stub iteration")
-            result = {
-                "iteration": self._iteration,
-                "phase": "stub",
-                "response": "",
-                "goal_complete": self._iteration >= self.max_iterations,
-                "needs_escalation": False,
-                "cost": 0.0,
-                "engine": "lite",
-                "provider": self.provider,
-                "model": self.model,
-            }
+        # S-3: scope this iteration under ONE correlation id so events and
+        # cost records emitted anywhere inside it (llmcore observability,
+        # semantiscan bus, tool execution) can be attributed back to the
+        # iteration.  No-op on environments without llmcore.shared_events.
+        correlation_id = f"fly-{self.session_id}-i{self._iteration}"
+        with correlation_scope(correlation_id):
+            if self._execution_engine == "darwin":
+                result = await self._run_darwin_iteration(
+                    prompt_augmentation=prompt_augmentation,
+                )
+            elif self._llmcore is not None:
+                result = await self._run_llmcore_iteration(
+                    prompt_augmentation=prompt_augmentation,
+                )
+            else:
+                # Fallback: stub iteration (no LLM available)
+                logger.warning("LLMCore unavailable, running stub iteration")
+                result = {
+                    "iteration": self._iteration,
+                    "phase": "stub",
+                    "response": "",
+                    "goal_complete": self._iteration >= self.max_iterations,
+                    "needs_escalation": False,
+                    "cost": 0.0,
+                    "engine": "lite",
+                    "provider": self.provider,
+                    "model": self.model,
+                }
 
-        # Post-iteration bookkeeping
-        await self._post_iteration(result)
+            result.setdefault("correlation_id", correlation_id)
+
+            # Post-iteration bookkeeping
+            await self._post_iteration(result)
 
         # Attach resource warning if any
         if resource_warning:
