@@ -696,9 +696,12 @@ class REPLCommandHandler:
     async def _cmd_cost(self, args: str) -> bool:
         """Show wairu token counters plus llmcore session stats/cost (F2/F12).
 
-        llmcore figures are best-effort: ``get_session_token_stats`` and
-        ``estimate_session_cost`` are queried when available and their
-        failures degrade to the wairu-side counter only.
+        The "This run" block comes from the dispatcher's live
+        :class:`~wairu.sessions.usage.UsageTally` (F12) and covers the
+        current process only; llmcore figures are best-effort:
+        ``get_session_token_stats`` and ``estimate_session_cost`` are
+        queried when available and their failures degrade to the
+        wairu-side counter only.
         """
         info = self.session.get_session_info()
 
@@ -706,6 +709,22 @@ class REPLCommandHandler:
         table.add_column("Metric", style="cyan")
         table.add_column("Value", style="green")
         table.add_row("Tokens used (wairu)", f"{info['tokens_used']:,}")
+
+        # F12: live dispatcher tally — this run's metered usage.
+        tally = self._dispatcher_usage_tally()
+        if tally is not None and (tally.calls or tally.unmetered_calls):
+            calls = str(tally.calls)
+            if tally.unmetered_calls:
+                calls += f" (+{tally.unmetered_calls} unmetered)"
+            table.add_row("This run — input tokens", f"{tally.input_tokens:,}")
+            table.add_row("This run — output tokens", f"{tally.output_tokens:,}")
+            table.add_row("This run — LLM calls", calls)
+            if tally.cost_available:
+                table.add_row("This run — est. cost", f"${tally.cost_usd:.4f}")
+            last_turn = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
+            if tally.turn_cost_available:
+                last_turn += f" · est ${tally.turn_cost_usd:.4f}"
+            table.add_row("Last turn", last_turn)
 
         llmcore = getattr(self.session, "_llmcore", None)
         session_id = getattr(self.session, "llmcore_session_id", None)
@@ -810,6 +829,18 @@ class REPLCommandHandler:
         except Exception as e:
             console.print(f"[red]Memory operation failed: {e}[/red]")
         return True
+
+    def _dispatcher_usage_tally(self) -> Any:
+        """The live dispatcher's :class:`UsageTally`, or ``None`` (F12).
+
+        Type-checked so sessions doubled with ``MagicMock`` (tests) or
+        without a dispatcher degrade to no tally rows.
+        """
+        from wairu.sessions.usage import UsageTally
+
+        dispatcher = getattr(self.session, "_tool_dispatcher", None)
+        tally = getattr(dispatcher, "usage_tally", None)
+        return tally if isinstance(tally, UsageTally) else None
 
     async def _get_long_term_memory(self) -> Any:
         """The session-shared LongTermMemory, or ``None`` when disabled."""

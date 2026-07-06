@@ -113,6 +113,8 @@ class REPLSession:
         # F3: [wairu.hooks] runner (None = hooks disabled, the default).
         self._hook_runner: Optional[Any] = None
         self._session_start_hook_fired = False
+        # F12: [wairu.budget] warn-once watcher (None = off, the default).
+        self._budget_watcher: Optional[Any] = None
 
         # Session state
         self._initialized = False
@@ -160,6 +162,9 @@ class REPLSession:
 
         # F3: [wairu.hooks] — build the runner and fire session_start once.
         await self._init_hooks()
+
+        # F12: [wairu.budget] warn thresholds (missing/zero → disabled).
+        self._budget_watcher = self._build_budget_watcher()
 
         # Restore an existing session BEFORE wiring the dispatcher so it
         # attaches to the recorded llmcore session id (PR-2).
@@ -300,6 +305,9 @@ class REPLSession:
             if response:
                 display_assistant_message(response)
                 self._record_turn("assistant", response)
+
+            # F12: dim per-turn usage footer + one-shot budget warnings.
+            self._show_usage_footer()
 
             # F2: compact plan panel when the todos plugin holds items.
             await self._maybe_show_todo_panel()
@@ -527,6 +535,58 @@ class REPLSession:
         finally:
             if renderer is not None:
                 renderer.resume()
+
+    def _usage_tally(self) -> Optional[Any]:
+        """The dispatcher's session :class:`UsageTally`, or ``None`` (F12)."""
+        from wairu.sessions.usage import UsageTally
+
+        tally = getattr(self._tool_dispatcher, "usage_tally", None)
+        return tally if isinstance(tally, UsageTally) else None
+
+    def _show_usage_footer(self) -> None:
+        """Print the dim one-line token/cost footer for this turn (F12).
+
+        Suppressed entirely when no metered usage exists (plain-chat
+        fallback, or an llmcore without usage introspection) — the footer
+        must never be zero-value noise.  Also folds this turn's metered
+        tokens into the persisted ``tokens_used`` counter and emits any
+        newly crossed ``[wairu.budget]`` warning (once per threshold).
+        """
+        try:
+            from wairu.sessions.usage import format_usage_footer
+
+            tally = self._usage_tally()
+            if tally is None:
+                return
+            self._tokens_used += tally.turn_total_tokens
+            footer = format_usage_footer(tally, self._turn_count)
+            if footer:
+                console.print(f"[dim]{footer}[/dim]")
+            if self._budget_watcher is not None:
+                for message in self._budget_watcher.check(tally):
+                    console.print(f"[yellow]⚠ {message}[/yellow]")
+        except Exception as e:
+            logger.debug(f"Usage footer skipped: {e}")
+
+    def _build_budget_watcher(self) -> Optional[Any]:
+        """Build the ``[wairu.budget]`` watcher (F12); ``None`` = disabled.
+
+        Both thresholds default to 0 = off, so sessions without explicit
+        budget config never warn.  Best-effort — any failure degrades to
+        no watcher.
+        """
+        try:
+            from wairu.sessions.usage import build_budget_watcher
+
+            section: Any = {}
+            if isinstance(self._config, dict):
+                wairu_section = self._config.get("wairu", {})
+                if isinstance(wairu_section, dict):
+                    section = wairu_section.get("budget", {})
+            return build_budget_watcher(section)
+        except Exception as e:
+            logger.debug(f"Budget config skipped: {e}")
+            return None
 
     async def _init_hooks(self) -> None:
         """Build the ``[wairu.hooks]`` runner and fire ``session_start`` (F3).

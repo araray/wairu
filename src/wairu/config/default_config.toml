@@ -146,6 +146,20 @@ base_delay = 1.0
 max_delay = 30.0
 
 # -----------------------------------------------------------------------------
+# Budget warnings (F12): one-shot alerts when session usage crosses a threshold
+# -----------------------------------------------------------------------------
+[wairu.budget]
+# When the session's accumulated token/cost tally (metered LLM calls of this
+# run) crosses a threshold, wairu warns ONCE per threshold: the REPL prints a
+# yellow line after the turn, fly logs a warning. 0 disables (the default).
+# Total tokens (input + output) across the session.
+warn_tokens = 0
+
+# Best-effort estimated cost in USD (llmcore model-card pricing; local models
+# without pricing data never trigger this).
+warn_usd = 0.0
+
+# -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------
 [wairu.project]

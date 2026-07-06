@@ -979,3 +979,144 @@ class TestLLMCoreTranscripts:
         assert "Conversation History" in out
         assert "hello there" in out
         assert "a.py and b.py" in out
+
+
+class TestUsageFooterAndBudget:
+    """F12: per-turn usage footer + [wairu.budget] one-shot warnings."""
+
+    @staticmethod
+    def _session_with_tally(tally):
+        from types import SimpleNamespace
+
+        s = REPLSession(session_id="usage-test", enable_tui=False)
+        s._run_cognitive_cycle = AsyncMock(return_value="done")
+        s._tool_dispatcher = SimpleNamespace(usage_tally=tally)
+        return s
+
+    @pytest.mark.asyncio
+    async def test_footer_rendered_after_turn(self, capsys):
+        from wairu.sessions.usage import UsageTally
+
+        tally = UsageTally()
+        tally.begin_turn()
+        tally.record_call(1200, 300)
+        s = self._session_with_tally(tally)
+
+        await s._chat("hi")
+
+        out = capsys.readouterr().out
+        assert "tokens: in 1,200 / out 300" in out
+        assert "turn 1" in out
+        assert "est $" not in out  # no pricing → no cost segment
+        assert s._tokens_used == 1500
+
+    @pytest.mark.asyncio
+    async def test_footer_includes_cost_when_priced(self, capsys):
+        from wairu.sessions.usage import UsageTally
+
+        tally = UsageTally()
+        tally.begin_turn()
+        tally.record_call(100, 10, cost_usd=0.0123)
+        s = self._session_with_tally(tally)
+
+        await s._chat("hi")
+
+        assert "est $0.0123" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_no_footer_without_dispatcher_or_metered_usage(self, capsys):
+        from wairu.sessions.usage import UsageTally
+
+        s = self._session_with_tally(UsageTally())  # no metered calls
+        await s._chat("hi")
+        s._tool_dispatcher = None  # no dispatcher at all
+        await s._chat("hi again")
+
+        out = capsys.readouterr().out
+        assert "tokens: in" not in out
+        assert s._tokens_used == 0
+
+    @pytest.mark.asyncio
+    async def test_budget_warning_fires_once(self, capsys):
+        from wairu.sessions.usage import BudgetWatcher, UsageTally
+
+        tally = UsageTally()
+        tally.begin_turn()
+        tally.record_call(90, 20)  # 110 tokens >= 100
+        s = self._session_with_tally(tally)
+        s._budget_watcher = BudgetWatcher(warn_tokens=100)
+
+        await s._chat("first")
+        first = capsys.readouterr().out
+        await s._chat("second")
+        second = capsys.readouterr().out
+
+        assert "Budget warning" in first
+        assert "warn_tokens=100" in first
+        assert "Budget warning" not in second  # never repeats
+
+    def test_build_budget_watcher_from_config(self):
+        s = REPLSession(session_id="budget-cfg", enable_tui=False)
+        s._config = {"wairu": {"budget": {"warn_tokens": 5000, "warn_usd": 2.5}}}
+        watcher = s._build_budget_watcher()
+        assert watcher is not None
+        assert watcher.warn_tokens == 5000
+        assert watcher.warn_usd == pytest.approx(2.5)
+
+        s._config = {"wairu": {"budget": {"warn_tokens": 0, "warn_usd": 0.0}}}
+        assert s._build_budget_watcher() is None
+        s._config = {}
+        assert s._build_budget_watcher() is None
+
+
+class TestCostCommandTally:
+    """F12: /cost renders the dispatcher's live UsageTally."""
+
+    @staticmethod
+    def _handler_with_tally(tally):
+        from types import SimpleNamespace
+
+        session = MagicMock()
+        session.llmcore_session_id = "llm-1"
+        session._llmcore = None
+        session._tool_dispatcher = SimpleNamespace(usage_tally=tally)
+        session.get_session_info.return_value = {
+            "session_id": "s",
+            "turn_count": 2,
+            "tokens_used": 1500,
+            "provider": "mock",
+            "model": "mock-model",
+        }
+        return REPLCommandHandler(session)
+
+    @pytest.mark.asyncio
+    async def test_cost_shows_tally_and_last_turn(self, capsys):
+        from wairu.sessions.usage import UsageTally
+
+        tally = UsageTally()
+        tally.begin_turn()
+        tally.record_call(1000, 200, cost_usd=0.01)
+        tally.begin_turn()
+        tally.record_call(500, 100, cost_usd=0.005)
+        tally.record_unmetered()
+        handler = self._handler_with_tally(tally)
+
+        assert await handler.handle("/cost") is True
+        out = capsys.readouterr().out
+        assert "1,500" in out  # this-run input tokens
+        assert "300" in out  # this-run output tokens
+        assert "2 (+1 unmetered)" in out
+        assert "$0.0150" in out  # session est. cost
+        assert "in 500 / out 100" in out  # last turn slice
+        assert "$0.0050" in out
+
+    @pytest.mark.asyncio
+    async def test_cost_omits_tally_rows_without_usage(self, capsys):
+        from wairu.sessions.usage import UsageTally
+
+        handler = self._handler_with_tally(UsageTally())
+
+        assert await handler.handle("/cost") is True
+        out = capsys.readouterr().out
+        assert "This run" not in out
+        assert "Last turn" not in out

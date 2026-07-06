@@ -706,6 +706,12 @@ async def _run_autonomous(
 
         # Display final status
         goal_status = session.get_goal_status() if session else None
+        usage_tally = None
+        if session is not None:
+            try:
+                usage_tally = session.get_usage_tally()
+            except Exception:
+                usage_tally = None
         _display_completion(
             iteration,
             total_cost,
@@ -714,6 +720,7 @@ async def _run_autonomous(
             pricing_available=pricing_available,
             goal_status=goal_status,
             solver=solver,
+            usage=usage_tally,
         )
 
         # Export transcript
@@ -985,6 +992,7 @@ def _display_completion(
     pricing_available: bool = True,
     goal_status: Optional[dict[str, Any]] = None,
     solver: Optional[Any] = None,
+    usage: Optional[Any] = None,
 ) -> None:
     """Display completion summary.
 
@@ -996,6 +1004,9 @@ def _display_completion(
         pricing_available: Whether the model had pricing data.
         goal_status: Optional dict from AutonomousSession.get_goal_status().
         solver: Optional SolverStrategy instance.
+        usage: Optional :class:`~wairu.sessions.usage.UsageTally` with the
+            session's accumulated token usage (F12); anything else (or no
+            metered calls) is ignored.
     """
     duration = datetime.now(timezone.utc) - start_time
 
@@ -1020,6 +1031,15 @@ def _display_completion(
         table.add_row("Total cost", f"${total_cost:.4f}")
     else:
         table.add_row("Total cost", "N/A (local model)")
+
+    # F12: accumulated dispatcher usage (only when metered calls exist).
+    from wairu.sessions.usage import UsageTally
+
+    if isinstance(usage, UsageTally) and usage.calls > 0:
+        table.add_row(
+            "Tokens (in/out)",
+            f"{usage.input_tokens:,} / {usage.output_tokens:,}",
+        )
 
     # Show autonomous infrastructure status if available
     if goal_status:

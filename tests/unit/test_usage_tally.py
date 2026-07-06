@@ -355,3 +355,94 @@ class TestDispatcherUsageAccumulation:
         assert tally.calls == 1
         assert tally.input_tokens == 42
         assert tally.output_tokens == 7
+
+
+# =========================================================================
+# fly completion summary + AutonomousSession surface
+# =========================================================================
+
+
+class TestFlyUsageSurface:
+    def test_display_completion_shows_tokens_row(self, capsys):
+        from datetime import datetime, timezone
+
+        from wairu.cli.commands.fly import _display_completion
+
+        tally = UsageTally()
+        tally.record_call(12345, 678)
+        _display_completion(
+            3,
+            0.0,
+            datetime.now(timezone.utc),
+            usage=tally,
+        )
+        out = capsys.readouterr().out
+        assert "Tokens (in/out)" in out
+        assert "12,345 / 678" in out
+
+    def test_display_completion_omits_tokens_without_usage(self, capsys):
+        from datetime import datetime, timezone
+
+        from wairu.cli.commands.fly import _display_completion
+
+        _display_completion(3, 0.0, datetime.now(timezone.utc), usage=None)
+        assert "Tokens (in/out)" not in capsys.readouterr().out
+        # An unmetered-only tally is also omitted.
+        _display_completion(3, 0.0, datetime.now(timezone.utc), usage=UsageTally())
+        assert "Tokens (in/out)" not in capsys.readouterr().out
+
+    @staticmethod
+    def _autonomous_session():
+        from unittest.mock import MagicMock
+
+        from wairu.sessions.manager import AutonomousSession
+
+        return AutonomousSession(
+            session_id="usage-fly",
+            goal="test goal",
+            provider="mock",
+            model="m1",
+            max_iterations=1,
+            max_cost_usd=1.0,
+            deadline=None,
+            manager=MagicMock(),
+        )
+
+    def test_get_usage_tally_reads_dispatcher(self):
+        session = self._autonomous_session()
+        assert session.get_usage_tally() is None  # no dispatcher wired
+
+        tally = UsageTally()
+        session._tool_dispatcher = SimpleNamespace(usage_tally=tally)
+        assert session.get_usage_tally() is tally
+
+        session._tool_dispatcher = SimpleNamespace(usage_tally=object())
+        assert session.get_usage_tally() is None  # type-checked
+
+    def test_log_budget_warnings_fires_once(self, caplog):
+        import logging
+
+        session = self._autonomous_session()
+        tally = UsageTally()
+        tally.record_call(150, 10)
+        session._tool_dispatcher = SimpleNamespace(usage_tally=tally)
+        session._budget_watcher = BudgetWatcher(warn_tokens=100)
+
+        with caplog.at_level(logging.WARNING, logger="wairu.sessions.manager"):
+            session._log_budget_warnings()
+            session._log_budget_warnings()  # second check must not repeat
+
+        warnings = [r for r in caplog.records if "Budget warning" in r.message]
+        assert len(warnings) == 1
+        assert "warn_tokens=100" in warnings[0].message
+
+    def test_log_budget_warnings_noop_without_watcher(self, caplog):
+        import logging
+
+        session = self._autonomous_session()
+        session._tool_dispatcher = SimpleNamespace(usage_tally=UsageTally())
+
+        with caplog.at_level(logging.WARNING, logger="wairu.sessions.manager"):
+            session._log_budget_warnings()
+
+        assert not [r for r in caplog.records if "Budget warning" in r.message]

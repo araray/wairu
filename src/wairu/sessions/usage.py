@@ -190,16 +190,18 @@ class BudgetWatcher:
             total = tally.total_tokens
             if total >= self.warn_tokens:
                 self._tokens_warned = True
+                # NOTE: no literal "[...]" here — the REPL prints this via
+                # Rich, which would swallow it as markup.
                 warnings.append(
                     f"Budget warning: session tokens {total:,} reached the "
-                    f"warn_tokens={self.warn_tokens:,} threshold ([wairu.budget])"
+                    f"warn_tokens={self.warn_tokens:,} threshold (wairu.budget)"
                 )
         if self.warn_usd > 0 and not self._usd_warned and tally.cost_available:
             if tally.cost_usd >= self.warn_usd:
                 self._usd_warned = True
                 warnings.append(
                     f"Budget warning: estimated session cost ${tally.cost_usd:.4f} "
-                    f"reached the warn_usd=${self.warn_usd:.2f} threshold ([wairu.budget])"
+                    f"reached the warn_usd=${self.warn_usd:.2f} threshold (wairu.budget)"
                 )
         return warnings
 

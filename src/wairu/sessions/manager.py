@@ -393,6 +393,9 @@ class AutonomousSession:
         self._hook_runner: Optional[Any] = None
         self._session_start_hook_fired = False
 
+        # F12: [wairu.budget] warn-once watcher (None = off, the default).
+        self._budget_watcher: Optional[Any] = None
+
         # F6: episodic-capture inputs (last response + tools used) and the
         # once-only guard for session-end capture.
         self._last_response: str = ""
@@ -525,6 +528,17 @@ class AutonomousSession:
 
     def _init_tool_dispatcher(self) -> None:
         """Create the session-scoped ToolDispatcher for lite-engine iterations."""
+        # F12: [wairu.budget] thresholds (missing/zero → disabled).  Built
+        # once — re-entry (dispatcher rebuild) must not reset the
+        # warn-once state.
+        if self._budget_watcher is None:
+            try:
+                from wairu.sessions.usage import build_budget_watcher
+
+                self._budget_watcher = build_budget_watcher(self._wairu_config_section("budget"))
+            except Exception as e:
+                logger.debug("Budget config skipped: %s", e)
+                self._budget_watcher = None
         if self._llmcore is None:
             self._tool_dispatcher = None
             return
@@ -550,6 +564,31 @@ class AutonomousSession:
             # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
             hooks=self._hook_runner,
         )
+
+    def get_usage_tally(self) -> Optional[Any]:
+        """Accumulated LLM token/cost usage for this session (F12).
+
+        Returns:
+            The dispatcher's :class:`~wairu.sessions.usage.UsageTally`, or
+            ``None`` when no dispatcher is wired (llmcore unavailable).
+        """
+        from wairu.sessions.usage import UsageTally
+
+        tally = getattr(self._tool_dispatcher, "usage_tally", None)
+        return tally if isinstance(tally, UsageTally) else None
+
+    def _log_budget_warnings(self) -> None:
+        """Log each newly crossed ``[wairu.budget]`` threshold once (F12)."""
+        if self._budget_watcher is None:
+            return
+        tally = self.get_usage_tally()
+        if tally is None:
+            return
+        try:
+            for message in self._budget_watcher.check(tally):
+                logger.warning(message)
+        except Exception as e:
+            logger.debug("Budget check skipped: %s", e)
 
     def _build_mcp_sources(self) -> list[Any]:
         """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).
@@ -2121,6 +2160,9 @@ class AutonomousSession:
                 pass
 
             self._total_cost += cost
+
+            # F12: [wairu.budget] — log each crossed threshold once.
+            self._log_budget_warnings()
 
             # Check for completion/escalation signals in visible response
             # text. The parser strips reasoning-model <think> blocks before
