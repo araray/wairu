@@ -293,7 +293,32 @@ class TestExtractToolCalls:
         assert len(calls) == 1
         assert calls[0]["name"] == "run_command"
         assert calls[0]["arguments"] == {"command": "ls -la", "timeout": 10}
-        assert calls[0]["id"] == "call_0"
+        # No provider id → a generated one (never empty).
+        assert calls[0]["id"].startswith("call_")
+
+    def test_generated_ids_unique_across_rounds(self):
+        """Providers without ids (Ollama) must never produce colliding ids.
+
+        On the R-2 native tool-role path the ids are persisted as
+        tool_call_id pairs; llmcore's sanitize_tool_message_pairs drops any
+        tool result whose id was already fulfilled earlier in the session,
+        so a stable fallback like "call_0" would silently starve the model
+        of every tool result after the first round.
+        """
+        raw = {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "a", "arguments": {}}},
+                    {"function": {"name": "b", "arguments": {}}},
+                ],
+            }
+        }
+        round1 = extract_tool_calls(raw)
+        round2 = extract_tool_calls(raw)
+        ids = [c["id"] for c in round1] + [c["id"] for c in round2]
+        assert len(set(ids)) == 4
 
     def test_openai_format_with_id_and_json_string_args(self):
         """OpenAI returns tool_calls with id and arguments as JSON string."""
