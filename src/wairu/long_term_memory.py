@@ -281,16 +281,28 @@ class LongTermMemory:
         return recalled
 
     async def recent(self, limit: int = 10) -> list[dict[str, Any]]:
-        """Most recently created memories in this namespace (newest first)."""
+        """Most recently created memories in this namespace (newest first).
+
+        Namespace scoping filters on the canonical natural-key prefix
+        (``memory_item://{tenant}/{workspace}/``) because semantiscan's
+        hydration does not restore tenant/workspace onto the item; stores
+        that return no natural key fall back to the item-level fields.
+        """
         limit = max(1, int(limit))
         meta = getattr(self._service, "meta_store", None)
         if meta is None:
             return []
-        entities = await meta.search_entities(entity_type="memory_item", limit=limit * 5)
+        prefix = f"memory_item://{MEMORY_TENANT}/{self.namespace}/"
+        entities = await meta.search_entities(
+            entity_type="memory_item", text=prefix, limit=limit * 5
+        )
         items = []
         for entity in entities or []:
             entity_id = entity.get("entity_id") if isinstance(entity, dict) else None
             if not entity_id:
+                continue
+            natural_key = str(entity.get("natural_key") or "")
+            if natural_key and not natural_key.startswith(prefix):
                 continue
             item = await self._service.get(entity_id)
             if item is None:
@@ -298,10 +310,12 @@ class LongTermMemory:
             metadata = getattr(item, "metadata", None) or {}
             if metadata.get("tombstoned"):
                 continue
-            if getattr(item, "tenant_id", None) != MEMORY_TENANT:
-                continue
-            if getattr(item, "workspace_id", None) != self.namespace:
-                continue
+            if not natural_key:
+                # Fallback scoping for stores without natural keys (fakes).
+                if getattr(item, "tenant_id", None) != MEMORY_TENANT:
+                    continue
+                if getattr(item, "workspace_id", None) != self.namespace:
+                    continue
             items.append(item)
         items.sort(key=lambda i: str(getattr(i, "created_at", "") or ""), reverse=True)
         return [self._item_to_dict(item) for item in items[:limit]]
