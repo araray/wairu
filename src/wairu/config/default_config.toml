@@ -101,6 +101,24 @@ escalation_mode = "prompt"
 resource_throttle_wait_seconds = 0.0
 
 # -----------------------------------------------------------------------------
+# Darwin engine (F4) — only relevant when execution_engine is "darwin"/"auto"
+# -----------------------------------------------------------------------------
+[wairu.darwin]
+# Streaming cognitive loop for `wairu fly --engine darwin`: live
+# perceive → plan → act phase updates per iteration. The darwin engine is
+# itself opt-in, so streaming defaults ON for it; set to false to restore
+# the bounded one-iteration-at-a-time loop.
+streaming = true
+
+# Route COMPLEX-classified REPL turns through the streaming Darwin engine
+# (requires llmcore's enhanced agent manager; uses the F5 heuristic
+# classifier — no [wairu.model_tiers] config needed). Default OFF.
+repl_routing = false
+
+# Darwin iteration budget for one routed REPL turn.
+repl_max_iterations = 10
+
+# -----------------------------------------------------------------------------
 # Context Budget (lite-loop prompt bounding, C-1)
 # -----------------------------------------------------------------------------
 [wairu.context]

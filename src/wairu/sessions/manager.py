@@ -17,6 +17,7 @@ import json
 import logging
 import tomllib
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -1413,24 +1414,9 @@ class AutonomousSession:
     @staticmethod
     def _darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
         """Build host metadata for llmcore tool inventories."""
-        metadata = {
-            "source": "wairu.plugin",
-            "requires_approval": bool(getattr(tool_def, "requires_approval", False)),
-            "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
-        }
-        owasp = getattr(tool_def, "owasp", None)
-        if owasp:
-            metadata["owasp"] = [str(item) for item in owasp]
-        permissions = getattr(tool_def, "permissions", None)
-        if permissions:
-            metadata["permissions"] = [str(item) for item in permissions]
-        execution_target = getattr(tool_def, "execution_target", None)
-        if execution_target:
-            metadata["execution_target"] = str(execution_target)
-        tags = getattr(tool_def, "tags", None)
-        if tags:
-            metadata["tags"] = [str(item) for item in tags]
-        return metadata
+        from wairu.sessions.darwin_stream import darwin_tool_metadata
+
+        return darwin_tool_metadata(tool_def)
 
     @staticmethod
     def _upsert_darwin_tool(
@@ -1441,39 +1427,15 @@ class AutonomousSession:
         metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Insert or replace a tool definition in llmcore's ToolManager."""
-        register_runtime_tool = getattr(tool_manager, "register_runtime_tool", None)
-        if callable(register_runtime_tool):
-            try:
-                register_runtime_tool(
-                    tool,
-                    implementation_key,
-                    implementation,
-                    metadata=metadata,
-                )
-            except TypeError:
-                register_runtime_tool(tool, implementation_key, implementation)
-            return True
+        from wairu.sessions.darwin_stream import upsert_darwin_tool
 
-        definitions = getattr(tool_manager, "_tool_definitions", None)
-        implementation_map = getattr(tool_manager, "_implementation_map", None)
-        if not isinstance(definitions, list) or not isinstance(implementation_map, dict):
-            return False
-
-        for index, existing in enumerate(definitions):
-            if getattr(existing, "name", None) == tool.name:
-                definitions[index] = tool
-                break
-        else:
-            definitions.append(tool)
-
-        implementation_map[tool.name] = implementation_key
-        metadata_map = getattr(tool_manager, "_tool_metadata", None)
-        if isinstance(metadata_map, dict):
-            if metadata:
-                metadata_map[tool.name] = dict(metadata)
-            else:
-                metadata_map.pop(tool.name, None)
-        return True
+        return upsert_darwin_tool(
+            tool_manager,
+            tool,
+            implementation_key,
+            implementation,
+            metadata,
+        )
 
     async def _register_grimoire_plugin_tools(self) -> None:
         """Register Wairu plugin tools as runtime Grimoire rune contracts."""
@@ -1880,6 +1842,234 @@ class AutonomousSession:
             "model": self.model,
             "darwin_iterations": 0,
         }
+
+    # ------------------------------------------------------------------
+    # F4: streaming Darwin path
+    # ------------------------------------------------------------------
+
+    def darwin_streaming_enabled(self) -> bool:
+        """``[wairu.darwin] streaming`` gate (default ``True``).
+
+        The darwin engine itself is opt-in (``--engine darwin`` /
+        ``[wairu.autonomous] execution_engine``), so streaming defaults ON
+        for it.  ``streaming = false`` restores the bounded
+        ``run(max_iterations=1)`` loop unchanged.
+        """
+        section = self._wairu_config_section("darwin")
+        return bool(section.get("streaming", True))
+
+    @property
+    def darwin_streaming_available(self) -> bool:
+        """Whether llmcore exposes the cognitive-cycle streaming surface."""
+        if self._darwin_manager is None:
+            return False
+        from wairu.sessions.darwin_stream import streaming_available
+
+        return streaming_available(self._darwin_manager)
+
+    async def run_darwin_streaming(
+        self,
+        prompt_augmentation: str = "",
+        max_iterations: Optional[int] = None,
+        approval_callback: Optional[Any] = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream Darwin cognitive iterations as Wairu iteration-result dicts (F4).
+
+        Yields one dict per Darwin iteration, shaped like
+        :meth:`_run_darwin_iteration` results plus live-update fields
+        (``phase``/``action``/``observation``/``progress``/``is_final``/
+        ``streaming``).  The last yielded dict has ``is_final=True`` — goal
+        complete, escalation required (pending tool approval or llmcore
+        HITL stop), error, or the iteration budget exhausted.
+
+        Bookkeeping parity with :meth:`run_iteration`: each update
+        increments the Wairu iteration counter, runs under its own S-3
+        correlation id, and goes through :meth:`_post_iteration`
+        (ResourceMonitor tokens, goal progress, working memory, recent
+        context).  Resource constraints are checked **at update
+        boundaries** — llmcore exposes no mid-iteration hook, so a limit
+        crossed inside an iteration is enforced when that iteration's
+        update arrives.
+
+        When the streaming surface is unavailable (older llmcore, Darwin
+        manager missing) this degrades to ONE bounded
+        :meth:`run_iteration` call so callers need no fallback of their own.
+
+        Args:
+            prompt_augmentation: Optional context for this stream segment
+                (e.g. the approved-tool retry note).
+            max_iterations: Darwin iteration budget for this segment
+                (default: the session's ``max_iterations``).
+            approval_callback: Optional ``(prompt) -> bool`` HITL callback
+                forwarded to llmcore's activity-fallback execution path.
+                Plugin-tool approval continues to flow through the bridged
+                handlers (``pending_tool_approval`` + :meth:`approve_tool`),
+                unchanged from the bounded path.
+        """
+        if self._darwin_manager is None or not self.darwin_streaming_available:
+            result = await self.run_iteration(prompt_augmentation=prompt_augmentation)
+            result.setdefault("streaming", False)
+            result["is_final"] = True
+            yield result
+            return
+
+        budget = self.max_iterations if max_iterations is None else int(max_iterations)
+        if budget <= 0:
+            return
+
+        from wairu.sessions.darwin_stream import stream_cognitive_updates
+
+        if self._agent_state is None:
+            try:
+                from llmcore.agents.cognitive.models import EnhancedAgentState
+
+                self._agent_state = EnhancedAgentState(
+                    goal=self.goal,
+                    session_id=f"fly-{self.session_id}",
+                )
+            except Exception as e:
+                logger.debug("Darwin streaming state creation failed: %s", e)
+
+        self._darwin_pending_tool_approval = []
+        stream = stream_cognitive_updates(
+            self._darwin_manager,
+            agent_state=self._agent_state,
+            session_id=f"fly-{self.session_id}",
+            goal=self.goal,
+            max_iterations=budget,
+            provider=self.provider,
+            model=self.model,
+            context=prompt_augmentation,
+            approval_callback=approval_callback,
+        )
+        try:
+            while True:
+                # Resource check at the update boundary (may throttle/sleep).
+                resource_warning = await self._check_resources()
+
+                # S-3: the upcoming Darwin iteration's LLM/tool work happens
+                # inside this anext() await — scope it under ONE correlation
+                # id so cost/events attribute back to the iteration.
+                correlation_id = f"fly-{self.session_id}-i{self._iteration + 1}"
+                try:
+                    with correlation_scope(correlation_id):
+                        update = await stream.__anext__()
+                except StopAsyncIteration:
+                    return
+                except Exception as e:
+                    logger.exception("Darwin streaming iteration failed")
+                    self._iteration += 1
+                    result = self._darwin_unavailable_result()
+                    result["escalation_message"] = f"Darwin streaming failed: {e}"
+                    result["correlation_id"] = correlation_id
+                    result["streaming"] = True
+                    result["is_final"] = True
+                    with correlation_scope(correlation_id):
+                        await self._post_iteration(result)
+                    yield result
+                    return
+
+                self._iteration += 1
+                result = self._darwin_streaming_result(update)
+                result["correlation_id"] = correlation_id
+                if resource_warning:
+                    result["resource_warning"] = resource_warning
+                with correlation_scope(correlation_id):
+                    await self._post_iteration(result)
+                yield result
+                if result.get("is_final"):
+                    return
+        finally:
+            await stream.aclose()
+
+    def _darwin_streaming_result(self, update: dict[str, Any]) -> dict[str, Any]:
+        """Map one normalized streaming update onto the iteration-result shape.
+
+        Consumes any pending tool approvals queued by the bridged handlers
+        during this iteration — a non-empty queue turns the update into an
+        escalation (``is_final=True``) so the caller can prompt and start a
+        fresh stream segment after :meth:`approve_tool`.
+        """
+        status = str(update.get("status") or "")
+        is_final = bool(update.get("is_final"))
+        error = update.get("error")
+        stop_reason = update.get("stop_reason")
+        message = str(update.get("message") or "")
+        action = update.get("action")
+        observation = update.get("observation")
+
+        pending_approval = list(self._darwin_pending_tool_approval)
+        self._darwin_pending_tool_approval = []
+
+        failed_with_error = bool(error) and status in ("error", "circuit_breaker_tripped")
+        needs_escalation = bool(pending_approval) or (failed_with_error and is_final)
+        escalation_message = ""
+        if failed_with_error and is_final:
+            escalation_message = str(error)
+        if stop_reason == "human_approval_required":
+            needs_escalation = True
+            prompt = getattr(self._agent_state, "pending_approval_prompt", None)
+            escalation_message = str(prompt or message or "Darwin requests human approval")
+        if pending_approval and not escalation_message:
+            first = pending_approval[0]
+            escalation_message = (
+                f"Tool '{first['tool_name']}' (risk={first['risk_level']}) "
+                f"requests approval.\nArguments: {first['arguments']}"
+            )
+
+        tokens = int(update.get("tokens_used") or 0)
+        tools_executed: list[dict[str, Any]] = []
+        if action:
+            record: dict[str, Any] = {
+                "tool_name": str(action),
+                "arguments": {},
+                "success": not bool(error),
+            }
+            if observation:
+                record["error" if error else "result"] = str(observation)
+            tools_executed.append(record)
+
+        result: dict[str, Any] = {
+            "iteration": self._iteration,
+            "phase": "error" if failed_with_error else str(update.get("phase") or "darwin"),
+            "response": message,
+            "goal_complete": status == "complete" and not pending_approval,
+            "needs_escalation": needs_escalation,
+            "escalation_message": escalation_message,
+            "cost": 0.0,
+            "tokens": tokens,
+            "tokens_used": tokens,
+            "pricing_available": False,
+            "tools_executed": tools_executed,
+            "engine": "darwin",
+            "provider": self.provider,
+            "model": self.model,
+            "darwin_iterations": int(update.get("darwin_iteration") or 0),
+            "streaming": True,
+            "is_final": is_final or needs_escalation,
+            "progress": float(update.get("progress") or 0.0),
+            "action": action,
+            "action_args": update.get("action_args"),
+            "observation": observation,
+            "plan_step": update.get("plan_step"),
+            "status": status,
+        }
+        if stop_reason:
+            result["stop_reason"] = stop_reason
+        if error:
+            result["error"] = str(error)
+        if pending_approval:
+            result["pending_tool_approval"] = pending_approval
+        if result["is_final"]:
+            darwin_state = self._darwin_agent_state_snapshot(
+                {"agent_state": self._agent_state}
+            )
+            if darwin_state:
+                result["darwin_state"] = darwin_state
+        observability_events = self._darwin_observability_events()
+        if observability_events:
+            result["darwin_observability_events"] = observability_events
+        return result
 
     @staticmethod
     def _result_value(result: Any, key: str, default: Any = None) -> Any:
