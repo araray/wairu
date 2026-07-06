@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from wairu.sessions.context_window import ContextWindowPolicy
 from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
@@ -1309,12 +1310,64 @@ class AutonomousSession:
                     f"Tool '{tool_def.name}' requires Wairu approval before execution"
                 )
 
+            # F3: [wairu.hooks] pre_tool guards EVERY tool execution — the
+            # Darwin engine's ToolManager path included, not just the lite
+            # ToolDispatcher.  A deliberate non-zero exit blocks the tool.
+            if not await self._run_darwin_pre_tool_hook(tool_def, arguments):
+                raise RuntimeError(f"Tool '{tool_def.name}' {PRE_TOOL_BLOCKED_ERROR}")
+
             result = await execute_tool(tool_def, arguments)
+            # F3: post_tool hook gets a result summary; exit ignored.
+            await self._run_darwin_post_tool_hook(tool_def, result)
             if result.get("success"):
                 return result.get("result")
             raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
 
         return handler
+
+    async def _run_darwin_pre_tool_hook(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
+        """Run the ``pre_tool`` hook for a Darwin-dispatched tool (F3).
+
+        Returns ``False`` only when the hook deliberately blocked the tool
+        (non-zero exit); any hook infrastructure failure allows the tool.
+        """
+        runner = self._hook_runner
+        if runner is None or not runner.has_pre_tool:
+            return True
+        try:
+            return await asyncio.to_thread(
+                runner.run_pre_tool,
+                str(tool_def.name),
+                str(getattr(tool_def, "risk_level", "unknown")),
+                arguments,
+            )
+        except Exception as e:
+            logger.warning("pre_tool hook invocation failed: %s — tool allowed", e)
+            return True
+
+    async def _run_darwin_post_tool_hook(
+        self,
+        tool_def: Any,
+        exec_result: dict[str, Any],
+    ) -> None:
+        """Run the ``post_tool`` hook for a Darwin-dispatched tool (F3).
+
+        Exit code and any failure are ignored (logged by the runner).
+        """
+        runner = self._hook_runner
+        if runner is None or not runner.has_post_tool:
+            return
+        try:
+            from wairu.sessions.hooks import build_post_tool_summary
+
+            await asyncio.to_thread(
+                runner.run_post_tool,
+                str(tool_def.name),
+                str(getattr(tool_def, "risk_level", "unknown")),
+                build_post_tool_summary(str(tool_def.name), exec_result),
+            )
+        except Exception as e:
+            logger.warning("post_tool hook invocation failed: %s — ignored", e)
 
     def _add_darwin_pending_tool_approval(
         self,

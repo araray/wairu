@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from unittest.mock import AsyncMock
 
+import pytest
+
 from wairu.sessions.hooks import (
     DEFAULT_HOOK_TIMEOUT,
     PRE_TOOL_BLOCKED_ERROR,
@@ -319,3 +321,62 @@ class TestSessionStartWiring:
 
         await session._init_hooks()
         assert session._hook_runner is None
+
+
+# =========================================================================
+# Darwin engine wiring
+# =========================================================================
+
+
+def _darwin_session(hooks: Any) -> Any:
+    """Minimal AutonomousSession carrying only what the Darwin handler needs."""
+    from wairu.sessions.manager import AutonomousSession
+
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._approved_tools = set()
+    session._hook_runner = hooks
+    session._darwin_pending_tool_approval = []
+    return session
+
+
+class TestDarwinHookWiring:
+    """The Darwin ToolManager handlers honor pre/post tool hooks too (F3)."""
+
+    async def test_pre_tool_block_prevents_execution(self):
+        handler = AsyncMock(return_value="never")
+        tool = _ToolDef(name="write_file", handler=handler)
+        session = _darwin_session(HookRunner(HookSettings(pre_tool="exit 1")))
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        with pytest.raises(RuntimeError, match=PRE_TOOL_BLOCKED_ERROR):
+            await darwin_handler(path="/tmp/x", content="x")
+        handler.assert_not_awaited()
+
+    async def test_pre_tool_allow_executes_and_post_tool_gets_summary(self, tmp_path):
+        capture = tmp_path / "capture.json"
+        handler = AsyncMock(return_value={"count": 2})
+        tool = _ToolDef(name="grep", handler=handler)
+        session = _darwin_session(
+            HookRunner(HookSettings(pre_tool="true", post_tool=f'cat > "{capture}"'))
+        )
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        result = await darwin_handler(pattern="x")
+        handler.assert_awaited_once()
+        assert result == {"count": 2}
+        payload = json.loads(capture.read_text())
+        assert payload["tool"] == "grep"
+        assert payload["success"] is True
+
+    async def test_post_tool_failure_is_non_fatal(self):
+        handler = AsyncMock(return_value="ok")
+        tool = _ToolDef(name="grep", handler=handler)
+        session = _darwin_session(HookRunner(HookSettings(post_tool="exit 7")))
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        assert await darwin_handler(pattern="x") == "ok"
+
+    async def test_no_hooks_no_behavior_change(self):
+        handler = AsyncMock(return_value="ok")
+        tool = _ToolDef(name="grep", handler=handler)
+        session = _darwin_session(None)
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        assert await darwin_handler(pattern="x") == "ok"
+        handler.assert_awaited_once()
