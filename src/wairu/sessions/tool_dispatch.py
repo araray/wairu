@@ -745,8 +745,10 @@ class ToolDispatcher:
             (F3).  When set, the pre-image of every executed mutating file
             tool (``patch_file``/``edit_file``/``write_file``) is
             snapshotted before the write so the mutation can be reverted
-            (REPL ``/undo``); snapshots of failed executions are discarded.
-            ``None`` (default) disables snapshots.
+            (REPL ``/undo``); a failed execution's snapshot is discarded
+            only when the target is verifiably unchanged (a handler can
+            fail after partially writing).  ``None`` (default) disables
+            snapshots.
         hooks: Optional :class:`~wairu.sessions.hooks.HookRunner` (F3).
             When set, its ``pre_tool`` hook runs before EVERY tool
             execution (non-zero exit blocks the tool with
@@ -1124,10 +1126,15 @@ class ToolDispatcher:
                         retry_policy=tool_retry,
                     )
                 if undo_snapshot is not None and not _mutation_succeeded(exec_result):
-                    # The tool failed (or reported an error): nothing was
-                    # mutated, so the snapshot would make /undo a no-op that
-                    # eats a real snapshot — drop it.
-                    await asyncio.to_thread(self._undo_manager.discard, undo_snapshot)
+                    # The tool failed (or reported an error): usually nothing
+                    # was mutated and the snapshot would make /undo a no-op
+                    # that eats a real snapshot — but a handler can fail
+                    # AFTER partially writing (truncate + ENOSPC/EIO), so the
+                    # snapshot is dropped only when the target is verifiably
+                    # unchanged from its pre-image.
+                    await asyncio.to_thread(
+                        self._undo_manager.discard_if_unchanged, undo_snapshot
+                    )
                 # F3: post_tool hook gets a result summary; exit ignored.
                 await self._run_post_tool_hook(tool_def, exec_result)
                 if exec_result.get("success"):

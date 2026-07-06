@@ -141,6 +141,51 @@ class UndoManager:
         except Exception as e:
             logger.debug("Undo snapshot discard failed for %s: %s", snapshot, e)
 
+    def discard_if_unchanged(self, snapshot: Optional[Path]) -> bool:
+        """Drop ``snapshot`` only when its target is verifiably unchanged.
+
+        For a tool that REPORTED failure: usually nothing was written and
+        keeping the snapshot would make ``/undo`` a no-op that eats a real
+        snapshot — but a handler can fail AFTER partially mutating the
+        target (e.g. ``write_text`` truncates the file, then raises on a
+        full disk), in which case this snapshot holds the only pre-image.
+        The snapshot is discarded only when the target's bytes match the
+        recorded pre-image (or, for a creation, the file still does not
+        exist); on any difference — or any comparison failure — it is
+        conservatively kept so ``/undo`` can restore the pre-image.
+
+        Returns:
+            ``True`` when the snapshot was discarded (target unchanged).
+            Never raises.
+        """
+        if snapshot is None:
+            return False
+        try:
+            meta = json.loads((snapshot / "meta.json").read_text(encoding="utf-8"))
+            target = Path(str(meta.get("path", "")))
+            if not str(meta.get("path", "")):
+                raise ValueError("snapshot meta has no target path")
+            if bool(meta.get("existed", False)):
+                # Pre-images are capped at _MAX_SNAPSHOT_BYTES, so a full
+                # byte comparison is bounded.
+                unchanged = (snapshot / "pre_image").read_bytes() == target.read_bytes()
+            else:
+                unchanged = not target.exists()
+        except Exception as e:
+            logger.debug(
+                "Undo snapshot comparison failed for %s — keeping it: %s", snapshot, e
+            )
+            return False
+        if not unchanged:
+            logger.info(
+                "Tool reported failure but its target differs from the pre-image — "
+                "keeping undo snapshot %s",
+                snapshot.name,
+            )
+            return False
+        self.discard(snapshot)
+        return True
+
     # ------------------------------------------------------------------
     # Reverting
     # ------------------------------------------------------------------

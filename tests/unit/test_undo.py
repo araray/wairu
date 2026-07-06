@@ -121,6 +121,55 @@ class TestUndoManager:
         # A directory target is not a regular file — skipped, not raised.
         assert undo.record("write_file", str(tmp_path)) is None
 
+    def test_discard_if_unchanged_drops_untouched_target(self, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("x\n")
+        undo = UndoManager(tmp_path)
+        snapshot = undo.record("patch_file", str(target))
+        assert undo.discard_if_unchanged(snapshot) is True
+        assert undo.list_snapshots() == []
+        assert undo.discard_if_unchanged(None) is False  # no-op, never raises
+
+    def test_discard_if_unchanged_keeps_partially_written_target(self, tmp_path):
+        """A failure AFTER truncating/partial writing must keep the pre-image."""
+        target = tmp_path / "f.txt"
+        target.write_text("precious content\n")
+        undo = UndoManager(tmp_path)
+        snapshot = undo.record("write_file", str(target))
+        target.write_text("")  # e.g. write_text truncated, then raised (ENOSPC)
+        assert undo.discard_if_unchanged(snapshot) is False
+        assert undo.list_snapshots() == [snapshot]
+        # /undo can still restore the only pre-image.
+        assert undo.undo_last().ok is True
+        assert target.read_text() == "precious content\n"
+
+    def test_discard_if_unchanged_keeps_deleted_target(self, tmp_path):
+        target = tmp_path / "f.txt"
+        target.write_text("x\n")
+        undo = UndoManager(tmp_path)
+        snapshot = undo.record("write_file", str(target))
+        target.unlink()  # failed handler removed the file
+        assert undo.discard_if_unchanged(snapshot) is False
+        assert undo.undo_last().ok is True
+        assert target.read_text() == "x\n"
+
+    def test_discard_if_unchanged_creation_still_absent(self, tmp_path):
+        target = tmp_path / "new.txt"
+        undo = UndoManager(tmp_path)
+        snapshot = undo.record("write_file", str(target))
+        assert undo.discard_if_unchanged(snapshot) is True
+        assert undo.list_snapshots() == []
+
+    def test_discard_if_unchanged_partial_creation_kept(self, tmp_path):
+        target = tmp_path / "new.txt"
+        undo = UndoManager(tmp_path)
+        snapshot = undo.record("write_file", str(target))
+        target.write_text("half-")  # created, then the handler raised
+        assert undo.discard_if_unchanged(snapshot) is False
+        result = undo.undo_last()
+        assert result.ok is True and result.action == "deleted"
+        assert not target.exists()
+
 
 # =========================================================================
 # Dispatcher wiring
@@ -210,6 +259,33 @@ class TestDispatcherUndoWiring:
                            undo_manager=undo)
         await d.run_turn("patch", "SYS")
         assert undo.list_snapshots() == []
+
+    async def test_failed_mutation_after_partial_write_keeps_snapshot(self, tmp_path):
+        """A handler that truncates the file and THEN fails must not lose the
+        pre-image: /undo is exactly what recovers the file."""
+        target = tmp_path / "f.txt"
+        target.write_text("precious content\n")
+
+        async def write_file(path: str, content: str) -> dict[str, Any]:
+            from pathlib import Path
+
+            Path(path).write_text("")  # noqa: ASYNC240 — truncate, then "fail" (ENOSPC)
+            return {"error": "No space left on device"}
+
+        tool = _ToolDef(name="write_file", handler=write_file)
+        undo = UndoManager(tmp_path)
+        llm = _FakeLLMCore(
+            chat_texts=["", "ok"],
+            raw_seq=[_tool_call_raw("write_file", {"path": str(target), "content": "x"}),
+                     None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], approval_callback=_approve,
+                           undo_manager=undo)
+        await d.run_turn("write", "SYS")
+        assert target.read_text() == ""  # the failed write corrupted the file
+        assert len(undo.list_snapshots()) == 1  # ... but the pre-image survives
+        assert undo.undo_last().ok is True
+        assert target.read_text() == "precious content\n"
 
     async def test_non_file_tool_not_snapshotted(self, tmp_path):
         tool = _ToolDef(name="run_command", handler=AsyncMock(return_value="out"),
