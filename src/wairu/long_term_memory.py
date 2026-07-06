@@ -151,12 +151,22 @@ class LongTermMemory:
             tests) exposing ``add`` / ``search`` / ``get`` / ``forget``.
         namespace: Workspace scope for every read and write.
         api: Optional owning ``SemantiscanAPI`` — closed by :meth:`close`.
+        recall_top_k: Default number of memories for pre-turn recall
+            injection (``[wairu.memory] recall_top_k``).
     """
 
-    def __init__(self, service: Any, *, namespace: str = "wairu", api: Any = None) -> None:
+    def __init__(
+        self,
+        service: Any,
+        *,
+        namespace: str = "wairu",
+        api: Any = None,
+        recall_top_k: int = DEFAULT_RECALL_TOP_K,
+    ) -> None:
         self._service = service
         self._api = api
         self.namespace = _sanitize_namespace(namespace)
+        self.recall_top_k = max(1, int(recall_top_k))
 
     # ------------------------------------------------------------------
     # Construction
@@ -197,7 +207,12 @@ class LongTermMemory:
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug("SemantiscanAPI close failed: %s", e)
             return None
-        return cls(service, namespace=config.resolved_namespace(), api=api)
+        return cls(
+            service,
+            namespace=config.resolved_namespace(),
+            api=api,
+            recall_top_k=config.recall_top_k,
+        )
 
     # ------------------------------------------------------------------
     # Operations

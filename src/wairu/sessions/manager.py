@@ -787,6 +787,10 @@ class AutonomousSession:
             # sources / tool activity) back into each iteration's context.
             self._register_working_memory_source()
 
+            # F6: recall relevant long-term memories for the goal each
+            # iteration (no-op unless [wairu.memory] long_term is enabled).
+            self._register_long_term_memory_source()
+
         except ImportError:
             logger.debug("ContextSynthesizer not available (llmcore.context not installed)")
         except Exception as e:
@@ -859,6 +863,37 @@ class AutonomousSession:
             logger.info("ContextSynthesizer: working-memory source registered")
         except Exception as e:
             logger.debug(f"WorkingMemoryContextSource registration skipped: {e}")
+
+    def _register_long_term_memory_source(self) -> None:
+        """Register a LongTermMemoryContextSource for pre-iteration recall (F6).
+
+        No-op unless ``[wairu.memory] long_term`` is enabled.  The source
+        resolves the session-shared memory live through the plugin registry
+        (built lazily by the memory plugin), so registration order relative
+        to plugin init does not matter.  Best-effort — any failure degrades
+        to no long-term recall.
+        """
+        if self._context_synthesizer is None:
+            return
+        try:
+            from wairu.long_term_memory import (
+                LongTermMemoryConfig,
+                long_term_memory_from_registry,
+            )
+            from wairu.sessions.long_term_memory_source import LongTermMemoryContextSource
+
+            config = LongTermMemoryConfig.from_section(self._wairu_config_section("memory"))
+            if not config.enabled:
+                return
+
+            async def _get_memory() -> Any:
+                return await long_term_memory_from_registry(self._plugin_registry)
+
+            source = LongTermMemoryContextSource(_get_memory, lambda: self.goal, priority=80)
+            self._context_synthesizer.add_source("long_term_memory", source, priority=80)
+            logger.info("ContextSynthesizer: long-term memory source registered")
+        except Exception as e:
+            logger.debug(f"LongTermMemoryContextSource registration skipped: {e}")
 
     def _accumulate_working_memory(self, result: dict) -> None:
         """Accumulate findings / tool activity into the agent's working memory.

@@ -330,7 +330,11 @@ class REPLSession:
         # feed-back loop and prompts interactively for approval-required tools.
         if self._tool_dispatcher is not None:
             try:
-                system_prompt = self._build_repl_system_prompt()
+                # F6: recall long-term memories relevant to this message and
+                # inject them as a delimited system-prompt section (empty
+                # unless [wairu.memory] long_term is enabled AND results exist).
+                memory_block = await self._build_long_term_memory_block(user_message)
+                system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
                 turn = await self._tool_dispatcher.run_turn(
                     user_message,
                     system_prompt,
@@ -611,8 +615,36 @@ class REPLSession:
             logger.debug(f"Project context skipped: {e}")
             return ""
 
-    def _build_repl_system_prompt(self) -> str:
-        """Build the interactive system prompt, including the tool list."""
+    async def _build_long_term_memory_block(self, user_message: str) -> str:
+        """Recall long-term memories relevant to this turn (F6).
+
+        Empty string (nothing injected) unless ``[wairu.memory] long_term``
+        is enabled, the memory plugin built its service, AND the search
+        returned results.  Failures degrade silently — recall must never
+        break a turn.
+        """
+        try:
+            from wairu.long_term_memory import (
+                format_recall_block,
+                long_term_memory_from_registry,
+            )
+
+            memory = await long_term_memory_from_registry(self._plugin_registry)
+            if memory is None:
+                return ""
+            results = await memory.recall(user_message, top_k=memory.recall_top_k)
+            return format_recall_block(results)
+        except Exception as e:
+            logger.debug(f"Long-term memory recall skipped: {e}")
+            return ""
+
+    def _build_repl_system_prompt(self, memory_block: str = "") -> str:
+        """Build the interactive system prompt, including the tool list.
+
+        Args:
+            memory_block: Optional pre-rendered "Long-term memory" section
+                for this turn (F6); empty string injects nothing.
+        """
         prompt = (
             "You are Wairu, an interactive AI coding assistant. Help the user with "
             "coding, analysis, research, and planning. You have tools available — "
@@ -623,6 +655,9 @@ class REPLSession:
         # F3: project context (WAIRU.md), loaded once at session start.
         if self._project_context_block:
             prompt = f"{prompt}\n\n{self._project_context_block}"
+        # F6: long-term memories recalled for this turn.
+        if memory_block:
+            prompt = f"{prompt}\n\n{memory_block}"
         if self._plugin_registry is not None:
             try:
                 from wairu.plugins.registry import format_tools_for_prompt
