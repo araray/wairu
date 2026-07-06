@@ -291,7 +291,30 @@ undo stack, hook matchers, project-level `.wairu/` settings layer (confy
 layering — no confy code changes).
 **Deps:** PR-1 (hook interception), F2 (rendering).
 
-### F4 — Darwin-by-default with streaming cognitive loop — M 🟦 (llmcore minor)
+### F4 — Darwin-by-default with streaming cognitive loop — M 🟦 (llmcore minor) — 🟡 MVP done (2026-07-06)
+
+> **Status note:** streaming MVP shipped behind the existing `--engine
+> darwin` opt-in ONLY — the default engine and "auto" preference are
+> unchanged (the C3 cutover remains an explicit maintainer decision; see
+> readiness note below). `[wairu.darwin] streaming=true` (default for the
+> opt-in darwin engine) drives fly via the cognitive-cycle streaming
+> surface with live per-iteration phase/action/observation lines
+> (`sessions/darwin_stream.py` + `AutonomousSession.run_darwin_streaming`
+> + fly `_run_darwin_streaming_loop`); HITL approval (F3 diff previews)
+> and pre/post-tool hooks run unchanged on the bridged-handler path, plus
+> an `approval_callback` now reaches llmcore's activity-fallback HITL.
+> REPL COMPLEX-turn routing behind `[wairu.darwin] repl_routing=false`
+> (default OFF). Premise correction: `EnhancedSingleAgent.run_streaming()`
+> cannot accept a caller-owned `agent_state` (always builds a fresh one),
+> which would break resume and approve-and-retry — wairu drives
+> `CognitiveCycle.run_streaming()` (the layer it wraps) directly instead.
+> The bounded `run(max_iterations=1)` path is KEPT: it is the
+> `streaming=false` escape hatch, the fallback for llmcore builds without
+> the streaming surface, and still serves the daemon loop and generic
+> `run_iteration` callers. **Cutover readiness:** streaming fly is
+> feature-par with the bounded loop (limits, resume, escalation,
+> checkpointing, correlation ids) and live-verified against Ollama;
+> SF-1 moderation is still the recorded release gate for Darwin-by-default.
 
 **Delivers:** the 8-phase cognitive engine becomes the engine users actually
 see: live "perceive → plan → act" phase updates in fly and (for complex
@@ -959,3 +982,26 @@ installed and degrades with a warning without it.
   F8 skills/runes-as-tools, F1 full (SSE/HTTP + `wairu mcp serve`), F12
   multimodal half, SF-1 moderation gateway, F2 full (Textual TUI), C-3
   cross-provider effort vocabulary doc.
+
+- **2026-07-06 (cont.) — F4 Darwin streaming MVP** (wairu, 5 commits):
+  streaming cognitive loop behind the existing `--engine darwin` opt-in
+  ONLY — defaults untouched, no auto-preference change. New
+  `sessions/darwin_stream.py` drives `CognitiveCycle.run_streaming()`
+  directly (premise fix: `EnhancedSingleAgent.run_streaming()` cannot
+  continue a caller-owned agent_state, which resume + approve-and-retry
+  require) and normalizes both llmcore update spellings;
+  `AutonomousSession.run_darwin_streaming()` adds Wairu bookkeeping
+  (iteration counter, S-3 correlation per iteration, `_post_iteration`
+  ResourceMonitor/goal accounting, pending-approval → escalation,
+  bounded-run fallback when the surface is missing); fly's
+  `_run_darwin_streaming_loop` renders live per-iteration
+  phase/action/observation lines (`tui.format_darwin_stream_line`)
+  and enforces deadline/cost/max-iterations/Ctrl+C at update boundaries,
+  with escalation → approve → fresh stream segment continuation; REPL
+  routes COMPLEX-classified turns through the same streaming drive
+  behind `[wairu.darwin] repl_routing=false` (default OFF, interactive
+  approval incl. F3 diff previews + pre/post-tool hooks on the bridged
+  handlers). Bounded `run(max_iterations=1)` path kept as the
+  `streaming=false` escape hatch + daemon/fallback path. Live-verified
+  end-to-end against local Ollama. Suite after: wairu **1518 passed,
+  5 skipped**, ruff zero findings.
