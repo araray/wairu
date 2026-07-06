@@ -175,6 +175,62 @@ class TestHeadlessApprovalPolicy:
         assert any("denied" in msg for msg in llm.chat_messages[1:])
 
 
+class TestHeadlessHooks:
+    """[wairu.hooks] must guard headless tool execution too (F3)."""
+
+    def test_pre_tool_hook_blocks_tool(self, monkeypatch, make_mock_llmcore, tmp_path):
+        llm = make_mock_llmcore()
+        tool, calls = make_tool(risk_level="low")  # default mode auto-approves
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[wairu.hooks]\npre_tool = "exit 1"\n')
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(
+                app,
+                ["--config", str(cfg), "-p", "list files", "--output-format", "json"],
+            )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        # Approved by policy, but vetoed by the pre_tool guard: never
+        # executed (and hence absent from the executed-tools summary).
+        assert calls == []
+        assert payload["tool_calls"] == []
+
+    def test_pre_tool_hook_allows_on_zero_exit(self, monkeypatch, make_mock_llmcore, tmp_path):
+        llm = make_mock_llmcore()
+        tool, calls = make_tool(risk_level="low")
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[wairu.hooks]\npre_tool = "exit 0"\n')
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(
+                app,
+                ["--config", str(cfg), "-p", "list files", "--output-format", "json"],
+            )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert len(calls) == 1
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+
+    def test_session_start_hook_fires(self, monkeypatch, make_mock_llmcore, tmp_path):
+        llm = make_mock_llmcore()
+        marker = tmp_path / "started"
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(f'[wairu.hooks]\nsession_start = "touch {marker}"\n')
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(app, ["--config", str(cfg), "-p", "hello"])
+        assert result.exit_code == 0
+        assert marker.exists()
+
+    def test_no_hooks_section_runs_without_runner(self, monkeypatch, make_mock_llmcore, tmp_path):
+        llm = make_mock_llmcore()
+        tool, calls = make_tool(risk_level="low")
+        cfg = tmp_path / "config.toml"
+        cfg.write_text("[wairu]\n")
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["--config", str(cfg), "-p", "list files"])
+        assert result.exit_code == 0
+        assert len(calls) == 1
+
+
 class TestHeadlessExitCodes:
     def test_llmcore_unavailable_exits_3(self, monkeypatch):
         import wairu.cli.commands.print_cmd as print_cmd

@@ -135,6 +135,20 @@ def print_command(
     if isinstance(memory_section, dict) and memory_section:
         plugin_config["memory"] = dict(memory_section)
 
+    # F3: [wairu.hooks] — headless tool execution honors the same pre/post
+    # tool guard as the REPL and fly (None = hooks disabled, the default).
+    # Unattended runs are exactly where a configured pre_tool veto matters
+    # most, so dropping it here would silently bypass the user's guard.
+    hook_runner: Optional[Any] = None
+    try:
+        from wairu.sessions.hooks import build_hook_runner
+
+        hooks_section = wairu_config.get("hooks", {}) if isinstance(wairu_config, dict) else {}
+        hook_runner = build_hook_runner(hooks_section)
+    except Exception as e:
+        logger.warning("Hook config skipped: %s", e)
+        hook_runner = None
+
     try:
         return asyncio.run(
             _run_headless(
@@ -146,6 +160,7 @@ def print_command(
                 approval_callback=approval_callback,
                 tool_role=tool_role,
                 plugin_config=plugin_config,
+                hooks=hook_runner,
             )
         )
     except KeyboardInterrupt:
@@ -166,6 +181,7 @@ async def _run_headless(
     approval_callback: ApprovalCallback,
     tool_role: str = "auto",
     plugin_config: Optional[dict[str, dict[str, Any]]] = None,
+    hooks: Optional[Any] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -178,6 +194,11 @@ async def _run_headless(
     if llmcore is None:
         print("Error: llmcore/provider unavailable", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
+
+    # F3: session_start fires once at init, matching the REPL/fly seams
+    # (hook failures are logged inside the runner, never fatal).
+    if hooks is not None:
+        await asyncio.to_thread(hooks.run_session_start, session_id)
 
     registry: Optional[Any] = None
     try:
@@ -193,6 +214,8 @@ async def _run_headless(
             # Single-turn mode: feed denials back so the model can still
             # produce a final answer within this turn (REPL semantics).
             defer_pending_approvals=False,
+            # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
+            hooks=hooks,
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
         )
