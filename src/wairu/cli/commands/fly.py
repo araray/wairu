@@ -68,6 +68,7 @@ def fly_command(
     early_config: Optional[dict[str, Any]] = None,
     final_output_path: Optional[Path] = None,
     auto_decompose: bool = False,
+    persona: Optional[str] = None,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -78,6 +79,7 @@ def fly_command(
         provider: LLM provider override
         model: Model override
         engine: Autonomous execution engine override ("lite", "darwin", or "auto")
+        persona: Persona to activate (F7); overrides [wairu.persona] default
         resume: Restore previous autonomous state before running
         warm_up: Eagerly warm llmcore providers and embeddings before first use
         max_iterations: Maximum cognitive cycle iterations
@@ -117,6 +119,7 @@ def fly_command(
                 early_config=early_config,
                 final_output_path=final_output_path,
                 auto_decompose=auto_decompose,
+                persona=persona,
             )
         )
     except KeyboardInterrupt:
@@ -235,6 +238,51 @@ def _apply_smart_router(
     return provider, model, None
 
 
+def _apply_persona_tier(
+    persona: Optional[str],
+    provider: Optional[str],
+    model: Optional[str],
+    cfg: Any,
+    *,
+    explicit_pin: bool,
+) -> tuple[Optional[str], Optional[str]]:
+    """Override ``(provider, model)`` with the persona's model tier (F7).
+
+    A persona (``--persona`` or the ``[wairu.persona]`` default) that carries
+    a ``tier`` forces that tier's ``[wairu.model_tiers]`` target — unless the
+    user explicitly pinned ``--provider``/``--model`` (which always wins, the
+    same rule as F5 routing).  Never raises: a missing persona, no tier, or an
+    unconfigured tier target all leave the model unchanged.
+    """
+    try:
+        from wairu.personas import default_persona_name, resolve_persona
+        from wairu.router import load_tier_targets
+
+        name = (persona or "").strip() or default_persona_name(cfg)
+        if not name:
+            return provider, model
+        profile = resolve_persona(name, cfg)
+    except Exception as e:
+        logger.debug("Persona tier resolution skipped (non-fatal): %s", e)
+        return provider, model
+
+    if not profile.tier or explicit_pin:
+        return provider, model
+    target = load_tier_targets(cfg).get(profile.tier)
+    if target is None:
+        logger.debug(
+            "Persona %r tier %r has no [wairu.model_tiers] target — not overriding",
+            profile.name,
+            profile.tier,
+        )
+        return provider, model
+    console.print(
+        f"[dim]persona {profile.name}: tier {profile.tier} → "
+        f"{target.provider}/{target.model}[/dim]"
+    )
+    return target.provider, target.model
+
+
 async def _run_autonomous(
     goal: str,
     config: Optional[Path],
@@ -250,6 +298,7 @@ async def _run_autonomous(
     early_config: Optional[dict[str, Any]] = None,
     final_output_path: Optional[Path] = None,
     auto_decompose: bool = False,
+    persona: Optional[str] = None,
 ) -> None:
     """
     Run autonomous operation.
@@ -269,9 +318,19 @@ async def _run_autonomous(
     # ([wairu.router] enabled=false by default); --model auto opts in for
     # this run; an explicit --provider/--model always wins (never routed).
     cfg = early_config if early_config is not None else _load_early_config(config)
+    from wairu.router import is_auto_model
+
+    explicit_pin = provider is not None or (model is not None and not is_auto_model(model))
     provider, model, route_decision = _apply_smart_router(goal, provider, model, cfg)
     if route_decision is not None:
         console.print(f"[dim]{route_decision.note}[/dim]")
+
+    # F7: a persona's model tier forces the model unless the user pinned
+    # --provider/--model explicitly (same precedence as F5 routing). Applied
+    # after routing so the persona's tier wins over goal classification.
+    provider, model = _apply_persona_tier(
+        persona, provider, model, cfg, explicit_pin=explicit_pin
+    )
 
     # Initialize session manager
     session_manager = SessionManager(config_path=config)
@@ -325,6 +384,7 @@ async def _run_autonomous(
             session_id=resume_session_id,
             warm_up=warm_up_enabled,
             auto_decompose=auto_decompose,
+            persona=persona,
         )
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)

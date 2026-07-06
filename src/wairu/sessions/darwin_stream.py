@@ -144,14 +144,22 @@ def prepare_streaming_state(
     goal: str,
     session_id: str,
     context: str = "",
+    persona: Optional[str] = None,
 ) -> None:
     """Best-effort replication of ``EnhancedSingleAgent.run()`` state setup.
 
     Stamps goal/session/context onto the caller-owned state, clears a stale
     ``awaiting_human_approval`` flag (a new stream segment means the human
     already decided to continue), preloads default tools when the manager's
-    ToolManager is empty, and applies the default persona.  Every step is
-    best-effort — a partial setup must never block the stream.
+    ToolManager is empty, and applies a persona.  Every step is best-effort —
+    a partial setup must never block the stream.
+
+    Args:
+        persona: An llmcore persona id (F7) to apply, or ``None`` for the
+            default persona.  ``CognitiveCycle.run_streaming`` takes no
+            ``persona=`` argument, so wairu applies the requested persona to
+            the caller-owned agent_state here (the same effect ``run()`` gets
+            from its ``persona=`` param).
     """
     try:
         if goal:
@@ -174,13 +182,14 @@ def prepare_streaming_state(
     except Exception as e:
         logger.debug("Darwin streaming tool preload skipped: %s", e)
 
-    # Parity with run(persona=None): resolve + apply the default persona.
+    # Parity with run(persona=...): resolve + apply the requested persona
+    # (None = default). F7 passes an llmcore builtin id here.
     try:
         resolve = getattr(single_agent, "_resolve_persona", None)
         apply_config = getattr(single_agent, "_apply_persona_config", None)
-        persona = resolve(None) if callable(resolve) else None
-        if persona is not None and callable(apply_config):
-            apply_config(agent_state, persona)
+        resolved = resolve(persona) if callable(resolve) else None
+        if resolved is not None and callable(apply_config):
+            apply_config(agent_state, resolved)
     except Exception as e:
         logger.debug("Darwin streaming persona setup skipped: %s", e)
 
@@ -196,6 +205,7 @@ async def stream_cognitive_updates(
     model: Optional[str] = None,
     context: str = "",
     approval_callback: Optional[Callable[[str], bool]] = None,
+    persona: Optional[str] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -211,6 +221,8 @@ async def stream_cognitive_updates(
         context: Optional prompt augmentation stamped onto the state.
         approval_callback: Optional ``(prompt) -> bool`` HITL callback —
             llmcore consults it on its activity-fallback execution path.
+        persona: Optional llmcore persona id (F7) applied to the agent_state
+            (``None`` = default persona).
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -229,6 +241,7 @@ async def stream_cognitive_updates(
         goal=goal,
         session_id=session_id,
         context=context,
+        persona=persona,
     )
 
     kwargs: dict[str, Any] = {

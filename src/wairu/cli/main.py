@@ -458,6 +458,11 @@ def fly(
         "--dry-run",
         help="Plan only, don't execute",
     ),
+    persona: Optional[str] = typer.Option(
+        None,
+        "--persona",
+        help="Persona to activate (F7); overrides [wairu.persona] default",
+    ),
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -470,6 +475,7 @@ def fly(
         wairu fly "Fix all failing tests"
         wairu fly "Create a REST API for user management" --max-hours 4
         wairu fly "Monitor repo for issues" --max-cost 5.0
+        wairu fly "Review the auth module" --persona reviewer
     """
     from wairu.cli.commands.fly import fly_command
 
@@ -488,6 +494,7 @@ def fly(
         max_cost=max_cost,
         dry_run=dry_run,
         early_config=early_config,
+        persona=persona,
     )
 
 

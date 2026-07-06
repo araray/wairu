@@ -90,6 +90,7 @@ class SessionManager:
         session_id: Optional[str] = None,
         warm_up: bool = False,
         auto_decompose: bool = False,
+        persona: Optional[str] = None,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -122,6 +123,7 @@ class SessionManager:
             execution_engine=execution_engine,
             warm_up=warm_up,
             auto_decompose=auto_decompose,
+            persona=persona,
         )
 
         await session.initialize()
@@ -337,6 +339,7 @@ class AutonomousSession:
         execution_engine: str = "lite",
         warm_up: bool = False,
         auto_decompose: bool = False,
+        persona: Optional[str] = None,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -350,6 +353,11 @@ class AutonomousSession:
         self._execution_engine = self._requested_execution_engine
         self.warm_up = bool(warm_up)
         self.auto_decompose = bool(auto_decompose)
+        # F7: requested persona name (CLI --persona / [wairu.persona] default);
+        # resolved to a PersonaProfile in initialize() (best-effort, off by
+        # default).
+        self._persona_name: Optional[str] = (persona or "").strip() or None
+        self._persona_profile: Optional[Any] = None
 
         # Runtime state
         self._iteration = 0
@@ -468,6 +476,11 @@ class AutonomousSession:
         # 2. Initialize optional Grimoire live-bind facade. This happens before
         # Darwin manager construction so Grimoire can provide the prompt registry.
         await self._init_grimoire()
+
+        # 2b. Resolve the F7 persona (CLI --persona / [wairu.persona] default)
+        # after grimoire so a persona's grimoire_spell overlay can render.
+        # Off by default; a bad name warns and leaves no persona.
+        self._resolve_persona()
 
         # 3. Initialize optional Semantiscan memory backend before Darwin
         # construction so PERCEIVE can retrieve external RAG context.
@@ -588,6 +601,8 @@ class AutonomousSession:
             tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=self._moderation_guard,
+            # F7: active persona tool allowlist (None = all tools allowed).
+            tool_allow=self._persona_tool_allow(),
         )
 
     def get_usage_tally(self) -> Optional[Any]:
@@ -1106,6 +1121,57 @@ class AutonomousSession:
             return {}
         section = wairu_config.get(name, {})
         return section if isinstance(section, dict) else {}
+
+    def _resolve_persona(self) -> None:
+        """Resolve the F7 persona for this session (best-effort, off by default).
+
+        Uses the requested ``--persona`` name, else the ``[wairu.persona]``
+        default.  Any resolution failure warns and leaves ``_persona_profile``
+        ``None`` — the session runs with no persona.
+        """
+        try:
+            from wairu.personas import default_persona_name, resolve_persona
+
+            config = self._load_runtime_config()
+            name = self._persona_name or default_persona_name(config)
+            if not name:
+                return
+            self._persona_profile = resolve_persona(name, config)
+            self._persona_name = self._persona_profile.name
+            logger.info("Persona active: %s", self._persona_profile.name)
+        except Exception as e:
+            logger.warning("Persona %r unavailable: %s", self._persona_name, e)
+            self._persona_profile = None
+
+    def _persona_prompt_section(self) -> str:
+        """Render the active persona's prompt overlay (F7); ``""`` when none.
+
+        Grimoire spells render through the live ``[wairu.grimoire]`` facade
+        when available, degrading to ``system_prompt``/none with a warning.
+        """
+        if self._persona_profile is None:
+            return ""
+        try:
+            from wairu.personas import render_persona_prompt_section
+
+            return render_persona_prompt_section(
+                self._persona_profile, grimoire=self._grimoire
+            )
+        except Exception as e:
+            logger.debug("Persona overlay render skipped: %s", e)
+            return ""
+
+    def _persona_tool_allow(self) -> Optional[list[str]]:
+        """The active persona's tool allowlist (F7), or ``None`` (all allowed)."""
+        if self._persona_profile is None:
+            return None
+        return self._persona_profile.tool_allow
+
+    def _persona_llmcore_id(self) -> Optional[str]:
+        """The active persona's llmcore builtin id for the Darwin cycle (F7)."""
+        if self._persona_profile is None:
+            return None
+        return self._persona_profile.llmcore_persona
 
     def _build_project_context_block(self) -> str:
         """Load the F3 project context block (WAIRU.md + git state) once.
@@ -1802,6 +1868,11 @@ class AutonomousSession:
                 "session_id": f"fly-{self.session_id}",
                 "skip_goal_classification": True,
             }
+            # F7: apply the persona on the bounded path too (the streaming
+            # escape hatch); only when the profile maps to an llmcore builtin.
+            persona_id = self._persona_llmcore_id()
+            if persona_id:
+                run_kwargs["persona"] = persona_id
             if self._agent_state is not None:
                 run_kwargs["agent_state"] = self._agent_state
 
@@ -1996,6 +2067,9 @@ class AutonomousSession:
             model=self.model,
             context=prompt_augmentation,
             approval_callback=approval_callback,
+            # F7: apply the persona to the Darwin cognitive cycle when the
+            # profile maps to an llmcore builtin (None = default persona).
+            persona=self._persona_llmcore_id(),
         )
         try:
             while True:
@@ -2680,6 +2754,11 @@ class AutonomousSession:
                     prompt = f"{static_prompt}\n\n--- Context ---\n{synthesized}"
             except Exception as e:
                 logger.warning(f"ContextSynthesizer failed, using static prompt: {e}")
+
+        # F7: active persona overlay (system_prompt / grimoire spell).
+        persona_section = self._persona_prompt_section()
+        if persona_section:
+            prompt += f"\n\n{persona_section}"
 
         # F3: project context (WAIRU.md), loaded once at initialization.
         if self._project_context_block:
