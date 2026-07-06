@@ -54,7 +54,9 @@ class TestComputeMutationPreview:
         assert preview.path == str(target)
         assert "-beta" in preview.diff
         assert "+gamma" in preview.diff
-        assert f"a/{target}" in preview.diff
+        # Git-style labels without doubled slashes on absolute paths.
+        assert f"a/{str(target).lstrip('/')}" in preview.diff
+        assert f"a//{str(target).lstrip('/')}" not in preview.diff
 
     def test_write_file_creation_diff(self, tmp_path):
         target = tmp_path / "new.txt"

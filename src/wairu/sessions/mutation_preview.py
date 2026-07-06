@@ -208,7 +208,7 @@ def unified_diff_text(current: Optional[str], proposed: str, path: str) -> str:
         Unified diff text (``"new file"`` header form for creations);
         ``""`` when nothing changes.
     """
-    from_label = "/dev/null" if current is None else f"a/{path}"
+    from_label = "/dev/null" if current is None else _diff_label("a", path)
     old_lines = [] if current is None else current.splitlines(keepends=True)
     new_lines = proposed.splitlines(keepends=True)
     diff_lines = list(
@@ -216,13 +216,18 @@ def unified_diff_text(current: Optional[str], proposed: str, path: str) -> str:
             old_lines,
             new_lines,
             fromfile=from_label,
-            tofile=f"b/{path}",
+            tofile=_diff_label("b", path),
         )
     )
     if not diff_lines:
         return ""
     header = ["new file\n"] if current is None else []
     return "".join(header + [_ensure_newline(line) for line in diff_lines])
+
+
+def _diff_label(prefix: str, path: str) -> str:
+    """Git-style ``a/…``/``b/…`` label without doubled slashes."""
+    return f"{prefix}/{path.lstrip('/')}"
 
 
 def _ensure_newline(line: str) -> str:
