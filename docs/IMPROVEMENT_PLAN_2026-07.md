@@ -259,7 +259,16 @@ Full = Textual split-pane TUI, syntax-highlighted diffs, background-task
 status area.
 **Deps:** PR-2. F4 and F10 reuse its rendering.
 
-### F3 — Project intelligence: WAIRU.md, git, diff preview/undo, hooks — M 🟦
+### F3 — Project intelligence: WAIRU.md, git, diff preview/undo, hooks — M 🟦 — ✅ Done (2026-07-05/06)
+
+> **Status note:** full card shipped — WAIRU.md nearest-wins loading +
+> `wairu init` generation + git repository-state block (`03e2ea2`+`a6099e7`+
+> `628dc82`), diff preview in the approval flow via additive
+> `ApprovalContext` (`9318c4f`), bounded undo snapshots + `/undo` (`a7aedf0`),
+> `[wairu.hooks]` session_start/pre_tool/post_tool with pre_tool veto
+> (`90e0757`). Review hardening: hooks now also run on the Darwin engine path
+> (`8547b9f`) and in headless `-p` mode (`8b914f8`); undo keeps the snapshot
+> when a failed tool left the target changed (`4d4f0af`).
 
 **Delivers:** `wairu init` generates a `WAIRU.md` (project map, conventions,
 commands) auto-injected each session; git branch/status/dirty-files in
@@ -302,7 +311,13 @@ or kept as explicit fallback.
 release gate**, F2 renderer, F5 routing. Requires an explicit product
 decision on retiring lite — record it when made.
 
-### F5 — Smart router: goal classification fast-path + model tiering — S/M 🟦
+### F5 — Smart router: goal classification fast-path + model tiering — S/M 🟦 — 🟡 MVP done (2026-07-05/06, `eefe5b3`+`d200366`+`2be7a1a`)
+
+> **Status note:** heuristic-only GoalClassifier routing (no extra LLM
+> calls), `[wairu.model_tiers]` fast/balanced/capable, `[wairu.router]`
+> disabled by default, `/model auto` toggle; explicit `--model` **or**
+> `--provider` pins the session. Full = LLM-backed classification,
+> per-persona tiers (waits on F7).
 
 **Delivers:** trivial requests answered instantly on a cheap/fast model;
 complex goals escalated to Darwin on a capable model — an invisible
@@ -319,7 +334,15 @@ engine and model per turn/goal. `/model auto` toggles.
 LLM-backed `classify_async`, per-persona tier overrides.
 **Deps:** none hard; F4 for the Darwin leg.
 
-### F6 — True long-term memory (semantiscan four-tier MemoryService) — M/L 🟨
+### F6 — True long-term memory (semantiscan four-tier MemoryService) — M/L 🟨 — 🟡 MVP done (2026-07-05/06, `dbbe5fe`+`22ba231`+`970a710`+`b83c1d0`+`5dab0ac`)
+
+> **Status note:** opt-in via `[wairu.memory] long_term=false` default —
+> MemoryService-backed `memory_store`/`memory_recall` tools, session-end
+> episodic capture (REPL cleanup + fly close), pre-turn recall injection
+> (fly ContextSynthesizer source + REPL prompt section, every turn per
+> `5d20460`), `/memory search|recent|forget`. Gate resolves from the
+> session's config (`1534307`). Full = scheduled consolidation, importance
+> feedback, per-project namespaces, TUI memory panel.
 
 **Delivers:** wairu remembers across sessions and projects — "we decided X
 last week", user preferences, distilled project knowledge; automatic
@@ -439,7 +462,12 @@ prompts); add a `-p/--print` path in `cli/main.py`. The daemon gains a
 `/v1/turn` endpoint for long-lived programmatic use.
 **Deps:** none. Cheapest credibility win on the list — schedule early.
 
-### F12 — Cost/usage dashboards + multimodal I/O — S (cost) + M (multimodal) 🟦 (llmcore minor)
+### F12 — Cost/usage dashboards + multimodal I/O — S (cost) + M (multimodal) 🟦 (llmcore minor) — 🟡 Cost half done (2026-07-05/06, `1ffd007`+`151f2d3`)
+
+> **Status note:** per-session `UsageTally` in the dispatcher, REPL per-turn
+> footer, upgraded `/cost` (incl. per-correlation attribution via S-3),
+> `[wairu.budget]` warn thresholds, fly summary usage. Multimodal half
+> (vision, media plugin) still open.
 
 **Delivers:** `/cost` and a per-turn token/cost footer; `wairu status
 --usage` across sessions with budget warnings. Multimodal: attach an
@@ -902,3 +930,32 @@ installed and degrades with a warning without it.
   Ollama responsiveness. Next unblocked: F3 project intelligence, F5 smart
   router, F6 long-term memory (S-1 prereq done), F12 cost slice, R-2
   tool-role protocol, S-3 event spine.
+
+- **2026-07-06 — Phase-3 slice completed** via a 62-agent workflow (wairu
+  chain F3a→F3b→F5→F6→F12 parallel with a core chain, then wairu R-2/S-3
+  integration, verify, adversarial review, fixes). ~44 commits: 34 wairu,
+  9 llmcore, 1 semantiscan. Shipped: **F3 (full)**, **F5 MVP**, **F6 MVP**,
+  **F12 cost half**, **R-2 tool-role protocol end-to-end** (llmcore Message
+  tool_calls/tool-role + OpenAI/Anthropic native mapping + `extra_messages`
+  chat plumbing; wairu native tool-role feedback behind `[wairu.protocol]
+  tool_role="auto"`), **S-3 federated event spine end-to-end** (stdlib-only
+  `llmcore.shared_events`, CostTracker correlation + `summary_by_correlation`,
+  semantiscan bus forwarding, wairu correlation ids per iteration/turn with
+  per-correlation cost in fly summary and `/cost`), and the **`:memory:`
+  path bug fixed at the root** in llmcore storage (`5185dd7`). Review
+  confirmed 13 findings, all fixed — highlights: pre_tool hooks were
+  bypassed on the Darwin engine path and in headless mode (security
+  boundary, `8547b9f`/`8b914f8`); the REPL ignored `~/.config/wairu/
+  config.toml` when no `--config` was given (`a0ddcef`); explicit
+  `--provider` didn't pin against the router (`2be7a1a`); the F6 opt-in
+  gate read the wrong config source (`1534307`); synthetic tool-call id
+  collisions made llmcore silently drop later tool results on id-less
+  providers like Ollama (`75e7eb3`); undo discarded the only pre-image
+  when a failed write had already truncated the target (`4d4f0af`).
+  Final state: wairu **1471 passed, 5 skipped**, ruff zero findings,
+  coverage ~79% (floor 76); semantiscan 3780 passed; llmcore targeted
+  suites green, `:memory:` regression-tested. Next unblocked: F4
+  Darwin-by-default (needs SF-1 moderation as release gate), F7 personas,
+  F8 skills/runes-as-tools, F1 full (SSE/HTTP + `wairu mcp serve`), F12
+  multimodal half, SF-1 moderation gateway, F2 full (Textual TUI), C-3
+  cross-provider effort vocabulary doc.
