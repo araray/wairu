@@ -55,6 +55,12 @@ class REPLSession:
         model: Model override
         session_id: Existing session ID to resume
         enable_tui: Enable rich TUI features
+        explicit_model: True when the user explicitly pinned a provider/model
+            on the CLI — the F5 smart router then never routes (the /model
+            auto command can still opt back in at runtime).
+        router_enabled: F5 router enabled-state override: ``True`` when the
+            user passed ``--model auto``; ``None`` (default) defers to the
+            ``[wairu.router] enabled`` config key.
     """
 
     def __init__(
@@ -64,10 +70,17 @@ class REPLSession:
         model: Optional[str] = None,
         session_id: Optional[str] = None,
         enable_tui: bool = True,
+        explicit_model: bool = False,
+        router_enabled: Optional[bool] = None,
     ):
         self.config_path = config_path
         self.provider = provider
         self.model = model
+        # F5 smart router: built in initialize() from [wairu.router] +
+        # [wairu.model_tiers]; None until then (or on any build failure).
+        self._router: Optional[Any] = None
+        self._explicit_model = explicit_model
+        self._router_enabled_override = router_enabled
         self.session_id = session_id or str(uuid.uuid4())[:8]
         # llmcore chat session id — the source of truth for transcripts
         # (PR-2).  Defaults to the wairu session id; on resume it is
@@ -137,6 +150,9 @@ class REPLSession:
 
         # F3: load the project context (WAIRU.md) once for this session.
         self._project_context_block = self._build_project_context_block()
+
+        # F5: smart router (heuristic classification → model tier).
+        self._router = self._build_router()
 
         # F3: [wairu.hooks] — build the runner and fire session_start once.
         await self._init_hooks()
@@ -258,6 +274,10 @@ class REPLSession:
         self._turn_count += 1
         self._record_turn("user", message)
 
+        # F5: route this turn to a model tier (no-op unless enabled AND the
+        # decision differs from the current model). Prints a subtle note.
+        route = self._maybe_route(message)
+
         # Live thinking/streaming indicator if TUI enabled (F2).
         renderer: Optional[StreamRenderer] = None
         if self.enable_tui:
@@ -267,7 +287,7 @@ class REPLSession:
 
         try:
             # Run cognitive cycle iteration
-            response = await self._run_cognitive_cycle(message)
+            response = await self._run_cognitive_cycle(message, route=route)
 
             if renderer is not None:
                 renderer.stop()
@@ -288,12 +308,18 @@ class REPLSession:
         finally:
             self._stream_renderer = None
 
-    async def _run_cognitive_cycle(self, user_message: str) -> str:
+    async def _run_cognitive_cycle(self, user_message: str, route: Optional[Any] = None) -> str:
         """
         Run one iteration of the cognitive cycle.
 
         Uses LLMCore.chat() for actual LLM interaction when available,
         or falls back to simple pattern matching for development/testing.
+
+        Args:
+            user_message: The user's message for this turn.
+            route: Optional F5 :class:`~wairu.router.RouteDecision` — when
+                set, THIS turn runs on the routed (provider, model) instead
+                of the session defaults.
         """
         # Preferred path: ToolDispatcher — LLMCore.chat() with native tool
         # calling.  The dispatcher runs the chat → tool-call → execute →
@@ -301,7 +327,12 @@ class REPLSession:
         if self._tool_dispatcher is not None:
             try:
                 system_prompt = self._build_repl_system_prompt()
-                turn = await self._tool_dispatcher.run_turn(user_message, system_prompt)
+                turn = await self._tool_dispatcher.run_turn(
+                    user_message,
+                    system_prompt,
+                    provider=route.provider if route is not None else None,
+                    model=route.model if route is not None else None,
+                )
                 return turn.response_text
             except Exception as e:
                 logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
@@ -312,8 +343,8 @@ class REPLSession:
                 response = await self._llmcore.chat(
                     message=user_message,
                     session_id=self.llmcore_session_id,
-                    provider_name=self.provider,
-                    model_name=self.model,
+                    provider_name=route.provider if route is not None else self.provider,
+                    model_name=route.model if route is not None else self.model,
                     enable_rag=False,  # Disable RAG for simple chat
                 )
 
@@ -508,6 +539,50 @@ class REPLSession:
         if self._hook_runner is not None and not self._session_start_hook_fired:
             self._session_start_hook_fired = True
             await asyncio.to_thread(self._hook_runner.run_session_start, self.session_id)
+
+    def _build_router(self) -> Optional[Any]:
+        """Build the F5 smart router from ``[wairu.router]``/``[wairu.model_tiers]``.
+
+        Disabled by default (config gate).  An explicitly pinned CLI model
+        always wins: the router starts disabled regardless of config, unless
+        the user opted in with ``--model auto`` (``router_enabled=True``).
+        Best-effort — any failure degrades to no router.
+        """
+        try:
+            from wairu.router import build_router
+
+            enabled_override = self._router_enabled_override
+            if self._explicit_model and enabled_override is None:
+                # Never route over an explicit --model (config can't re-enable;
+                # the /model auto command still can, as an explicit user act).
+                enabled_override = False
+                logger.debug("Smart router disabled: explicit --model was passed")
+            return build_router(self._config, enabled_override=enabled_override)
+        except Exception as e:
+            logger.debug(f"Smart router unavailable: {e}")
+            return None
+
+    def _maybe_route(self, message: str) -> Optional[Any]:
+        """Route one turn via the F5 smart router (``None`` = default model).
+
+        Returns a :class:`~wairu.router.RouteDecision` only when the router
+        is enabled, classification succeeded, the suggested tier is
+        configured, AND the target differs from the current provider/model.
+        Prints the subtle one-line routing note when a decision applies.
+        """
+        if self._router is None:
+            return None
+        try:
+            decision = self._router.route(message)
+        except Exception as e:
+            logger.debug(f"Routing failed — using default model: {e}")
+            return None
+        if decision is None:
+            return None
+        if (decision.provider, decision.model) == (self.provider, self.model):
+            return None  # already on the tier's model — nothing to do
+        console.print(f"[dim]{decision.note}[/dim]")
+        return decision
 
     def _build_project_context_block(self) -> str:
         """Load the F3 project context block (WAIRU.md + git state) once.

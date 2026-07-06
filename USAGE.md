@@ -85,7 +85,15 @@ All commands start with `/`:
 /save           - Save current session
 /model          - Show current model
 /model <name>   - Change model
+/model auto     - Toggle smart routing (per-turn model tiering)
 ```
+
+Smart routing classifies each turn heuristically (no extra LLM call) and
+runs it on the model configured for the suggested tier in
+`[wairu.model_tiers]` (`fast`/`balanced`/`capable`). It is disabled by
+default; enable per session with `/model auto`, per run with
+`--model auto` (`wairu run`/`wairu fly`), or persistently with
+`[wairu.router] enabled = true`. An explicit `--model NAME` always wins.
 
 ### Example Session
 

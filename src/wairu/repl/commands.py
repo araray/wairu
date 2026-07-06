@@ -478,21 +478,46 @@ class REPLCommandHandler:
         help=(
             "Show or change model\n"
             "/model           Show current model\n"
-            "/model <name>    Change to specified model"
+            "/model <name>    Change to specified model\n"
+            "/model auto      Toggle smart routing (F5, needs [wairu.model_tiers])"
         ),
     )
     async def _cmd_model(self, args: str) -> bool:
-        """Show or change model."""
+        """Show or change model, or toggle F5 smart routing with ``auto``."""
+        args = args.strip()
+        router = getattr(self.session, "_router", None)
         if not args:
             # Show current model using session info (which resolves from config)
             info = self.session.get_session_info()
             console.print(f"\n[bold]Current model:[/bold] {info['model']}")
-            console.print(f"[bold]Provider:[/bold] {info['provider']}\n")
+            console.print(f"[bold]Provider:[/bold] {info['provider']}")
+            if router is not None and router.available:
+                state = "enabled" if router.enabled else "disabled"
+                console.print(f"[bold]Smart routing:[/bold] {state}")
+            console.print()
+        elif args.lower() == "auto":
+            # F5: toggle per-turn smart routing at runtime.
+            if router is None or not router.available:
+                console.print(
+                    "[yellow]Smart routing unavailable — configure "
+                    "[wairu.model_tiers] first[/yellow]"
+                )
+                return True
+            router.enabled = not router.enabled
+            if router.enabled:
+                console.print(
+                    "[green]✓ Smart routing enabled[/green] "
+                    "[dim](per-turn tier selection; /model auto to disable)[/dim]"
+                )
+            else:
+                console.print("[green]✓ Smart routing disabled[/green]")
         else:
-            # Change model
-            new_model = args.strip()
-            self.session.model = new_model
-            console.print(f"[green]✓ Model changed to:[/green] {new_model}")
+            # Change model. An explicit model pins the session — routing off.
+            self.session.model = args
+            console.print(f"[green]✓ Model changed to:[/green] {args}")
+            if router is not None and getattr(router, "enabled", False):
+                router.enabled = False
+                console.print("[dim]Smart routing disabled (explicit model set)[/dim]")
         return True
 
     @command(

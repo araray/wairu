@@ -865,6 +865,8 @@ class ToolDispatcher:
         system_prompt: str,
         *,
         max_tool_rounds: int = 5,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -873,6 +875,10 @@ class ToolDispatcher:
             system_prompt: The system prompt; only actually sent on the first
                 ``chat()`` call of the dispatcher's lifetime (P5 fix).
             max_tool_rounds: Safety cap on tool-execution rounds.
+            provider: Per-turn provider override (F5 smart router).  Applies
+                to EVERY ``chat()`` call of this turn (including tool-result
+                feedback rounds); ``None`` keeps the dispatcher default.
+            model: Per-turn model override (F5), same scope as ``provider``.
 
         Returns:
             A :class:`ToolTurnResult`.
@@ -889,7 +895,9 @@ class ToolDispatcher:
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
 
-        response = await self._chat(message, system_prompt, tools=llmcore_tools)
+        response = await self._chat(
+            message, system_prompt, tools=llmcore_tools, provider=provider, model=model
+        )
         response_text = str(response) if response else ""
 
         tools_executed: list[dict[str, Any]] = []
@@ -1041,7 +1049,9 @@ class ToolDispatcher:
             # a user-role message so it produces text (or requests more tools in
             # the next outer turn).
             results_msg = format_tool_results_as_message(round_results)
-            response = await self._chat(results_msg, system_prompt, tools=None)
+            response = await self._chat(
+                results_msg, system_prompt, tools=None, provider=provider, model=model
+            )
             response_text = str(response) if response else ""
 
         return ToolTurnResult(
@@ -1158,6 +1168,8 @@ class ToolDispatcher:
         system_prompt: str,
         *,
         tools: Optional[list[Any]],
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -1166,9 +1178,14 @@ class ToolDispatcher:
 
         With a ``context_window`` policy the windowed path is used instead:
         it bounds the replayed history per iteration (C-1).
+
+        ``provider``/``model`` are per-call overrides (F5 smart router);
+        ``None`` keeps the dispatcher defaults.
         """
         if self._context_window is not None:
-            return await self._windowed_chat(message, system_prompt, tools=tools)
+            return await self._windowed_chat(
+                message, system_prompt, tools=tools, provider=provider, model=model
+            )
 
         system_message = None if self._system_message_sent else system_prompt
 
@@ -1178,6 +1195,8 @@ class ToolDispatcher:
                 system_message=system_message,
                 tools=tools,
                 save_session=True,
+                provider=provider,
+                model=model,
             )
 
         response = await retry_call(_do_chat, policy=self._retry_policy)
@@ -1193,6 +1212,8 @@ class ToolDispatcher:
         save_session: bool,
         staged: Any = None,
         pass_staged: bool = False,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -1218,6 +1239,8 @@ class ToolDispatcher:
             staged: Value for ``explicitly_staged_items``.
             pass_staged: Whether to forward ``staged`` at all (the windowed
                 path always passes the kwarg; the legacy path never does).
+            provider: Per-call provider override (F5); ``None`` = default.
+            model: Per-call model override (F5); ``None`` = default.
 
         Returns:
             The complete response text.
@@ -1226,8 +1249,8 @@ class ToolDispatcher:
             "message": message,
             "session_id": self._session_id,
             "system_message": system_message,
-            "provider_name": self._provider,
-            "model_name": self._model,
+            "provider_name": provider or self._provider,
+            "model_name": model or self._model,
             "enable_rag": False,
             "save_session": save_session,
             "tools": tools,
@@ -1293,6 +1316,8 @@ class ToolDispatcher:
         system_prompt: str,
         *,
         tools: Optional[list[Any]],
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> Any:
         """Bounded-context ``LLMCore.chat`` call (C-1 sliding window).
 
@@ -1316,13 +1341,14 @@ class ToolDispatcher:
         """
         policy = self._context_window
         assert policy is not None  # caller guards
-        reserved_tokens = count_text_tokens(system_prompt, model=self._model) + count_text_tokens(
-            message, model=self._model
-        )
+        effective_model = model or self._model
+        reserved_tokens = count_text_tokens(
+            system_prompt, model=effective_model
+        ) + count_text_tokens(message, model=effective_model)
         window, elided = build_history_window(
             self._history,
             policy,
-            model=self._model,
+            model=effective_model,
             reserved_tokens=reserved_tokens,
         )
         elided += self._dropped_turns
@@ -1336,6 +1362,8 @@ class ToolDispatcher:
                 save_session=False,
                 staged=staged or None,
                 pass_staged=True,
+                provider=provider,
+                model=model,
             )
 
         response = await retry_call(_do_chat, policy=self._retry_policy)

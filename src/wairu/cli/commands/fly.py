@@ -156,6 +156,84 @@ def _solver_setup_from_config(cfg: Any) -> tuple[str, dict[str, Any]]:
     return strategy, solver_config
 
 
+def _apply_smart_router(
+    goal: str,
+    provider: Optional[str],
+    model: Optional[str],
+    cfg: Any,
+) -> tuple[Optional[str], Optional[str], Optional[Any]]:
+    """Resolve the F5 smart-router decision for a fly run (never raises).
+
+    Classifies the goal with llmcore's heuristic GoalClassifier (no extra
+    LLM call) and maps the suggested tier to ``[wairu.model_tiers]``.
+
+    Precedence rules:
+
+    * ``--model auto`` → routing is force-enabled for this run (the ``auto``
+      sentinel is stripped so it is never used as a literal model name).
+    * Any other explicit ``--provider``/``--model`` → routing never applies.
+    * Otherwise the ``[wairu.router] enabled`` config gate decides
+      (default: disabled).
+
+    The classification is logged even when routing is not applied (debug
+    level), so ``--debug`` shows what the router would have done.
+
+    Args:
+        goal: The fly goal text.
+        provider: The CLI ``--provider`` value (or ``None``).
+        model: The CLI ``--model`` value (or ``None``).
+        cfg: The merged config dict.
+
+    Returns:
+        ``(provider, model, decision)`` — the effective provider/model to
+        run with, and the :class:`~wairu.router.RouteDecision` when routing
+        applied (``None`` otherwise).
+    """
+    try:
+        from wairu.router import build_router, is_auto_model
+
+        if is_auto_model(model):
+            model = None
+            enabled_override: Optional[bool] = True
+        elif provider is not None or model is not None:
+            # Never route over an explicitly pinned provider/model.
+            enabled_override = False
+        else:
+            enabled_override = None  # [wairu.router] enabled decides
+
+        router = build_router(cfg, enabled_override=enabled_override)
+        if not router.available:
+            logger.debug("Smart router: no [wairu.model_tiers] configured — not routing")
+            return provider, model, None
+
+        decision = router.route(goal)
+        if decision is not None:
+            logger.info(
+                "fly goal classified: complexity=%s → tier=%s (%s/%s)",
+                decision.complexity,
+                decision.tier,
+                decision.provider,
+                decision.model,
+            )
+            return decision.provider, decision.model, decision
+
+        # Not applied (disabled, or the tier is unconfigured / classification
+        # failed) — still log the classification for visibility.
+        classification = router.classify(goal)
+        if classification is not None:
+            complexity = getattr(classification, "complexity", None)
+            tier = getattr(classification, "suggested_model_tier", None)
+            logger.debug(
+                "fly goal classified: complexity=%s suggested_tier=%s (routing %s)",
+                getattr(complexity, "value", complexity),
+                getattr(tier, "value", tier),
+                "disabled" if not router.enabled else "not applied",
+            )
+    except Exception as e:
+        logger.debug("Smart router skipped (non-fatal): %s", e)
+    return provider, model, None
+
+
 async def _run_autonomous(
     goal: str,
     config: Optional[Path],
@@ -185,6 +263,14 @@ async def _run_autonomous(
 
     # Display constraints
     _display_constraints(max_iterations, max_hours, max_cost, deadline)
+
+    # F5: smart-route the goal to a model tier at intake. Config-gated
+    # ([wairu.router] enabled=false by default); --model auto opts in for
+    # this run; an explicit --provider/--model always wins (never routed).
+    cfg = early_config if early_config is not None else _load_early_config(config)
+    provider, model, route_decision = _apply_smart_router(goal, provider, model, cfg)
+    if route_decision is not None:
+        console.print(f"[dim]{route_decision.note}[/dim]")
 
     # Initialize session manager
     session_manager = SessionManager(config_path=config)

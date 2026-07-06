@@ -357,7 +357,7 @@ def run(
         None,
         "--model",
         "-m",
-        help="Model to use (e.g., claude-sonnet-4-20250514)",
+        help="Model to use (e.g., claude-sonnet-4-20250514); 'auto' enables smart routing",
     ),
     session: Optional[str] = typer.Option(
         None,
@@ -413,7 +413,7 @@ def fly(
         None,
         "--model",
         "-m",
-        help="Model to use",
+        help="Model to use; 'auto' enables smart routing for this run",
     ),
     engine: Optional[str] = typer.Option(
         None,

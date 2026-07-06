@@ -135,6 +135,16 @@ async def _run_interactive(
     It initializes all components and starts the REPL loop.
     """
     from wairu import __version__
+    from wairu.router import is_auto_model
+
+    # F5 smart router: an explicit CLI --model pins the model (never routed);
+    # the special value "auto" instead opts in to routing for this session.
+    router_enabled: Optional[bool] = None
+    explicit_model = model is not None
+    if is_auto_model(model):
+        model = None
+        explicit_model = False
+        router_enabled = True
 
     # Determine provider and model from config (CLI args take precedence)
     wairu_config = early_config.get("wairu", {})
@@ -170,6 +180,8 @@ async def _run_interactive(
         model=effective_model if effective_model != "default" else model,
         session_id=session_id,
         enable_tui=enable_tui,
+        explicit_model=explicit_model,
+        router_enabled=router_enabled,
     )
 
     try:
