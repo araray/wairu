@@ -36,6 +36,7 @@ from wairu.tui.components import (
     display_assistant_message,
     display_error,
     display_system_message,
+    format_darwin_stream_line,
     format_tool_activity_line,
 )
 
@@ -128,6 +129,11 @@ class REPLSession:
         self._session_start_hook_fired = False
         # F12: [wairu.budget] warn-once watcher (None = off, the default).
         self._budget_watcher: Optional[Any] = None
+        # F4: lazy Darwin manager for COMPLEX-turn routing ([wairu.darwin]
+        # repl_routing=false default — the manager is only built when the
+        # gate is on AND a complex turn arrives).
+        self._darwin_manager: Optional[Any] = None
+        self._darwin_unavailable = False
 
         # Session state
         self._initialized = False
@@ -356,6 +362,14 @@ class REPLSession:
                 set, THIS turn runs on the routed (provider, model) instead
                 of the session defaults.
         """
+        # F4: COMPLEX turns can route through the streaming Darwin engine
+        # ([wairu.darwin] repl_routing, default OFF).  ``None`` means
+        # "handle normally" — gate off, turn not complex, or Darwin
+        # unavailable/failed before producing an answer.
+        darwin_response = await self._maybe_run_darwin_turn(user_message)
+        if darwin_response is not None:
+            return darwin_response
+
         # Preferred path: ToolDispatcher — LLMCore.chat() with native tool
         # calling.  The dispatcher runs the chat → tool-call → execute →
         # feed-back loop and prompts interactively for approval-required tools.
@@ -576,6 +590,231 @@ class REPLSession:
             except (EOFError, KeyboardInterrupt):
                 return False
             return answer.strip().lower() in ("y", "yes")
+        finally:
+            if renderer is not None:
+                renderer.resume()
+
+    # ------------------------------------------------------------------
+    # F4: COMPLEX-turn routing to the streaming Darwin engine
+    # ------------------------------------------------------------------
+
+    async def _maybe_run_darwin_turn(self, message: str) -> Optional[str]:
+        """Route a COMPLEX-classified turn through the streaming Darwin engine.
+
+        Gated by ``[wairu.darwin] repl_routing`` (default OFF).  Uses the F5
+        heuristic classifier (via the smart router, which classifies even
+        when tier routing is disabled) — only turns classified ``complex``
+        are routed.  Best-effort: any unavailability or failure returns
+        ``None`` so the turn falls through to the normal dispatcher path.
+
+        Returns:
+            The Darwin run's final answer text, or ``None`` to handle the
+            turn normally.
+        """
+        section = self._wairu_config_section("darwin")
+        if not bool(section.get("repl_routing", False)):
+            return None
+        if self._llmcore is None or self._darwin_unavailable or self._router is None:
+            return None
+        try:
+            classification = self._router.classify(message)
+            complexity = getattr(classification, "complexity", None)
+            if str(getattr(complexity, "value", complexity) or "") != "complex":
+                return None
+        except Exception as e:
+            logger.debug(f"Darwin routing classification skipped: {e}")
+            return None
+
+        manager = await self._ensure_repl_darwin_manager()
+        if manager is None:
+            return None
+        try:
+            return await self._run_darwin_turn(message, manager)
+        except Exception as e:
+            logger.warning(f"Darwin turn failed — falling back to chat: {e}")
+            return None
+
+    async def _ensure_repl_darwin_manager(self) -> Optional[Any]:
+        """Lazily build the Darwin manager for REPL routing (once per session).
+
+        Reuses this REPL's LLMCore instance and bridges the REPL's plugin
+        tools with interactive approval (F3 diff previews) and the
+        pre/post-tool hooks.  Any failure marks Darwin unavailable for the
+        rest of the session (one warning, no retry storm).
+        """
+        if self._darwin_manager is not None:
+            return self._darwin_manager
+        try:
+            factory = getattr(self._llmcore, "create_enhanced_agent_manager", None)
+            if factory is None:
+                raise RuntimeError("LLMCore does not expose create_enhanced_agent_manager()")
+            manager = factory()
+            if asyncio.iscoroutine(manager):
+                manager = await manager
+
+            from wairu.sessions.darwin_stream import streaming_available
+
+            if not streaming_available(manager):
+                raise RuntimeError("llmcore cognitive-cycle streaming surface unavailable")
+
+            if self._plugin_registry is not None:
+                from wairu.sessions.darwin_stream import register_plugin_tools
+
+                count = register_plugin_tools(
+                    manager,
+                    self._plugin_registry.get_all_tools(),
+                    impl_key_prefix=f"wairu.repl.{self.session_id}",
+                    make_handler=self._make_repl_darwin_tool_handler,
+                )
+                logger.info("REPL Darwin routing: bridged %d tool(s)", count)
+
+            self._darwin_manager = manager
+            return manager
+        except Exception as e:
+            logger.warning(f"REPL Darwin routing unavailable: {e}")
+            self._darwin_unavailable = True
+            return None
+
+    async def _run_darwin_turn(self, message: str, manager: Any) -> Optional[str]:
+        """Drive one COMPLEX turn through Darwin with live phase updates.
+
+        A fresh ``EnhancedAgentState`` is used per turn (each turn is its
+        own goal); the Darwin run persists its episodic memory under a
+        dedicated llmcore session id.  Live one-line phase/action/
+        observation entries print as iterations land.
+
+        Returns:
+            The final answer text, or ``None`` when the run produced no
+            final answer (caller falls back to the normal chat path).
+        """
+        from wairu.sessions.darwin_stream import stream_cognitive_updates
+
+        section = self._wairu_config_section("darwin")
+        try:
+            max_iterations = max(1, int(section.get("repl_max_iterations", 10)))
+        except (TypeError, ValueError):
+            max_iterations = 10
+
+        try:
+            from llmcore.agents.cognitive.models import EnhancedAgentState
+
+            darwin_session_id = f"repl-darwin-{self.session_id}"
+            state = EnhancedAgentState(goal=message, session_id=darwin_session_id)
+        except Exception as e:
+            logger.warning(f"REPL Darwin state unavailable: {e}")
+            self._darwin_unavailable = True
+            return None
+
+        console.print("[dim]complex turn → darwin engine[/dim]")
+        final_message: Optional[str] = None
+        final_error: Optional[str] = None
+        async for update in stream_cognitive_updates(
+            manager,
+            agent_state=state,
+            session_id=darwin_session_id,
+            goal=message,
+            max_iterations=max_iterations,
+            provider=self.provider,
+            model=self.model,
+            approval_callback=self._darwin_activity_approval,
+        ):
+            line = format_darwin_stream_line(update)
+            if line:
+                console.print(line)
+            if update.get("is_final"):
+                final_error = update.get("error")
+                final_message = str(update.get("message") or "")
+
+        if final_error and not getattr(state, "is_finished", False):
+            logger.warning(f"Darwin turn ended with error: {final_error}")
+            return None
+        return final_message or None
+
+    def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
+        """llmcore ToolManager implementation for one bridged REPL tool.
+
+        Enforces the same runtime boundary as the dispatcher path: the F3
+        ``pre_tool`` hook can veto (non-zero exit), ``requires_approval``
+        tools prompt interactively (with the F3 diff preview), and the
+        ``post_tool`` hook observes the result.
+        """
+
+        async def handler(**arguments: Any) -> Any:
+            runner = self._hook_runner
+            if runner is not None and getattr(runner, "has_pre_tool", False):
+                try:
+                    allowed = await asyncio.to_thread(
+                        runner.run_pre_tool,
+                        str(tool_def.name),
+                        str(getattr(tool_def, "risk_level", "unknown")),
+                        arguments,
+                    )
+                except Exception as e:
+                    logger.warning(f"pre_tool hook invocation failed: {e} — tool allowed")
+                    allowed = True
+                if not allowed:
+                    from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
+
+                    raise RuntimeError(f"Tool '{tool_def.name}' {PRE_TOOL_BLOCKED_ERROR}")
+
+            if getattr(tool_def, "requires_approval", False):
+                approved = await self._repl_approve_tool(
+                    tool_def,
+                    arguments,
+                    self._darwin_approval_context(tool_def, arguments),
+                )
+                if not approved:
+                    raise PermissionError(f"Tool '{tool_def.name}' denied by user")
+
+            from wairu.sessions.tool_dispatch import execute_tool
+
+            result = await execute_tool(tool_def, arguments)
+
+            if runner is not None and getattr(runner, "has_post_tool", False):
+                try:
+                    from wairu.sessions.hooks import build_post_tool_summary
+
+                    await asyncio.to_thread(
+                        runner.run_post_tool,
+                        str(tool_def.name),
+                        str(getattr(tool_def, "risk_level", "unknown")),
+                        build_post_tool_summary(str(tool_def.name), result),
+                    )
+                except Exception as e:
+                    logger.warning(f"post_tool hook invocation failed: {e} — ignored")
+
+            if result.get("success"):
+                return result.get("result")
+            raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
+
+        return handler
+
+    def _darwin_approval_context(self, tool_def: Any, arguments: dict) -> Optional[Any]:
+        """``ApprovalContext`` with the F3 diff preview for mutating tools."""
+        try:
+            from wairu.sessions.mutation_preview import compute_mutation_preview
+            from wairu.sessions.tool_dispatch import ApprovalContext
+
+            return ApprovalContext(
+                tool_name=str(tool_def.name),
+                risk_level=str(getattr(tool_def, "risk_level", "unknown")),
+                preview=compute_mutation_preview(str(tool_def.name), arguments),
+            )
+        except Exception as e:
+            logger.debug(f"Darwin approval context skipped: {e}")
+            return None
+
+    def _darwin_activity_approval(self, prompt: str) -> bool:
+        """Synchronous HITL prompt for llmcore's activity-fallback path."""
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.pause()
+        try:
+            console.print(f"\n[yellow]⚠ Darwin approval required:[/yellow]\n{prompt}")
+            answer = console.input("Approve? [y/N] ")
+            return answer.strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            return False
         finally:
             if renderer is not None:
                 renderer.resume()
