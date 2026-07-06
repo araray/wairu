@@ -96,6 +96,10 @@ class SmartRouter:
         self._classifier_init_failed = False
         # One debug log per unseen/unconfigured tier (graceful, not chatty).
         self._missing_tier_logged: set[str] = set()
+        # F7: an active persona can force a specific tier for every turn,
+        # bypassing classification (but still needing a configured target).
+        # None = no override (classification decides).
+        self._tier_override: Optional[str] = None
 
     @property
     def available(self) -> bool:
@@ -105,6 +109,23 @@ class SmartRouter:
     def tier_target(self, tier: str) -> Optional[TierTarget]:
         """The configured target for ``tier``, or ``None``."""
         return self._tiers.get(tier)
+
+    @property
+    def tier_override(self) -> Optional[str]:
+        """The active persona tier override, or ``None`` (F7)."""
+        return self._tier_override
+
+    def set_tier_override(self, tier: Optional[str]) -> None:
+        """Force every turn to a specific tier (F7 persona), or clear it.
+
+        Args:
+            tier: A tier name (``fast``/``balanced``/``capable``) to force,
+                or ``None`` to restore classification-based routing.  A tier
+                without a configured ``[wairu.model_tiers]`` target simply
+                never routes (logged once) — the override degrades to the
+                current default model, it does not error.
+        """
+        self._tier_override = tier or None
 
     def classify(self, text: str) -> Optional[Any]:
         """Classify ``text`` with the heuristic-only GoalClassifier.
@@ -132,14 +153,32 @@ class SmartRouter:
             classification succeeded, AND the suggested tier has a configured
             ``[wairu.model_tiers]`` target; ``None`` in every other case
             (caller keeps its current model).
+
+            When a persona :meth:`tier_override <set_tier_override>` is active
+            it short-circuits classification: the forced tier is used directly
+            (bypassing the ``enabled`` gate) whenever it has a configured
+            target.
         """
-        if not self.enabled or not self._tiers:
+        if not self._tiers:
+            return None
+        if self._tier_override is not None:
+            return self._route_tier(self._tier_override, complexity="persona")
+        if not self.enabled:
             return None
         classification = self.classify(text)
         if classification is None:
             return None
         tier = _enum_value(getattr(classification, "suggested_model_tier", None))
         complexity = _enum_value(getattr(classification, "complexity", None)) or "unknown"
+        return self._route_tier(tier, complexity=complexity)
+
+    def _route_tier(self, tier: str, *, complexity: str) -> Optional[RouteDecision]:
+        """Resolve one tier name to a :class:`RouteDecision`, or ``None``.
+
+        Shared by the classification path and the persona tier-override path:
+        a tier without a configured ``[wairu.model_tiers]`` target yields
+        ``None`` (logged once per tier).
+        """
         target = self._tiers.get(tier)
         if target is None:
             if tier not in self._missing_tier_logged:

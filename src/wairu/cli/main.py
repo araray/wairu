@@ -370,6 +370,11 @@ def run(
         "--tui/--no-tui",
         help="Enable/disable rich TUI (default: enabled)",
     ),
+    persona: Optional[str] = typer.Option(
+        None,
+        "--persona",
+        help="Persona to activate (F7); overrides [wairu.persona] default",
+    ),
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -381,6 +386,7 @@ def run(
         wairu run
         wairu run -p anthropic -m claude-sonnet-4-20250514
         wairu run -s my-session --no-tui
+        wairu run --persona reviewer
     """
     from wairu.cli.commands.run import run_command
 
@@ -393,6 +399,7 @@ def run(
         session=session,
         tui=tui,
         early_config=early_config,
+        persona=persona,
     )
 
 

@@ -85,6 +85,7 @@ def run_command(
     session: Optional[str] = None,
     tui: bool = True,
     early_config: Optional[dict[str, Any]] = None,
+    persona: Optional[str] = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -96,6 +97,8 @@ def run_command(
         session: Session ID to resume
         tui: Enable rich TUI (default: True)
         early_config: Pre-loaded config dict (to avoid re-loading)
+        persona: Persona to activate at start (F7); overrides
+            [wairu.persona] default. None uses the config default (off).
     """
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
@@ -110,6 +113,7 @@ def run_command(
                 session_id=session,
                 enable_tui=tui,
                 early_config=early_config,
+                persona=persona,
             )
         )
     except KeyboardInterrupt:
@@ -127,6 +131,7 @@ async def _run_interactive(
     session_id: Optional[str],
     enable_tui: bool,
     early_config: dict[str, Any],
+    persona: Optional[str] = None,
 ) -> None:
     """
     Run the interactive session.
@@ -183,6 +188,7 @@ async def _run_interactive(
         enable_tui=enable_tui,
         explicit_model=explicit_model,
         router_enabled=router_enabled,
+        persona=persona,
     )
 
     try:

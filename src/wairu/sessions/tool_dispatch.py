@@ -41,6 +41,7 @@ import inspect
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -101,6 +102,12 @@ TOOL_RESULTS_CONTINUATION = (
     "If the goal is complete, say GOAL_COMPLETE. "
     "If you need human input, say NEEDS_ESCALATION: <reason>."
 )
+
+#: F7: error returned when a tool call is blocked by the active persona's
+#: tool allowlist.  Enforced at EXECUTION (not just advertisement): the tool
+#: is hidden from the advertised list, but a model that calls it anyway
+#: (hallucination, replayed history) is stopped here with this typed error.
+TOOL_NOT_ALLOWED_ERROR = "Tool {name!r} is not permitted by the active persona"
 
 
 def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
@@ -828,6 +835,7 @@ class ToolDispatcher:
         hooks: Optional["HookRunner"] = None,
         tool_role: str = "auto",
         moderation: Optional["ModerationGuard"] = None,
+        tool_allow: Optional[Iterable[str]] = None,
     ) -> None:
         self._llmcore = llmcore
         # C-1: windowed mode requires an llmcore session with NO stored
@@ -895,6 +903,14 @@ class ToolDispatcher:
         # native tool-role feedback paths.  Fail-safe is delegated to the
         # llmcore moderate() helper the guard wraps.
         self._moderation = moderation
+        # F7: active persona tool allowlist (None = all tools allowed).  A set
+        # of tool names restricts BOTH what is advertised to the model and
+        # what may execute — the latter is the security boundary (a hidden
+        # tool called anyway is blocked at dispatch, not merely unadvertised).
+        # Mutable at runtime via set_tool_allowlist (/persona use|off).
+        self._tool_allowlist: Optional[set[str]] = (
+            None if tool_allow is None else {str(name) for name in tool_allow}
+        )
 
     @property
     def session_id(self) -> str:
@@ -935,6 +951,26 @@ class ToolDispatcher:
     def set_tools(self, tools: list[Any]) -> None:
         """Replace the direct tool set (e.g. after a plugin is enabled/disabled)."""
         self._tools = list(tools or [])
+
+    def set_tool_allowlist(self, names: Optional[Iterable[str]]) -> None:
+        """Set (or clear) the active persona tool allowlist (F7).
+
+        Args:
+            names: Tool names the model may see and call.  ``None`` clears the
+                restriction (all tools allowed again); an empty iterable
+                denies every tool.  Takes effect on the next
+                :meth:`run_turn`.
+        """
+        self._tool_allowlist = None if names is None else {str(name) for name in names}
+
+    @property
+    def tool_allowlist(self) -> Optional[set[str]]:
+        """The active tool allowlist (``None`` = unrestricted)."""
+        return self._tool_allowlist
+
+    def _is_tool_allowed(self, tool_name: str) -> bool:
+        """Whether ``tool_name`` is permitted by the active allowlist (F7)."""
+        return self._tool_allowlist is None or tool_name in self._tool_allowlist
 
     def attach_session(self, session_id: str) -> None:
         """Re-attach the dispatcher to a different llmcore session (F2 /resume).
@@ -1078,9 +1114,13 @@ class ToolDispatcher:
         # blocking here would freeze the REPL and every other task sharing
         # the loop (fly/daemon heartbeats, monitors) for the whole connect.
         tool_entries = await asyncio.to_thread(self._aggregate_tools)
-        llmcore_tools = (
-            convert_tools_to_llmcore([td for td, _src in tool_entries]) if tool_entries else None
-        )
+        # F7: hide tools the active persona disallows from the advertised list
+        # (the model never sees them).  The FULL entry list is still passed to
+        # the execution round so a disallowed tool called anyway resolves to a
+        # real definition and is blocked with a typed error there, not merely
+        # reported as "unknown".
+        advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name)]
+        llmcore_tools = convert_tools_to_llmcore(advertised) if advertised else None
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
 
@@ -1195,6 +1235,27 @@ class ToolDispatcher:
                         "success": False,
                         "result": None,
                         "error": f"Unknown tool: {call['name']}",
+                    }
+                )
+                continue
+
+            # F7 security boundary: enforce the persona tool allowlist at
+            # EXECUTION.  The tool is hidden from advertisement, but a model
+            # that calls it anyway (hallucination, replayed history) is
+            # stopped here — before approval, hooks, or the handler run.
+            if not self._is_tool_allowed(call["name"]):
+                logger.warning(
+                    "Blocked disallowed tool call %r (not in active persona allowlist)",
+                    call["name"],
+                )
+                await self._emit_tool_activity(call["name"], call["arguments"], "denied")
+                round_results.append(
+                    {
+                        "tool_name": call["name"],
+                        "call_id": call["id"],
+                        "success": False,
+                        "result": None,
+                        "error": TOOL_NOT_ALLOWED_ERROR.format(name=call["name"]),
                     }
                 )
                 continue

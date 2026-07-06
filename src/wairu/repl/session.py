@@ -86,6 +86,7 @@ class REPLSession:
         enable_tui: bool = True,
         explicit_model: bool = False,
         router_enabled: Optional[bool] = None,
+        persona: Optional[str] = None,
     ):
         self.config_path = config_path
         self.provider = provider
@@ -95,6 +96,15 @@ class REPLSession:
         self._router: Optional[Any] = None
         self._explicit_model = explicit_model
         self._router_enabled_override = router_enabled
+        # F7: persona requested on the CLI (--persona); falls back to
+        # [wairu.persona] default when None.  Resolved + applied in
+        # initialize(); switchable at runtime via /persona.
+        self._persona_cli = persona
+        self._active_persona: Optional[Any] = None
+        # True when an active persona's prompt overlay still needs to reach
+        # the model (set on apply; consumed on the next turn — via the system
+        # prompt on the first turn, else ridden on the user message).
+        self._persona_overlay_pending = False
         self.session_id = session_id or str(uuid.uuid4())[:8]
         # llmcore chat session id — the source of truth for transcripts
         # (PR-2).  Defaults to the wairu session id; on resume it is
@@ -213,6 +223,10 @@ class REPLSession:
                     logger.info("Registered %d plugin REPL command(s)", added)
             except Exception as e:
                 logger.warning(f"Plugin command registration skipped: {e}")
+
+        # F7: resolve + apply the CLI --persona (or the [wairu.persona]
+        # default). Off by default; a bad name warns and leaves no persona.
+        self._apply_initial_persona()
 
         # Initialize prompt toolkit session
         self._prompt_session = PromptSession(
@@ -392,6 +406,16 @@ class REPLSession:
                 ):
                     message = f"{memory_block}\n\n{user_message}"
                     memory_block = ""
+                # F7: deliver a freshly-applied persona overlay.  The system
+                # prompt only goes out on the first chat of a session (P5), so
+                # a mid-session /persona switch must ride the user message to
+                # reach the model.  Delivered exactly once per switch.
+                if self._active_persona is not None and self._persona_overlay_pending:
+                    if getattr(self._tool_dispatcher, "system_message_sent", False):
+                        section = self._persona_prompt_section()
+                        if section:
+                            message = f"{section}\n\n{message}"
+                    self._persona_overlay_pending = False
                 system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
                 turn = await self._tool_dispatcher.run_turn(
                     message,
@@ -940,6 +964,78 @@ class REPLSession:
             logger.debug(f"Smart router unavailable: {e}")
             return None
 
+    def _apply_initial_persona(self) -> None:
+        """Resolve + apply the CLI ``--persona`` or ``[wairu.persona]`` default (F7).
+
+        Off by default (both empty).  An explicit ``--persona`` that fails to
+        resolve prints a visible warning; a bad config default degrades
+        quietly.  Never fatal — the session continues with no persona.
+        """
+        try:
+            from wairu.personas import default_persona_name
+
+            name = (self._persona_cli or "").strip() or default_persona_name(self._config)
+        except Exception as e:
+            logger.debug(f"Persona default resolution skipped: {e}")
+            return
+        if not name:
+            return
+        explicit = bool((self._persona_cli or "").strip())
+        try:
+            self.use_persona(name)
+        except Exception as e:
+            if explicit:
+                console.print(f"[yellow]Persona '{name}' unavailable: {e}[/yellow]")
+            else:
+                logger.debug(f"Default persona '{name}' unavailable: {e}")
+
+    def use_persona(self, name: str) -> Any:
+        """Resolve ``name`` and apply it as the active persona (F7).
+
+        Applies immediately: the prompt overlay is queued for the next turn,
+        the dispatcher tool allowlist is set, and the router tier override is
+        installed.  Returns the resolved :class:`~wairu.personas.PersonaProfile`.
+
+        Raises:
+            PersonaError: When ``name`` cannot be resolved (caller renders it).
+        """
+        from wairu.personas import resolve_persona
+
+        profile = resolve_persona(name, self._config)
+        self._active_persona = profile
+        self._persona_overlay_pending = True
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.set_tool_allowlist(profile.tool_allow)
+        if self._router is not None:
+            self._router.set_tier_override(profile.tier)
+        return profile
+
+    def clear_persona(self) -> None:
+        """Deactivate the current persona, restoring default behavior (F7)."""
+        self._active_persona = None
+        self._persona_overlay_pending = False
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.set_tool_allowlist(None)
+        if self._router is not None:
+            self._router.set_tier_override(None)
+
+    @property
+    def active_persona(self) -> Any:
+        """The active :class:`~wairu.personas.PersonaProfile`, or ``None`` (F7)."""
+        return self._active_persona
+
+    def _persona_prompt_section(self) -> str:
+        """Render the active persona's prompt overlay (F7); ``""`` when none."""
+        if self._active_persona is None:
+            return ""
+        try:
+            from wairu.personas import render_persona_prompt_section
+
+            return render_persona_prompt_section(self._active_persona)
+        except Exception as e:
+            logger.debug(f"Persona overlay render skipped: {e}")
+            return ""
+
     def _maybe_route(self, message: str) -> Optional[Any]:
         """Route one turn via the F5 smart router (``None`` = default model).
 
@@ -1019,6 +1115,12 @@ class REPLSession:
             "content instead of guessing. Gather context before acting, and ask "
             "for clarification when a request is ambiguous."
         )
+        # F7: active persona overlay (system_prompt / grimoire spell).  The
+        # REPL renders text personas only — grimoire spells degrade to
+        # system_prompt/none (grimoire is a fly-manager feature).
+        persona_section = self._persona_prompt_section()
+        if persona_section:
+            prompt = f"{prompt}\n\n{persona_section}"
         # F3: project context (WAIRU.md), loaded once at session start.
         if self._project_context_block:
             prompt = f"{prompt}\n\n{self._project_context_block}"

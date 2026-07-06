@@ -521,6 +521,131 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "persona",
+        help=(
+            "Show, switch, or clear the active persona (F7)\n"
+            "/persona            Show the active persona (or 'none')\n"
+            "/persona list       List available personas\n"
+            "/persona show <name>  Show a persona's details\n"
+            "/persona use <name>   Apply a persona (prompt/tier/tools)\n"
+            "/persona off        Deactivate the current persona"
+        ),
+    )
+    async def _cmd_persona(self, args: str) -> bool:
+        """List, show, switch, or clear the active persona (F7)."""
+        parts = args.split(maxsplit=1)
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if not sub:
+            return self._persona_show_active()
+        if sub == "list":
+            return self._persona_list()
+        if sub == "off" or sub == "none" or sub == "clear":
+            return self._persona_off()
+        if sub == "show":
+            return self._persona_show(rest)
+        if sub == "use":
+            return self._persona_use(rest)
+        # Bare "/persona <name>" is a friendly alias for "/persona use <name>".
+        return self._persona_use(args.strip())
+
+    def _persona_list(self) -> bool:
+        from wairu.personas import list_available_personas
+
+        try:
+            names = list_available_personas(getattr(self.session, "_config", None))
+        except Exception as e:
+            console.print(f"[red]Failed to list personas: {e}[/red]")
+            return True
+        if not names:
+            console.print("[dim]No personas available[/dim]")
+            return True
+        active = getattr(self.session, "active_persona", None)
+        active_name = getattr(active, "name", None)
+        table = Table(title=f"Personas ({len(names)})", box=None)
+        table.add_column("", style="cyan", width=2)
+        table.add_column("Name", style="green")
+        for name in names:
+            marker = "[cyan]*[/cyan]" if name == active_name else ""
+            table.add_row(marker, name)
+        console.print()
+        console.print(table)
+        console.print("[dim]Apply with /persona use <name>  (* = active)[/dim]\n")
+        return True
+
+    def _persona_show_active(self) -> bool:
+        active = getattr(self.session, "active_persona", None)
+        if active is None:
+            console.print("[dim]No active persona (/persona list to see options)[/dim]")
+            return True
+        self._render_persona(active)
+        return True
+
+    def _persona_show(self, name: str) -> bool:
+        if not name:
+            return self._persona_show_active()
+        from wairu.personas import resolve_persona
+
+        try:
+            profile = resolve_persona(name, getattr(self.session, "_config", None))
+        except Exception as e:
+            console.print(f"[red]{e}[/red]")
+            return True
+        self._render_persona(profile)
+        return True
+
+    def _persona_use(self, name: str) -> bool:
+        if not name:
+            console.print("[yellow]Usage: /persona use <name>[/yellow]")
+            return True
+        try:
+            profile = self.session.use_persona(name)
+        except Exception as e:
+            console.print(f"[red]{e}[/red]")
+            return True
+        console.print(f"[green]✓ Persona active:[/green] {profile.name}")
+        bits = []
+        if profile.tier:
+            bits.append(f"tier={profile.tier}")
+        if profile.tool_allow is not None:
+            bits.append(f"tools={len(profile.tool_allow)} allowed")
+        if bits:
+            console.print(f"[dim]{'  '.join(bits)}[/dim]")
+        return True
+
+    def _persona_off(self) -> bool:
+        active = getattr(self.session, "active_persona", None)
+        if active is None:
+            console.print("[dim]No active persona[/dim]")
+            return True
+        self.session.clear_persona()
+        console.print("[green]✓ Persona deactivated[/green]")
+        return True
+
+    @staticmethod
+    def _render_persona(profile: Any) -> None:
+        lines = [f"[bold]{profile.name}[/bold]"]
+        if profile.description:
+            lines.append(profile.description)
+        lines.append("")
+        lines.append(f"[cyan]tier[/cyan]           {profile.tier or '[dim](default)[/dim]'}")
+        if profile.grimoire_spell:
+            lines.append(f"[cyan]grimoire spell[/cyan] {profile.grimoire_spell}")
+        if profile.llmcore_persona:
+            lines.append(f"[cyan]darwin persona[/cyan] {profile.llmcore_persona}")
+        if profile.tool_allow is None:
+            lines.append("[cyan]tools[/cyan]          all tools allowed")
+        else:
+            allowed = ", ".join(profile.tool_allow) if profile.tool_allow else "(none)"
+            lines.append(f"[cyan]tools[/cyan]          {allowed}")
+        if profile.system_prompt:
+            preview = profile.system_prompt.strip().splitlines()[0][:100]
+            lines.append("")
+            lines.append(f"[dim]prompt: {preview}[/dim]")
+        console.print(Panel("\n".join(lines), title="Persona", border_style="blue"))
+
+    @command(
         "resume",
         help=(
             "List or resume recent sessions\n"
