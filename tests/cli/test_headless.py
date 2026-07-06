@@ -51,7 +51,9 @@ def headless_env(monkeypatch: Any, llm: Any, tools: list[ToolDefinition]):
     async def fake_create(config: Any, provider: Any, model: Any) -> Any:
         return llm
 
-    async def fake_load(llmcore: Any, session_id: str) -> tuple[Any, list[ToolDefinition]]:
+    async def fake_load(
+        llmcore: Any, session_id: str, **_kwargs: Any
+    ) -> tuple[Any, list[ToolDefinition]]:
         return None, tools
 
     monkeypatch.setattr(print_cmd, "_create_llmcore", fake_create)

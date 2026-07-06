@@ -245,3 +245,88 @@ class TestLongTermTools:
         assert saved["saved"] is True
         loaded = await plugin.note_load(key="k")
         assert loaded["content"] == "v"
+
+
+# ---------------------------------------------------------------------------
+# F6 session-config gate wiring (REPL / fly / headless seams)
+# ---------------------------------------------------------------------------
+
+
+def _user_config_opt_in(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    """Simulate what the plugin's own user-config fallback would resolve."""
+    from wairu.long_term_memory import LongTermMemoryConfig
+
+    monkeypatch.setattr(
+        "wairu.long_term_memory.load_long_term_memory_config",
+        lambda config_path=None: LongTermMemoryConfig(enabled=enabled),
+    )
+
+
+class TestSessionConfigGateWiring:
+    """The session seams inject the session-effective [wairu.memory] section,
+    so the long-term gate honors --config instead of only the user config."""
+
+    @pytest.fixture(autouse=True)
+    def _semantiscan_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "wairu.plugins.builtin.memory._semantiscan_available", lambda: True
+        )
+
+    async def test_fly_session_config_disables_over_user_opt_in(self, monkeypatch):
+        """--config leaving long_term=false wins over an opted-in user config."""
+        from wairu.sessions.manager import AutonomousSession
+
+        _user_config_opt_in(monkeypatch, enabled=True)
+        session = AutonomousSession.__new__(AutonomousSession)
+        session.session_id = "fly-gate-off"
+        session._runtime_config = {"wairu": {"memory": {"long_term": False}}}
+        session._plugin_registry = None
+
+        await session._init_plugin_registry()
+
+        plugin = session._plugin_registry.get("memory")
+        assert plugin._lt_config.enabled is False
+        assert "memory_store" not in {t.name for t in plugin.get_tools()}
+
+    async def test_fly_session_config_enables_over_user_opt_out(self, monkeypatch):
+        """--config with long_term=true works even when the user config is off."""
+        from wairu.sessions.manager import AutonomousSession
+
+        _user_config_opt_in(monkeypatch, enabled=False)
+        session = AutonomousSession.__new__(AutonomousSession)
+        session.session_id = "fly-gate-on"
+        session._runtime_config = {"wairu": {"memory": {"long_term": True}}}
+        session._plugin_registry = None
+
+        await session._init_plugin_registry()
+
+        plugin = session._plugin_registry.get("memory")
+        assert plugin._lt_config.enabled is True
+        assert "memory_store" in {t.name for t in plugin.get_tools()}
+
+    async def test_repl_session_config_disables_over_user_opt_in(self, monkeypatch):
+        from wairu.repl.session import REPLSession
+
+        _user_config_opt_in(monkeypatch, enabled=True)
+        session = REPLSession(session_id="repl-gate", enable_tui=False)
+        session._config = {"wairu": {"memory": {"long_term": False}}}
+        session._llmcore = object()
+
+        await session._init_plugins_and_dispatcher()
+
+        assert session._plugin_registry is not None
+        plugin = session._plugin_registry.get("memory")
+        assert plugin._lt_config.enabled is False
+        assert "memory_store" not in {t.name for t in plugin.get_tools()}
+
+    async def test_headless_load_tools_honors_run_config(self, monkeypatch):
+        from wairu.cli.commands.print_cmd import _load_tools
+
+        _user_config_opt_in(monkeypatch, enabled=True)
+        registry, tools = await _load_tools(
+            None, "sid", plugin_config={"memory": {"long_term": False}}
+        )
+        assert registry is not None
+        plugin = registry.get("memory")
+        assert plugin._lt_config.enabled is False
+        assert "memory_store" not in {t.name for t in tools}

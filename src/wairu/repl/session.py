@@ -416,7 +416,15 @@ class REPLSession:
         try:
             from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
 
-            registry = PluginRegistry(auto_enable_builtin=True)
+            # F6: the memory plugin must resolve its [wairu.memory]
+            # long_term gate from THIS session's effective config (which
+            # honors --config), not from its own user-config fallback.
+            plugin_config: dict[str, dict[str, Any]] = {}
+            memory_section = self._wairu_config_section("memory")
+            if memory_section:
+                plugin_config["memory"] = dict(memory_section)
+
+            registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
             await registry.discover_and_load()
             await registry.notify_session_start(self.session_id)
             inject_llmcore_into_plugins(registry, self._llmcore)

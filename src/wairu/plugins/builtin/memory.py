@@ -92,9 +92,11 @@ class MemoryPlugin(WairuPlugin):
     def _load_long_term_config(self) -> Any:
         """Resolve the ``[wairu.memory]`` gate (never raises).
 
-        A ``long_term`` key in the plugin's own config (``[wairu.plugins.
-        memory]``) takes precedence — used by tests and explicit overrides;
-        otherwise the packaged default + user config file are consulted.
+        A ``long_term`` key in the plugin's own config takes precedence —
+        the REPL/fly/headless seams inject the session-effective
+        ``[wairu.memory]`` section here (so the gate honors an explicit
+        ``--config``), and tests use it for overrides.  Only when nothing
+        was injected are the packaged default + user config file consulted.
         """
         from wairu.long_term_memory import LongTermMemoryConfig, load_long_term_memory_config
 

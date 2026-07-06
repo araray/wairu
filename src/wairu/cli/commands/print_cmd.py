@@ -127,6 +127,14 @@ def print_command(
     )
     tool_role = tool_role_mode_from_config(protocol_section)
 
+    # F6: the memory plugin resolves its [wairu.memory] long_term gate from
+    # this run's effective config (which honors --config), not from its own
+    # user-config fallback.
+    memory_section = wairu_config.get("memory", {}) if isinstance(wairu_config, dict) else {}
+    plugin_config: dict[str, dict[str, Any]] = {}
+    if isinstance(memory_section, dict) and memory_section:
+        plugin_config["memory"] = dict(memory_section)
+
     try:
         return asyncio.run(
             _run_headless(
@@ -137,6 +145,7 @@ def print_command(
                 output_format=output_format,
                 approval_callback=approval_callback,
                 tool_role=tool_role,
+                plugin_config=plugin_config,
             )
         )
     except KeyboardInterrupt:
@@ -156,6 +165,7 @@ async def _run_headless(
     output_format: str,
     approval_callback: ApprovalCallback,
     tool_role: str = "auto",
+    plugin_config: Optional[dict[str, dict[str, Any]]] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -171,7 +181,7 @@ async def _run_headless(
 
     registry: Optional[Any] = None
     try:
-        registry, tools = await _load_tools(llmcore, session_id)
+        registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
 
         dispatcher = ToolDispatcher(
             llmcore,
@@ -266,7 +276,11 @@ async def _create_llmcore(
     )
 
 
-async def _load_tools(llmcore: Any, session_id: str) -> tuple[Optional[Any], list[Any]]:
+async def _load_tools(
+    llmcore: Any,
+    session_id: str,
+    plugin_config: Optional[dict[str, dict[str, Any]]] = None,
+) -> tuple[Optional[Any], list[Any]]:
     """Load the builtin plugin toolset (module-level indirection for tests).
 
     Best-effort: returns ``(registry, tools)``, or ``(None, [])`` on any
@@ -275,7 +289,7 @@ async def _load_tools(llmcore: Any, session_id: str) -> tuple[Optional[Any], lis
     try:
         from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
 
-        registry = PluginRegistry(auto_enable_builtin=True)
+        registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
         await registry.discover_and_load()
         await registry.notify_session_start(session_id)
         inject_llmcore_into_plugins(registry, llmcore)
