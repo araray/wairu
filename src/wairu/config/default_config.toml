@@ -177,6 +177,57 @@ max_delay = 30.0
 tool_role = "auto"
 
 # -----------------------------------------------------------------------------
+# Content moderation (SF-1): two-stage gateway on the tool dispatcher
+# -----------------------------------------------------------------------------
+[wairu.moderation]
+# Master switch. Disabled by default: no gateway is built and the dispatcher
+# runs the byte-identical no-moderation path. When enabled, the ToolDispatcher
+# moderates the turn input BEFORE calling the model (a block returns a clear
+# "Blocked by moderation: ..." message and makes no LLM call) and the model
+# output BEFORE executing any tool of a round (a block replaces every tool
+# result of that round with {"error": "blocked by moderation: <reason>"} and
+# runs no tool). One seam covers both the lite loop and the R-2 native
+# tool-role feedback path; decisions are emitted on the shared event spine
+# (S-3) under the active turn/iteration correlation id.
+#
+# WARNING: enabling this with provider = "openai" sends every moderated input
+# and model output to OpenAI's moderation endpoint and requires OPENAI_API_KEY.
+# An enabled-but-unbuildable gateway (unknown provider, missing SDK/key) fails
+# loudly at session start rather than silently running unmoderated.
+enabled = false
+
+# Moderation backend: "openai" (OpenAI's moderation endpoint) or "noop" (a
+# gateway that never flags — for wiring/dry-run only; nothing is blocked).
+provider = "openai"
+
+# Fail-safe: when the gateway errors (timeout, auth, transport) WHILE ENABLED,
+# block rather than silently allow. true is the safe default; false (fail-open)
+# is an explicit, logged opt-out.
+fail_safe = true
+
+# Action taken when content triggers the policy: "block" (default) or "warn"
+# (surfaced but allowed to proceed).
+default_action = "block"
+
+# Optional score threshold (0.0-1.0) applied to categories without an explicit
+# per-category threshold below. When unset, unlisted categories defer to the
+# provider's own flag. Uncomment to set:
+# default_threshold = 0.9
+
+# OpenAI backend settings (used when provider = "openai"):
+# model = "omni-moderation-latest"   # moderation model
+# timeout = 30.0                      # request timeout (seconds)
+# max_retries = 2                     # SDK-level retries
+# api_key_env_var = "OPENAI_API_KEY"  # env var to read the key from
+
+# Optional per-category score thresholds (inclusive). A category listed here
+# triggers purely on its score, ignoring the provider's own flag — this is how
+# you raise or lower sensitivity per category.
+# [wairu.moderation.thresholds]
+# violence = 0.8
+# self_harm = 0.5
+
+# -----------------------------------------------------------------------------
 # Budget warnings (F12): one-shot alerts when session usage crosses a threshold
 # -----------------------------------------------------------------------------
 [wairu.budget]
