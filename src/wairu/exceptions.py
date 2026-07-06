@@ -160,6 +160,39 @@ class ProviderError(WairuError):
         self.provider_name = provider_name
 
 
+class PersonaError(WairuError):
+    """
+    Persona resolution errors (F7).
+
+    Raised when a requested persona cannot be resolved — an unknown name
+    that matches neither a ``[wairu.personas.<name>]`` config profile nor an
+    llmcore builtin persona, or an invalid persona profile table.
+
+    Args:
+        message: Human-readable error description.
+        persona_name: The persona name that failed to resolve.
+        available: Names of the personas that *are* resolvable, for a helpful
+            "did you mean" list.
+        details: Optional dictionary with additional context.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        persona_name: Optional[str] = None,
+        available: Optional[list[str]] = None,
+        details: Optional[dict[str, Any]] = None,
+    ):
+        details = details or {}
+        if persona_name:
+            details["persona"] = persona_name
+        if available:
+            details["available"] = ", ".join(available)
+        super().__init__(message, details)
+        self.persona_name = persona_name
+        self.available = list(available or [])
+
+
 # Intentionally shadows the builtin: this is wairu's public, namespaced
 # timeout error (wairu.exceptions.TimeoutError); renaming would break API.
 class TimeoutError(WairuError):  # noqa: A001

@@ -361,6 +361,44 @@ procedural_tags = []
 procedural_prompt_context = true
 
 # -----------------------------------------------------------------------------
+# Personas & profiles (F7): named bundles of prompt, model tier, and toolset
+# -----------------------------------------------------------------------------
+[wairu.persona]
+# Default persona for new sessions. Empty (the default) = no persona: nothing
+# about a session changes until one is applied.
+#
+# Runtime controls:
+#   REPL: /persona use <name> | /persona list | /persona show | /persona off
+#   run:  wairu run --persona <name>
+#   fly:  wairu fly "<goal>" --persona <name>
+#
+# A persona resolves in this order: a [wairu.personas.<name>] profile below,
+# then an llmcore builtin of the same id (assistant / analyst / developer /
+# researcher / creative).
+default = ""
+
+# Define custom personas as [wairu.personas.<name>] sub-tables. Each key is
+# optional:
+#   description    Shown in /persona list.
+#   system_prompt  Prompt overlay text injected as a persona section.
+#   grimoire_spell Grimoire spell id rendered as the overlay INSTEAD of
+#                  system_prompt (only when [wairu.grimoire] is enabled;
+#                  otherwise it degrades to system_prompt/none with a warning).
+#   tier           F5 model tier to force while active: fast | balanced |
+#                  capable (needs a matching [wairu.model_tiers] entry).
+#   tool_allow     Tool allowlist (list of tool names). Omit for ALL tools;
+#                  the dispatcher hides non-allowed tools AND blocks them if
+#                  called anyway (a security boundary). An empty list = no
+#                  tools.
+#   llmcore_persona  llmcore builtin id passed to the Darwin cognitive cycle.
+#
+# [wairu.personas.reviewer]
+# description = "Careful code reviewer; read-only tools"
+# system_prompt = "You are a meticulous code reviewer. Point out bugs, risks, and unclear code. Do not modify files."
+# tier = "capable"
+# tool_allow = ["read_file_lines", "glob", "grep", "list_dir"]
+
+# -----------------------------------------------------------------------------
 # Long-term memory (F6): opt-in cross-session memory via semantiscan
 # -----------------------------------------------------------------------------
 [wairu.memory]
