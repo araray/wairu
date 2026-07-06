@@ -192,6 +192,31 @@ git = true
 # timeout = 10
 
 # -----------------------------------------------------------------------------
+# Smart model router (F5): heuristic goal classification → model tier
+# -----------------------------------------------------------------------------
+[wairu.router]
+# Disabled by default. When enabled (and [wairu.model_tiers] is configured),
+# each REPL turn / fly goal is classified with llmcore's heuristic
+# GoalClassifier (pure regex/length matching — no extra LLM call) and run on
+# the model configured for the suggested tier: trivial → fast,
+# simple/moderate → balanced, complex → capable.
+#
+# Runtime controls:
+#   REPL: /model auto toggles routing for the session.
+#   fly:  --model auto enables routing for the run.
+# An explicit --model NAME always wins — routing is never applied over it.
+enabled = false
+
+[wairu.model_tiers]
+# Tier → model mapping used by the router. Each entry needs both provider and
+# model; tiers left unconfigured are simply never routed to (the current
+# default model is used instead). Empty section = routing unavailable.
+#
+# fast = { provider = "ollama", model = "gemma3:4b" }
+# balanced = { provider = "ollama", model = "qwen2.5:14b" }
+# capable = { provider = "anthropic", model = "claude-sonnet-4-20250514" }
+
+# -----------------------------------------------------------------------------
 # Optional Grimoire Live-Bind Integration
 # -----------------------------------------------------------------------------
 [wairu.grimoire]
