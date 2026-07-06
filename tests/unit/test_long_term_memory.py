@@ -3,10 +3,14 @@
 
 No real metastore is touched: the fake records MemoryItem/MemoryQuery
 arguments so the tests verify wairu's mapping onto semantiscan's models.
+Tests that build semantiscan model instances are skipped when semantiscan
+is not installed (as in wairu's CI); the pure config/formatting/guard
+tests always run.
 """
 
 from __future__ import annotations
 
+import importlib.util
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -19,6 +23,19 @@ from wairu.long_term_memory import (
     capture_episode,
     format_recall_block,
     long_term_memory_from_registry,
+)
+
+
+def _semantiscan_installed() -> bool:
+    try:
+        return importlib.util.find_spec("semantiscan") is not None
+    except Exception:
+        return False
+
+
+requires_semantiscan = pytest.mark.skipif(
+    not _semantiscan_installed(),
+    reason="semantiscan not installed",
 )
 
 
@@ -149,6 +166,7 @@ class TestConfig:
 # ---------------------------------------------------------------------------
 
 
+@requires_semantiscan
 class TestStore:
     async def test_store_maps_to_memory_item(self, memory, service):
         result = await memory.store(
@@ -184,6 +202,7 @@ class TestStore:
         assert len(item.text) == 4000
 
 
+@requires_semantiscan
 class TestRecall:
     async def test_recall_maps_query_and_results(self, memory, service):
         item = _make_item("Auth uses OAuth2", tags=["auth"], session_id="s0")
@@ -210,6 +229,7 @@ class TestRecall:
         assert await memory.recall("anything") == []
 
 
+@requires_semantiscan
 class TestRecentAndForget:
     async def test_recent_filters_namespace_and_sorts(self, memory, service):
         old = _make_item("old", created_at=datetime.now(UTC) - timedelta(days=2))
@@ -284,6 +304,7 @@ class TestEpisodicCapture:
         assert "(no outcome recorded)" in text
         assert "Tools used" not in text
 
+    @requires_semantiscan
     async def test_capture_episode_stores_episodic_item(self, memory, service):
         stored = await capture_episode(
             memory,

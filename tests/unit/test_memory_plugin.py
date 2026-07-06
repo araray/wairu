@@ -140,7 +140,12 @@ class TestLongTermGating:
         names = {t.name for t in plugin.get_tools()}
         assert names == {"note_save", "note_load", "note_delete"}
 
-    async def test_enabled_advertises_long_term_tools(self):
+    async def test_enabled_advertises_long_term_tools(self, monkeypatch):
+        # Force availability so the test is independent of the installed env
+        # (wairu's CI runs without semantiscan).
+        monkeypatch.setattr(
+            "wairu.plugins.builtin.memory._semantiscan_available", lambda: True
+        )
         plugin = MemoryPlugin(config={"long_term": True})
         await plugin.initialize()
         names = {t.name for t in plugin.get_tools()}
@@ -169,12 +174,18 @@ class TestLongTermGating:
         assert store["stored"] is False and "error" in store
         assert recall["memories"] == [] and "error" in recall
 
-    async def test_get_long_term_memory_needs_llmcore(self):
+    async def test_get_long_term_memory_needs_llmcore(self, monkeypatch):
+        monkeypatch.setattr(
+            "wairu.plugins.builtin.memory._semantiscan_available", lambda: True
+        )
         plugin = MemoryPlugin(config={"long_term": True})
         await plugin.initialize()
         assert await plugin.get_long_term_memory() is None  # no llmcore injected
 
     async def test_failed_build_cached(self, monkeypatch):
+        monkeypatch.setattr(
+            "wairu.plugins.builtin.memory._semantiscan_available", lambda: True
+        )
         plugin = MemoryPlugin(config={"long_term": True})
         await plugin.initialize()
         plugin.set_llmcore(object())
