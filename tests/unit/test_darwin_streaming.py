@@ -1,0 +1,1009 @@
+# tests/unit/test_darwin_streaming.py
+"""
+Tests for the F4 streaming Darwin path.
+
+Covers:
+- ``wairu.sessions.darwin_stream`` helpers: update normalization (both
+  llmcore attribute spellings), surface discovery, state preparation,
+  the streaming drive, and plugin-tool bridging.
+- ``AutonomousSession.run_darwin_streaming``: per-update accounting,
+  goal-complete / pending-approval / error / HITL-stop mapping, config
+  gates, and the bounded fallback when the surface is unavailable.
+- fly's ``_use_darwin_streaming`` gate and ``_run_darwin_streaming_loop``:
+  rendering + accounting + limit stops + escalation-then-continue.
+- REPL COMPLEX-turn routing behind ``[wairu.darwin] repl_routing``.
+"""
+
+from types import SimpleNamespace
+from typing import Any, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from wairu.sessions.darwin_stream import (
+    cognitive_cycle_of,
+    normalize_streaming_update,
+    prepare_streaming_state,
+    register_plugin_tools,
+    stream_cognitive_updates,
+    streaming_available,
+)
+from wairu.sessions.manager import AutonomousSession, SessionManager
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+
+def make_update(**overrides: Any) -> SimpleNamespace:
+    """A scripted llmcore ``IterationUpdate``-shaped object."""
+    base: dict[str, Any] = {
+        "iteration": 1,
+        "max_iterations": 5,
+        "progress": 0.2,
+        "status": "in_progress",
+        "is_final": False,
+        "message": "Executed: read_file",
+        "phase": "update",
+        "action": "read_file",
+        "action_args": "{'path': 'x'}",
+        "observation": "file contents",
+        "step_completed": False,
+        "plan_step": "Step 1",
+        "error": None,
+        "tokens_used": 100,
+        "duration_ms": 12.0,
+        "stop_reason": None,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+class FakeCycle:
+    """CognitiveCycle stand-in yielding scripted updates."""
+
+    def __init__(self, updates: Optional[list[Any]] = None):
+        self.updates = list(updates or [])
+        self.calls: list[dict[str, Any]] = []
+        self.consumed = 0
+        self.closed = False
+
+    async def run_streaming(self, **kwargs: Any):
+        self.calls.append(kwargs)
+        try:
+            for update in self.updates:
+                self.consumed += 1
+                yield update
+        finally:
+            self.closed = True
+
+
+def make_darwin_manager(cycle: Any, tool_manager: Any = None) -> SimpleNamespace:
+    """A FakeDarwinManager exposing the streaming surface."""
+    single_agent = SimpleNamespace(
+        cognitive_cycle=cycle,
+        tool_manager=None,
+        _agents_config=None,
+    )
+    return SimpleNamespace(single_agent=single_agent, _tool_manager=tool_manager)
+
+
+def make_agent_state(**overrides: Any) -> SimpleNamespace:
+    state = SimpleNamespace(
+        goal="",
+        session_id="",
+        context="",
+        awaiting_human_approval=False,
+        pending_approval_prompt=None,
+    )
+    for key, value in overrides.items():
+        setattr(state, key, value)
+    return state
+
+
+@pytest.fixture
+def mock_manager():
+    manager = MagicMock(spec=SessionManager)
+    manager.config_path = None
+    manager.close = AsyncMock()
+    return manager
+
+
+@pytest.fixture
+def darwin_session(mock_manager):
+    session = AutonomousSession(
+        session_id="stream-001",
+        goal="Complete the streaming goal",
+        provider="ollama",
+        model="qwen3:1.7b",
+        max_iterations=5,
+        max_cost_usd=1.0,
+        deadline=None,
+        manager=mock_manager,
+        execution_engine="darwin",
+    )
+    session._agent_state = make_agent_state()
+    return session
+
+
+def wire_streaming(session: AutonomousSession, cycle: FakeCycle) -> None:
+    session._darwin_manager = make_darwin_manager(cycle)
+
+
+async def collect(agen) -> list[dict]:
+    return [item async for item in agen]
+
+
+# ---------------------------------------------------------------------------
+# normalize_streaming_update
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeStreamingUpdate:
+    def test_iteration_update_spelling(self):
+        update = make_update()
+        normalized = normalize_streaming_update(update)
+        assert normalized["darwin_iteration"] == 1
+        assert normalized["phase"] == "update"
+        assert normalized["action"] == "read_file"
+        assert normalized["action_args"] == "{'path': 'x'}"
+        assert normalized["observation"] == "file contents"
+        assert normalized["tokens_used"] == 100
+        assert normalized["is_final"] is False
+        assert normalized["stop_reason"] is None
+
+    def test_streaming_result_spelling(self):
+        update = SimpleNamespace(
+            iteration=3,
+            max_iterations=10,
+            progress=0.9,
+            status="complete",
+            is_final=True,
+            message="done",
+            current_phase="think",
+            action_name="run_command",
+            action_summary="{'cmd': 'ls'}",
+            observation_summary="12 files",
+            step_completed=True,
+            plan_step=None,
+            error=None,
+            tokens_used=42,
+            duration_ms=1.0,
+            stop_reason="max_iterations",
+        )
+        normalized = normalize_streaming_update(update)
+        assert normalized["phase"] == "think"
+        assert normalized["action"] == "run_command"
+        assert normalized["action_args"] == "{'cmd': 'ls'}"
+        assert normalized["observation"] == "12 files"
+        assert normalized["stop_reason"] == "max_iterations"
+        assert normalized["is_final"] is True
+
+    def test_degenerate_object_defaults(self):
+        normalized = normalize_streaming_update(SimpleNamespace())
+        assert normalized["phase"] == "darwin"
+        assert normalized["darwin_iteration"] == 0
+        assert normalized["action"] is None
+        assert normalized["error"] is None
+        assert normalized["is_final"] is False
+
+
+# ---------------------------------------------------------------------------
+# Surface discovery + state preparation + streaming drive
+# ---------------------------------------------------------------------------
+
+
+class TestStreamingSurface:
+    def test_streaming_available(self):
+        assert streaming_available(make_darwin_manager(FakeCycle())) is True
+        assert streaming_available(SimpleNamespace(single_agent=None)) is False
+        assert streaming_available(SimpleNamespace()) is False
+        no_stream = SimpleNamespace(single_agent=SimpleNamespace(cognitive_cycle=object()))
+        assert streaming_available(no_stream) is False
+
+    def test_cognitive_cycle_of(self):
+        cycle = FakeCycle()
+        assert cognitive_cycle_of(make_darwin_manager(cycle)) is cycle
+        assert cognitive_cycle_of(SimpleNamespace()) is None
+
+    def test_prepare_stamps_state_and_clears_stale_approval(self):
+        state = make_agent_state(
+            awaiting_human_approval=True,
+            pending_approval_prompt="approve?",
+        )
+        prepare_streaming_state(
+            None, state, goal="the goal", session_id="sess-1", context="extra"
+        )
+        assert state.goal == "the goal"
+        assert state.session_id == "sess-1"
+        assert state.context == "extra"
+        assert state.awaiting_human_approval is False
+        assert state.pending_approval_prompt is None
+
+    def test_prepare_loads_default_tools_when_empty(self):
+        tool_manager = MagicMock()
+        tool_manager.get_tool_definitions.return_value = []
+        single_agent = SimpleNamespace(tool_manager=tool_manager)
+        prepare_streaming_state(
+            single_agent, make_agent_state(), goal="g", session_id="s"
+        )
+        tool_manager.load_default_tools.assert_called_once()
+
+    def test_prepare_applies_default_persona(self):
+        persona = object()
+        single_agent = MagicMock()
+        single_agent.tool_manager.get_tool_definitions.return_value = ["t"]
+        single_agent._resolve_persona.return_value = persona
+        state = make_agent_state()
+        prepare_streaming_state(single_agent, state, goal="g", session_id="s")
+        single_agent._apply_persona_config.assert_called_once_with(state, persona)
+
+    async def test_stream_yields_normalized_and_forwards_kwargs(self):
+        cycle = FakeCycle([make_update(), make_update(iteration=2, is_final=True)])
+        manager = make_darwin_manager(cycle)
+        state = make_agent_state()
+        callback = MagicMock()
+
+        updates = await collect(
+            stream_cognitive_updates(
+                manager,
+                agent_state=state,
+                session_id="sess-9",
+                goal="g",
+                max_iterations=7,
+                provider="ollama",
+                model="m",
+                approval_callback=callback,
+            )
+        )
+
+        assert [u["darwin_iteration"] for u in updates] == [1, 2]
+        assert all(isinstance(u, dict) for u in updates)
+        kwargs = cycle.calls[0]
+        assert kwargs["agent_state"] is state
+        assert kwargs["session_id"] == "sess-9"
+        assert kwargs["max_iterations"] == 7
+        assert kwargs["provider_name"] == "ollama"
+        assert kwargs["model_name"] == "m"
+        assert kwargs["approval_callback"] is callback
+        assert cycle.closed is True
+
+    async def test_stream_raises_when_surface_missing(self):
+        with pytest.raises(RuntimeError, match="streaming surface unavailable"):
+            await collect(
+                stream_cognitive_updates(
+                    SimpleNamespace(single_agent=None),
+                    agent_state=make_agent_state(),
+                    session_id="s",
+                    goal="g",
+                )
+            )
+
+
+# ---------------------------------------------------------------------------
+# register_plugin_tools (REPL-side bridging)
+# ---------------------------------------------------------------------------
+
+
+class TestRegisterPluginTools:
+    class FakeToolManager:
+        def __init__(self):
+            self._tool_definitions: list[Any] = []
+            self._implementation_map: dict[str, str] = {}
+            self._tool_metadata: dict[str, dict] = {}
+
+    def test_registers_tools_with_metadata(self):
+        from wairu.plugins.base import ToolDefinition
+
+        async def handler(**kwargs):
+            return "ok"
+
+        tool = ToolDefinition(
+            name="demo_tool",
+            description="demo",
+            parameters={},
+            handler=handler,
+            requires_approval=True,
+            risk_level="high",
+        )
+        tool_manager = self.FakeToolManager()
+        manager = SimpleNamespace(_tool_manager=tool_manager)
+
+        count = register_plugin_tools(
+            manager,
+            [tool],
+            impl_key_prefix="wairu.test",
+            make_handler=lambda tool_def: handler,
+        )
+
+        assert count == 1
+        assert len(tool_manager._tool_definitions) == 1
+        impl_key = tool_manager._implementation_map["demo_tool"]
+        assert impl_key.startswith("wairu.test.demo_tool.")
+        assert tool_manager._tool_metadata["demo_tool"]["requires_approval"] is True
+        assert tool_manager._tool_metadata["demo_tool"]["risk_level"] == "high"
+
+    def test_no_tool_manager_returns_zero(self):
+        assert (
+            register_plugin_tools(
+                SimpleNamespace(_tool_manager=None),
+                [object()],
+                impl_key_prefix="p",
+                make_handler=lambda t: t,
+            )
+            == 0
+        )
+
+
+# ---------------------------------------------------------------------------
+# AutonomousSession.run_darwin_streaming
+# ---------------------------------------------------------------------------
+
+
+class TestRunDarwinStreaming:
+    async def test_streams_and_accounts_iterations(self, darwin_session):
+        cycle = FakeCycle(
+            [
+                make_update(iteration=1),
+                make_update(
+                    iteration=2,
+                    status="complete",
+                    is_final=True,
+                    message="FINAL ANSWER",
+                    progress=1.0,
+                    action=None,
+                    observation=None,
+                    tokens_used=50,
+                ),
+            ]
+        )
+        wire_streaming(darwin_session, cycle)
+        recorded: list[dict] = []
+        darwin_session._resource_monitor = SimpleNamespace(
+            can_proceed=lambda: True,
+            should_throttle=lambda: False,
+            record_usage=lambda **kw: recorded.append(kw),
+        )
+
+        results = await collect(darwin_session.run_darwin_streaming())
+
+        assert len(results) == 2
+        first, final = results
+        assert first["engine"] == "darwin"
+        assert first["streaming"] is True
+        assert first["is_final"] is False
+        assert first["phase"] == "update"
+        assert first["action"] == "read_file"
+        assert first["tokens"] == 100
+        assert first["tools_executed"][0]["tool_name"] == "read_file"
+        assert first["correlation_id"] == "fly-stream-001-i1"
+        assert final["is_final"] is True
+        assert final["goal_complete"] is True
+        assert final["response"] == "FINAL ANSWER"
+        assert final["correlation_id"] == "fly-stream-001-i2"
+        assert darwin_session._iteration == 2
+        # ResourceMonitor accounting at update boundaries.
+        assert [entry["tokens"] for entry in recorded] == [100, 50]
+        # Darwin session id + budget forwarded to llmcore.
+        kwargs = cycle.calls[0]
+        assert kwargs["session_id"] == "fly-stream-001"
+        assert kwargs["max_iterations"] == 5
+
+    async def test_prompt_augmentation_reaches_state_context(self, darwin_session):
+        cycle = FakeCycle([make_update(is_final=True, status="complete")])
+        wire_streaming(darwin_session, cycle)
+        await collect(darwin_session.run_darwin_streaming(prompt_augmentation="retry"))
+        assert darwin_session._agent_state.context == "retry"
+
+    async def test_approval_callback_forwarded(self, darwin_session):
+        cycle = FakeCycle([make_update(is_final=True, status="complete")])
+        wire_streaming(darwin_session, cycle)
+        callback = MagicMock()
+        await collect(darwin_session.run_darwin_streaming(approval_callback=callback))
+        assert cycle.calls[0]["approval_callback"] is callback
+
+    async def test_pending_approval_stops_segment(self, darwin_session):
+        cycle = FakeCycle([make_update(iteration=1), make_update(iteration=2)])
+        wire_streaming(darwin_session, cycle)
+
+        original_run_streaming = cycle.run_streaming
+
+        async def run_streaming_with_pending(**kwargs):
+            darwin_session._darwin_pending_tool_approval.append(
+                {
+                    "tool_name": "run_command",
+                    "arguments": {"cmd": "rm -rf"},
+                    "risk_level": "high",
+                }
+            )
+            async for update in original_run_streaming(**kwargs):
+                yield update
+
+        cycle.run_streaming = run_streaming_with_pending
+
+        results = await collect(darwin_session.run_darwin_streaming())
+
+        assert len(results) == 1  # second scripted update never consumed
+        result = results[0]
+        assert result["needs_escalation"] is True
+        assert result["is_final"] is True
+        assert result["pending_tool_approval"][0]["tool_name"] == "run_command"
+        assert "run_command" in result["escalation_message"]
+        assert darwin_session._darwin_pending_tool_approval == []
+
+    async def test_final_error_maps_to_escalation(self, darwin_session):
+        cycle = FakeCycle(
+            [
+                make_update(
+                    status="error",
+                    is_final=True,
+                    error="boom",
+                    message="Iteration failed: boom",
+                )
+            ]
+        )
+        wire_streaming(darwin_session, cycle)
+        results = await collect(darwin_session.run_darwin_streaming())
+        assert results[0]["phase"] == "error"
+        assert results[0]["needs_escalation"] is True
+        assert results[0]["escalation_message"] == "boom"
+        assert results[0]["goal_complete"] is False
+
+    async def test_llmcore_hitl_stop_maps_to_escalation(self, darwin_session):
+        darwin_session._agent_state = make_agent_state(
+            pending_approval_prompt="Dangerous pattern: rm -rf"
+        )
+        cycle = FakeCycle(
+            [
+                make_update(
+                    status="stopped",
+                    is_final=True,
+                    stop_reason="human_approval_required",
+                )
+            ]
+        )
+        wire_streaming(darwin_session, cycle)
+        results = await collect(darwin_session.run_darwin_streaming())
+        assert results[0]["needs_escalation"] is True
+        assert results[0]["escalation_message"] == "Dangerous pattern: rm -rf"
+        assert results[0]["stop_reason"] == "human_approval_required"
+
+    async def test_fallback_to_bounded_run_iteration(self, darwin_session):
+        # Manager present but WITHOUT the streaming surface.
+        darwin_session._darwin_manager = SimpleNamespace(single_agent=None)
+        darwin_session._darwin_manager.run = AsyncMock(
+            return_value=SimpleNamespace(
+                final_answer="bounded",
+                success=True,
+                iteration_count=1,
+                total_tokens=5,
+                error=None,
+            )
+        )
+        results = await collect(darwin_session.run_darwin_streaming())
+        assert len(results) == 1
+        assert results[0]["streaming"] is False
+        assert results[0]["is_final"] is True
+        assert results[0]["response"] == "bounded"
+        darwin_session._darwin_manager.run.assert_awaited_once()
+
+    async def test_zero_budget_yields_nothing(self, darwin_session):
+        cycle = FakeCycle([make_update()])
+        wire_streaming(darwin_session, cycle)
+        results = await collect(darwin_session.run_darwin_streaming(max_iterations=0))
+        assert results == []
+        assert cycle.calls == []
+
+    async def test_mid_stream_exception_yields_error_result(self, darwin_session):
+        async def exploding_stream(**kwargs):
+            yield make_update(iteration=1)
+            raise RuntimeError("stream broke")
+
+        cycle = FakeCycle()
+        cycle.run_streaming = exploding_stream
+        wire_streaming(darwin_session, cycle)
+
+        results = await collect(darwin_session.run_darwin_streaming())
+        assert len(results) == 2
+        assert results[1]["phase"] == "error"
+        assert results[1]["is_final"] is True
+        assert "stream broke" in results[1]["escalation_message"]
+
+    def test_streaming_enabled_default_true(self, darwin_session):
+        darwin_session._runtime_config = {}
+        assert darwin_session.darwin_streaming_enabled() is True
+
+    def test_streaming_enabled_config_off(self, darwin_session):
+        darwin_session._runtime_config = {"wairu": {"darwin": {"streaming": False}}}
+        assert darwin_session.darwin_streaming_enabled() is False
+
+    def test_streaming_available_property(self, darwin_session):
+        assert darwin_session.darwin_streaming_available is False
+        wire_streaming(darwin_session, FakeCycle())
+        assert darwin_session.darwin_streaming_available is True
+
+
+# ---------------------------------------------------------------------------
+# fly: gate + streaming loop
+# ---------------------------------------------------------------------------
+
+
+def make_result(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "iteration": 1,
+        "phase": "update",
+        "response": "Executed: read_file",
+        "goal_complete": False,
+        "needs_escalation": False,
+        "escalation_message": "",
+        "cost": 0.0,
+        "tokens": 10,
+        "tokens_used": 10,
+        "pricing_available": False,
+        "tools_executed": [],
+        "engine": "darwin",
+        "provider": "ollama",
+        "model": "m",
+        "darwin_iterations": 1,
+        "streaming": True,
+        "is_final": False,
+        "progress": 0.2,
+        "action": "read_file",
+        "action_args": None,
+        "observation": "data",
+        "plan_step": None,
+        "status": "in_progress",
+    }
+    base.update(overrides)
+    return base
+
+
+class FakeStreamingSession:
+    """AutonomousSession stand-in for fly's streaming loop."""
+
+    def __init__(self, segments: list[list[dict]], streaming_enabled: bool = True):
+        self.execution_engine = "darwin"
+        self.session_id = "fly-fake"
+        self._segments = list(segments)
+        self._streaming_enabled = streaming_enabled
+        self.stream_calls: list[dict[str, Any]] = []
+        self._approved_tools: set[str] = set()
+        self.approve_calls: list[str] = []
+
+    def darwin_streaming_enabled(self) -> bool:
+        return self._streaming_enabled
+
+    @property
+    def darwin_streaming_available(self) -> bool:
+        return True
+
+    def approve_tool(self, tool_name: str) -> None:
+        self.approve_calls.append(tool_name)
+        self._approved_tools.add(tool_name)
+
+    async def run_darwin_streaming(self, **kwargs: Any):
+        self.stream_calls.append(kwargs)
+        if not self._segments:
+            return
+        for result in self._segments.pop(0):
+            yield result
+
+
+class TestUseDarwinStreaming:
+    def test_lite_engine_never_streams(self):
+        from wairu.cli.commands.fly import _use_darwin_streaming
+
+        session = FakeStreamingSession([])
+        session.execution_engine = "lite"
+        assert _use_darwin_streaming(session) is False
+
+    def test_darwin_with_real_gate_streams(self):
+        from wairu.cli.commands.fly import _use_darwin_streaming
+
+        assert _use_darwin_streaming(FakeStreamingSession([])) is True
+
+    def test_config_gate_off_keeps_bounded_loop(self):
+        from wairu.cli.commands.fly import _use_darwin_streaming
+
+        assert (
+            _use_darwin_streaming(FakeStreamingSession([], streaming_enabled=False))
+            is False
+        )
+
+    def test_mock_without_real_gate_keeps_bounded_loop(self):
+        from wairu.cli.commands.fly import _use_darwin_streaming
+
+        mock_session = MagicMock()
+        mock_session.execution_engine = "darwin"
+        assert _use_darwin_streaming(mock_session) is False
+
+
+class TestFlyStreamingLoop:
+    async def _run(self, session, **overrides):
+        from datetime import datetime, timedelta, timezone
+
+        from wairu.cli.commands.fly import _run_darwin_streaming_loop
+
+        params: dict[str, Any] = {
+            "session": session,
+            "goal": "stream the goal",
+            "max_iterations": 5,
+            "max_cost": 10.0,
+            "deadline": datetime.now(timezone.utc) + timedelta(hours=1),
+            "state_mgr": None,
+            "solver": None,
+            "is_shutdown_requested": lambda: False,
+            "original_sigint": None,
+            "original_sigterm": None,
+            "handle_signal": None,
+        }
+        params.update(overrides)
+        return await _run_darwin_streaming_loop(**params)
+
+    async def test_goal_complete_stops_and_renders(self):
+        session = FakeStreamingSession(
+            [
+                [
+                    make_result(),
+                    make_result(
+                        iteration=2,
+                        darwin_iterations=2,
+                        is_final=True,
+                        goal_complete=True,
+                        status="complete",
+                        phase="complete",
+                        response="ALL DONE",
+                        progress=1.0,
+                    ),
+                ]
+            ]
+        )
+        state_mgr = MagicMock()
+        state_mgr.checkpoint = AsyncMock()
+        state_mgr.reset = AsyncMock()
+
+        outcome = await self._run(session, state_mgr=state_mgr)
+
+        assert outcome["stop_reason"] == "goal_complete"
+        assert outcome["iteration"] == 2
+        assert outcome["last_response"] == "ALL DONE"
+        assert outcome["pricing_available"] is False
+        assert len(outcome["iteration_results"]) == 2
+        state_mgr.reset.assert_awaited_once()
+        # Budget for the single segment = full remaining window.
+        assert session.stream_calls[0]["max_iterations"] == 5
+        # Per-update checkpoints + iteration_start.
+        phases = [call.kwargs["phase"] for call in state_mgr.checkpoint.await_args_list]
+        assert phases == ["iteration_start", "update", "complete"]
+
+    async def test_cost_limit_stops_mid_stream(self):
+        session = FakeStreamingSession(
+            [
+                [
+                    make_result(cost=6.0),
+                    make_result(iteration=2, cost=6.0),
+                    make_result(iteration=3, cost=6.0),
+                ]
+            ]
+        )
+        outcome = await self._run(session, max_cost=10.0)
+        assert outcome["stop_reason"] == "cost_limit"
+        # Stopped at the update boundary after crossing the limit.
+        assert outcome["iteration"] == 2
+        assert outcome["total_cost"] == 12.0
+
+    async def test_deadline_stops_before_streaming(self):
+        from datetime import datetime, timedelta, timezone
+
+        session = FakeStreamingSession([[make_result()]])
+        outcome = await self._run(
+            session,
+            deadline=datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+        assert outcome["stop_reason"] == "deadline"
+        assert session.stream_calls == []
+
+    async def test_max_iterations_across_segments(self):
+        # Two segments of non-final updates; the while-guard must stop at 5.
+        session = FakeStreamingSession(
+            [
+                [make_result(), make_result(iteration=2), make_result(iteration=3)],
+                [make_result(iteration=4), make_result(iteration=5)],
+            ]
+        )
+        outcome = await self._run(session, max_iterations=5)
+        assert outcome["stop_reason"] == "max_iterations"
+        assert outcome["iteration"] == 5
+        # Second segment received only the REMAINING budget.
+        assert session.stream_calls[1]["max_iterations"] == 2
+
+    async def test_escalation_approve_then_continue(self):
+        from wairu.cli.commands import fly as fly_module
+
+        session = FakeStreamingSession(
+            [
+                [
+                    make_result(
+                        is_final=True,
+                        needs_escalation=True,
+                        escalation_message="Tool 'run_command' requests approval",
+                        pending_tool_approval=[
+                            {
+                                "tool_name": "run_command",
+                                "arguments": {"cmd": "ls"},
+                                "risk_level": "high",
+                            }
+                        ],
+                    )
+                ],
+                [
+                    make_result(
+                        iteration=2,
+                        is_final=True,
+                        goal_complete=True,
+                        status="complete",
+                        response="done after approval",
+                    )
+                ],
+            ]
+        )
+        with patch.object(fly_module.console, "input", return_value="y"):
+            outcome = await self._run(session)
+
+        assert session.approve_calls == ["run_command"]
+        assert outcome["stop_reason"] == "goal_complete"
+        # The retry augmentation reached the SECOND stream segment.
+        assert "run_command" in session.stream_calls[1]["prompt_augmentation"]
+        assert session.stream_calls[0]["prompt_augmentation"] == ""
+
+    async def test_empty_segment_never_spins(self):
+        session = FakeStreamingSession([[]])
+        outcome = await self._run(session)
+        assert outcome["stop_reason"] == "darwin_stream_empty"
+        assert len(session.stream_calls) == 1
+
+    async def test_llmcore_stop_reason_recorded(self):
+        session = FakeStreamingSession(
+            [
+                [
+                    make_result(
+                        is_final=True,
+                        status="stopped",
+                        stop_reason="progress_stalled",
+                    )
+                ]
+            ]
+        )
+        outcome = await self._run(session)
+        assert outcome["stop_reason"] == "progress_stalled"
+
+
+class TestRunAutonomousStreamingBranch:
+    async def test_streaming_session_uses_streaming_loop(self):
+        from wairu.cli.commands.fly import _run_autonomous
+
+        session = FakeStreamingSession(
+            [
+                [
+                    make_result(
+                        is_final=True,
+                        goal_complete=True,
+                        status="complete",
+                        response="streamed",
+                    )
+                ]
+            ]
+        )
+        session.close = AsyncMock()
+        session.run_iteration = AsyncMock()
+        session.get_goal_status = MagicMock(return_value=None)
+        session.get_usage_tally = MagicMock(return_value=None)
+        session.export_transcript = AsyncMock(return_value=None)
+
+        manager = MagicMock()
+        manager.create_autonomous_session = AsyncMock(return_value=session)
+        manager.close = AsyncMock()
+
+        with (
+            patch("wairu.sessions.manager.SessionManager", return_value=manager),
+            # Keep the test from writing a real transcript into the
+            # user's ~/.local/share/wairu directory.
+            patch(
+                "wairu.cli.commands.fly._export_transcript",
+                new=AsyncMock(return_value=None),
+            ),
+        ):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=3,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+                engine="darwin",
+            )
+
+        assert len(session.stream_calls) == 1
+        session.run_iteration.assert_not_awaited()
+        session.close.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# REPL COMPLEX-turn routing
+# ---------------------------------------------------------------------------
+
+
+def make_repl_session(**config: Any):
+    from wairu.repl.session import REPLSession
+
+    session = REPLSession(enable_tui=False)
+    session._config = {"wairu": {"darwin": dict(config)}}
+    session._llmcore = MagicMock()
+    session._router = SimpleNamespace(
+        classify=lambda text: SimpleNamespace(complexity=SimpleNamespace(value="complex"))
+    )
+    return session
+
+
+class TestReplDarwinRouting:
+    async def test_gate_off_by_default(self):
+        session = make_repl_session()
+        session._config = {"wairu": {}}
+        assert await session._maybe_run_darwin_turn("do something complex") is None
+        session._llmcore.create_enhanced_agent_manager.assert_not_called()
+
+    async def test_gate_off_explicit(self):
+        session = make_repl_session(repl_routing=False)
+        assert await session._maybe_run_darwin_turn("complex ask") is None
+        session._llmcore.create_enhanced_agent_manager.assert_not_called()
+
+    async def test_non_complex_turn_not_routed(self):
+        session = make_repl_session(repl_routing=True)
+        session._router = SimpleNamespace(
+            classify=lambda text: SimpleNamespace(
+                complexity=SimpleNamespace(value="simple")
+            )
+        )
+        assert await session._maybe_run_darwin_turn("hi") is None
+        session._llmcore.create_enhanced_agent_manager.assert_not_called()
+
+    async def test_complex_turn_routed_through_darwin(self):
+        session = make_repl_session(repl_routing=True, repl_max_iterations=4)
+        cycle = FakeCycle(
+            [
+                make_update(iteration=1),
+                make_update(
+                    iteration=2,
+                    is_final=True,
+                    status="complete",
+                    message="darwin answer",
+                ),
+            ]
+        )
+        manager = make_darwin_manager(cycle)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+
+        response = await session._maybe_run_darwin_turn("refactor the whole system")
+
+        assert response == "darwin answer"
+        kwargs = cycle.calls[0]
+        assert kwargs["max_iterations"] == 4
+        assert kwargs["session_id"] == f"repl-darwin-{session.session_id}"
+        # Manager cached for later turns.
+        assert session._darwin_manager is manager
+
+    async def test_factory_failure_marks_unavailable(self):
+        session = make_repl_session(repl_routing=True)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(
+            side_effect=RuntimeError("no darwin")
+        )
+        assert await session._maybe_run_darwin_turn("complex ask") is None
+        assert session._darwin_unavailable is True
+        # Subsequent turns short-circuit without retrying the factory.
+        assert await session._maybe_run_darwin_turn("another complex ask") is None
+        assert session._llmcore.create_enhanced_agent_manager.call_count == 1
+
+    async def test_error_final_falls_back(self):
+        session = make_repl_session(repl_routing=True)
+        cycle = FakeCycle(
+            [make_update(is_final=True, status="error", error="exploded", message="")]
+        )
+        manager = make_darwin_manager(cycle)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+        assert await session._maybe_run_darwin_turn("complex ask") is None
+
+    async def test_repl_tool_handler_enforces_approval(self):
+        from wairu.plugins.base import ToolDefinition
+
+        executed: list[dict] = []
+
+        async def tool_handler(**kwargs):
+            executed.append(kwargs)
+            return "tool output"
+
+        tool = ToolDefinition(
+            name="risky_tool",
+            description="",
+            parameters={},
+            handler=tool_handler,
+            requires_approval=True,
+            risk_level="high",
+        )
+        session = make_repl_session(repl_routing=True)
+
+        session._repl_approve_tool = AsyncMock(return_value=False)
+        handler = session._make_repl_darwin_tool_handler(tool)
+        with pytest.raises(PermissionError, match="denied by user"):
+            await handler(path="x")
+        assert executed == []
+
+        session._repl_approve_tool = AsyncMock(return_value=True)
+        handler = session._make_repl_darwin_tool_handler(tool)
+        result = await handler(path="x")
+        assert result == "tool output"
+        assert executed == [{"path": "x"}]
+
+    async def test_repl_tool_handler_pre_tool_hook_veto(self):
+        from wairu.plugins.base import ToolDefinition
+
+        async def tool_handler(**kwargs):
+            return "never"
+
+        tool = ToolDefinition(
+            name="hooked_tool",
+            description="",
+            parameters={},
+            handler=tool_handler,
+            requires_approval=False,
+            risk_level="low",
+        )
+        session = make_repl_session(repl_routing=True)
+        session._hook_runner = SimpleNamespace(
+            has_pre_tool=True,
+            has_post_tool=False,
+            run_pre_tool=lambda name, risk, args: False,
+        )
+        handler = session._make_repl_darwin_tool_handler(tool)
+        with pytest.raises(RuntimeError, match="blocked by pre_tool hook"):
+            await handler()
+
+
+# ---------------------------------------------------------------------------
+# format_darwin_stream_line
+# ---------------------------------------------------------------------------
+
+
+class TestFormatDarwinStreamLine:
+    def test_renders_phase_action_observation(self):
+        from wairu.tui.components import format_darwin_stream_line
+
+        line = format_darwin_stream_line(
+            {
+                "darwin_iterations": 3,
+                "phase": "act",
+                "action": "run_command",
+                "action_args": "{'cmd': 'ls'}",
+                "observation": "12 files",
+            }
+        )
+        assert "iter 3" in line
+        assert "act" in line
+        assert "run_command" in line
+        assert "12 files" in line
+        assert line.startswith("[dim]")
+
+    def test_error_renders_red(self):
+        from wairu.tui.components import format_darwin_stream_line
+
+        line = format_darwin_stream_line(
+            {"darwin_iteration": 1, "phase": "error", "error": "boom"}
+        )
+        assert line.startswith("[red]")
+        assert "boom" in line
+
+    def test_empty_update_renders_nothing(self):
+        from wairu.tui.components import format_darwin_stream_line
+
+        assert format_darwin_stream_line({}) is None
