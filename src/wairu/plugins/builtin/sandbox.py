@@ -81,16 +81,23 @@ class LLMCoreSandboxPlugin(WairuPlugin):
 
     @staticmethod
     async def _create_sandbox(registry: Any, image: str) -> Any:
-        """Create a persistent sandbox from the registry (backend-dependent)."""
-        try:
-            from llmcore.agents.sandbox.config import SandboxConfig
+        """Create a persistent sandbox from the registry (backend-dependent).
 
-            sandbox_config = SandboxConfig(image=image)
-        except Exception:
-            sandbox_config = None
-        if sandbox_config is not None:
+        ``SandboxConfig`` (re-exported from ``llmcore.agents.sandbox``) carries
+        per-sandbox settings; the container image is a registry/provider concern
+        passed via the ``docker_image`` override on ``create_sandbox`` — it is
+        *not* a ``SandboxConfig`` field, and there is no ``SandboxConfig`` in
+        ``llmcore.agents.sandbox.config`` at all.
+        """
+        from llmcore.agents.sandbox import SandboxConfig
+
+        sandbox_config = SandboxConfig()
+        try:
+            return await registry.create_sandbox(sandbox_config, docker_image=image)
+        except TypeError:
+            # Older llmcore create_sandbox() lacks the docker_image override;
+            # the registry already carries the configured image.
             return await registry.create_sandbox(sandbox_config)
-        return await registry.create_sandbox()
 
     def get_tools(self) -> list[ToolDefinition]:
         """Advertise tools only when the sandbox backend is active."""
