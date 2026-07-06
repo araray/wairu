@@ -125,6 +125,13 @@ class REPLSession:
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
         # lazily on first dispatcher turn and closed in cleanup().
         self._mcp_sources: list[Any] = []
+        # F8: Grimoire rune tool sources ([wairu.grimoire.skills]); loaded
+        # lazily on first dispatcher turn and closed in cleanup(). Also the
+        # optional Grimoire facade + procedural selector for /skills and the
+        # one-line skill suggestion hint (all default OFF).
+        self._grimoire_sources: list[Any] = []
+        self._grimoire: Optional[Any] = None
+        self._grimoire_procedural_selector: Optional[Any] = None
         # F2: live renderer for the turn currently streaming (if any); the
         # dispatcher's on_token/on_tool_activity callbacks route to it.
         self._stream_renderer: Optional[StreamRenderer] = None
@@ -321,6 +328,10 @@ class REPLSession:
         self._turn_count += 1
         self._record_turn("user", message)
 
+        # F8: one-line Grimoire skill/recipe hint matched to this turn's intent
+        # (no-op unless [wairu.grimoire.skills] is enabled). Planning hint only.
+        await self._maybe_show_skill_suggestion(message)
+
         # F5: route this turn to a model tier (no-op unless enabled AND the
         # decision differs from the current model). Prints a subtle note.
         route = self._maybe_route(message)
@@ -489,6 +500,11 @@ class REPLSession:
             inject_llmcore_into_plugins(registry, self._llmcore)
             self._plugin_registry = registry
 
+            # F8: optional Grimoire facade + procedural selector for /skills and
+            # the one-line skill suggestion hint (needs the plugin registry for
+            # tool-inventory filtering). Best-effort; default OFF.
+            await self._init_grimoire_procedural()
+
             tools = registry.get_all_tools()
             # F3: pre-image snapshots under <cwd>/.wairu/undo so /undo can
             # revert the most recent approved file mutation.
@@ -505,8 +521,10 @@ class REPLSession:
                 provider=self.provider,
                 model=self.model,
                 tools=tools,
-                # F1: MCP-backed tools join the bus as PR-1 sources.
-                sources=self._build_mcp_sources() or None,
+                # F1 + F8: MCP-backed tools and Grimoire rune skills join the
+                # bus as PR-1 sources.
+                sources=(self._build_mcp_sources() + self._build_grimoire_sources())
+                or None,
                 approval_callback=self._repl_approve_tool,
                 # Interactive mode: feed a denial back so the model can respond
                 # within the same turn (no cross-iteration deferral like fly).
@@ -545,6 +563,116 @@ class REPLSession:
             logger.warning(f"MCP tool sources skipped: {e}")
             self._mcp_sources = []
         return list(self._mcp_sources)
+
+    def _build_grimoire_sources(self) -> list[Any]:
+        """Construct Grimoire rune tool sources from ``[wairu.grimoire.skills]`` (F8).
+
+        Sources load their repo lazily on the first dispatcher turn; with
+        skills disabled (the default) this returns ``[]`` and the REPL behaves
+        exactly as before.  Never raises — a broken grimoire config degrades to
+        no rune tools with a warning.
+        """
+        try:
+            from wairu.plugins.grimoire_runes import build_rune_sources
+
+            self._grimoire_sources = list(
+                build_rune_sources(self._wairu_config_section("grimoire"))
+            )
+        except Exception as e:
+            logger.warning(f"Grimoire rune tool sources skipped: {e}")
+            self._grimoire_sources = []
+        return list(self._grimoire_sources)
+
+    async def _init_grimoire_procedural(self) -> None:
+        """Wire the optional Grimoire facade + procedural selector (F8).
+
+        Gated by ``[wairu.grimoire.skills] enabled`` (which itself requires
+        ``[wairu.grimoire] enabled`` and a ``repo_path``) AND
+        ``procedural_selection_enabled`` (default true).  Best-effort: any
+        unavailability degrades to no facade/selector — the REPL keeps working
+        and simply shows no skill hints.
+        """
+        self._grimoire = None
+        self._grimoire_procedural_selector = None
+        section = self._wairu_config_section("grimoire")
+        try:
+            from wairu.plugins.grimoire_runes import GrimoireSkillsConfig
+
+            skills_config = GrimoireSkillsConfig.from_section(section)
+        except Exception as e:
+            logger.debug("Grimoire skills config skipped: %s", e)
+            return
+        if not skills_config.enabled or not skills_config.repo_path:
+            return
+        if section.get("procedural_selection_enabled", True) is False:
+            return
+        try:
+            from pathlib import Path
+
+            from grimoire import Grimoire
+
+            from wairu.integrations.grimoire_procedural import (
+                GrimoireProceduralSelectionConfig,
+                GrimoireProceduralSelector,
+            )
+
+            repo_path = Path(skills_config.repo_path).expanduser()  # noqa: ASYNC240
+            self._grimoire = await asyncio.to_thread(Grimoire, repo_path)
+            self._grimoire_procedural_selector = GrimoireProceduralSelector(
+                self._grimoire,
+                plugin_registry=self._plugin_registry,
+                config=GrimoireProceduralSelectionConfig.from_section(section),
+            )
+            logger.info("Grimoire procedural selector ready for REPL skill hints")
+        except ImportError:
+            logger.info("Grimoire skills enabled but grimoire is not installed")
+            self._grimoire = None
+            self._grimoire_procedural_selector = None
+        except Exception as e:
+            logger.warning("Grimoire procedural selector skipped: %s", e)
+            self._grimoire = None
+            self._grimoire_procedural_selector = None
+
+    async def _maybe_show_skill_suggestion(self, message: str) -> None:
+        """Show a one-line Grimoire skill/recipe hint for this turn (F8).
+
+        Best-effort: no-op unless the procedural selector is wired (skills
+        enabled) and a spell or rune command matches the message intent.  These
+        are planning hints only — execution still goes through the normal tools
+        and approval flow.  Any failure is swallowed so chat never breaks.
+        """
+        selector = self._grimoire_procedural_selector
+        if selector is None:
+            return
+        try:
+            selection = await selector.select_for_goal(message)
+        except Exception as e:
+            logger.debug("Grimoire skill suggestion skipped: %s", e)
+            return
+        if not getattr(selection, "has_matches", False):
+            return
+
+        spells = getattr(selection, "spells", ()) or ()
+        tools = getattr(selection, "tools", ()) or ()
+        if spells:
+            top = spells[0]
+            label = f"{top.spell_id}"
+            if top.name and top.name != top.spell_id:
+                label += f" ({top.name})"
+            detail = top.description or top.highlight or ""
+        elif tools:
+            top = tools[0]
+            label = f"{top.rune_id}::{top.command_name}"
+            detail = top.description or top.highlight or ""
+        else:
+            return
+        detail = " ".join(str(detail).split())
+        if len(detail) > 90:
+            detail = detail[:87] + "..."
+        suffix = f" — {detail}" if detail else ""
+        console.print(
+            f"[dim]\U0001f4a1 skill hint: {label}{suffix}  (/skills to explore)[/dim]"
+        )
 
     async def _maybe_show_todo_panel(self) -> None:
         """Render the compact plan panel when the todos plugin has items (F2).
@@ -1176,13 +1304,16 @@ class REPLSession:
         # Must run before plugin shutdown — the memory plugin owns the service.
         await self._capture_episode()
 
-        # Disconnect MCP servers (F1)
-        for source in self._mcp_sources:
+        # Disconnect MCP servers (F1) and release Grimoire rune sources (F8)
+        for source in (*self._mcp_sources, *getattr(self, "_grimoire_sources", [])):
             try:
                 await source.close()
             except Exception as e:
-                logger.debug(f"Error closing MCP source {source!r}: {e}")
+                logger.debug(f"Error closing tool source {source!r}: {e}")
         self._mcp_sources = []
+        self._grimoire_sources = []
+        self._grimoire = None
+        self._grimoire_procedural_selector = None
 
         # Shut down plugins (notify + release resources)
         self._tool_dispatcher = None
