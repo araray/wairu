@@ -423,7 +423,18 @@ grimoire personas (promptlets + spell `attributes`, rendered by
 persona → (grimoire spell/promptlet, ModelTier, tool allowlist).
 **Deps:** F5 (tier mapping); shares grimoire plumbing with F8.
 
-### F8 — Skills & recipes: runes-as-tools + rituals — M 🟨
+### F8 — Skills & recipes: runes-as-tools + rituals — M 🟨 — 🟡 MVP done (2026-07-06, `fe60f03`+`d5f22b0`+`31af746`+`bc04430`)
+
+> **Status note (premise correction):** grimoire runes are **contract-only**
+> — a `CommandSpec` carries no executable binding — so wairu exposes them as
+> **`skill_describe` descriptions** to the agent (schema via grimoire's own
+> `command_to_openai_tool_schema`, risk floored at medium, approval-gated),
+> not as directly-executable tools; inventing an execution semantic grimoire
+> doesn't define was explicitly avoided. `/skills` lists runes+rituals and
+> runs rituals step-by-step via `RitualEvaluator` with per-step approval;
+> `GrimoireProceduralSelector` surfaces auto-suggestions in the REPL. Gated
+> by `[wairu.grimoire.skills] enabled=false` (+ `[wairu.grimoire]`). Full =
+> executable skills if/when grimoire defines a rune execution binding.
 
 **Delivers:** reusable, shareable skills — `/skill release-notes`,
 auto-suggested procedures matched to intent; project-defined tools without
@@ -609,7 +620,9 @@ summarize step; solver unit test with a fake summarizer.
 > **Status note:** canonical value is `xhigh` and it is sent **unchanged** on
 > the OpenAI wire — the openai SDK's `ReasoningEffort` Literal already
 > includes `xhigh`; an intermediate `x-high` wire mapping was reviewed as
-> wrong and removed.
+> wrong and removed. **Bonus done (2026-07-06, `ef13508`):** the canonical
+> cross-provider vocabulary (`none|minimal|low|medium|high|xhigh|max`) with a
+> per-provider wire-mapping table is documented in `docs/model_cards.md`.
 
 Extend the Literal at `llmcore/model_cards/schema.py:321` and the enum at
 `providers/openai_provider.py:308` to include `xhigh` (canonical internal
@@ -771,15 +784,36 @@ structurally); fix USAGE.md's `llmcore>=0.30` → actual; dedupe `rich`; add
 grimoire CHANGELOG 0.3.0 entry; tiny CI check comparing `__version__` to
 package metadata in each Q-1 workflow.
 
-#### Q-5 — Sandbox docker e2e smoke — S/M 🟦
+#### Q-5 — Sandbox docker e2e smoke — S/M 🟦 — ✅ Done (2026-07-06, `165e49b`; sandbox bridge bug fixed `d2fa840`)
 
 The docker sandbox path (`plugins/builtin/sandbox.py`) is e2e-unverified.
 One **nightly** job: build image, run a canned sandboxed tool call, assert
 output. Gated on docker availability; never blocks merges.
 
+> **Status note:** `.github/workflows/nightly.yml` sandbox-smoke job +
+> `tests/e2e/test_sandbox_smoke.py` (`sandbox_e2e` marker, skipped unless
+> docker+image present). The test **ran for real against a live Docker
+> backend** here and passed. Also fixed a latent bug: the sandbox bridge
+> used the wrong llmcore `SandboxConfig` shape (`d2fa840`).
+
 ### 5.5 Safety
 
-#### SF-1 — DDS-06 two-stage moderation gateway — M 🟨 *(absorbs B2; release gate for F4 and F10)*
+#### SF-1 — DDS-06 two-stage moderation gateway — M 🟨 *(absorbs B2; release gate for F4 and F10)* — ✅ Done (2026-07-06)
+
+> **Status note:** llmcore `src/llmcore/moderation/` shipped (Gateway
+> Protocol, `OpenAIModerationGateway`, `ModerationPolicy` with per-category
+> thresholds, `NoopGateway`, fail-safe-block `moderate()` helper, typed
+> `ModerationBlockedError`, shared_events emission) — `d422370`+`ccf1c06`+
+> `70bda4d`, hardened `62ad3f5` (unrecognized OpenAI response shape now
+> fail-safes instead of silently allowing). wairu `ModerationGuard` wired
+> into the `ToolDispatcher` (input pre-flight + output pre-execution, covering
+> fly-lite/REPL/headless across legacy + R-2 paths) and the Darwin bridged
+> handler (per-tool-call output) — `08250a2`+`6e726ad`+`ab4bf23`; off by
+> default (`[wairu.moderation] enabled=false`), fail-safe preserved,
+> decisions inherit the S-3 correlation id. **Not yet covered:** Darwin
+> goal-input pre-flight and llmcore-internal cognitive-cycle LLM calls that
+> execute no wairu tool (would need an llmcore-side hook). This unblocks the
+> F4 Darwin-by-default GA gate.
 
 New `llmcore/moderation/`: `ModerationGateway` Protocol +
 `OpenAIModerationGateway` + `ModerationPolicy` (category thresholds, not
@@ -1026,3 +1060,31 @@ installed and degrades with a warning without it.
   `streaming=false` escape hatch + daemon/fallback path. Live-verified
   end-to-end against local Ollama. Suite after: wairu **1518 passed,
   5 skipped**, ruff zero findings.
+
+- **2026-07-06 (cont.) — Phase-4 slice completed** across two workflow runs
+  (the first hit a model usage limit mid-F7; its partial, unwired persona
+  work was discarded and F7 redone cleanly on Opus 4.8). Shipped: **SF-1
+  moderation gateway end-to-end** (llmcore `src/llmcore/moderation/` +
+  wairu `ModerationGuard` in the dispatcher and the Darwin bridged handler,
+  off by default, fail-safe-block), **F4 Darwin streaming MVP** (behind
+  `--engine darwin` via `CognitiveCycle.run_streaming` with session-owned
+  state — a premise correction over the card's `EnhancedSingleAgent.run_streaming`,
+  which resets state; live phase rendering, HITL, hooks, resource limits at
+  update boundaries, resume), **F7 personas MVP** (`PersonaProfile`, `/persona`,
+  `--persona`, dispatcher tool-allowlist as a security boundary, F5 tier
+  override, grimoire-spell overlays), **F8 skills MVP** (grimoire runes are
+  contract-only → exposed as `skill_describe` descriptions + `/skills` ritual
+  runner + procedural auto-suggestion), **Q-5** nightly sandbox docker smoke
+  (ran for real against live Docker here), and the **C-3 effort-vocab doc**.
+  ~22 commits (wairu 15, llmcore 5, plus fixes). The adversarial review
+  confirmed 3 safety findings, all fixed: persona `tool_allow` was not
+  enforced on the fly Darwin path (`9ef2f9d`); the REPL COMPLEX→Darwin
+  routing bypassed moderation and persona gating (`ab4bf23`); and llmcore's
+  OpenAI moderation gateway silently ALLOWed on an unrecognized response
+  shape, defeating fail-safe (`62ad3f5`). Final state: wairu **1644 passed,
+  5 skipped**, ruff zero findings, coverage ~81% (floor 76); llmcore
+  moderation 52 passed. **SF-1 (the release gate) is now met**, so F4
+  Darwin-by-default GA is unblocked pending the maintainer's engine-default
+  decision. Next unblocked: F4 GA cutover decision, F1 full (SSE/HTTP +
+  `wairu mcp serve`), F2 full (Textual TUI), F9 deep-research v2, F10
+  subagents/fan-out, F12 multimodal half.
