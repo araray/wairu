@@ -88,6 +88,17 @@ TokenCallback = Callable[[str], Any]
 # ``"success"``, ``"error"``, ``"denied"``.  Sync or async.
 ToolActivityCallback = Callable[[str, dict[str, Any], str], Any]
 
+#: Continuation instruction of the tool-results feedback turn.  Appended to
+#: the flattened text block on the legacy path
+#: (:func:`format_tool_results_as_message`), and sent as the follow-up
+#: user message when results travel as native tool-role messages (R-2).
+TOOL_RESULTS_CONTINUATION = (
+    "Analyze the tool output above and continue working toward the goal. "
+    "If you need to use more tools, call the appropriate tool. "
+    "If the goal is complete, say GOAL_COMPLETE. "
+    "If you need human input, say NEEDS_ESCALATION: <reason>."
+)
+
 
 def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
     """Whether a mutating tool execution actually changed its target file.
@@ -106,6 +117,45 @@ def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
     if "error" in result:
         return False
     return result.get("applied") != 0
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` explicitly declares a parameter called ``name``.
+
+    ``**kwargs`` catch-alls do NOT count — a pre-R-2 llmcore ``chat`` accepts
+    arbitrary ``**provider_kwargs`` and would silently swallow an
+    ``extra_messages`` keyword it does not understand.  Callables whose
+    signature cannot be inspected (plain mock doubles) also return ``False``
+    — the safe fallback is the legacy text path.
+    """
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters
+
+
+def tool_role_mode_from_config(section: Any) -> str:
+    """Parse the ``[wairu.protocol] tool_role`` config guard (R-2).
+
+    ``"auto"`` (default) sends tool results back as native tool-role
+    messages when the llmcore backend supports them; ``"off"`` forces the
+    legacy user-role text path.  Missing/non-dict sections and unknown
+    values fall back to ``"auto"`` (unknown values with a warning).
+
+    Args:
+        section: The ``[wairu.protocol]`` config section (or anything).
+
+    Returns:
+        ``"auto"`` or ``"off"``.
+    """
+    if not isinstance(section, dict):
+        return "auto"
+    value = str(section.get("tool_role", "auto")).strip().lower()
+    if value in ("auto", "off"):
+        return value
+    logger.warning("[wairu.protocol] tool_role=%r not recognized — using 'auto'", value)
+    return "auto"
 
 
 def _callback_accepts_context(callback: Callable[..., Any]) -> bool:
@@ -492,14 +542,30 @@ def format_tool_results_as_message(
 
         parts.append("")  # blank line separator
 
-    parts.append(
-        "Analyze the tool output above and continue working toward the goal. "
-        "If you need to use more tools, call the appropriate tool. "
-        "If the goal is complete, say GOAL_COMPLETE. "
-        "If you need human input, say NEEDS_ESCALATION: <reason>."
-    )
+    parts.append(TOOL_RESULTS_CONTINUATION)
 
     return "\n".join(parts)
+
+
+def format_tool_result_content(tool_result: dict[str, Any]) -> str:
+    """Format ONE tool result as the content of a ``role="tool"`` message (R-2).
+
+    Same rendering as the matching block of
+    :func:`format_tool_results_as_message`, minus the ``=== ... ===`` framing
+    — on the native tool-role path the pairing comes from ``tool_call_id``,
+    not from text markers.
+
+    Args:
+        tool_result: Dict with ``tool_name``, ``success``, ``result``, and
+            optionally ``error`` keys (one entry of a dispatch round).
+
+    Returns:
+        The message content string.
+    """
+    tool_name = tool_result.get("tool_name", "unknown")
+    if tool_result.get("success", False):
+        return _format_result_value(tool_name, tool_result.get("result"))
+    return f"Error: {tool_result.get('error') or 'unknown error'}"
 
 
 def _format_result_value(tool_name: str, result: Any) -> str:
@@ -679,6 +745,17 @@ class ToolDispatcher:
             ``{"error": "blocked by pre_tool hook"}``) and its
             ``post_tool`` hook runs after each execution with a result
             summary (exit ignored).  ``None`` (default) disables hooks.
+        tool_role: ``[wairu.protocol] tool_role`` guard (R-2).  ``"auto"``
+            (default) feeds tool results back as an assistant message
+            carrying the round's ``tool_calls`` plus one ``role="tool"``
+            message per result — paired by ``tool_call_id`` — whenever the
+            llmcore backend supports the tool-role protocol (feature-
+            detected once: ``Message.tool_call_id``/``.tool_calls`` fields
+            AND chat entries explicitly accepting ``extra_messages``).
+            ``"off"`` forces the legacy path: results flattened into a
+            single user-role text block
+            (:func:`format_tool_results_as_message`), which is also the
+            automatic fallback when detection fails.
     """
 
     def __init__(
@@ -698,6 +775,7 @@ class ToolDispatcher:
         on_tool_activity: Optional[ToolActivityCallback] = None,
         undo_manager: Optional["UndoManager"] = None,
         hooks: Optional["HookRunner"] = None,
+        tool_role: str = "auto",
     ) -> None:
         self._llmcore = llmcore
         # C-1: windowed mode requires an llmcore session with NO stored
@@ -747,6 +825,11 @@ class ToolDispatcher:
         # Set when the backend rejects chat_with_usage (TypeError) — the
         # dispatcher then permanently falls back to plain chat().
         self._usage_unsupported = False
+        # R-2: [wairu.protocol] tool_role guard ("auto" uses native tool-role
+        # feedback when llmcore supports it; "off" forces the legacy text
+        # path).  Support detection runs once, lazily, and is cached.
+        self._tool_role_mode = "off" if str(tool_role).strip().lower() == "off" else "auto"
+        self._tool_role_support_cache: Optional[bool] = None
         # True when the most recent chat() was consumed as a stream; a
         # streamed response never carries tool calls (tools=None) and the
         # raw-response cache is stale after it, so run_turn must not
@@ -1068,13 +1151,31 @@ class ToolDispatcher:
                 break
 
             # Feed results back.  IMPORTANT: do NOT pass tools= here — the model
-            # already made a native tool call this round; we feed the result as
-            # a user-role message so it produces text (or requests more tools in
-            # the next outer turn).
-            results_msg = format_tool_results_as_message(round_results)
-            response = await self._chat(
-                results_msg, system_prompt, tools=None, provider=provider, model=model
-            )
+            # already made a native tool call this round.  With an R-2-capable
+            # llmcore the results travel as native tool-role messages (an
+            # assistant message carrying this round's tool_calls plus one
+            # role="tool" message per result, paired by tool_call_id);
+            # otherwise they are flattened into a single user-role text block
+            # exactly as before.
+            feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
+            if feedback_messages is not None:
+                response = await self._chat(
+                    TOOL_RESULTS_CONTINUATION,
+                    system_prompt,
+                    tools=None,
+                    provider=provider,
+                    model=model,
+                    extra_messages=feedback_messages,
+                    # C-1: the bounded history replays the flattened text form
+                    # (never orphan tool-role messages), so tool output still
+                    # counts toward the window exactly as on the legacy path.
+                    window_record_text=format_tool_results_as_message(round_results),
+                )
+            else:
+                results_msg = format_tool_results_as_message(round_results)
+                response = await self._chat(
+                    results_msg, system_prompt, tools=None, provider=provider, model=model
+                )
             response_text = str(response) if response else ""
 
         return ToolTurnResult(
@@ -1185,6 +1286,100 @@ class ToolDispatcher:
             return await callback(tool_def, arguments, context)
         return await callback(tool_def, arguments)
 
+    def _tool_role_supported(self) -> bool:
+        """Whether the native tool-role feedback path may be used (R-2).
+
+        ``False`` immediately when the config guard is ``"off"``.  Otherwise
+        the llmcore backend is probed once (result cached): support requires
+        BOTH the ``Message`` model advertising the ``tool_call_id`` /
+        ``tool_calls`` fields AND every chat entry the dispatcher uses
+        (``chat``, plus ``chat_with_usage`` when present) explicitly
+        declaring the additive ``extra_messages`` keyword — a bare
+        ``**provider_kwargs`` catch-all does not count.  Any probe failure
+        (old llmcore, uninspectable mock doubles) selects the legacy
+        user-role text path, which is byte-identical to pre-R-2 behavior.
+        """
+        if self._tool_role_mode == "off":
+            return False
+        if self._tool_role_support_cache is None:
+            self._tool_role_support_cache = self._detect_tool_role_support()
+            logger.debug(
+                "Tool-role protocol %s by llmcore backend",
+                "supported" if self._tool_role_support_cache else "not supported",
+            )
+        return self._tool_role_support_cache
+
+    def _detect_tool_role_support(self) -> bool:
+        """One-shot probe of the llmcore backend for R-2 support."""
+        try:
+            from llmcore.models import Message
+        except Exception:
+            return False
+        fields = getattr(Message, "model_fields", None)
+        if isinstance(fields, dict):
+            if "tool_call_id" not in fields or "tool_calls" not in fields:
+                return False
+        elif not (hasattr(Message, "tool_call_id") and hasattr(Message, "tool_calls")):
+            return False
+        chat = getattr(self._llmcore, "chat", None)
+        if chat is None or not _accepts_kwarg(chat, "extra_messages"):
+            return False
+        chat_with_usage = getattr(self._llmcore, "chat_with_usage", None)
+        if chat_with_usage is not None and not self._usage_unsupported:
+            return _accepts_kwarg(chat_with_usage, "extra_messages")
+        return True
+
+    def _build_tool_feedback_messages(
+        self,
+        tool_calls: list[dict[str, Any]],
+        round_results: list[dict[str, Any]],
+    ) -> Optional[list[Any]]:
+        """Build the native tool-role feedback turn, or ``None`` (R-2).
+
+        Returns ``llmcore.models.Message`` objects for ``extra_messages``:
+        one assistant message carrying this round's tool calls in the
+        OpenAI-normalized shape (``{"id", "type": "function", "function":
+        {"name", "arguments"}}`` with JSON-string arguments), followed by
+        one ``role="tool"`` message per result, paired via ``tool_call_id``.
+
+        ``None`` when the protocol is off/unsupported or construction fails
+        for any reason — the caller then falls back to the legacy
+        :func:`format_tool_results_as_message` text block.
+        """
+        if not tool_calls or not self._tool_role_supported():
+            return None
+        try:
+            from llmcore.models import Message, Role
+
+            calls_payload = [
+                {
+                    "id": str(call["id"]),
+                    "type": "function",
+                    "function": {
+                        "name": str(call["name"]),
+                        "arguments": json.dumps(call["arguments"], default=str),
+                    },
+                }
+                for call in tool_calls
+            ]
+            messages: list[Any] = [
+                Message(role=Role.ASSISTANT, content="", tool_calls=calls_payload)
+            ]
+            for tr in round_results:
+                messages.append(
+                    Message(
+                        role=Role.TOOL,
+                        content=format_tool_result_content(tr),
+                        tool_call_id=str(tr.get("call_id", "")),
+                    )
+                )
+            return messages
+        except Exception as e:
+            logger.warning(
+                "Tool-role feedback construction failed (%s) — using legacy text path", e
+            )
+            return None
+
     async def _chat(
         self,
         message: str,
@@ -1193,6 +1388,8 @@ class ToolDispatcher:
         tools: Optional[list[Any]],
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        extra_messages: Optional[list[Any]] = None,
+        window_record_text: Optional[str] = None,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -1204,10 +1401,23 @@ class ToolDispatcher:
 
         ``provider``/``model`` are per-call overrides (F5 smart router);
         ``None`` keeps the dispatcher defaults.
+
+        ``extra_messages`` (R-2) are fully-formed ``llmcore.models.Message``
+        objects submitted ahead of ``message`` (the native tool-role
+        feedback turn); only passed to the backend when not ``None``, so
+        every other call stays byte-identical.  ``window_record_text``
+        replaces ``message`` in the bounded history of windowed mode (C-1)
+        so tool output keeps counting toward the window.
         """
         if self._context_window is not None:
             return await self._windowed_chat(
-                message, system_prompt, tools=tools, provider=provider, model=model
+                message,
+                system_prompt,
+                tools=tools,
+                provider=provider,
+                model=model,
+                extra_messages=extra_messages,
+                window_record_text=window_record_text,
             )
 
         system_message = None if self._system_message_sent else system_prompt
@@ -1220,6 +1430,7 @@ class ToolDispatcher:
                 save_session=True,
                 provider=provider,
                 model=model,
+                extra_messages=extra_messages,
             )
 
         response = await retry_call(_do_chat, policy=self._retry_policy)
@@ -1237,6 +1448,7 @@ class ToolDispatcher:
         pass_staged: bool = False,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        extra_messages: Optional[list[Any]] = None,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -1264,6 +1476,9 @@ class ToolDispatcher:
                 path always passes the kwarg; the legacy path never does).
             provider: Per-call provider override (F5); ``None`` = default.
             model: Per-call model override (F5); ``None`` = default.
+            extra_messages: Native tool-role feedback messages (R-2); the
+                kwarg is only forwarded when not ``None`` — support was
+                feature-detected before any caller builds these.
 
         Returns:
             The complete response text.
@@ -1280,6 +1495,8 @@ class ToolDispatcher:
         }
         if pass_staged:
             kwargs["explicitly_staged_items"] = staged
+        if extra_messages is not None:
+            kwargs["extra_messages"] = extra_messages
 
         self._last_response_streamed = False
         if self._on_token is not None and tools is None and not self._stream_unsupported:
@@ -1467,6 +1684,8 @@ class ToolDispatcher:
         tools: Optional[list[Any]],
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        extra_messages: Optional[list[Any]] = None,
+        window_record_text: Optional[str] = None,
     ) -> Any:
         """Bounded-context ``LLMCore.chat`` call (C-1 sliding window).
 
@@ -1487,6 +1706,14 @@ class ToolDispatcher:
         The system message is sent on **every** call — the llmcore-side
         session is stateless here, so the P5 send-once optimisation does
         not apply.  Retry semantics match the legacy path (R-1).
+
+        Native tool-role feedback (R-2) composes with the window: the
+        ``extra_messages`` are part of THIS prompt, so their content is
+        folded into ``reserved_tokens`` (shrinking the replayed window
+        accordingly), and the turn is recorded into the bounded history as
+        ``window_record_text`` — the flattened legacy text form — so
+        later windows replay tool output as plain user text (never orphan
+        tool-role messages) with unchanged token accounting.
         """
         policy = self._context_window
         assert policy is not None  # caller guards
@@ -1494,6 +1721,10 @@ class ToolDispatcher:
         reserved_tokens = count_text_tokens(
             system_prompt, model=effective_model
         ) + count_text_tokens(message, model=effective_model)
+        for extra in extra_messages or []:
+            reserved_tokens += count_text_tokens(
+                str(getattr(extra, "content", "") or ""), model=effective_model
+            )
         window, elided = build_history_window(
             self._history,
             policy,
@@ -1513,10 +1744,14 @@ class ToolDispatcher:
                 pass_staged=True,
                 provider=provider,
                 model=model,
+                extra_messages=extra_messages,
             )
 
         response = await retry_call(_do_chat, policy=self._retry_policy)
-        self._record_turn(message, str(response) if response else "")
+        self._record_turn(
+            window_record_text if window_record_text is not None else message,
+            str(response) if response else "",
+        )
         return response
 
     def _window_to_staged_messages(
@@ -1576,6 +1811,7 @@ class ToolDispatcher:
 
 
 __all__ = [
+    "TOOL_RESULTS_CONTINUATION",
     "ApprovalCallback",
     "ApprovalContext",
     "TokenCallback",
@@ -1587,5 +1823,7 @@ __all__ = [
     "execute_tool",
     "extract_tool_calls",
     "find_tool_handler",
+    "format_tool_result_content",
     "format_tool_results_as_message",
+    "tool_role_mode_from_config",
 ]
