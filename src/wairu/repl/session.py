@@ -119,6 +119,10 @@ class REPLSession:
         self._running = False
         self._turn_count = 0
         self._tokens_used = 0
+        # F6: tool names used this run (for the episodic memory) and the
+        # once-only guard for session-end capture.
+        self._tools_used: set[str] = set()
+        self._episode_captured = False
         self._started_at = datetime.now(timezone.utc).isoformat()
         # Conversation turns for this run; on resume, seeded from the
         # llmcore session so /history shows restored turns.
@@ -465,6 +469,9 @@ class REPLSession:
 
     def _on_tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
         """Dispatcher ``on_tool_activity`` callback → one-line activity entry (F2)."""
+        # F6: remember which tools ran this session (episodic capture).
+        if tool_name:
+            self._tools_used.add(str(tool_name))
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.tool_activity(tool_name, arguments, status)
@@ -660,6 +667,11 @@ class REPLSession:
         # Save session state
         await self._save_session()
 
+        # F6: store one episodic long-term memory for this session (no-op
+        # unless [wairu.memory] long_term is enabled and >= 1 real turn ran).
+        # Must run before plugin shutdown — the memory plugin owns the service.
+        await self._capture_episode()
+
         # Disconnect MCP servers (F1)
         for source in self._mcp_sources:
             try:
@@ -693,6 +705,49 @@ class REPLSession:
 
         self._running = False
         self._initialized = False
+
+    async def _capture_episode(self) -> None:
+        """Store ONE episodic memory summarizing this session (F6).
+
+        Structured concatenation only (no LLM summarization in the MVP):
+        first user message as the goal, last assistant response as the
+        outcome snippet, plus tools used and turn count.  Fires at most
+        once; every failure degrades silently (long-term memory must never
+        break session teardown).
+        """
+        if self._episode_captured:
+            return
+        self._episode_captured = True
+        try:
+            from wairu.long_term_memory import capture_episode, long_term_memory_from_registry
+
+            memory = await long_term_memory_from_registry(self._plugin_registry)
+            if memory is None:
+                return
+            goal = next(
+                (t["content"] for t in self._transcript if t.get("role") == "user"),
+                "",
+            )
+            outcome = next(
+                (
+                    t["content"]
+                    for t in reversed(self._transcript)
+                    if t.get("role") == "assistant"
+                ),
+                "",
+            )
+            stored = await capture_episode(
+                memory,
+                goal=goal,
+                outcome=outcome,
+                tools_used=sorted(self._tools_used),
+                session_id=self.session_id,
+                turn_count=self._turn_count,
+            )
+            if stored:
+                logger.info("Stored episodic memory for session %s", self.session_id)
+        except Exception as e:
+            logger.debug(f"Episodic memory capture skipped: {e}")
 
     def get_history_path(self) -> Path:
         """Get the path to the history file."""

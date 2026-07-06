@@ -393,6 +393,12 @@ class AutonomousSession:
         self._hook_runner: Optional[Any] = None
         self._session_start_hook_fired = False
 
+        # F6: episodic-capture inputs (last response + tools used) and the
+        # once-only guard for session-end capture.
+        self._last_response: str = ""
+        self._tools_used: set[str] = set()
+        self._episode_captured = False
+
     @staticmethod
     def _normalize_execution_engine(engine: Optional[str]) -> str:
         """Normalize and validate the autonomous execution engine."""
@@ -1546,6 +1552,13 @@ class AutonomousSession:
         """Post-iteration bookkeeping: update goals, recent context, resources."""
         response_text = result.get("response") or ""
 
+        # F6: track episodic-capture inputs (outcome snippet + tools used).
+        if response_text:
+            self._last_response = response_text
+        for executed in result.get("tools_executed") or []:
+            if isinstance(executed, dict) and executed.get("tool_name"):
+                self._tools_used.add(str(executed["tool_name"]))
+
         # Accumulate findings/tool activity into EnhancedAgentState.working_memory
         self._accumulate_working_memory(result)
 
@@ -2491,8 +2504,43 @@ class AutonomousSession:
             return None
         return self._darwin_agent_state_snapshot({"agent_state": self._agent_state})
 
+    async def _capture_episode(self) -> None:
+        """Store ONE episodic memory summarizing this fly run (F6).
+
+        Structured concatenation only (no LLM summarization in the MVP):
+        the goal, the last response as the outcome snippet, plus tools used
+        and iteration count.  Fires at most once; every failure degrades
+        silently (long-term memory must never break session teardown).
+        """
+        if self._episode_captured:
+            return
+        self._episode_captured = True
+        try:
+            from wairu.long_term_memory import capture_episode, long_term_memory_from_registry
+
+            memory = await long_term_memory_from_registry(self._plugin_registry)
+            if memory is None:
+                return
+            stored = await capture_episode(
+                memory,
+                goal=self.goal,
+                outcome=self._last_response,
+                tools_used=sorted(self._tools_used),
+                session_id=f"fly-{self.session_id}",
+                turn_count=self._iteration,
+            )
+            if stored:
+                logger.info("Stored episodic memory for fly session %s", self.session_id)
+        except Exception as e:
+            logger.debug("Episodic memory capture skipped: %s", e)
+
     async def close(self) -> None:
         """Clean up all resources."""
+        # F6: store one episodic long-term memory for this run (no-op unless
+        # [wairu.memory] long_term is enabled and >= 1 iteration ran).  Must
+        # run before plugin shutdown — the memory plugin owns the service.
+        await self._capture_episode()
+
         # Stop ResourceMonitor background task
         if self._resource_monitor is not None:
             try:
