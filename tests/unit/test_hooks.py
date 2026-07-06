@@ -336,6 +336,8 @@ def _darwin_session(hooks: Any) -> Any:
     session._approved_tools = set()
     session._hook_runner = hooks
     session._darwin_pending_tool_approval = []
+    # SF-1: the bridged handler also consults the moderation guard (None here).
+    session._moderation_guard = None
     return session
 
 

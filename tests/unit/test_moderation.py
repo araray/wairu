@@ -383,3 +383,67 @@ class TestModerationCorrelation:
         # It was the input surface that blocked.
         assert decisions[0].payload["context"] == "input"
         assert decisions[0].payload["allowed"] is False
+
+
+# =========================================================================
+# Darwin engine path (bridged ToolManager handler — NOT the dispatcher seam)
+# =========================================================================
+
+
+def _darwin_session(moderation: Any) -> Any:
+    """Minimal AutonomousSession carrying only what the bridged handler needs."""
+    from wairu.sessions.manager import AutonomousSession
+
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._approved_tools = set()
+    session._hook_runner = None
+    session._darwin_pending_tool_approval = []
+    session._moderation_guard = moderation
+    return session
+
+
+class TestDarwinPathModeration:
+    """The Darwin engine bypasses the dispatcher; its bridged tool handler is
+    the wairu-owned tool-execution boundary where output moderation applies."""
+
+    async def test_flagged_tool_call_blocked_before_execution(self):
+        handler = AsyncMock(return_value="ran")
+        tool = _make_tool("run_command", handler)
+        session = _darwin_session(_guard(KeywordGateway()))
+        darwin_handler = session._make_darwin_tool_handler(tool)
+
+        import pytest
+
+        with pytest.raises(RuntimeError, match="blocked by moderation"):
+            await darwin_handler(path=BAD_WORD)
+        handler.assert_not_awaited()
+
+    async def test_clean_tool_call_executes(self):
+        handler = AsyncMock(return_value="ran")
+        tool = _make_tool("run_command", handler)
+        session = _darwin_session(_guard(KeywordGateway()))
+        darwin_handler = session._make_darwin_tool_handler(tool)
+
+        assert await darwin_handler(path="ok") == "ran"
+        handler.assert_awaited_once()
+
+    async def test_disabled_guard_is_no_op(self):
+        handler = AsyncMock(return_value="ran")
+        tool = _make_tool("run_command", handler)
+        session = _darwin_session(None)
+        darwin_handler = session._make_darwin_tool_handler(tool)
+
+        assert await darwin_handler(path=BAD_WORD) == "ran"
+        handler.assert_awaited_once()
+
+    async def test_fail_safe_blocks_on_gateway_error(self):
+        handler = AsyncMock(return_value="ran")
+        tool = _make_tool("run_command", handler)
+        session = _darwin_session(_guard(RaisingGateway(), fail_safe=True))
+        darwin_handler = session._make_darwin_tool_handler(tool)
+
+        import pytest
+
+        with pytest.raises(RuntimeError, match="blocked by moderation"):
+            await darwin_handler(path="anything")
+        handler.assert_not_awaited()

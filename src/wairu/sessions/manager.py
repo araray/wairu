@@ -1344,6 +1344,16 @@ class AutonomousSession:
             if not await self._run_darwin_pre_tool_hook(tool_def, arguments):
                 raise RuntimeError(f"Tool '{tool_def.name}' {PRE_TOOL_BLOCKED_ERROR}")
 
+            # SF-1: the Darwin engine drives llmcore's cognitive cycle
+            # directly, so it does NOT flow through the ToolDispatcher's
+            # moderation seam.  This bridged handler is the wairu-owned
+            # tool-execution boundary where OUTPUT moderation applies on the
+            # Darwin path — a BLOCK stops the tool exactly like a pre_tool
+            # veto.  Disabled (the default) is a no-op.
+            moderation_reason = await self._run_darwin_moderation(tool_def, arguments)
+            if moderation_reason is not None:
+                raise RuntimeError(f"blocked by moderation: {moderation_reason}")
+
             result = await execute_tool(tool_def, arguments)
             # F3: post_tool hook gets a result summary; exit ignored.
             await self._run_darwin_post_tool_hook(tool_def, result)
@@ -1372,6 +1382,32 @@ class AutonomousSession:
         except Exception as e:
             logger.warning("pre_tool hook invocation failed: %s — tool allowed", e)
             return True
+
+    async def _run_darwin_moderation(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+    ) -> Optional[str]:
+        """Moderate a Darwin-dispatched tool call before execution (SF-1).
+
+        The Darwin engine (bounded ``run(max_iterations=1)`` and the streaming
+        cognitive-cycle path alike) does NOT flow through the ToolDispatcher,
+        so this bridged handler is the wairu-owned tool-execution boundary
+        where output moderation applies.  Moderates the tool call
+        (``name(json-args)`` — the actionable output being gated).
+
+        Returns:
+            The block reason when moderation is enabled and the tool call is
+            BLOCKED; ``None`` when disabled (the default) or allowed.
+            Fail-safe (gateway error while enabled ⇒ BLOCK) is preserved by
+            the guard's ``moderate()`` delegate.
+        """
+        guard = self._moderation_guard
+        if guard is None:
+            return None
+        text = f"{tool_def.name}({json.dumps(arguments, default=str, sort_keys=True)})"
+        decision = await guard.check(text, context="output")
+        return None if decision.allowed else decision.reason
 
     async def _run_darwin_post_tool_hook(
         self,
