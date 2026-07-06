@@ -1,5 +1,10 @@
 # tests/unit/test_memory_plugin.py
-"""Tests for the Memory built-in plugin (note_save, note_load, note_delete)."""
+"""Tests for the Memory built-in plugin.
+
+Covers the in-session notes (note_save/note_load/note_delete) and the F6
+long-term tools (memory_store/memory_recall): opt-in gating, mapping onto a
+FAKE LongTermMemory, and graceful degradation. No real metastore is touched.
+"""
 
 from __future__ import annotations
 
@@ -91,3 +96,141 @@ class TestNoteDelete:
     async def test_delete_missing(self, initialized_plugin):
         result = await initialized_plugin.note_delete(key="ghost")
         assert result["deleted"] is False
+
+
+# ---------------------------------------------------------------------------
+# F6 long-term memory tools
+# ---------------------------------------------------------------------------
+
+
+class FakeLongTermMemory:
+    """Fake of wairu.long_term_memory.LongTermMemory (no metastore writes)."""
+
+    def __init__(self) -> None:
+        self.stored: list[dict] = []
+        self.recalled: list[tuple[str, int]] = []
+        self.closed = False
+
+    async def store(self, text, *, tags=None, importance=None, tier="semantic", session_id=None):
+        self.stored.append(
+            {"text": text, "tags": tags, "importance": importance, "tier": tier}
+        )
+        return {"id": f"ent-{len(self.stored)}", "stored": True}
+
+    async def recall(self, query, top_k=5):
+        self.recalled.append((query, top_k))
+        return [{"id": "ent-1", "text": "remembered", "score": 0.9, "tags": []}]
+
+    async def close(self):
+        self.closed = True
+
+
+async def _plugin_with_fake(config: dict | None = None) -> tuple[MemoryPlugin, FakeLongTermMemory]:
+    plugin = MemoryPlugin(config={"long_term": True, **(config or {})})
+    await plugin.initialize()
+    fake = FakeLongTermMemory()
+    plugin._long_term = fake
+    return plugin, fake
+
+
+class TestLongTermGating:
+    async def test_disabled_by_default_hides_long_term_tools(self):
+        plugin = MemoryPlugin(config={"long_term": False})
+        await plugin.initialize()
+        names = {t.name for t in plugin.get_tools()}
+        assert names == {"note_save", "note_load", "note_delete"}
+
+    async def test_enabled_advertises_long_term_tools(self):
+        plugin = MemoryPlugin(config={"long_term": True})
+        await plugin.initialize()
+        names = {t.name for t in plugin.get_tools()}
+        assert names == {
+            "note_save",
+            "note_load",
+            "note_delete",
+            "memory_store",
+            "memory_recall",
+        }
+
+    async def test_enabled_without_semantiscan_hides_tools(self, monkeypatch):
+        monkeypatch.setattr(
+            "wairu.plugins.builtin.memory._semantiscan_available", lambda: False
+        )
+        plugin = MemoryPlugin(config={"long_term": True})
+        await plugin.initialize()
+        names = {t.name for t in plugin.get_tools()}
+        assert names == {"note_save", "note_load", "note_delete"}
+
+    async def test_disabled_tools_return_friendly_error(self):
+        plugin = MemoryPlugin(config={"long_term": False})
+        await plugin.initialize()
+        store = await plugin.memory_store("x")
+        recall = await plugin.memory_recall("x")
+        assert store["stored"] is False and "error" in store
+        assert recall["memories"] == [] and "error" in recall
+
+    async def test_get_long_term_memory_needs_llmcore(self):
+        plugin = MemoryPlugin(config={"long_term": True})
+        await plugin.initialize()
+        assert await plugin.get_long_term_memory() is None  # no llmcore injected
+
+    async def test_failed_build_cached(self, monkeypatch):
+        plugin = MemoryPlugin(config={"long_term": True})
+        await plugin.initialize()
+        plugin.set_llmcore(object())
+
+        calls = {"n": 0}
+
+        async def failing_build(llmcore, config):
+            calls["n"] += 1
+            return None
+
+        monkeypatch.setattr(
+            "wairu.long_term_memory.LongTermMemory.from_llmcore", failing_build
+        )
+        assert await plugin.get_long_term_memory() is None
+        assert await plugin.get_long_term_memory() is None
+        assert calls["n"] == 1  # build attempted at most once
+
+
+class TestLongTermTools:
+    async def test_memory_store_maps_tags_and_importance(self):
+        plugin, fake = await _plugin_with_fake()
+        result = await plugin.memory_store("prefer ruff", tags="style, lint", importance=0.8)
+        assert result == {"id": "ent-1", "stored": True}
+        assert fake.stored[0]["text"] == "prefer ruff"
+        assert fake.stored[0]["tags"] == ["style", "lint"]
+        assert fake.stored[0]["importance"] == 0.8
+
+    async def test_memory_recall_maps_query(self):
+        plugin, fake = await _plugin_with_fake()
+        result = await plugin.memory_recall("lint prefs", top_k=3)
+        assert fake.recalled == [("lint prefs", 3)]
+        assert result["count"] == 1
+        assert result["memories"][0]["text"] == "remembered"
+
+    async def test_tool_errors_degrade(self):
+        plugin, fake = await _plugin_with_fake()
+
+        async def boom(*a, **k):
+            raise RuntimeError("store down")
+
+        fake.store = boom
+        fake.recall = boom
+        store = await plugin.memory_store("x")
+        recall = await plugin.memory_recall("x")
+        assert store["stored"] is False and "store down" in store["error"]
+        assert recall["memories"] == [] and "store down" in recall["error"]
+
+    async def test_shutdown_closes_service(self):
+        plugin, fake = await _plugin_with_fake()
+        await plugin.shutdown()
+        assert fake.closed is True
+        assert plugin._long_term is None
+
+    async def test_notes_unaffected_by_long_term(self):
+        plugin, _ = await _plugin_with_fake()
+        saved = await plugin.note_save(key="k", content="v")
+        assert saved["saved"] is True
+        loaded = await plugin.note_load(key="k")
+        assert loaded["content"] == "v"

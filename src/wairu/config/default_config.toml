@@ -264,6 +264,32 @@ procedural_tags = []
 procedural_prompt_context = true
 
 # -----------------------------------------------------------------------------
+# Long-term memory (F6): opt-in cross-session memory via semantiscan
+# -----------------------------------------------------------------------------
+[wairu.memory]
+# Master switch. Disabled by default: nothing is stored, no memory tools are
+# advertised, and no context is injected. When enabled (and semantiscan is
+# installed), the agent gains memory_store/memory_recall tools, one episodic
+# memory is written when a session ends, relevant memories are recalled into
+# context before each turn/iteration, and /memory manages the store.
+# WARNING: enabling this writes to a real metastore (SQLite by default).
+long_term = false
+
+# Memory scope (semantiscan workspace). All wairu memories live under the
+# "wairu" tenant, so collections are named mem_wairu_<namespace>.
+# Special value "auto" scopes memories per project (current directory name).
+namespace = "wairu"
+
+# Number of memories injected as pre-turn context (REPL turns / fly iterations).
+recall_top_k = 3
+
+# MetaStore passthrough to semantiscan's factory (defaults shown).
+# [wairu.memory.metastore]
+# backend = "sqlite"                        # or "postgres"
+# sqlite_path = "~/.llmcore/metastore.db"
+# postgres_url = ""
+
+# -----------------------------------------------------------------------------
 # Optional Semantiscan Memory Integration
 # -----------------------------------------------------------------------------
 [wairu.semantiscan]
