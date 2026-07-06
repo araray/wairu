@@ -755,6 +755,16 @@ class TestToolDispatcher:
         assert systems[0] == "SYS"
         assert all(s is None for s in systems[1:])
 
+    async def test_system_message_sent_property_tracks_p5_state(self):
+        """Callers (F6 recall) read this to reroute per-turn prompt content."""
+        llm = FakeLLMCore(chat_texts=["a"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[])
+        assert d.system_message_sent is False
+        await d.run_turn("turn one", "SYS")
+        assert d.system_message_sent is True
+        d.attach_session("other")  # /resume sends the prompt again
+        assert d.system_message_sent is False
+
 
 # =========================================================================
 # ToolDispatcher retry/backoff (R-1)

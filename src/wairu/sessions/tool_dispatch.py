@@ -860,6 +860,20 @@ class ToolDispatcher:
         return self._session_id
 
     @property
+    def system_message_sent(self) -> bool:
+        """True once the one-shot system message went out on this session (P5).
+
+        Non-windowed mode sends ``system_prompt`` only on the FIRST chat of
+        the dispatcher's lifetime, and llmcore ignores ``system_message``
+        for an existing session anyway — so once this flips True, callers
+        with per-turn dynamic prompt content (e.g. F6 memory recall) must
+        deliver it via the user message to reach the model at all.
+        Windowed mode (C-1) resends the system prompt every call and never
+        sets this; :meth:`attach_session` resets it.
+        """
+        return self._system_message_sent
+
+    @property
     def usage_tally(self) -> UsageTally:
         """Accumulated token/cost usage for this dispatcher's LLM calls (F12).
 

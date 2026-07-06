@@ -362,12 +362,23 @@ class REPLSession:
         if self._tool_dispatcher is not None:
             try:
                 # F6: recall long-term memories relevant to this message and
-                # inject them as a delimited system-prompt section (empty
-                # unless [wairu.memory] long_term is enabled AND results exist).
+                # inject them as a delimited context section (empty unless
+                # [wairu.memory] long_term is enabled AND results exist).
+                # The dispatcher sends the system prompt only on the FIRST
+                # chat of the llmcore session (P5) — and llmcore ignores
+                # system_message for an existing session — so from the
+                # second turn on the block must ride the user message to
+                # reach the model at all.
                 memory_block = await self._build_long_term_memory_block(user_message)
+                message = user_message
+                if memory_block and getattr(
+                    self._tool_dispatcher, "system_message_sent", False
+                ):
+                    message = f"{memory_block}\n\n{user_message}"
+                    memory_block = ""
                 system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
                 turn = await self._tool_dispatcher.run_turn(
-                    user_message,
+                    message,
                     system_prompt,
                     provider=route.provider if route is not None else None,
                     model=route.model if route is not None else None,

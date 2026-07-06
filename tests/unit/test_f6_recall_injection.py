@@ -199,3 +199,73 @@ class TestREPLInjection:
         session = _repl_session(None)
         prompt = session._build_repl_system_prompt()
         assert "Long-term memory" not in prompt
+
+
+# ---------------------------------------------------------------------------
+# REPL per-turn delivery (P5: the system prompt is only sent once)
+# ---------------------------------------------------------------------------
+
+
+class _FakeTurn:
+    response_text = "ok"
+
+
+class FakeDispatcher:
+    """Minimal ToolDispatcher double tracking the P5 system-message state."""
+
+    def __init__(self):
+        self.system_message_sent = False
+        self.calls: list[tuple[str, str]] = []
+
+    async def run_turn(self, message, system_prompt, *, provider=None, model=None):
+        self.calls.append((message, system_prompt))
+        self.system_message_sent = True
+        return _FakeTurn()
+
+
+class TestREPLPerTurnDelivery:
+    """Recall must reach the model on EVERY turn, not just the first.
+
+    The REPL dispatcher is non-windowed: it sends the system prompt only on
+    the first chat of the llmcore session (P5), and llmcore ignores
+    system_message for existing sessions.  So the F6 block rides the system
+    prompt on turn 1 and the user message from turn 2 on.
+    """
+
+    async def test_first_turn_block_in_system_prompt(self):
+        memory = FakeLongTermMemory(results=[{"text": "user prefers ruff"}])
+        session = _repl_session(memory)
+        session._tool_dispatcher = FakeDispatcher()
+
+        await session._run_cognitive_cycle("first question")
+
+        message, prompt = session._tool_dispatcher.calls[0]
+        assert message == "first question"
+        assert "Long-term memory (recalled)" in prompt
+
+    async def test_later_turns_block_rides_user_message(self):
+        memory = FakeLongTermMemory(results=[{"text": "user prefers ruff"}])
+        session = _repl_session(memory)
+        dispatcher = FakeDispatcher()
+        session._tool_dispatcher = dispatcher
+
+        await session._run_cognitive_cycle("first question")
+        await session._run_cognitive_cycle("second question")
+
+        message, prompt = dispatcher.calls[1]
+        assert "Long-term memory (recalled)" in message
+        assert "user prefers ruff" in message
+        assert message.endswith("second question")
+        # Not ALSO in the (discarded) system prompt.
+        assert "Long-term memory" not in prompt
+
+    async def test_later_turns_without_recall_message_unchanged(self):
+        session = _repl_session(FakeLongTermMemory(results=[]))
+        dispatcher = FakeDispatcher()
+        dispatcher.system_message_sent = True
+        session._tool_dispatcher = dispatcher
+
+        await session._run_cognitive_cycle("plain question")
+
+        message, _prompt = dispatcher.calls[0]
+        assert message == "plain question"
