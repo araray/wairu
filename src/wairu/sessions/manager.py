@@ -389,6 +389,10 @@ class AutonomousSession:
         # the user grants permission through the escalation UI.
         self._approved_tools: set[str] = set()
 
+        # F3: [wairu.hooks] runner (None = hooks disabled, the default).
+        self._hook_runner: Optional[Any] = None
+        self._session_start_hook_fired = False
+
     @staticmethod
     def _normalize_execution_engine(engine: Optional[str]) -> str:
         """Normalize and validate the autonomous execution engine."""
@@ -488,12 +492,30 @@ class AutonomousSession:
         # plugin execution and approval remain the runtime boundary.
         await self._refresh_grimoire_procedural_selection()
 
+        # 12b. Build the [wairu.hooks] runner and fire session_start once
+        # (F3).  Hooks are disabled by default (empty section → no runner);
+        # failures are logged, never fatal.
+        await self._init_hooks()
+
         # 13. Build the shared ToolDispatcher for the lite (llmcore.chat) loop.
         # It owns the chat → tool-call → execute → feed-back loop and tracks
         # whether the system message has been sent (P5 fix).  Approval is
         # deferred in fly mode: the callback returns False for unapproved
         # tools so the fly UI can prompt and pre-approve via approve_tool().
         self._init_tool_dispatcher()
+
+    async def _init_hooks(self) -> None:
+        """Build the ``[wairu.hooks]`` runner and fire ``session_start`` (F3)."""
+        try:
+            from wairu.sessions.hooks import build_hook_runner
+
+            self._hook_runner = build_hook_runner(self._wairu_config_section("hooks"))
+        except Exception as e:
+            logger.warning("Hook config skipped: %s", e)
+            self._hook_runner = None
+        if self._hook_runner is not None and not self._session_start_hook_fired:
+            self._session_start_hook_fired = True
+            await asyncio.to_thread(self._hook_runner.run_session_start, self.session_id)
 
     def _init_tool_dispatcher(self) -> None:
         """Create the session-scoped ToolDispatcher for lite-engine iterations."""
@@ -519,6 +541,8 @@ class AutonomousSession:
             retry_policy=self._resilience_policy(),
             # C-1: bound what the lite loop replays per iteration.
             context_window=self._context_window_policy(),
+            # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
+            hooks=self._hook_runner,
         )
 
     def _build_mcp_sources(self) -> list[Any]:

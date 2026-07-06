@@ -97,6 +97,9 @@ class REPLSession:
         # F3: pre-image snapshot store backing /undo (set with the
         # dispatcher; None when tool calling is unavailable).
         self._undo_manager: Optional[Any] = None
+        # F3: [wairu.hooks] runner (None = hooks disabled, the default).
+        self._hook_runner: Optional[Any] = None
+        self._session_start_hook_fired = False
 
         # Session state
         self._initialized = False
@@ -134,6 +137,9 @@ class REPLSession:
 
         # F3: load the project context (WAIRU.md) once for this session.
         self._project_context_block = self._build_project_context_block()
+
+        # F3: [wairu.hooks] — build the runner and fire session_start once.
+        await self._init_hooks()
 
         # Restore an existing session BEFORE wiring the dispatcher so it
         # attaches to the recorded llmcore session id (PR-2).
@@ -373,6 +379,8 @@ class REPLSession:
                 on_token=self._on_stream_token if self.enable_tui else None,
                 on_tool_activity=self._on_tool_activity,
                 undo_manager=self._undo_manager,
+                # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
+                hooks=self._hook_runner,
             )
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:
@@ -477,6 +485,29 @@ class REPLSession:
         finally:
             if renderer is not None:
                 renderer.resume()
+
+    async def _init_hooks(self) -> None:
+        """Build the ``[wairu.hooks]`` runner and fire ``session_start`` (F3).
+
+        Hooks are disabled by default (missing/empty section → no runner).
+        ``session_start`` fires at most once per session; hook failures are
+        logged, never fatal.
+        """
+        try:
+            from wairu.sessions.hooks import build_hook_runner
+
+            section: Any = {}
+            if isinstance(self._config, dict):
+                wairu_section = self._config.get("wairu", {})
+                if isinstance(wairu_section, dict):
+                    section = wairu_section.get("hooks", {})
+            self._hook_runner = build_hook_runner(section)
+        except Exception as e:
+            logger.warning(f"Hook config skipped: {e}")
+            self._hook_runner = None
+        if self._hook_runner is not None and not self._session_start_hook_fired:
+            self._session_start_hook_fired = True
+            await asyncio.to_thread(self._hook_runner.run_session_start, self.session_id)
 
     def _build_project_context_block(self) -> str:
         """Load the F3 project context block (WAIRU.md + git state) once.

@@ -168,6 +168,30 @@ max_chars = 8000
 git = true
 
 # -----------------------------------------------------------------------------
+# Lifecycle hooks (F3): user-configurable shell commands, disabled by default
+# -----------------------------------------------------------------------------
+[wairu.hooks]
+# Each hook is a shell command string (run through the shell) or an argv list
+# (run directly). All hooks are optional; with no commands configured this
+# section does nothing. Each run is bounded by `timeout` seconds (default 10);
+# hook failures (spawn errors, timeouts) are logged and never fatal.
+#
+# session_start — runs once at session init. Env: WAIRU_SESSION_ID.
+#                 Stdin: {"session_id": "..."} as JSON.
+# pre_tool      — runs before EVERY tool execution. Env: WAIRU_TOOL_NAME,
+#                 WAIRU_TOOL_RISK. Stdin: the tool arguments as JSON.
+#                 A non-zero exit BLOCKS the tool: the model receives
+#                 {"error": "blocked by pre_tool hook"} instead of a result.
+# post_tool     — runs after every tool execution with a JSON result summary
+#                 ({"tool", "success", "error", "result"}) on stdin. Its exit
+#                 code is ignored.
+#
+# session_start = "notify-send 'wairu session started'"
+# pre_tool = ["/usr/local/bin/wairu-tool-guard"]
+# post_tool = "logger -t wairu-tool"
+# timeout = 10
+
+# -----------------------------------------------------------------------------
 # Optional Grimoire Live-Bind Integration
 # -----------------------------------------------------------------------------
 [wairu.grimoire]

@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 if TYPE_CHECKING:
     from wairu.plugins.sources import ToolSource
+    from wairu.sessions.hooks import HookRunner
     from wairu.sessions.undo import UndoManager
 
 from wairu.sessions.context_window import (
@@ -54,6 +55,7 @@ from wairu.sessions.context_window import (
     count_text_tokens,
     elision_marker,
 )
+from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.mutation_preview import (
     MutationPreview,
     compute_mutation_preview,
@@ -670,6 +672,12 @@ class ToolDispatcher:
             snapshotted before the write so the mutation can be reverted
             (REPL ``/undo``); snapshots of failed executions are discarded.
             ``None`` (default) disables snapshots.
+        hooks: Optional :class:`~wairu.sessions.hooks.HookRunner` (F3).
+            When set, its ``pre_tool`` hook runs before EVERY tool
+            execution (non-zero exit blocks the tool with
+            ``{"error": "blocked by pre_tool hook"}``) and its
+            ``post_tool`` hook runs after each execution with a result
+            summary (exit ignored).  ``None`` (default) disables hooks.
     """
 
     def __init__(
@@ -688,6 +696,7 @@ class ToolDispatcher:
         on_token: Optional[TokenCallback] = None,
         on_tool_activity: Optional[ToolActivityCallback] = None,
         undo_manager: Optional["UndoManager"] = None,
+        hooks: Optional["HookRunner"] = None,
     ) -> None:
         self._llmcore = llmcore
         # C-1: windowed mode requires an llmcore session with NO stored
@@ -724,6 +733,8 @@ class ToolDispatcher:
         self._on_tool_activity = on_tool_activity
         # F3: pre-image snapshots for mutating file tools (None = disabled).
         self._undo_manager = undo_manager
+        # F3: user-configured [wairu.hooks] pre/post-tool commands.
+        self._hooks = hooks
         # Set when the backend rejects stream= (TypeError) — never retried.
         self._stream_unsupported = False
         # True when the most recent chat() was consumed as a stream; a
@@ -940,6 +951,22 @@ class ToolDispatcher:
                         )
                         continue
 
+                # F3: the pre_tool hook may veto this execution (its own
+                # failures are non-fatal; only a deliberate non-zero exit
+                # blocks — see wairu.sessions.hooks).
+                if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
+                    await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                    round_results.append(
+                        {
+                            "tool_name": call["name"],
+                            "call_id": call["id"],
+                            "success": False,
+                            "result": None,
+                            "error": PRE_TOOL_BLOCKED_ERROR,
+                        }
+                    )
+                    continue
+
                 logger.info(
                     "Executing tool: %s(%s)",
                     call["name"],
@@ -979,6 +1006,8 @@ class ToolDispatcher:
                     # mutated, so the snapshot would make /undo a no-op that
                     # eats a real snapshot — drop it.
                     await asyncio.to_thread(self._undo_manager.discard, undo_snapshot)
+                # F3: post_tool hook gets a result summary; exit ignored.
+                await self._run_post_tool_hook(tool_def, exec_result)
                 if exec_result.get("success"):
                     logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
                     await self._emit_tool_activity(call["name"], call["arguments"], "success")
@@ -1020,6 +1049,42 @@ class ToolDispatcher:
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
         )
+
+    async def _run_pre_tool_hook(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
+        """Run the configured ``pre_tool`` hook off the event loop (F3).
+
+        Returns ``False`` only when the hook deliberately blocked the tool
+        (non-zero exit); any hook infrastructure failure allows the tool.
+        """
+        if self._hooks is None or not self._hooks.has_pre_tool:
+            return True
+        try:
+            return await asyncio.to_thread(
+                self._hooks.run_pre_tool,
+                str(tool_def.name),
+                str(getattr(tool_def, "risk_level", "unknown")),
+                arguments,
+            )
+        except Exception as e:
+            logger.warning("pre_tool hook invocation failed: %s — tool allowed", e)
+            return True
+
+    async def _run_post_tool_hook(self, tool_def: Any, exec_result: dict[str, Any]) -> None:
+        """Run the configured ``post_tool`` hook off the event loop (F3).
+
+        Exit code and any failure are ignored (logged by the runner).
+        """
+        if self._hooks is None or not self._hooks.has_post_tool:
+            return
+        try:
+            await asyncio.to_thread(
+                self._hooks.run_post_tool,
+                str(tool_def.name),
+                str(getattr(tool_def, "risk_level", "unknown")),
+                build_post_tool_summary(str(tool_def.name), exec_result),
+            )
+        except Exception as e:
+            logger.warning("post_tool hook invocation failed: %s — ignored", e)
 
     async def _record_undo_snapshot(
         self,
