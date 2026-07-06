@@ -149,6 +149,21 @@ def print_command(
         logger.warning("Hook config skipped: %s", e)
         hook_runner = None
 
+    # SF-1: [wairu.moderation] guard (None = disabled, the default).  Unlike
+    # the best-effort hooks above, an enabled-but-unbuildable gateway is NOT
+    # swallowed — an unattended run must not silently proceed unmoderated when
+    # moderation was requested.  It fails the run with a clear message instead.
+    try:
+        from wairu.sessions.moderation import build_moderation_guard
+
+        moderation_section = (
+            wairu_config.get("moderation", {}) if isinstance(wairu_config, dict) else {}
+        )
+        moderation_guard = build_moderation_guard(moderation_section)
+    except Exception as e:
+        print(f"Error: moderation enabled but unavailable: {e}", file=sys.stderr)
+        return EXIT_FATAL
+
     try:
         return asyncio.run(
             _run_headless(
@@ -161,6 +176,7 @@ def print_command(
                 tool_role=tool_role,
                 plugin_config=plugin_config,
                 hooks=hook_runner,
+                moderation=moderation_guard,
             )
         )
     except KeyboardInterrupt:
@@ -182,6 +198,7 @@ async def _run_headless(
     tool_role: str = "auto",
     plugin_config: Optional[dict[str, dict[str, Any]]] = None,
     hooks: Optional[Any] = None,
+    moderation: Optional[Any] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -218,6 +235,8 @@ async def _run_headless(
             hooks=hooks,
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
+            # SF-1: [wairu.moderation] guard (None = disabled, the default).
+            moderation=moderation,
         )
 
         try:

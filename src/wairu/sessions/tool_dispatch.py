@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 if TYPE_CHECKING:
     from wairu.plugins.sources import ToolSource
     from wairu.sessions.hooks import HookRunner
+    from wairu.sessions.moderation import ModerationGuard
     from wairu.sessions.undo import UndoManager
 
 from wairu.sessions import correlation
@@ -119,6 +120,28 @@ def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
     if "error" in result:
         return False
     return result.get("applied") != 0
+
+
+def _render_model_output(response_text: str, tool_calls: list[dict[str, Any]]) -> str:
+    """Render the model's output of one round for moderation (SF-1).
+
+    Combines the assistant's visible text with a compact rendering of the
+    tool calls it wants to make (``name(json-args)``), so post-flight
+    moderation still has content to classify even when the assistant message
+    is empty (a pure tool-call response) — the tool call and its arguments
+    ARE the actionable output being gated.
+    """
+    parts: list[str] = []
+    if response_text and response_text.strip():
+        parts.append(response_text)
+    for call in tool_calls:
+        name = str(call.get("name", ""))
+        try:
+            args = json.dumps(call.get("arguments", {}), default=str, sort_keys=True)
+        except (TypeError, ValueError):
+            args = str(call.get("arguments", {}))
+        parts.append(f"{name}({args})")
+    return "\n".join(parts)
 
 
 def _accepts_kwarg(fn: Any, name: str) -> bool:
@@ -670,6 +693,11 @@ class ToolTurnResult:
     response_text: str = ""
     tools_executed: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: list[dict[str, Any]] = field(default_factory=list)
+    #: SF-1: the blocking ``ModerationDecision`` when the turn was stopped by
+    #: pre-flight input moderation (``response_text`` then carries the
+    #: user-visible block message and no LLM call was made); ``None`` on every
+    #: other turn.  Typed as ``Any`` to avoid importing llmcore at module load.
+    moderation: Optional[Any] = None
 
 
 class ToolDispatcher:
@@ -766,6 +794,19 @@ class ToolDispatcher:
             single user-role text block
             (:func:`format_tool_results_as_message`), which is also the
             automatic fallback when detection fails.
+        moderation: Optional :class:`~wairu.sessions.moderation.ModerationGuard`
+            (SF-1).  When set, the dispatcher moderates the turn input BEFORE
+            the first ``chat()`` (a BLOCK returns a :class:`ToolTurnResult`
+            whose ``response_text`` is a user-visible block message and whose
+            ``moderation`` field carries the decision — no LLM call is made),
+            and moderates the model output BEFORE executing any tool of a
+            round (a BLOCK replaces every tool result of that round with
+            ``{"error": "blocked by moderation: <reason>"}`` and skips
+            execution).  One seam covers the legacy and R-2 native tool-role
+            feedback paths.  Fail-safe (enabled + gateway error ⇒ BLOCK) is
+            preserved by the llmcore ``moderate()`` helper the guard wraps.
+            ``None`` (default) disables moderation — the path is byte-
+            identical to pre-SF-1 behavior.
     """
 
     def __init__(
@@ -786,6 +827,7 @@ class ToolDispatcher:
         undo_manager: Optional["UndoManager"] = None,
         hooks: Optional["HookRunner"] = None,
         tool_role: str = "auto",
+        moderation: Optional["ModerationGuard"] = None,
     ) -> None:
         self._llmcore = llmcore
         # C-1: windowed mode requires an llmcore session with NO stored
@@ -846,6 +888,13 @@ class ToolDispatcher:
         # re-inspect get_last_raw_response() (it would re-execute the
         # previous round's tool calls).
         self._last_response_streamed = False
+        # SF-1: optional two-stage moderation guard (None = disabled, the
+        # default byte-identical path).  When set, run_turn moderates the turn
+        # input BEFORE the first chat() and the model output BEFORE executing
+        # any tool of a round — one seam covering both the legacy and the R-2
+        # native tool-role feedback paths.  Fail-safe is delegated to the
+        # llmcore moderate() helper the guard wraps.
+        self._moderation = moderation
 
     @property
     def session_id(self) -> str:
@@ -1010,6 +1059,16 @@ class ToolDispatcher:
         Returns:
             A :class:`ToolTurnResult`.
         """
+        # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.
+        # A BLOCK stops the turn here with a typed, user-visible result and
+        # zero cost — no chat(), no tools.  Disabled (the default) is a no-op.
+        blocked = await self._moderate_input(message)
+        if blocked is not None:
+            return ToolTurnResult(
+                response_text=f"Blocked by moderation: {blocked.reason}",
+                moderation=blocked,
+            )
+
         # F12: one run_turn == one usage turn (may span several LLM calls).
         self._usage_tally.begin_turn()
 
@@ -1045,128 +1104,22 @@ class ToolDispatcher:
             if not tool_calls:
                 break  # final text response
 
-            round_results: list[dict[str, Any]] = []
-            for call in tool_calls:
-                tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
-                if tool_def is None:
-                    logger.warning("LLM called unknown tool: %s", call["name"])
-                    round_results.append(
-                        {
-                            "tool_name": call["name"],
-                            "call_id": call["id"],
-                            "success": False,
-                            "result": None,
-                            "error": f"Unknown tool: {call['name']}",
-                        }
-                    )
-                    continue
-
-                if getattr(tool_def, "requires_approval", False):
-                    context = await self._build_approval_context(tool_def, call["arguments"])
-                    approved = await self._request_approval(tool_def, call["arguments"], context)
-                    if not approved:
-                        await self._emit_tool_activity(call["name"], call["arguments"], "denied")
-                        pending = {
-                            "tool_name": call["name"],
-                            "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
-                            "arguments": call["arguments"],
-                        }
-                        # F3: carry the diff preview so a deferred approval UI
-                        # (fly's escalation prompt) can render it later.
-                        if context.preview is not None and context.preview.diff:
-                            pending["diff"] = context.preview.diff
-                            pending["diff_path"] = context.preview.path
-                            pending["diff_is_creation"] = context.preview.is_creation
-                        pending_approvals.append(pending)
-                        round_results.append(
-                            {
-                                "tool_name": call["name"],
-                                "call_id": call["id"],
-                                "success": False,
-                                "result": None,
-                                "error": "Tool execution denied — awaiting user approval",
-                            }
-                        )
-                        continue
-
-                # F3: the pre_tool hook may veto this execution (its own
-                # failures are non-fatal; only a deliberate non-zero exit
-                # blocks — see wairu.sessions.hooks).
-                if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
-                    await self._emit_tool_activity(call["name"], call["arguments"], "error")
-                    round_results.append(
-                        {
-                            "tool_name": call["name"],
-                            "call_id": call["id"],
-                            "success": False,
-                            "result": None,
-                            "error": PRE_TOOL_BLOCKED_ERROR,
-                        }
-                    )
-                    continue
-
-                logger.info(
-                    "Executing tool: %s(%s)",
-                    call["name"],
-                    ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
+            # SF-1: post-flight moderation on the model output, BEFORE any
+            # tool of this round runs.  A BLOCK replaces every tool result of
+            # the round with a moderation error and skips execution entirely;
+            # the errors are still fed back so the model can correct.  Covers
+            # the legacy and R-2 native tool-role paths identically.  Disabled
+            # (the default) is a no-op.
+            moderation_reason = await self._moderate_model_output(response_text, tool_calls)
+            if moderation_reason is not None:
+                round_results = await self._moderation_blocked_round(tool_calls, moderation_reason)
+            else:
+                round_results = await self._execute_tool_round(
+                    tool_calls,
+                    tool_entries,
+                    tools_executed=tools_executed,
+                    pending_approvals=pending_approvals,
                 )
-                await self._emit_tool_activity(call["name"], call["arguments"], "start")
-                # R-1: only tools that declare themselves idempotent may be
-                # retried on transient failures.  For everything else one
-                # call (and one HITL approval) authorizes exactly one
-                # execution — a handler that raised after side-effecting
-                # (e.g. POST accepted, response timed out) must not be
-                # silently re-executed.
-                tool_retry = (
-                    self._retry_policy if getattr(tool_def, "idempotent", False) else None
-                )
-                # F3: snapshot the pre-image of mutating file tools so the
-                # mutation can be reverted (/undo).  Best-effort — a failed
-                # snapshot never blocks execution.
-                undo_snapshot = await self._record_undo_snapshot(
-                    call["name"], call["arguments"]
-                )
-                if tool_source is None:
-                    exec_result = await execute_tool(
-                        tool_def,
-                        call["arguments"],
-                        retry_policy=tool_retry,
-                    )
-                else:
-                    exec_result = await execute_source_tool(
-                        tool_source,
-                        call["name"],
-                        call["arguments"],
-                        retry_policy=tool_retry,
-                    )
-                if undo_snapshot is not None and not _mutation_succeeded(exec_result):
-                    # The tool failed (or reported an error): usually nothing
-                    # was mutated and the snapshot would make /undo a no-op
-                    # that eats a real snapshot — but a handler can fail
-                    # AFTER partially writing (truncate + ENOSPC/EIO), so the
-                    # snapshot is dropped only when the target is verifiably
-                    # unchanged from its pre-image.
-                    await asyncio.to_thread(
-                        self._undo_manager.discard_if_unchanged, undo_snapshot
-                    )
-                # F3: post_tool hook gets a result summary; exit ignored.
-                await self._run_post_tool_hook(tool_def, exec_result)
-                if exec_result.get("success"):
-                    logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
-                    await self._emit_tool_activity(call["name"], call["arguments"], "success")
-                else:
-                    logger.warning(
-                        "Tool %s failed: %s", call["name"], exec_result.get("error", "unknown error")
-                    )
-                    await self._emit_tool_activity(call["name"], call["arguments"], "error")
-                round_results.append(
-                    {
-                        "tool_name": call["name"],
-                        "call_id": call["id"],
-                        **exec_result,
-                    }
-                )
-                tools_executed.append(round_results[-1])
 
             # If every call this round was denied-pending and none executed,
             # optionally break without feeding denial errors back (fly mode) to
@@ -1212,6 +1165,217 @@ class ToolDispatcher:
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
         )
+
+    async def _execute_tool_round(
+        self,
+        tool_calls: list[dict[str, Any]],
+        tool_entries: list[tuple[Any, Optional["ToolSource"]]],
+        *,
+        tools_executed: list[dict[str, Any]],
+        pending_approvals: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Resolve, approve, and execute one round of tool calls.
+
+        Appends each executed tool's result dict to ``tools_executed`` and
+        each denied-pending call to ``pending_approvals`` (both mutated in
+        place), and returns the per-call result dicts for this round in call
+        order (unknown-tool / denied / hook-blocked calls included as error
+        entries).  Extracted verbatim from :meth:`run_turn` so the SF-1
+        moderation seam can skip it wholesale on a BLOCK.
+        """
+        round_results: list[dict[str, Any]] = []
+        for call in tool_calls:
+            tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
+            if tool_def is None:
+                logger.warning("LLM called unknown tool: %s", call["name"])
+                round_results.append(
+                    {
+                        "tool_name": call["name"],
+                        "call_id": call["id"],
+                        "success": False,
+                        "result": None,
+                        "error": f"Unknown tool: {call['name']}",
+                    }
+                )
+                continue
+
+            if getattr(tool_def, "requires_approval", False):
+                context = await self._build_approval_context(tool_def, call["arguments"])
+                approved = await self._request_approval(tool_def, call["arguments"], context)
+                if not approved:
+                    await self._emit_tool_activity(call["name"], call["arguments"], "denied")
+                    pending = {
+                        "tool_name": call["name"],
+                        "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
+                        "arguments": call["arguments"],
+                    }
+                    # F3: carry the diff preview so a deferred approval UI
+                    # (fly's escalation prompt) can render it later.
+                    if context.preview is not None and context.preview.diff:
+                        pending["diff"] = context.preview.diff
+                        pending["diff_path"] = context.preview.path
+                        pending["diff_is_creation"] = context.preview.is_creation
+                    pending_approvals.append(pending)
+                    round_results.append(
+                        {
+                            "tool_name": call["name"],
+                            "call_id": call["id"],
+                            "success": False,
+                            "result": None,
+                            "error": "Tool execution denied — awaiting user approval",
+                        }
+                    )
+                    continue
+
+            # F3: the pre_tool hook may veto this execution (its own
+            # failures are non-fatal; only a deliberate non-zero exit
+            # blocks — see wairu.sessions.hooks).
+            if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                round_results.append(
+                    {
+                        "tool_name": call["name"],
+                        "call_id": call["id"],
+                        "success": False,
+                        "result": None,
+                        "error": PRE_TOOL_BLOCKED_ERROR,
+                    }
+                )
+                continue
+
+            logger.info(
+                "Executing tool: %s(%s)",
+                call["name"],
+                ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
+            )
+            await self._emit_tool_activity(call["name"], call["arguments"], "start")
+            # R-1: only tools that declare themselves idempotent may be
+            # retried on transient failures.  For everything else one
+            # call (and one HITL approval) authorizes exactly one
+            # execution — a handler that raised after side-effecting
+            # (e.g. POST accepted, response timed out) must not be
+            # silently re-executed.
+            tool_retry = self._retry_policy if getattr(tool_def, "idempotent", False) else None
+            # F3: snapshot the pre-image of mutating file tools so the
+            # mutation can be reverted (/undo).  Best-effort — a failed
+            # snapshot never blocks execution.
+            undo_snapshot = await self._record_undo_snapshot(call["name"], call["arguments"])
+            if tool_source is None:
+                exec_result = await execute_tool(
+                    tool_def,
+                    call["arguments"],
+                    retry_policy=tool_retry,
+                )
+            else:
+                exec_result = await execute_source_tool(
+                    tool_source,
+                    call["name"],
+                    call["arguments"],
+                    retry_policy=tool_retry,
+                )
+            if undo_snapshot is not None and not _mutation_succeeded(exec_result):
+                # The tool failed (or reported an error): usually nothing
+                # was mutated and the snapshot would make /undo a no-op
+                # that eats a real snapshot — but a handler can fail
+                # AFTER partially writing (truncate + ENOSPC/EIO), so the
+                # snapshot is dropped only when the target is verifiably
+                # unchanged from its pre-image.
+                await asyncio.to_thread(self._undo_manager.discard_if_unchanged, undo_snapshot)
+            # F3: post_tool hook gets a result summary; exit ignored.
+            await self._run_post_tool_hook(tool_def, exec_result)
+            if exec_result.get("success"):
+                logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
+                await self._emit_tool_activity(call["name"], call["arguments"], "success")
+            else:
+                logger.warning(
+                    "Tool %s failed: %s", call["name"], exec_result.get("error", "unknown error")
+                )
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+            round_results.append(
+                {
+                    "tool_name": call["name"],
+                    "call_id": call["id"],
+                    **exec_result,
+                }
+            )
+            tools_executed.append(round_results[-1])
+        return round_results
+
+    async def _moderate_input(self, message: str) -> Optional[Any]:
+        """Pre-flight moderation of the turn input (SF-1).
+
+        Args:
+            message: The user/goal message about to be sent to the model.
+
+        Returns:
+            The blocking ``ModerationDecision`` when moderation is enabled and
+            the input is BLOCKED; ``None`` when moderation is disabled, the
+            input is empty, or the decision allows it.  Fail-safe (gateway
+            error while enabled ⇒ BLOCK) is preserved by the guard's
+            ``moderate()`` delegate and is NOT swallowed here.
+        """
+        if self._moderation is None or not message or not message.strip():
+            return None
+        decision = await self._moderation.check(message, context="input")
+        return None if decision.allowed else decision
+
+    async def _moderate_model_output(
+        self,
+        response_text: str,
+        tool_calls: list[dict[str, Any]],
+    ) -> Optional[str]:
+        """Post-flight moderation of the model output before tool execution (SF-1).
+
+        Moderates a rendering of the model's output for this round — its
+        visible text plus the tool calls it wants to make — so a harmful
+        response is caught even when the assistant content is empty (a pure
+        tool-call response).
+
+        Args:
+            response_text: The assistant's visible text for this round.
+            tool_calls: The extracted tool calls about to be executed.
+
+        Returns:
+            The block reason string when moderation is enabled and the output
+            is BLOCKED; ``None`` when disabled or allowed.  Fail-safe is
+            preserved (a gateway error ⇒ a BLOCK reason).
+        """
+        if self._moderation is None:
+            return None
+        text = _render_model_output(response_text, tool_calls)
+        if not text.strip():
+            return None
+        decision = await self._moderation.check(text, context="output")
+        return None if decision.allowed else decision.reason
+
+    async def _moderation_blocked_round(
+        self,
+        tool_calls: list[dict[str, Any]],
+        reason: str,
+    ) -> list[dict[str, Any]]:
+        """Build the all-blocked result set for a moderation-blocked round (SF-1).
+
+        Emits one ``"error"`` tool-activity per call and returns a result dict
+        per call carrying ``{"error": "blocked by moderation: <reason>"}`` —
+        no tool handler runs.  The results feed back through the normal path
+        so the model sees the block.
+        """
+        round_results: list[dict[str, Any]] = []
+        for call in tool_calls:
+            logger.warning(
+                "Tool %s blocked by moderation before execution: %s", call["name"], reason
+            )
+            await self._emit_tool_activity(call["name"], call["arguments"], "error")
+            round_results.append(
+                {
+                    "tool_name": call["name"],
+                    "call_id": call["id"],
+                    "success": False,
+                    "result": None,
+                    "error": f"blocked by moderation: {reason}",
+                }
+            )
+        return round_results
 
     async def _run_pre_tool_hook(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
         """Run the configured ``pre_tool`` hook off the event loop (F3).

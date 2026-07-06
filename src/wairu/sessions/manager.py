@@ -400,6 +400,12 @@ class AutonomousSession:
         # F12: [wairu.budget] warn-once watcher (None = off, the default).
         self._budget_watcher: Optional[Any] = None
 
+        # SF-1: [wairu.moderation] guard (None = disabled, the default).
+        # Built once (see _init_tool_dispatcher); an enabled-but-broken config
+        # raises loudly rather than silently dropping a requested safety net.
+        self._moderation_guard: Optional[Any] = None
+        self._moderation_built = False
+
         # F6: episodic-capture inputs (last response + tools used) and the
         # once-only guard for session-end capture.
         self._last_response: str = ""
@@ -552,6 +558,17 @@ class AutonomousSession:
                 tools = self._plugin_registry.get_all_tools()
             except Exception as e:
                 logger.debug("Tool collection for dispatcher failed: %s", e)
+        # SF-1: build the [wairu.moderation] guard once (None = disabled, the
+        # default no-op path).  Deliberately NOT wrapped in try/except: an
+        # enabled-but-unbuildable gateway must fail loudly, never degrade to a
+        # silently unmoderated session.
+        if not self._moderation_built:
+            from wairu.sessions.moderation import build_moderation_guard
+
+            self._moderation_built = True
+            self._moderation_guard = build_moderation_guard(
+                self._wairu_config_section("moderation")
+            )
         self._tool_dispatcher = ToolDispatcher(
             self._llmcore,
             f"fly-{self.session_id}",
@@ -569,6 +586,8 @@ class AutonomousSession:
             hooks=self._hook_runner,
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+            # SF-1: [wairu.moderation] guard (None = disabled, the default).
+            moderation=self._moderation_guard,
         )
 
     def get_usage_tally(self) -> Optional[Any]:

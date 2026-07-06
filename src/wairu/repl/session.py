@@ -129,6 +129,8 @@ class REPLSession:
         self._session_start_hook_fired = False
         # F12: [wairu.budget] warn-once watcher (None = off, the default).
         self._budget_watcher: Optional[Any] = None
+        # SF-1: [wairu.moderation] guard (None = disabled, the default).
+        self._moderation_guard: Optional[Any] = None
         # F4: lazy Darwin manager for COMPLEX-turn routing ([wairu.darwin]
         # repl_routing=false default — the manager is only built when the
         # gate is on AND a complex turn arrives).
@@ -438,6 +440,14 @@ class REPLSession:
         """
         if self._llmcore is None:
             return
+        # SF-1: build the [wairu.moderation] guard BEFORE the broad try below
+        # (None = disabled, the default no-op path).  Kept outside the
+        # try/except on purpose: were an enabled-but-broken moderation config
+        # swallowed here, the REPL would fall back to unmoderated plain chat —
+        # a silent fail-open.  Failing loudly is the fail-safe choice.
+        from wairu.sessions.moderation import build_moderation_guard
+
+        self._moderation_guard = build_moderation_guard(self._wairu_config_section("moderation"))
         try:
             from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
 
@@ -486,6 +496,8 @@ class REPLSession:
                 hooks=self._hook_runner,
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+                # SF-1: [wairu.moderation] guard (None = disabled, the default).
+                moderation=self._moderation_guard,
             )
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:
