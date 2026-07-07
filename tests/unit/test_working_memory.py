@@ -114,3 +114,88 @@ def test_accumulate_noop_on_base_state():
 
     # Must not raise.
     session._accumulate_working_memory({"response": "x"})
+
+
+# --------------------------------------------------------------------------
+# F9: structured research state accumulation
+# --------------------------------------------------------------------------
+
+
+def _research_session():
+    from llmcore.agents.cognitive.models import EnhancedAgentState
+
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._iteration = 1
+    session._agent_state = EnhancedAgentState(goal="g")
+    session._research_mode = True
+    return session
+
+
+def test_research_mode_extracts_and_dedups_sources():
+    session = _research_session()
+    web_search_result = {
+        "results": [
+            {"title": "A", "url": "http://a.com/1?utm_source=x", "snippet": "sa"},
+            {"title": "B", "url": "http://b.com/2", "snippet": "sb"},
+        ]
+    }
+    session._accumulate_working_memory(
+        {
+            "response": "found things",
+            "tools_executed": [{"tool_name": "web_search", "result": web_search_result}],
+        }
+    )
+    state = session._agent_state
+    sources = state.get_working_memory("sources")
+    assert [s["url"] for s in sources] == ["http://a.com/1", "http://b.com/2"]
+    # Typed keys are initialized.
+    assert state.get_working_memory("open_questions") == []
+    assert state.get_working_memory("sub_queries") == []
+    assert state.get_working_memory("synthesis_draft") == ""
+
+    # A second iteration re-encountering a.com (trailing slash) must NOT re-add.
+    session._iteration = 2
+    session._accumulate_working_memory(
+        {
+            "response": "more",
+            "tools_executed": [
+                {"tool_name": "web_fetch", "result": {"status": "success", "url": "http://a.com/1/"}}
+            ],
+        }
+    )
+    sources = session._agent_state.get_working_memory("sources")
+    assert [s["url"] for s in sources] == ["http://a.com/1", "http://b.com/2"]
+    # ...but the re-fetch upgrades the fetched flag.
+    assert sources[0]["fetched"] is True
+
+
+def test_non_research_mode_does_not_add_sources():
+    from llmcore.agents.cognitive.models import EnhancedAgentState
+
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._iteration = 1
+    session._agent_state = EnhancedAgentState(goal="g")
+    session._research_mode = False
+
+    session._accumulate_working_memory(
+        {
+            "response": "x",
+            "tools_executed": [
+                {"tool_name": "web_search", "result": {"results": [{"url": "http://a.com"}]}}
+            ],
+        }
+    )
+    # No structured 'sources' key when research mode is off.
+    assert session._agent_state.get_working_memory("sources", None) is None
+
+
+def test_accumulate_missing_research_mode_attr_defaults_off():
+    """A session built via __new__ without _research_mode set must not crash."""
+    from llmcore.agents.cognitive.models import EnhancedAgentState
+
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._iteration = 1
+    session._agent_state = EnhancedAgentState(goal="g")
+    # deliberately do NOT set _research_mode
+    session._accumulate_working_memory({"response": "x", "tools_executed": []})
+    assert session._agent_state.get_working_memory("sources", None) is None

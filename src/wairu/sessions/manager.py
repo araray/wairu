@@ -341,6 +341,7 @@ class AutonomousSession:
         warm_up: bool = False,
         auto_decompose: bool = False,
         persona: Optional[str] = None,
+        research: bool = False,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -359,6 +360,12 @@ class AutonomousSession:
         # default).
         self._persona_name: Optional[str] = (persona or "").strip() or None
         self._persona_profile: Optional[Any] = None
+        # F9: research preset flag (from `wairu research`). Combined with the
+        # [wairu.research] enabled config in initialize() into _research_mode,
+        # which gates structured research working memory + citation tools.
+        # Default OFF so plain fly/REPL are unchanged.
+        self._research_flag: bool = bool(research)
+        self._research_mode: bool = False
 
         # Runtime state
         self._iteration = 0
@@ -469,6 +476,11 @@ class AutonomousSession:
             logger.info(f"Initialized autonomous session with goal: {self.goal[:50]}...")
         except ImportError as e:
             logger.warning(f"llmcore not fully available: {e}")
+
+        # F9: resolve research mode (preset flag OR [wairu.research] enabled).
+        # Must be settled before the plugin registry is built so the research
+        # citation plugin is enabled only in research sessions.
+        self._research_mode = self._resolve_research_mode()
 
         # 1. Initialize LLMCore for actual LLM calls
         await self._init_llmcore()
@@ -998,6 +1010,20 @@ class AutonomousSession:
         except Exception as e:
             logger.debug(f"LongTermMemoryContextSource registration skipped: {e}")
 
+    def _resolve_research_mode(self) -> bool:
+        """Resolve whether structured research state is active for this session.
+
+        On when the ``wairu research`` preset flag was passed OR when
+        ``[wairu.research] enabled`` is set. Default OFF (best-effort; a config
+        read failure degrades to the preset flag alone).
+        """
+        if getattr(self, "_research_flag", False):
+            return True
+        try:
+            return bool(self._wairu_config_section("research").get("enabled", False))
+        except Exception:
+            return False
+
     def _accumulate_working_memory(self, result: dict) -> None:
         """Accumulate findings / tool activity into the agent's working memory.
 
@@ -1022,8 +1048,50 @@ class AutonomousSession:
                 state.set_working_memory("tools_used", used[-50:])
 
             state.set_working_memory("iterations_completed", self._iteration)
+
+            # F9: structured research state (typed keys + deduped sources).
+            # Only under the research preset so plain fly/REPL are unchanged.
+            if getattr(self, "_research_mode", False):
+                self._accumulate_research_state(state, tools)
         except Exception as e:
             logger.debug(f"Working-memory accumulation failed: {e}")
+
+    def _accumulate_research_state(self, state: Any, tools: list) -> None:
+        """Populate the F9 research schema from this iteration's tool results.
+
+        Ensures the typed research keys exist, then extracts sources from
+        ``web_search`` / ``web_fetch`` results and dedups them (by normalized
+        URL) into the ``sources`` list — a source seen twice is never re-added.
+        """
+        try:
+            from wairu.sessions.research_state import (
+                RESEARCH_STATE_DEFAULTS,
+                merge_sources,
+                sources_from_tool_result,
+            )
+
+            for key, default in RESEARCH_STATE_DEFAULTS.items():
+                if state.get_working_memory(key, None) is None:
+                    state.set_working_memory(
+                        key, list(default) if isinstance(default, list) else default
+                    )
+
+            incoming: list[dict[str, Any]] = []
+            for entry in tools:
+                if not isinstance(entry, dict):
+                    continue
+                incoming.extend(
+                    sources_from_tool_result(entry.get("tool_name"), entry.get("result"))
+                )
+            if not incoming:
+                return
+
+            existing = list(state.get_working_memory("sources", []) or [])
+            merged, added = merge_sources(existing, incoming)
+            if added or merged != existing:
+                state.set_working_memory("sources", merged)
+        except Exception as e:
+            logger.debug(f"Research-state accumulation failed: {e}")
 
     async def _init_resource_monitor(self) -> None:
         """Initialize ResourceMonitor for constraint enforcement."""

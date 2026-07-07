@@ -70,7 +70,7 @@ class WorkingMemoryContextSource:
                     continue
                 lines.append(f"**{key}:**")
                 for item in value:
-                    lines.append(f"- {item}")
+                    lines.append(f"- {WorkingMemoryContextSource._format_item(item)}")
             elif isinstance(value, dict):
                 if not value:
                     continue
@@ -80,6 +80,17 @@ class WorkingMemoryContextSource:
             else:
                 lines.append(f"**{key}:** {value}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _format_item(item: Any) -> str:
+        """Render a single list item — compactly for source-style dicts."""
+        if isinstance(item, dict) and (item.get("url") or item.get("title")):
+            title = str(item.get("title") or "").strip()
+            url = str(item.get("url") or "").strip()
+            if title and url:
+                return f"{title} ({url})"
+            return url or title
+        return str(item)
 
 
 __all__ = ["WorkingMemoryContextSource"]
