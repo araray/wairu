@@ -16,6 +16,7 @@ Features:
 """
 
 import asyncio
+import importlib.util
 import logging
 from pathlib import Path
 from typing import Any, Optional
@@ -78,12 +79,46 @@ def _load_config_early(config_path: Optional[Path]) -> dict[str, Any]:
     return effective
 
 
+def _textual_available() -> bool:
+    """Whether the optional ``textual`` package can be imported (F2 "Full").
+
+    A lightweight, import-free probe (``find_spec``) so the check itself never
+    pulls textual into a plain ``import wairu.*`` / default ``wairu run``.
+    """
+    try:
+        return importlib.util.find_spec("textual") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _resolve_textual_launch(tui: Optional[bool], early_config: dict[str, Any]) -> bool:
+    """Decide whether ``wairu run`` should launch the full-screen Textual app.
+
+    Tri-state ``--tui/--no-tui`` (F2 "Full"):
+
+    * ``True``  (``--tui``)    → launch the Textual app.
+    * ``False`` (``--no-tui``) → never; the standard REPL with rich streaming off.
+    * ``None``  (no flag)      → the ``[wairu.interactive] tui`` default
+      (itself ``false``), so the plain ``wairu run`` is unchanged.
+    """
+    if tui is True:
+        return True
+    if tui is False:
+        return False
+    interactive: Any = {}
+    if isinstance(early_config, dict):
+        wairu_cfg = early_config.get("wairu", {})
+        if isinstance(wairu_cfg, dict):
+            interactive = wairu_cfg.get("interactive", {})
+    return bool(interactive.get("tui", False)) if isinstance(interactive, dict) else False
+
+
 def run_command(
     config: Optional[Path] = None,
     provider: Optional[str] = None,
     model: Optional[str] = None,
     session: Optional[str] = None,
-    tui: bool = True,
+    tui: Optional[bool] = None,
     early_config: Optional[dict[str, Any]] = None,
     persona: Optional[str] = None,
     engine: Optional[str] = None,
@@ -96,7 +131,11 @@ def run_command(
         provider: LLM provider override
         model: Model override
         session: Session ID to resume
-        tui: Enable rich TUI (default: True)
+        tui: Tri-state interface selector (F2 "Full"). ``True`` (``--tui``)
+            launches the full-screen Textual app; ``False`` (``--no-tui``) uses
+            the standard prompt_toolkit REPL with rich streaming disabled;
+            ``None`` (no flag) defers to ``[wairu.interactive] tui`` (default
+            false → the standard streaming REPL, unchanged).
         early_config: Pre-loaded config dict (to avoid re-loading)
         persona: Persona to activate at start (F7); overrides
             [wairu.persona] default. None uses the config default (off).
@@ -108,6 +147,11 @@ def run_command(
     if early_config is None:
         early_config = _load_config_early(config)
 
+    launch_textual = _resolve_textual_launch(tui, early_config)
+    # Rich streaming stays on unless the user explicitly passed --no-tui (the
+    # full-screen app also relies on the streaming callbacks being wired).
+    enable_streaming = tui is not False
+
     try:
         asyncio.run(
             _run_interactive(
@@ -115,10 +159,11 @@ def run_command(
                 provider=provider,
                 model=model,
                 session_id=session,
-                enable_tui=tui,
+                enable_tui=enable_streaming,
                 early_config=early_config,
                 persona=persona,
                 engine=engine,
+                launch_textual=launch_textual,
             )
         )
     except KeyboardInterrupt:
@@ -138,16 +183,33 @@ async def _run_interactive(
     early_config: dict[str, Any],
     persona: Optional[str] = None,
     engine: Optional[str] = None,
+    launch_textual: bool = False,
 ) -> None:
     """
     Run the interactive session.
 
     This is the main async entry point for interactive mode.
-    It initializes all components and starts the REPL loop.
+    It initializes all components and starts the REPL loop — or, when
+    ``launch_textual`` is set and the optional ``textual`` package is
+    importable, the full-screen Textual app (F2 "Full") instead.
     """
     from wairu import __version__
     from wairu.repl.session import VALID_ENGINES, normalize_engine
     from wairu.router import is_auto_model
+
+    # F2 "Full": if the full-screen app was requested but textual is not
+    # installed, degrade gracefully to the standard REPL with a clear message
+    # (never crash — the minimal-deps install has no textual).
+    if launch_textual and not _textual_available():
+        console.print(
+            "[yellow]The --tui full-screen interface needs the optional "
+            "'textual' package, which is not installed.[/yellow]"
+        )
+        console.print(
+            "[dim]Install it with: pip install 'wairu[tui]'. "
+            "Falling back to the standard REPL.[/dim]"
+        )
+        launch_textual = False
 
     # Validate --engine early so a typo warns loudly instead of silently
     # deferring to the config default inside REPLSession.
@@ -185,13 +247,16 @@ async def _run_interactive(
         or "default"
     )
 
-    # Display welcome banner with actual values
-    display_welcome(
-        version=__version__,
-        provider=effective_provider,
-        model=effective_model,
-        session_id=session_id,
-    )
+    # Display welcome banner with actual values. Skipped for the full-screen
+    # app — it renders its own header, and a rich banner would flash then be
+    # cleared when the alternate screen takes over.
+    if not launch_textual:
+        display_welcome(
+            version=__version__,
+            provider=effective_provider,
+            model=effective_model,
+            session_id=session_id,
+        )
 
     # Initialize REPL session.
     # Pass the effective (resolved) provider/model so the session always has
@@ -212,8 +277,15 @@ async def _run_interactive(
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
 
-        # Run the main REPL loop
-        await repl_session.run()
+        if launch_textual:
+            # F2 "Full": hand the initialized session to the Textual app.
+            # Imported here (not at module top) so textual stays optional.
+            from wairu.tui.textual_app import run_textual_app
+
+            await run_textual_app(repl_session)
+        else:
+            # Run the main REPL loop
+            await repl_session.run()
 
     except ConfigurationError as e:
         display_error(f"Configuration error: {e}")

@@ -341,7 +341,7 @@ def main_callback(
             provider=None,
             model=None,
             session=None,
-            tui=True,
+            tui=None,
             early_config=ctx.obj["early_config"],
         )
 
@@ -371,10 +371,14 @@ def run(
         "-s",
         help="Resume existing session by ID",
     ),
-    tui: bool = typer.Option(
-        True,
+    tui: Optional[bool] = typer.Option(
+        None,
         "--tui/--no-tui",
-        help="Enable/disable rich TUI (default: enabled)",
+        help=(
+            "--tui launches the full-screen Textual interface (needs "
+            r"'wairu\[tui]'); --no-tui uses the plain REPL with rich streaming "
+            "off. Default (no flag): the standard streaming REPL."
+        ),
     ),
     persona: Optional[str] = typer.Option(
         None,
@@ -395,6 +399,7 @@ def run(
 
     [bold]Examples:[/bold]
         wairu run
+        wairu run --tui
         wairu run -p anthropic -m claude-sonnet-4-20250514
         wairu run -s my-session --no-tui
         wairu run --persona reviewer
