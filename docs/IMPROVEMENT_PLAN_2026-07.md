@@ -1135,3 +1135,46 @@ installed and degrades with a warning without it.
   decision. Next unblocked: F4 GA cutover decision, F1 full (SSE/HTTP +
   `wairu mcp serve`), F2 full (Textual TUI), F9 deep-research v2, F10
   subagents/fan-out, F12 multimodal half.
+
+- **2026-07-06/07 — Phase-5 slice + a critical runtime-bug fix.** Via a
+  20-agent workflow: **F1 "Full"** (SSE/HTTP client transports, MCP
+  resources/prompts, `wairu mcp serve` server mode over FastMCP —
+  read-only tools only unless `--allow`), **F12 multimodal half** (a `media`
+  plugin: vision describe/read + ocr/transcribe + approval-gated
+  generate; `/image` attach in REPL and `--image` headless), **F10
+  subagents MVP** (scoped `SubagentRunner` + `task`/`batch_task` tools —
+  depth-1, parent-tool-intersected, circuit-breaker-guarded, own S-3
+  correlation child), and **llmcore provider-native search routing**
+  (`native_search` chat option → OpenAI web_search_options / Gemini
+  google_search grounding / xAI live_search; default off = byte-identical).
+  Review confirmed and fixed one real security bug — `wairu mcp serve`
+  exposed low-risk-but-**mutating** builtins (`memory_store`, `note_save`,
+  `todo_write`) over the HITL-less remote boundary; the exposure gate now
+  requires `idempotent` (genuinely side-effect-free), not just low risk
+  (`ff14fc1`). The llmcore native-search findings were reviewed and refuted
+  (the "unsupported → attach anyway" behavior is within the documented
+  no-op-on-*call* contract; a 400 from a non-search model is the provider's,
+  not a wairu masking bug).
+
+  **Critical fix (user-reported, `6af6f59`):** `wairu run` returned a
+  hardcoded dev echo ("I received your message: '…'. How can I assist you
+  further?") for every message — the REPL was swallowing *all* provider/chat
+  errors (a real 401 auth failure, unknown model, network) into a
+  `logger.warning` and falling through to `_simple_response`. Reproduced
+  with `--provider openrouter --model qwen/qwen3-14b`; confirmed the
+  provider/key were fine and the fault was wairu masking the error. Now the
+  REPL surfaces the real cause + a `--debug` hint, the stub only appears
+  (clearly labelled) when no LLM is configured at all, and the fly loop
+  aborts loudly on a missing LLM instead of emitting silent empty
+  iterations. Verified end-to-end by driving the real `_run_cognitive_cycle`
+  against a dummy key (now shows the 401) + 2 regression tests. This is a
+  reminder that the whole test corpus is mock-based — **an end-to-end smoke
+  against a live provider belongs in the next slice.**
+
+  Final state: wairu **1771 passed, 5 skipped**, ruff zero findings,
+  coverage ~81%; llmcore native-search + moderation suites green.
+  Flagship tally now: F3 complete; F1 **Full**; F2/F4/F5/F6/F7/F8/F10/F11
+  at MVP; F12 cost + multimodal halves both done; **F9 the only F-card not
+  started** (its llmcore native-search dependency is now in place). Next:
+  a live-provider smoke test (guard against this class of bug), F9
+  deep-research v2, and the F4 Darwin-by-default cutover decision (yours).
