@@ -467,10 +467,14 @@ retrieval_config = {}
 # -----------------------------------------------------------------------------
 # MCP Servers (Model Context Protocol tool bridges, F1)
 # -----------------------------------------------------------------------------
-# Each [wairu.mcp.servers.<name>] block launches one MCP server as a stdio
-# subprocess and exposes its tools on the agent tool bus (REPL and fly) under
-# the name "<name>__<tool>". Servers connect lazily on first use; a server
-# that fails to start is skipped with a warning and never breaks a session.
+# Each [wairu.mcp.servers.<name>] block exposes one MCP server's tools on the
+# agent tool bus (REPL and fly) under the name "<name>__<tool>". Servers
+# connect lazily on first use; a server that fails to start is skipped with a
+# warning and never breaks a session.
+#
+# Transport: `transport` is "stdio" (default), "sse", or "http". The stdio
+# transport launches `command`/`args`/`env` as a subprocess; the sse/http
+# transports connect to a running server at `url` (with optional `headers`).
 #
 # Safety: every MCP tool defaults to requires_approval = true with risk level
 # "high". List tool names (bare "tool" or qualified "<name>__<tool>") in
@@ -481,9 +485,11 @@ retrieval_config = {}
 #
 # Example (disabled — uncomment and adjust to enable):
 # [wairu.mcp.servers.semantiscan]
-# # Executable that speaks MCP over stdio.
+# # Transport: "stdio" (default), "sse", or "http".
+# transport = "stdio"
+# # Executable that speaks MCP over stdio (stdio transport only).
 # command = "semantiscan-mcp"
-# # Command-line arguments.
+# # Command-line arguments (stdio transport only).
 # args = []
 # # Extra environment variables (merged over a minimal safe environment).
 # env = {}
@@ -491,6 +497,13 @@ retrieval_config = {}
 # enabled = true
 # # Tool names exempt from HITL approval (risk downgraded to "low").
 # allow = []
+#
+# Example remote server over SSE (or "http" for streamable HTTP):
+# [wairu.mcp.servers.remote]
+# transport = "sse"
+# url = "https://mcp.example.com/sse"
+# headers = { Authorization = "Bearer TOKEN" }
+# allow = ["search"]
 
 # -----------------------------------------------------------------------------
 # Daemon Mode (wairu daemon)

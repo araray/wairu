@@ -724,7 +724,7 @@ def mcp(
     ),
     command_args: Optional[list[str]] = typer.Argument(
         None,
-        help="Server launch command and its arguments (for add). "
+        help="Server launch command and its arguments (for stdio add). "
         "Prefix with -- if the arguments contain dashes.",
     ),
     env: Optional[list[str]] = typer.Option(
@@ -738,13 +738,31 @@ def mcp(
         "--allow",
         help="Tool name exempt from HITL approval (repeatable, for add)",
     ),
+    transport: str = typer.Option(
+        "stdio",
+        "--transport",
+        "-t",
+        help="Transport for add: stdio (default), sse, or http",
+    ),
+    url: Optional[str] = typer.Option(
+        None,
+        "--url",
+        help="Endpoint URL for --transport sse|http (for add)",
+    ),
+    header: Optional[list[str]] = typer.Option(
+        None,
+        "--header",
+        "-H",
+        help="KEY=VALUE HTTP header for sse|http (repeatable, for add)",
+    ),
 ) -> None:
     r"""
     Manage MCP (Model Context Protocol) servers.
 
-    Configured servers are launched over stdio and their tools appear in
-    the REPL and fly sessions as "<name>__<tool>", requiring approval
-    unless allowlisted. Requires the mcp SDK: pip install 'wairu\[mcp]'.
+    Configured servers' tools appear in the REPL and fly sessions as
+    "<name>__<tool>", requiring approval unless allowlisted. Servers may use
+    the stdio transport (a launched subprocess) or connect to a running
+    server over sse/http. Requires the mcp SDK: pip install 'wairu\[mcp]'.
 
     [bold]Actions:[/bold]
         list     Show configured servers and their status
@@ -756,6 +774,7 @@ def mcp(
         wairu mcp
         wairu mcp add semantiscan semantiscan-mcp --allow search
         wairu mcp add files uvx -- mcp-server-filesystem /data
+        wairu mcp add remote --transport sse --url https://host/sse --allow search
         wairu mcp test semantiscan
         wairu mcp remove semantiscan
     """
@@ -769,6 +788,9 @@ def mcp(
         env=env,
         allow=allow,
         config=config_path,
+        transport=transport,
+        url=url,
+        header=header,
     )
 
 

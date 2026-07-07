@@ -4,11 +4,21 @@ MCP client bridge (F1) — expose MCP-server tools on the unified tool bus.
 
 :class:`MCPToolSource` implements the PR-1
 :class:`~wairu.plugins.sources.ToolSource` protocol for one configured MCP
-server.  The MVP scope is the stdio transport only: the server is launched
-as a subprocess (``command`` / ``args`` / ``env`` from config), its tools
-are listed via the MCP ``list_tools`` request and mapped to wairu
+server.  Three client transports are supported (``transport`` in config):
+
+* ``"stdio"`` (default, unchanged) — the server is launched as a subprocess
+  (``command`` / ``args`` / ``env`` from config);
+* ``"sse"`` — an already-running server reached over HTTP+SSE at ``url``
+  (optional ``headers``);
+* ``"http"`` — an already-running server reached over the streamable-HTTP
+  transport at ``url`` (optional ``headers``).
+
+In every case the server's tools are listed via the MCP ``list_tools``
+request and mapped to wairu
 :class:`~wairu.plugins.base.ToolDefinition` objects, and executions go
-through the MCP session's ``call_tool``.
+through the MCP session's ``call_tool``.  Only the transport context manager
+differs between transports; the worker-thread / lazy-connect / timeout /
+teardown model is identical.
 
 Safety defaults: every MCP tool is ``requires_approval=True`` with
 ``risk_level="high"`` unless its name (bare or ``<server>__<tool>``
@@ -31,11 +41,18 @@ warning is emitted and every configured source degrades to no tools
 Config (see ``[wairu.mcp.servers.<name>]`` in ``default_config.toml``)::
 
     [wairu.mcp.servers.semantiscan]
-    command = "semantiscan-mcp"
+    transport = "stdio"     # "stdio" (default) | "sse" | "http"
+    command = "semantiscan-mcp"     # stdio only
     args = []
     env = {}
     enabled = true
     allow = ["search"]      # exempt from approval, risk "low"
+
+    [wairu.mcp.servers.remote]
+    transport = "sse"       # or "http"
+    url = "https://mcp.example.com/sse"
+    headers = { Authorization = "Bearer …" }
+    allow = ["search"]
 """
 
 from __future__ import annotations
@@ -61,23 +78,38 @@ TOOL_NAME_SEPARATOR = "__"
 # Seconds to wait for a server to spawn + initialize + list tools.
 DEFAULT_CONNECT_TIMEOUT = 15.0
 
+# Supported client transports.
+TRANSPORTS = ("stdio", "sse", "http")
+
+# Name of the synthetic read-only tool exposed for a server's MCP resources
+# when ``expose_resources`` is enabled (qualified as ``<server>__read_resource``).
+RESOURCE_TOOL_NAME = "read_resource"
+
 # Emit the "mcp SDK missing" warning only once per process, no matter how
 # many servers are configured.
 _sdk_warning_emitted = False
 
 
-def _load_sdk() -> SimpleNamespace | None:
-    """Import the ``mcp`` SDK lazily.
+def _load_sdk(transport: str = "stdio") -> SimpleNamespace | None:
+    """Import the ``mcp`` SDK lazily for the given transport.
+
+    The core ``ClientSession`` is always imported; the transport-specific
+    entry point (``stdio_client`` / ``sse_client`` / ``streamablehttp_client``)
+    is imported on top so that a server using one transport never requires the
+    others' optional dependencies.
+
+    Args:
+        transport: One of :data:`TRANSPORTS`.
 
     Returns:
-        A namespace with ``ClientSession``, ``StdioServerParameters``,
-        ``stdio_client`` and ``get_default_environment``, or ``None`` (with
-        a single process-wide warning) when the SDK is not installed.
+        A namespace with ``ClientSession`` and the transport's client factory
+        (plus ``StdioServerParameters`` / ``get_default_environment`` for
+        stdio), or ``None`` (with a single process-wide warning) when the SDK
+        or the transport's dependencies are not installed.
     """
     global _sdk_warning_emitted
     try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import get_default_environment, stdio_client
+        from mcp import ClientSession
     except ImportError:
         if not _sdk_warning_emitted:
             _sdk_warning_emitted = True
@@ -86,12 +118,33 @@ def _load_sdk() -> SimpleNamespace | None:
                 "MCP tools are unavailable. Install with: pip install 'wairu[mcp]'"
             )
         return None
-    return SimpleNamespace(
-        ClientSession=ClientSession,
-        StdioServerParameters=StdioServerParameters,
-        stdio_client=stdio_client,
-        get_default_environment=get_default_environment,
-    )
+
+    ns = SimpleNamespace(ClientSession=ClientSession)
+    try:
+        if transport == "sse":
+            from mcp.client.sse import sse_client
+
+            ns.sse_client = sse_client
+        elif transport == "http":
+            from mcp.client.streamable_http import streamablehttp_client
+
+            ns.streamablehttp_client = streamablehttp_client
+        else:  # stdio (default)
+            from mcp import StdioServerParameters
+            from mcp.client.stdio import get_default_environment, stdio_client
+
+            ns.StdioServerParameters = StdioServerParameters
+            ns.stdio_client = stdio_client
+            ns.get_default_environment = get_default_environment
+    except ImportError as e:
+        logger.warning(
+            "MCP %r transport is unavailable (%s) — install the 'mcp' extra "
+            "for this transport: pip install 'wairu[mcp]'",
+            transport,
+            e,
+        )
+        return None
+    return ns
 
 
 # ---------------------------------------------------------------------------
@@ -105,22 +158,34 @@ class MCPServerConfig:
 
     Attributes:
         name: Server name; used as the tool-name prefix (``<name>__<tool>``).
-        command: Executable that speaks MCP over stdio.
-        args: Command-line arguments for ``command``.
+        command: Executable that speaks MCP over stdio (stdio transport only).
+        args: Command-line arguments for ``command`` (stdio transport only).
         env: Extra environment variables (merged over the SDK's safe default
-            environment; values are stringified).
+            environment; values are stringified). Stdio transport only.
         enabled: Whether the server participates in sessions.
         allow: Tool names (bare ``tool`` or qualified ``<name>__<tool>``)
             exempt from HITL approval — downgraded to ``requires_approval=
             False`` / risk ``"low"``.
+        transport: Client transport — ``"stdio"`` (default), ``"sse"`` or
+            ``"http"`` (streamable HTTP).
+        url: Endpoint URL for the ``sse`` / ``http`` transports.
+        headers: Extra HTTP headers for the ``sse`` / ``http`` transports
+            (values stringified).
+        expose_resources: When true, and the server offers MCP resources, a
+            synthetic read-only ``<name>__read_resource`` tool is added so the
+            agent can fetch resource contents by URI. Default false.
     """
 
     name: str
-    command: str
+    command: str = ""
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
     allow: list[str] = field(default_factory=list)
+    transport: str = "stdio"
+    url: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    expose_resources: bool = False
 
     @classmethod
     def from_config(cls, name: str, section: Any) -> MCPServerConfig | None:
@@ -132,15 +197,40 @@ class MCPServerConfig:
 
         Returns:
             The parsed config, or ``None`` (with a warning) when the section
-            is not a mapping or has no usable ``command``.
+            is not a mapping, names an unknown transport, or is missing the
+            key its transport requires (``command`` for stdio, ``url`` for
+            sse/http).
         """
         if not isinstance(section, dict):
             logger.warning("MCP server %r skipped: config section is not a table", name)
             return None
-        command = section.get("command")
-        if not isinstance(command, str) or not command.strip():
-            logger.warning("MCP server %r skipped: missing or empty 'command'", name)
+
+        raw_transport = section.get("transport", "stdio")
+        transport = str(raw_transport).strip().lower() if raw_transport else "stdio"
+        if transport not in TRANSPORTS:
+            logger.warning(
+                "MCP server %r skipped: unknown transport %r (expected one of %s)",
+                name,
+                transport,
+                ", ".join(TRANSPORTS),
+            )
             return None
+
+        raw_command = section.get("command")
+        command = raw_command.strip() if isinstance(raw_command, str) else ""
+        raw_url = section.get("url")
+        url = raw_url.strip() if isinstance(raw_url, str) else ""
+
+        if transport == "stdio":
+            if not command:
+                logger.warning("MCP server %r skipped: missing or empty 'command'", name)
+                return None
+        else:  # sse / http
+            if not url:
+                logger.warning(
+                    "MCP server %r skipped: %r transport requires a 'url'", name, transport
+                )
+                return None
 
         raw_args = section.get("args", [])
         args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
@@ -150,16 +240,27 @@ class MCPServerConfig:
             {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
         )
 
+        raw_headers = section.get("headers", {})
+        headers = (
+            {str(k): str(v) for k, v in raw_headers.items()}
+            if isinstance(raw_headers, dict)
+            else {}
+        )
+
         raw_allow = section.get("allow", [])
         allow = [str(t) for t in raw_allow] if isinstance(raw_allow, list) else []
 
         return cls(
             name=str(name),
-            command=command.strip(),
+            command=command,
             args=args,
             env=env,
             enabled=bool(section.get("enabled", True)),
             allow=allow,
+            transport=transport,
+            url=url,
+            headers=headers,
+            expose_resources=bool(section.get("expose_resources", False)),
         )
 
 
@@ -472,7 +573,7 @@ class MCPToolSource:
             if self._state in ("failed", "closed"):
                 return False
 
-            sdk = _load_sdk()
+            sdk = _load_sdk(self._server.transport)
             if sdk is None:
                 self._state = "failed"
                 return False
@@ -520,29 +621,52 @@ class MCPToolSource:
         self._loop = loop
         self._thread = thread
 
+    def _build_transport(self, sdk: SimpleNamespace) -> Any:
+        """Build the (not-yet-entered) transport context manager for config.
+
+        Only the transport differs between ``stdio`` / ``sse`` / ``http``;
+        the caller enters it and drives a :class:`ClientSession` identically.
+        """
+        transport = self._server.transport
+        if transport == "sse":
+            return sdk.sse_client(
+                url=self._server.url,
+                headers=self._server.headers or None,
+            )
+        if transport == "http":
+            return sdk.streamablehttp_client(
+                url=self._server.url,
+                headers=self._server.headers or None,
+            )
+        # stdio (default)
+        env: dict[str, str] | None = None
+        if self._server.env:
+            env = dict(sdk.get_default_environment())
+            env.update(self._server.env)
+        params = sdk.StdioServerParameters(
+            command=self._server.command,
+            args=list(self._server.args),
+            env=env,
+        )
+        return sdk.stdio_client(params)
+
     async def _session_task(self, sdk: SimpleNamespace) -> None:
         """Own the transport + session for their whole lifetime (one task).
 
-        The anyio scopes inside ``stdio_client`` must be entered and exited
-        by the same task, so this task connects, lists tools, signals
+        The anyio scopes inside the transport client must be entered and
+        exited by the same task, so this task connects, lists tools, signals
         readiness, then parks on a close event until :meth:`close`.
         """
         self._close_event = asyncio.Event()
         try:
-            env: dict[str, str] | None = None
-            if self._server.env:
-                env = dict(sdk.get_default_environment())
-                env.update(self._server.env)
-            params = sdk.StdioServerParameters(
-                command=self._server.command,
-                args=list(self._server.args),
-                env=env,
-            )
-            async with sdk.stdio_client(params) as (read_stream, write_stream):
+            async with self._build_transport(sdk) as streams:
+                # stdio/sse yield (read, write); streamable-http yields a
+                # third get-session-id callback we don't need.
+                read_stream, write_stream = streams[0], streams[1]
                 async with sdk.ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     listing = await session.list_tools()
-                    self._definitions = [
+                    definitions = [
                         mcp_tool_to_definition(
                             self._server,
                             t,
@@ -553,6 +677,7 @@ class MCPToolSource:
                         for t in (getattr(listing, "tools", None) or [])
                     ]
                     self._session = session
+                    self._definitions = definitions
                     self._ready.set()
                     await self._close_event.wait()
         except Exception as e:
@@ -654,7 +779,8 @@ class MCPToolSource:
 
     def __repr__(self) -> str:
         return (
-            f"<MCPToolSource server={self._server.name!r} state={self._state!r} "
+            f"<MCPToolSource server={self._server.name!r} "
+            f"transport={self._server.transport!r} state={self._state!r} "
             f"tools={len(self._definitions)}>"
         )
 

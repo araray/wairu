@@ -11,8 +11,12 @@ Manage MCP (Model Context Protocol) servers:
 Usage:
     wairu mcp [list]
     wairu mcp add <name> <command> [args...] [--env K=V] [--allow tool]
+    wairu mcp add <name> --transport sse|http --url <url> [--header K=V]
     wairu mcp remove <name>
     wairu mcp test <name>
+    wairu mcp resources <name> [--read <uri>]
+    wairu mcp prompts <name>
+    wairu mcp serve [--allow tool[,tool]] [--sse|--http HOST:PORT]
 
 Config writes are TEXT-LEVEL edits of the ``[wairu.mcp.servers.<name>]``
 table: the rest of the user config file — including comments and layout —
@@ -51,30 +55,56 @@ def mcp_command(
     env: Optional[list[str]] = None,
     allow: Optional[list[str]] = None,
     config: Optional[Path] = None,
+    transport: str = "stdio",
+    url: Optional[str] = None,
+    header: Optional[list[str]] = None,
 ) -> None:
     """Manage MCP servers.
 
     Args:
         action: Action to perform (list, add, remove, test).
         name: Server name (for add/remove/test).
-        command_args: Launch command followed by its arguments (for add).
-        env: ``KEY=VALUE`` environment entries (for add).
+        command_args: Launch command followed by its arguments (stdio add).
+        env: ``KEY=VALUE`` environment entries (stdio add).
         allow: Tool names exempt from approval (for add).
         config: Optional explicit config file (used by list/test).
+        transport: Client transport for add — ``stdio`` (default), ``sse`` or
+            ``http``.
+        url: Endpoint URL for the ``sse`` / ``http`` transports (add).
+        header: ``KEY=VALUE`` HTTP header entries for sse/http (add).
     """
     action = action.lower()
 
     if action == "list":
         _list_servers(config)
     elif action == "add":
-        if not name or not command_args:
+        transport = (transport or "stdio").lower()
+        if not name:
+            console.print("[red]Error: server name required for 'add'[/red]")
+            raise typer.Exit(1)
+        if transport == "stdio" and not command_args:
             console.print("[red]Error: server name and command required for 'add'[/red]")
             console.print(
                 "[dim]Usage: wairu mcp add <name> <command> \\[args...] "
                 "\\[--env K=V] \\[--allow tool][/dim]"
             )
             raise typer.Exit(1)
-        _add_server(name, command_args, env or [], allow or [])
+        if transport in ("sse", "http") and not url:
+            console.print(f"[red]Error: --url is required for --transport {transport}[/red]")
+            console.print(
+                "[dim]Usage: wairu mcp add <name> --transport "
+                f"{transport} --url <url> \\[--header K=V][/dim]"
+            )
+            raise typer.Exit(1)
+        _add_server(
+            name,
+            command_args or [],
+            env or [],
+            allow or [],
+            transport=transport,
+            url=url or "",
+            header_entries=header or [],
+        )
     elif action == "remove":
         if not name:
             console.print("[red]Error: server name required for 'remove'[/red]")
@@ -127,14 +157,18 @@ def _list_servers(config: Optional[Path]) -> None:
     table = Table(title="MCP Servers")
     table.add_column("Name", style="cyan", no_wrap=True)
     table.add_column("Status", no_wrap=True)
-    table.add_column("Command")
+    table.add_column("Transport", no_wrap=True)
+    table.add_column("Endpoint")
     table.add_column("Allowed tools")
 
     for server in servers:
         status = "[green]enabled[/green]" if server.enabled else "[dim]disabled[/dim]"
-        command = " ".join([server.command, *server.args])
+        if server.transport == "stdio":
+            endpoint = " ".join([server.command, *server.args])
+        else:
+            endpoint = server.url
         allowed = ", ".join(server.allow) if server.allow else "[dim]none (all HITL)[/dim]"
-        table.add_row(server.name, status, command, allowed)
+        table.add_row(server.name, status, server.transport, endpoint, allowed)
 
     console.print(table)
 
@@ -155,14 +189,25 @@ def _format_server_block(
     args: list[str],
     env: dict[str, str],
     allow: list[str],
+    transport: str = "stdio",
+    url: str = "",
+    headers: Optional[dict[str, str]] = None,
 ) -> str:
     """Render one ``[wairu.mcp.servers.<name>]`` table as TOML text."""
     lines = [f"[wairu.mcp.servers.{name}]"]
-    lines.append(f"command = {_toml_str(command)}")
-    lines.append(f"args = [{', '.join(_toml_str(a) for a in args)}]")
-    if env:
-        pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in env.items())
-        lines.append(f"env = {{ {pairs} }}")
+    if transport and transport != "stdio":
+        lines.append(f"transport = {_toml_str(transport)}")
+    if transport in ("sse", "http"):
+        lines.append(f"url = {_toml_str(url)}")
+        if headers:
+            pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in headers.items())
+            lines.append(f"headers = {{ {pairs} }}")
+    else:
+        lines.append(f"command = {_toml_str(command)}")
+        lines.append(f"args = [{', '.join(_toml_str(a) for a in args)}]")
+        if env:
+            pairs = ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in env.items())
+            lines.append(f"env = {{ {pairs} }}")
     lines.append("enabled = true")
     lines.append(f"allow = [{', '.join(_toml_str(t) for t in allow)}]")
     return "\n".join(lines) + "\n"
@@ -229,6 +274,9 @@ def _add_server(
     command_args: list[str],
     env_entries: list[str],
     allow: list[str],
+    transport: str = "stdio",
+    url: str = "",
+    header_entries: Optional[list[str]] = None,
 ) -> None:
     """Add (or replace) a server block in the user config."""
     if not _NAME_RE.match(name):
@@ -238,14 +286,30 @@ def _add_server(
         )
         raise typer.Exit(1)
 
-    env = _parse_env_entries(env_entries)
-    command, *args = command_args
+    if transport not in ("stdio", "sse", "http"):
+        console.print(
+            f"[red]Error: invalid --transport {transport!r} "
+            "(expected stdio, sse or http)[/red]"
+        )
+        raise typer.Exit(1)
+
+    command = ""
+    args: list[str] = []
+    env: dict[str, str] = {}
+    headers: dict[str, str] = {}
+    if transport == "stdio":
+        env = _parse_env_entries(env_entries)
+        command, *args = command_args
+    else:
+        headers = _parse_env_entries(header_entries or [])
 
     path = _user_config_path()
     text = path.read_text() if path.exists() else ""
 
     text, replaced = _remove_server_block(text, name)
-    block = _format_server_block(name, command, args, env, allow)
+    block = _format_server_block(
+        name, command, args, env, allow, transport=transport, url=url, headers=headers
+    )
     if text and not text.endswith("\n"):
         text += "\n"
     if text:
@@ -310,8 +374,13 @@ async def _test_server(name: str, config: Optional[Path]) -> None:
         )
         raise typer.Exit(1)
 
+    endpoint = (
+        " ".join([server.command, *server.args])
+        if server.transport == "stdio"
+        else f"{server.transport} {server.url}"
+    )
     console.print(f"Connecting to MCP server [cyan]{name}[/cyan] "
-                  f"([dim]{' '.join([server.command, *server.args])}[/dim]) ...")
+                  f"([dim]{endpoint}[/dim]) ...")
 
     source = MCPToolSource(server)
     try:
