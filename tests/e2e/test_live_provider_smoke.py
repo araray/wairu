@@ -1,0 +1,239 @@
+# tests/e2e/test_live_provider_smoke.py
+"""
+Live remote-provider end-to-end smoke test (plan §5, "live-provider smoke").
+
+Drives wairu *for real* — no mocks — against a **remote** LLM provider, along
+both user-facing chat paths:
+
+* **headless** — the ``wairu -p "…" --output-format json`` one-shot turn
+  (:mod:`wairu.cli.commands.print_cmd`), run as a real subprocess;
+* **REPL** — :class:`wairu.repl.session.REPLSession` wired the way
+  ``wairu run`` wires it (``_load_config`` → ``_init_plugins_and_dispatcher``),
+  then one real ``_run_cognitive_cycle`` turn.
+
+Why this exists: the whole corpus is mock-based, and a mock-only suite once
+shipped green while the REPL was silently swallowing a real **401** and
+returning a hardcoded dev echo ("I received your message: …") for every
+message (fixed in ``6af6f59``). Mocks cannot catch that class of bug — only a
+real provider call can. So this test's core assertions are *regression
+guards*: the answer must be a genuine model reply, NOT
+
+* the dev stub echo (``"I received your message"``),
+* the "no LLM configured" placeholder
+  (:meth:`REPLSession._simple_response`), nor
+* the "request to the model failed" error string
+  (:meth:`REPLSession._format_llm_error`).
+
+Guardrails:
+
+* marked ``live_llm`` (registered in ``pyproject.toml``); the nightly job
+  selects it with ``-m live_llm``.
+* **module-level skip** unless a usable remote provider's API key is set, so
+  the normal ``pytest tests/`` suite is untouched (it skips politely with no
+  key). The provider is read from ``WAIRU_SMOKE_PROVIDER`` (default
+  ``deepseek``) and the model from ``WAIRU_SMOKE_MODEL`` (default
+  ``deepseek-chat``).
+* **REMOTE providers only.** This test NEVER uses or starts Ollama — local
+  inference runs on the user's desktop and starting it is harmful. Only the
+  remote providers in :data:`PROVIDER_API_KEY_ENV` are recognised; anything
+  else (including ``ollama``) simply skips.
+
+Content assertions are kept loose (non-empty, not-a-stub, not-an-error)
+because model output is nondeterministic — we assert a *real* answer was
+produced, not any exact wording.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+#: Remote providers this smoke test knows how to reach, mapped to the env var
+#: that carries their API key. Deliberately a closed allowlist of REMOTE
+#: providers — Ollama and other local backends are intentionally absent so the
+#: test can never drive local inference.
+PROVIDER_API_KEY_ENV: dict[str, str] = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+}
+
+#: Provider/model under test, overridable via env for the nightly matrix.
+SMOKE_PROVIDER = os.environ.get("WAIRU_SMOKE_PROVIDER", "deepseek").strip().lower()
+SMOKE_MODEL = os.environ.get("WAIRU_SMOKE_MODEL", "deepseek-chat").strip()
+
+#: A short prompt whose answer is trivially non-empty for any working model.
+SMOKE_PROMPT = "Reply with exactly the word PONG and nothing else."
+
+
+def _skip_reason() -> str | None:
+    """Why to skip, or ``None`` when a real remote provider call is possible."""
+    if SMOKE_PROVIDER not in PROVIDER_API_KEY_ENV:
+        return (
+            f"WAIRU_SMOKE_PROVIDER={SMOKE_PROVIDER!r} is not a recognised remote "
+            f"provider (known: {', '.join(sorted(PROVIDER_API_KEY_ENV))}); "
+            "this smoke test never uses local inference (e.g. Ollama)"
+        )
+    key_env = PROVIDER_API_KEY_ENV[SMOKE_PROVIDER]
+    if not os.environ.get(key_env):
+        return f"{key_env} is not set — no live {SMOKE_PROVIDER} provider available"
+    return None
+
+
+_SKIP_REASON = _skip_reason()
+
+pytestmark = [
+    pytest.mark.live_llm,
+    pytest.mark.skipif(_SKIP_REASON is not None, reason=_SKIP_REASON or ""),
+]
+
+
+# --------------------------------------------------------------------------- #
+# Regression guards — the whole point of this test.
+# --------------------------------------------------------------------------- #
+
+#: Substrings that mark a NON-answer (a stub echo or a surfaced error), any of
+#: which means the provider call did not really succeed. Kept in sync with the
+#: literals in ``print_cmd``/``session.py``.
+_STUB_OR_ERROR_MARKERS: tuple[str, ...] = (
+    "I received your message",  # historical dev echo (the shipped bug)
+    "No language model is configured",  # _simple_response stub
+    "The request to the model failed",  # _format_llm_error surface
+)
+
+
+def _assert_real_answer(text: object, *, context: str) -> None:
+    """Assert *text* is a genuine, non-empty model reply — not a stub/error."""
+    assert isinstance(text, str), f"{context}: response is not a string: {text!r}"
+    stripped = text.strip()
+    assert stripped, f"{context}: response is empty"
+    for marker in _STUB_OR_ERROR_MARKERS:
+        assert marker not in text, (
+            f"{context}: response is a stub/error, not a real answer "
+            f"(contains {marker!r}): {text!r}"
+        )
+
+
+def _wairu_executable() -> str:
+    """Locate the ``wairu`` console script for the current interpreter.
+
+    Prefers the script next to ``sys.executable`` (the test venv), falling back
+    to ``PATH``. Skips if neither exists rather than failing.
+    """
+    candidate = Path(sys.executable).parent / "wairu"
+    if candidate.exists():
+        return str(candidate)
+    found = shutil.which("wairu")
+    if found:
+        return found
+    pytest.skip("`wairu` console script not found next to the interpreter or on PATH")
+
+
+def _parse_headless_json(stdout: str) -> dict:
+    """Extract the single headless JSON payload from mixed stdout.
+
+    ``print_cmd`` prints exactly one ``json.dumps`` object, but banners/logs may
+    share stdout, so pick the last line that parses to a dict carrying the
+    ``response`` key.
+    """
+    payload: dict | None = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict) and "response" in obj:
+            payload = obj
+    assert payload is not None, f"no headless JSON with a 'response' key on stdout:\n{stdout}"
+    return payload
+
+
+# --------------------------------------------------------------------------- #
+# (a) Headless path: `wairu -p … --output-format json` as a real subprocess.
+# --------------------------------------------------------------------------- #
+
+
+def test_headless_live_provider_smoke() -> None:
+    """`wairu -p` produces a real remote-provider answer in JSON mode."""
+    exe = _wairu_executable()
+    cmd = [
+        exe,
+        "-p",
+        SMOKE_PROMPT,
+        "--provider",
+        SMOKE_PROVIDER,
+        "--model",
+        SMOKE_MODEL,
+        "--output-format",
+        "json",
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        # Inherit the loaded API keys; force a TTY-less stdin so the prompt is
+        # taken literally (never read from a piped stdin).
+        stdin=subprocess.DEVNULL,
+        env=os.environ.copy(),
+    )
+    assert proc.returncode == 0, (
+        f"wairu -p exited {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    payload = _parse_headless_json(proc.stdout)
+    _assert_real_answer(payload.get("response"), context="headless -p")
+
+
+# --------------------------------------------------------------------------- #
+# (b) REPL path: the same seams `wairu run` wires, one real cognitive cycle.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_repl_live_provider_smoke() -> None:
+    """A real ``_run_cognitive_cycle`` turn returns a genuine remote answer."""
+    from wairu.repl.session import REPLSession
+
+    session = REPLSession(
+        provider=SMOKE_PROVIDER,
+        model=SMOKE_MODEL,
+        enable_tui=False,
+    )
+
+    # Wire exactly the seams `wairu run` uses to enable real chat + tools:
+    # _load_config builds the live LLMCore (sets self._llmcore), and
+    # _init_plugins_and_dispatcher builds the ToolDispatcher on top of it.
+    await session._load_config()
+    assert session._llmcore is not None, (
+        "LLMCore failed to initialise for a configured remote provider "
+        f"({SMOKE_PROVIDER}/{SMOKE_MODEL})"
+    )
+    await session._init_plugins_and_dispatcher()
+
+    try:
+        reply = await session._run_cognitive_cycle("Reply with the word PONG.")
+        _assert_real_answer(reply, context="REPL _run_cognitive_cycle")
+    finally:
+        # Minimal, best-effort teardown (we deliberately skip full
+        # initialize()/cleanup(), which touch on-disk session state).
+        registry = session._plugin_registry
+        if registry is not None:
+            try:
+                await registry.notify_session_end(session.session_id)
+                await registry.shutdown()
+            except Exception:  # teardown must never fail the test
+                pass
+        llmcore = session._llmcore
+        if llmcore is not None:
+            try:
+                await llmcore.close()
+            except Exception:  # teardown must never fail the test
+                pass
