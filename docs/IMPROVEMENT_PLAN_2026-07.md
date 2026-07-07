@@ -193,7 +193,7 @@ Blast radius: 🟦 wairu-only · 🟨 cross-repo · 🟥 shared-lib (conservativ
 > **F1** MCP client · **F2+F3 MVP** streaming REPL + WAIRU.md/diff preview ·
 > **F6** long-term memory (the beyond-parity differentiator).
 
-### F1 — MCP everywhere (client + server) — M 🟦 — 🟡 Client MVP done (2026-07-05, `084a7b0`+`6b06c1a`+`b0229de`+`438b346`+`2e6a134`+`e3253cb`)
+### F1 — MCP everywhere (client + server) — M 🟦 — ✅ Full done (2026-07-06, client MVP `084a7b0`+`6b06c1a`+`b0229de`+`438b346`+`2e6a134`+`e3253cb`; full `1fd28d6`+`da5f5c5`+`dae0e55`+`fd75ce6`)
 
 > **Status note (2026-07-05):** stdio client shipped — `MCPToolSource` on the
 > PR-1 tool bus (dedicated worker thread per server; lazy connect off the
@@ -201,8 +201,20 @@ Blast radius: 🟦 wairu-only · 🟨 cross-repo · 🟥 shared-lib (conservativ
 > `[wairu.mcp.servers.*]` config wired into fly + REPL dispatchers,
 > `wairu mcp list/add/remove/test` (comment-preserving config splicing), tools
 > default `requires_approval`/high with per-server allowlist downgrade, e2e
-> stdio smoke against an in-repo FastMCP echo server. Still open: SSE/HTTP
-> transports, MCP resources/prompts, `wairu mcp serve` server mode.
+> stdio smoke against an in-repo FastMCP echo server.
+>
+> **Status note (2026-07-06) — Full complete:** SSE/HTTP client transports
+> (`transport = "stdio"|"sse"|"http"` + `url`/`headers`; only the transport
+> context manager differs — same worker-thread/lazy-connect/timeout/teardown;
+> `wairu mcp add --transport/--url/--header`). MCP resources/prompts consumed:
+> `MCPToolSource.list_resources/read_resource/list_prompts`, surfaced via
+> `wairu mcp resources [--read]` / `wairu mcp prompts` and, gated behind
+> per-server `expose_resources`, a synthetic read-only `<name>__read_resource`
+> agent tool. Server mode `wairu mcp serve` (new `plugins/mcp_server.py`)
+> wraps the plugin registry's tools in FastMCP (stdio default; `--sse`/`--http
+> HOST:PORT`); with no interactive HITL it exposes ONLY risk `"low"` tools by
+> default, withholding mutating tools unless named via `--allow` /
+> `[wairu.mcp.serve]` `allow`. All new behaviours default off/conservative.
 
 **Delivers:** `wairu mcp add/list/remove`; any MCP server's tools appear in
 REPL/fly with HITL approval. Day one, semantiscan's 14+ tools (memory,
