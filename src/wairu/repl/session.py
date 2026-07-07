@@ -162,6 +162,13 @@ class REPLSession:
         # F2: live renderer for the turn currently streaming (if any); the
         # dispatcher's on_token/on_tool_activity callbacks route to it.
         self._stream_renderer: Optional[StreamRenderer] = None
+        # F2 "Full": optional full-screen (Textual) TUI bridge.  Default
+        # ``None`` keeps the terminal REPL byte-for-byte unchanged.  When the
+        # Textual app installs a bridge via :meth:`attach_ui`, the streaming
+        # token / tool-activity / approval / final-message / usage / todo /
+        # darwin-line paths route into its widgets instead of the rich console
+        # and the transient ``StreamRenderer`` is suppressed.
+        self._ui: Optional[Any] = None
         # F3: project context (WAIRU.md) block, computed once at session
         # start and appended to every system prompt.
         self._project_context_block: str = ""
@@ -381,6 +388,19 @@ class REPLSession:
             "count": len(self._pending_attachments),
         }
 
+    def attach_ui(self, ui: Optional[Any]) -> None:
+        """Install (or clear) a full-screen TUI bridge (F2 "Full").
+
+        The bridge receives this session's streaming events instead of the
+        rich console:  ``token(delta)``, ``tool_activity(name, args, status)``,
+        ``async approve(tool_def, args, context) -> bool``,
+        ``assistant_message(text)``, ``error(text)``, ``usage(footer)``,
+        ``todos(items)`` and ``system(markup)``.  Passing ``None`` restores the
+        default terminal behavior.  Opt-in and separate from ``enable_tui``
+        (which still controls whether streaming callbacks are wired at all).
+        """
+        self._ui = ui
+
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
         try:
@@ -414,9 +434,12 @@ class REPLSession:
         # decision differs from the current model). Prints a subtle note.
         route = self._maybe_route(message)
 
-        # Live thinking/streaming indicator if TUI enabled (F2).
+        # Live thinking/streaming indicator if TUI enabled (F2).  The Textual
+        # bridge (F2 "Full") owns its own live region, so the rich
+        # ``StreamRenderer`` is suppressed when a bridge is attached — tokens
+        # still stream, but into the bridge's widgets (see ``_on_stream_token``).
         renderer: Optional[StreamRenderer] = None
-        if self.enable_tui:
+        if self.enable_tui and self._ui is None:
             renderer = StreamRenderer()
             self._stream_renderer = renderer
             renderer.start()
@@ -437,7 +460,10 @@ class REPLSession:
 
             # Display response
             if response:
-                display_assistant_message(response)
+                if self._ui is not None:
+                    self._ui.assistant_message(response)
+                else:
+                    display_assistant_message(response)
                 self._record_turn("assistant", response)
 
             # F12: dim per-turn usage footer + one-shot budget warnings.
@@ -449,7 +475,10 @@ class REPLSession:
         except Exception as e:
             if renderer is not None:
                 renderer.stop()
-            display_error(f"Agent error: {e}")
+            if self._ui is not None:
+                self._ui.error(f"Agent error: {e}")
+            else:
+                display_error(f"Agent error: {e}")
             logger.exception("Error in cognitive cycle")
         finally:
             self._stream_renderer = None
@@ -853,12 +882,18 @@ class REPLSession:
             data = await plugin.todo_read()
             todos = data.get("todos") if isinstance(data, dict) else None
             if todos:
-                console.print(create_todo_panel(todos))
+                if self._ui is not None:
+                    self._ui.todos(todos)
+                else:
+                    console.print(create_todo_panel(todos))
         except Exception as e:
             logger.debug(f"Todo panel skipped: {e}")
 
     def _on_stream_token(self, delta: str) -> None:
         """Dispatcher ``on_token`` callback → route to the active renderer (F2)."""
+        if self._ui is not None:
+            self._ui.token(delta)
+            return
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.on_token(delta)
@@ -868,6 +903,9 @@ class REPLSession:
         # F6: remember which tools ran this session (episodic capture).
         if tool_name:
             self._tools_used.add(str(tool_name))
+        if self._ui is not None:
+            self._ui.tool_activity(tool_name, arguments, status)
+            return
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.tool_activity(tool_name, arguments, status)
@@ -889,8 +927,11 @@ class REPLSession:
         approval question is not overdrawn by the spinner/stream (F2).
         For mutating file tools the dispatcher passes an
         ``ApprovalContext`` whose diff preview is rendered above the
-        prompt (F3).
+        prompt (F3).  When a full-screen TUI bridge is attached (F2 "Full")
+        the approval is delegated to it (rendered as a modal) instead.
         """
+        if self._ui is not None:
+            return await self._ui.approve(tool_def, arguments, context)
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.pause()
@@ -1140,7 +1181,10 @@ class REPLSession:
             return None
 
         note = "forced" if self.active_engine == "darwin" else "complex turn"
-        console.print(f"[dim]{note} → darwin engine[/dim]")
+        if self._ui is not None:
+            self._ui.system(f"[dim]{note} → darwin engine[/dim]")
+        else:
+            console.print(f"[dim]{note} → darwin engine[/dim]")
         final_message: Optional[str] = None
         final_error: Optional[str] = None
         async for update in stream_cognitive_updates(
@@ -1155,7 +1199,10 @@ class REPLSession:
         ):
             line = format_darwin_stream_line(update)
             if line:
-                console.print(line)
+                if self._ui is not None:
+                    self._ui.system(line)
+                else:
+                    console.print(line)
             if update.get("is_final"):
                 final_error = update.get("error")
                 final_message = str(update.get("message") or "")
@@ -1329,6 +1376,13 @@ class REPLSession:
                 return
             self._tokens_used += tally.turn_total_tokens
             footer = format_usage_footer(tally, self._turn_count)
+            if self._ui is not None:
+                if footer:
+                    self._ui.usage(footer)
+                if self._budget_watcher is not None:
+                    for message in self._budget_watcher.check(tally):
+                        self._ui.system(f"[yellow]⚠ {message}[/yellow]")
+                return
             if footer:
                 console.print(f"[dim]{footer}[/dim]")
             if self._budget_watcher is not None:
