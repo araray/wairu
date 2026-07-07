@@ -377,6 +377,12 @@ class AutonomousSession:
         self._darwin_unavailable_reason: Optional[str] = None
         self._darwin_pending_tool_approval: list[dict[str, Any]] = []
         self._darwin_registered_tool_count = 0
+        # F9: raw structured tool results captured at the bridged-handler
+        # boundary, keyed by tool name (FIFO), before llmcore stringifies and
+        # truncates them into the iteration summaries.  Reattached to the
+        # tool-execution records so source extraction works on the Darwin
+        # engine (see _record_darwin_tool_result).
+        self._darwin_tool_results: dict[str, list[Any]] = {}
         self._darwin_observability: Optional[Any] = None
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
@@ -1599,10 +1605,52 @@ class AutonomousSession:
             # F3: post_tool hook gets a result summary; exit ignored.
             await self._run_darwin_post_tool_hook(tool_def, result)
             if result.get("success"):
-                return result.get("result")
+                structured = result.get("result")
+                # F9: stash the raw structured result here, the one place it is
+                # still a dict.  llmcore's ToolManager wraps the return value as
+                # str(result) (then truncates it) before it reaches the
+                # iteration summaries, which erases the shape source extraction
+                # needs — so reattach it when building the tool-exec records.
+                self._record_darwin_tool_result(tool_def.name, structured)
+                return structured
             raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
 
         return handler
+
+    def _reset_darwin_tool_results(self) -> None:
+        """Drop any buffered raw tool results before a fresh Darwin run/stream."""
+        self._darwin_tool_results = {}
+
+    def _record_darwin_tool_result(self, tool_name: str, result: Any) -> None:
+        """Buffer a Darwin tool's raw structured result for later reattachment.
+
+        Appended FIFO per tool name and consumed by
+        :meth:`_take_darwin_tool_result` when building tool-execution records,
+        so the records carry the dict shape (matching the lite engine) that F9
+        source extraction needs.  Bounded so a long run can't grow it without
+        limit.
+        """
+        name = str(tool_name or "").strip()
+        if not name:
+            return
+        buffer = getattr(self, "_darwin_tool_results", None)
+        if buffer is None:
+            buffer = {}
+            self._darwin_tool_results = buffer
+        bucket = buffer.setdefault(name, [])
+        bucket.append(result)
+        if len(bucket) > 50:
+            del bucket[:-50]
+
+    def _take_darwin_tool_result(self, tool_name: str) -> Any:
+        """Pop the oldest buffered raw result for *tool_name* (FIFO), else ``None``."""
+        buffer = getattr(self, "_darwin_tool_results", None)
+        if not buffer:
+            return None
+        bucket = buffer.get(str(tool_name or "").strip())
+        if not bucket:
+            return None
+        return bucket.pop(0)
 
     async def _run_darwin_pre_tool_hook(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
         """Run the ``pre_tool`` hook for a Darwin-dispatched tool (F3).
@@ -2044,6 +2092,7 @@ class AutonomousSession:
 
         try:
             self._darwin_pending_tool_approval = []
+            self._reset_darwin_tool_results()
             run_kwargs: dict[str, Any] = {
                 "goal": self.goal,
                 "context": prompt_augmentation or None,
@@ -2242,6 +2291,7 @@ class AutonomousSession:
                 logger.debug("Darwin streaming state creation failed: %s", e)
 
         self._darwin_pending_tool_approval = []
+        self._reset_darwin_tool_results()
         stream = stream_cognitive_updates(
             self._darwin_manager,
             agent_state=self._agent_state,
@@ -2339,8 +2389,18 @@ class AutonomousSession:
                 "arguments": {},
                 "success": not bool(error),
             }
-            if observation:
-                record["error" if error else "result"] = str(observation)
+            if error:
+                if observation:
+                    record["error"] = str(observation)
+            else:
+                # F9: reattach the raw structured result captured at the bridged
+                # handler so source extraction works on the streaming Darwin
+                # path too; the summarized observation is only a string.
+                structured = self._take_darwin_tool_result(str(action))
+                if structured is not None:
+                    record["result"] = structured
+                elif observation:
+                    record["result"] = str(observation)
             tools_executed.append(record)
 
         result: dict[str, Any] = {
@@ -2547,7 +2607,12 @@ class AutonomousSession:
             if is_error:
                 record["error"] = content
             else:
-                record["result"] = content
+                # F9: prefer the raw structured result captured at the bridged
+                # handler (a dict source extraction understands) over llmcore's
+                # truncated str(result) content; fall back to content when no
+                # structured result was buffered for this tool.
+                structured = self._take_darwin_tool_result(tool_name)
+                record["result"] = structured if structured is not None else content
 
             if "truncated" in tool_result:
                 record["truncated"] = bool(tool_result["truncated"])

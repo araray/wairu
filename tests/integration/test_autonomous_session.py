@@ -716,6 +716,97 @@ class TestDarwinExecutionEngine:
         ]
         assert result["darwin_iteration_summaries"][0]["action"]["name"] == "inspect_file"
 
+    def test_darwin_tools_executed_reattaches_structured_result(self, darwin_session):
+        """A buffered raw tool result is reattached as the record's dict result.
+
+        llmcore stringifies (and truncates) tool results into the iteration
+        summaries, so ``tool_result.content`` is only a str.  The bridged
+        handler stashes the raw dict; ``_darwin_tools_executed`` must reattach
+        it so F9 source extraction (which needs a dict) works on Darwin.
+        """
+        search_result = {
+            "results": [
+                {"title": "A", "url": "http://a.com/1", "snippet": "sa"},
+            ]
+        }
+        darwin_session._record_darwin_tool_result("web_search", search_result)
+
+        summaries = [
+            {
+                "iteration_number": 1,
+                "action": {"name": "web_search", "arguments": {"query": "q"}},
+                "tool_result": {
+                    "content": "{'results': [{'title': 'A', 'url': 'http://a.co...",
+                    "is_error": False,
+                    "execution_success": True,
+                },
+            }
+        ]
+        records = darwin_session._darwin_tools_executed(summaries)
+        assert records[0]["result"] == search_result
+        # The buffer is consumed FIFO, so a second build falls back to content.
+        records2 = darwin_session._darwin_tools_executed(summaries)
+        assert isinstance(records2[0]["result"], str)
+
+    async def test_darwin_research_sources_populate_from_structured_result(
+        self,
+        darwin_session,
+    ):
+        """End to end: a Darwin web_search populates the F9 source ledger.
+
+        Reproduces the reported regression — before the fix the record carried
+        a stringified ``content``, so ``sources_from_tool_result`` returned
+        ``[]`` and the ledger stayed empty on the Darwin engine.
+        """
+        from llmcore.agents.cognitive.models import EnhancedAgentState
+
+        darwin_session._research_mode = True
+        darwin_session._iteration = 1
+        darwin_session._agent_state = EnhancedAgentState(goal="g")
+
+        search_result = {
+            "results": [
+                {"title": "A", "url": "http://a.com/1?utm_source=x", "snippet": "sa"},
+                {"title": "B", "url": "http://b.com/2", "snippet": "sb"},
+            ]
+        }
+        darwin_session._record_darwin_tool_result("web_search", search_result)
+        records = darwin_session._darwin_tools_executed(
+            [
+                {
+                    "iteration_number": 1,
+                    "action": {"name": "web_search", "arguments": {"query": "q"}},
+                    "tool_result": {
+                        "content": "truncated str repr…",
+                        "is_error": False,
+                        "execution_success": True,
+                    },
+                }
+            ]
+        )
+        darwin_session._accumulate_working_memory(
+            {"response": "found things", "tools_executed": records}
+        )
+        sources = darwin_session._agent_state.get_working_memory("sources")
+        assert [s["url"] for s in sources] == ["http://a.com/1", "http://b.com/2"]
+
+    def test_darwin_streaming_result_reattaches_structured_result(self, darwin_session):
+        """The streaming Darwin record also carries the raw dict, not the summary."""
+        search_result = {"results": [{"title": "A", "url": "http://a.com/1", "snippet": "s"}]}
+        darwin_session._record_darwin_tool_result("web_search", search_result)
+
+        result = darwin_session._darwin_streaming_result(
+            {
+                "status": "in_progress",
+                "is_final": False,
+                "action": "web_search",
+                "observation": "Searched: 2 results",
+                "message": "searching",
+                "phase": "act",
+            }
+        )
+        assert result["tools_executed"][0]["result"] == search_result
+
     async def test_darwin_iteration_includes_agent_state_snapshot(self, darwin_session):
         """Darwin iteration result carries bounded state for checkpointing."""
         agent_state = SimpleNamespace(
