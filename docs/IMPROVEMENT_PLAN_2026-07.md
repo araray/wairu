@@ -529,12 +529,27 @@ prompts); add a `-p/--print` path in `cli/main.py`. The daemon gains a
 `/v1/turn` endpoint for long-lived programmatic use.
 **Deps:** none. Cheapest credibility win on the list — schedule early.
 
-### F12 — Cost/usage dashboards + multimodal I/O — S (cost) + M (multimodal) 🟦 (llmcore minor) — 🟡 Cost half done (2026-07-05/06, `1ffd007`+`151f2d3`)
+### F12 — Cost/usage dashboards + multimodal I/O — S (cost) + M (multimodal) 🟦 (llmcore minor) — ✅ Done (cost 2026-07-05/06 `1ffd007`+`151f2d3`; multimodal 2026-07-06 `e2fe1d2`+`585e5d6`+`81a40c5`)
 
-> **Status note:** per-session `UsageTally` in the dispatcher, REPL per-turn
-> footer, upgraded `/cost` (incl. per-correlation attribution via S-3),
-> `[wairu.budget]` warn thresholds, fly summary usage. Multimodal half
-> (vision, media plugin) still open.
+> **Status note (cost):** per-session `UsageTally` in the dispatcher, REPL
+> per-turn footer, upgraded `/cost` (incl. per-correlation attribution via
+> S-3), `[wairu.budget]` warn thresholds, fly summary usage.
+>
+> **Status note (multimodal, 2026-07-06):** new `media` builtin plugin
+> (`plugins/builtin/media.py`) — read-only `read_image`/`describe_image`
+> (vision via the `inline_images` convention, gated on the model card's
+> `vision` capability with a typed "unsupported" result, never a crash),
+> `ocr`/`transcribe` (wrap the active provider's `ocr`/`transcribe_audio`
+> when overridden, else typed "not supported by <provider>"), and
+> approval-gated `generate_image`/`generate_speech` (write files, risk
+> medium). Advertise-all + typed-unsupported (capability is per-call: the
+> active model/provider changes mid-session). `[wairu.plugins.media]`
+> `enabled=true` default; generation stays approval-gated. Image attach:
+> `ToolDispatcher.run_turn(attachments=…)` rides the first chat as an
+> `inline_images` extra-message (composes with tools/retry/window/streaming;
+> feature-detected `extra_messages`, dropped-with-warning otherwise), the
+> REPL `/image <path> [message]` command (alias `/img`), and headless
+> `wairu -p … --image PATH`.
 
 **Delivers:** `/cost` and a per-turn token/cost footer; `wairu status
 --usage` across sessions with budget warnings. Multimodal: attach an
