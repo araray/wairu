@@ -125,6 +125,7 @@ def research_command(
         early_config=early_config,
         final_output_path=output,
         auto_decompose=auto_decompose,
+        research=True,
     )
 
 

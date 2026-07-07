@@ -69,6 +69,7 @@ def fly_command(
     final_output_path: Optional[Path] = None,
     auto_decompose: bool = False,
     persona: Optional[str] = None,
+    research: bool = False,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -93,6 +94,8 @@ def fly_command(
         auto_decompose: If True, decompose the goal into explicit sub-goals via
             the GoalManager (one LLM call per sub-goal). Used by `wairu research`
             for medium/deep depths.
+        research: If True, activate the F9 research preset (structured research
+            working memory + citation tools). Set by `wairu research`.
     """
     console.print("\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
@@ -120,6 +123,7 @@ def fly_command(
                 final_output_path=final_output_path,
                 auto_decompose=auto_decompose,
                 persona=persona,
+                research=research,
             )
         )
     except KeyboardInterrupt:
@@ -299,6 +303,7 @@ async def _run_autonomous(
     final_output_path: Optional[Path] = None,
     auto_decompose: bool = False,
     persona: Optional[str] = None,
+    research: bool = False,
 ) -> None:
     """
     Run autonomous operation.
@@ -385,6 +390,7 @@ async def _run_autonomous(
             warm_up=warm_up_enabled,
             auto_decompose=auto_decompose,
             persona=persona,
+            research=research,
         )
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)

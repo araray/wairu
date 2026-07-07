@@ -201,6 +201,21 @@ class TestModelSupportsNativeSearch:
         initialized_plugin.set_llmcore(_llmcore_with_support(False))
         assert initialized_plugin._model_supports_native_search() is False
 
+    async def test_model_card_secondary_signal(self, initialized_plugin):
+        # Provider says no, but the model card advertises web_search.
+        llmcore = _llmcore_with_support(False)
+        card = MagicMock()
+        card.capabilities.web_search = True
+        llmcore.get_model_card.return_value = card
+        initialized_plugin.set_llmcore(llmcore)
+        assert initialized_plugin._model_supports_native_search() is True
+
+    async def test_probe_swallows_provider_error(self, initialized_plugin):
+        llmcore = MagicMock()
+        llmcore.get_provider.side_effect = RuntimeError("boom")
+        initialized_plugin.set_llmcore(llmcore)
+        assert initialized_plugin._model_supports_native_search() is False
+
 
 class TestNativeSearchRouting:
     async def test_default_mode_is_auto(self, initialized_plugin):
@@ -258,6 +273,21 @@ class TestNativeSearchRouting:
         result = await plugin.web_search(query="x")
         assert called["flag"] is True
         assert result["status"] == "success"
+
+    async def test_native_empty_answer_falls_back(self, monkeypatch):
+        plugin = WebPlugin(config={"native_search": "on"})
+        await plugin.initialize()
+        llmcore = _llmcore_with_support(True)
+        llmcore.chat = AsyncMock(return_value="   ")  # blank grounded answer
+        plugin.set_llmcore(llmcore)
+
+        async def fake_ext(self, query, desired):
+            return {"status": "success", "query": query, "count": 0, "results": []}
+
+        monkeypatch.setattr(WebPlugin, "_external_web_search", fake_ext)
+        result = await plugin.web_search(query="x")
+        assert result["status"] == "success"
+        assert result.get("mode") != "native"
 
     async def test_off_mode_uses_external_exactly_as_today(self, monkeypatch):
         plugin = WebPlugin(config={"native_search": "off"})

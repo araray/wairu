@@ -35,6 +35,16 @@ def test_research_command_sets_auto_decompose(monkeypatch, depth, expected):
     assert captured["auto_decompose"] is expected
 
 
+def test_research_command_activates_research_preset(monkeypatch):
+    """research_command forwards research=True so the F9 preset activates."""
+    captured: dict = {}
+
+    monkeypatch.setattr(research_mod, "fly_command", lambda **kwargs: captured.update(kwargs))
+    research_mod.research_command("some topic")
+
+    assert captured["research"] is True
+
+
 @pytest.mark.asyncio
 async def test_init_goal_manager_passes_auto_decompose(monkeypatch, tmp_path):
     """_init_goal_manager forwards self.auto_decompose to set_primary_goal."""

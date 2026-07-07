@@ -199,3 +199,61 @@ def test_accumulate_missing_research_mode_attr_defaults_off():
     # deliberately do NOT set _research_mode
     session._accumulate_working_memory({"response": "x", "tools_executed": []})
     assert session._agent_state.get_working_memory("sources", None) is None
+
+
+# --------------------------------------------------------------------------
+# F9: _resolve_research_mode gating
+# --------------------------------------------------------------------------
+
+
+def test_resolve_research_mode_from_preset_flag():
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._research_flag = True
+    assert session._resolve_research_mode() is True
+
+
+def test_resolve_research_mode_from_config():
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._research_flag = False
+    session._wairu_config_section = lambda name: {"enabled": True} if name == "research" else {}
+    assert session._resolve_research_mode() is True
+
+
+def test_resolve_research_mode_default_off():
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._research_flag = False
+    session._wairu_config_section = lambda name: {}
+    assert session._resolve_research_mode() is False
+
+
+# --------------------------------------------------------------------------
+# F9: research-state injection seam
+# --------------------------------------------------------------------------
+
+
+def test_inject_research_state_into_plugins():
+    from wairu.plugins.registry import inject_research_state_into_plugins
+
+    plugin = MagicMock()
+    registry = MagicMock()
+    registry.get_enabled.return_value = [plugin]
+
+    getter = lambda: []  # noqa: E731
+    count = inject_research_state_into_plugins(registry, getter)
+    assert count == 1
+    plugin.set_research_state.assert_called_once_with(getter)
+
+
+def test_inject_research_state_skips_plugins_without_hook():
+    from wairu.plugins.registry import inject_research_state_into_plugins
+
+    plugin = MagicMock(spec=[])  # no set_research_state
+    registry = MagicMock()
+    registry.get_enabled.return_value = [plugin]
+    assert inject_research_state_into_plugins(registry, lambda: []) == 0
+
+
+def test_inject_research_state_none_getter_noop():
+    from wairu.plugins.registry import inject_research_state_into_plugins
+
+    assert inject_research_state_into_plugins(MagicMock(), None) == 0

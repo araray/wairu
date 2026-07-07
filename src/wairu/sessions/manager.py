@@ -92,6 +92,7 @@ class SessionManager:
         warm_up: bool = False,
         auto_decompose: bool = False,
         persona: Optional[str] = None,
+        research: bool = False,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -125,6 +126,7 @@ class SessionManager:
             warm_up=warm_up,
             auto_decompose=auto_decompose,
             persona=persona,
+            research=research,
         )
 
         await session.initialize()
