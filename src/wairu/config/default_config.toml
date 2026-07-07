@@ -518,6 +518,23 @@ retrieval_config = {}
 # allow = []
 
 # -----------------------------------------------------------------------------
+# Multimodal Media Plugin (F12)
+# -----------------------------------------------------------------------------
+# Vision + media tools bridged onto the agent tool bus. The read-only vision
+# tools (read_image / describe_image), OCR (ocr), and transcription
+# (transcribe) are advertised whenever `enabled` is true; each reports a typed
+# "unsupported" result at call time if the active model/provider lacks the
+# capability (never crashes). The generation tools (generate_image /
+# generate_speech) WRITE files and always stay behind HITL approval.
+[wairu.plugins.media]
+# Advertise the media tools. Read-only tools are safe defaults; generation
+# stays approval-gated regardless.
+enabled = true
+
+# Cap (bytes) on files this plugin reads / base64-encodes (default 20 MiB).
+# max_bytes = 20971520
+
+# -----------------------------------------------------------------------------
 # Daemon Mode (wairu daemon)
 # -----------------------------------------------------------------------------
 [wairu.daemon]

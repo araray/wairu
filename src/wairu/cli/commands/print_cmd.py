@@ -134,6 +134,11 @@ def print_command(
     plugin_config: dict[str, dict[str, Any]] = {}
     if isinstance(memory_section, dict) and memory_section:
         plugin_config["memory"] = dict(memory_section)
+    # F12: honor [wairu.plugins.media] (enabled + max_bytes); default enabled.
+    plugins_cfg = wairu_config.get("plugins", {}) if isinstance(wairu_config, dict) else {}
+    media_section = plugins_cfg.get("media", {}) if isinstance(plugins_cfg, dict) else {}
+    if isinstance(media_section, dict) and media_section:
+        plugin_config["media"] = dict(media_section)
 
     # F3: [wairu.hooks] — headless tool execution honors the same pre/post
     # tool guard as the REPL and fly (None = hooks disabled, the default).

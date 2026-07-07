@@ -1086,6 +1086,11 @@ class AutonomousSession:
             memory_section = self._wairu_config_section("memory")
             if memory_section:
                 plugin_config["memory"] = dict(memory_section)
+            # F12: honor [wairu.plugins.media] (enabled + max_bytes); the
+            # media plugin defaults to enabled.
+            media_section = self._wairu_config_section("plugins").get("media")
+            if isinstance(media_section, dict) and media_section:
+                plugin_config["media"] = dict(media_section)
 
             registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
             await registry.discover_and_load()

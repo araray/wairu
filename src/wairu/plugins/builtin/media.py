@@ -1,0 +1,532 @@
+# src/wairu/plugins/builtin/media.py
+"""
+Multimodal media plugin (F12).
+
+Bridges llmcore's optional media surfaces into Wairu's tool bus:
+
+* **Vision** (read-only): ``read_image`` / ``describe_image`` load a local
+  image, send it to the active vision-capable model via the
+  ``Message.metadata`` ``inline_images`` convention, and return the model's
+  text description.  Gated on the active model card's ``vision`` capability —
+  a model that cannot see images reports a typed ``"unsupported"`` result
+  instead of crashing.
+* **Document / audio intelligence** (read-only): ``ocr`` and ``transcribe``
+  wrap the active provider's ``ocr`` / ``transcribe_audio`` methods when the
+  provider overrides them; otherwise they return a clean
+  ``"not supported by <provider>"`` result.
+* **Generation** (write, approval-gated): ``generate_image`` /
+  ``generate_speech`` wrap the provider's ``generate_image`` /
+  ``generate_speech`` and WRITE the result to ``out_path``.  Both
+  ``requires_approval = True`` (risk ``"medium"``); unsupported providers
+  return a typed result rather than raising.
+
+**Advertisement strategy.**  Unlike the ``llmcore_sandbox`` opt-in plugin
+(which hides its tools until a backend is up), this plugin **advertises all
+its tools whenever enabled and returns typed ``"unsupported"`` results at
+call time**.  The reason is that the *active* model/provider can change mid
+session (a REPL ``/model`` switch, an F5 route), so vision/OCR/TTS support is
+a per-call property, not a load-time one; re-deriving the advertised set on
+every model change would be churny and race-prone.  The read-only tools are
+enabled by default (``[wairu.plugins.media] enabled = true``); the two
+generation tools always stay behind HITL approval.
+
+Config (``[wairu.plugins.media]``)::
+
+    enabled   = true     # advertise the media tools (read-only + gen)
+    max_bytes = 20971520 # 20 MiB cap on files this plugin reads/encodes
+"""
+
+from __future__ import annotations
+
+import base64
+import logging
+import mimetypes
+import uuid
+from pathlib import Path
+from typing import Any, ClassVar
+
+from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+
+logger = logging.getLogger(__name__)
+
+#: Default cap (bytes) on files the plugin reads / base64-encodes.
+_DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+
+#: Fallback prompt used by ``read_image`` and by ``describe_image`` when the
+#: caller supplies none.
+_DEFAULT_DESCRIBE_PROMPT = "Describe this image in detail, including any visible text."
+
+
+# ---------------------------------------------------------------------------
+# Module-level helpers (shared with the REPL /image command and headless -p)
+# ---------------------------------------------------------------------------
+
+
+def guess_image_media_type(path: str | Path) -> str:
+    """Best-effort image media type from a file name (defaults to png)."""
+    guessed, _ = mimetypes.guess_type(str(path))
+    if guessed and guessed.startswith("image/"):
+        return guessed
+    return "image/png"
+
+
+def _validate_readable(path: str | Path, max_bytes: int) -> Path:
+    """Return an existing, size-checked file path (sync — safe off-loop).
+
+    Raises ``FileNotFoundError`` when the path is not a file and
+    ``ValueError`` when it exceeds ``max_bytes`` (0 disables the cap).
+    """
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"file not found: {p}")
+    if max_bytes and p.stat().st_size > max_bytes:
+        raise ValueError(f"file too large ({p.stat().st_size} bytes > {max_bytes} byte cap): {p}")
+    return p
+
+
+def _read_bytes(path: str | Path, max_bytes: int) -> bytes:
+    """Read and size-check a file (sync helper — keeps async bodies clean)."""
+    return _validate_readable(path, max_bytes).read_bytes()
+
+
+def _write_bytes(out_path: str | Path, data: bytes) -> str:
+    """Write *data* to ``out_path`` (creating parents); return the final path."""
+    out = Path(out_path).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    return str(out)
+
+
+def load_inline_image(
+    path: str | Path,
+    *,
+    max_bytes: int = _DEFAULT_MAX_BYTES,
+) -> dict[str, str]:
+    """Load a local image as an ``inline_images`` dict.
+
+    Args:
+        path: Path to a local image file.
+        max_bytes: Reject files larger than this (0 disables the cap).
+
+    Returns:
+        ``{"data": <base64 str>, "media_type": <mime str>}`` — the exact
+        shape consumed by the provider ``metadata["inline_images"]``
+        convention.
+
+    Raises:
+        FileNotFoundError: The path does not exist or is not a file.
+        ValueError: The file exceeds ``max_bytes``.
+    """
+    p = _validate_readable(path, max_bytes)
+    return {
+        "data": base64.b64encode(p.read_bytes()).decode("ascii"),
+        "media_type": guess_image_media_type(p),
+    }
+
+
+def _provider_implements(provider: Any, method_name: str) -> bool:
+    """Whether *provider* overrides the base media method ``method_name``.
+
+    The base :class:`~llmcore.providers.base.BaseProvider` ships default
+    media methods that raise ``NotImplementedError``; a provider that
+    actually supports the capability overrides them.  Comparing the bound
+    class attribute against the base lets us report ``"unsupported"`` without
+    issuing (and paying for) a doomed API call.
+    """
+    try:
+        from llmcore.providers.base import BaseProvider
+    except Exception:
+        return False
+    base_attr = getattr(BaseProvider, method_name, None)
+    prov_attr = getattr(type(provider), method_name, None)
+    return prov_attr is not None and prov_attr is not base_attr
+
+
+# ---------------------------------------------------------------------------
+# Plugin
+# ---------------------------------------------------------------------------
+
+
+class MediaPlugin(WairuPlugin):
+    """Vision, OCR, transcription, and media generation tools (F12)."""
+
+    name = "media"
+    version = "1.0.0"
+    description = "Vision (describe/ocr/transcribe) and media generation tools"
+    author = "Wairu Team"
+    tags: ClassVar[list[str]] = ["media", "vision", "multimodal", "builtin"]
+
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
+        super().__init__(config)
+        self._llmcore: Any = None
+        self._enabled = True
+        self._max_bytes = _DEFAULT_MAX_BYTES
+
+    async def initialize(self) -> None:
+        self._enabled = bool(self.config.get("enabled", True))
+        try:
+            self._max_bytes = int(self.config.get("max_bytes", _DEFAULT_MAX_BYTES))
+        except (TypeError, ValueError):
+            self._max_bytes = _DEFAULT_MAX_BYTES
+        self._llmcore = None
+        self._initialized = True
+
+    async def shutdown(self) -> None:
+        self._llmcore = None
+
+    def set_llmcore(self, llmcore: Any) -> None:
+        """Inject the shared LLMCore instance (owns providers + model cards)."""
+        self._llmcore = llmcore
+
+    def get_tools(self) -> list[ToolDefinition]:
+        """Advertise the media tools only when the plugin is enabled."""
+        if not self._enabled:
+            return []
+        return super().get_tools()
+
+    # ------------------------------------------------------------------
+    # Provider / model resolution
+    # ------------------------------------------------------------------
+
+    def _active_provider(self) -> Any | None:
+        """Return the active (default) llmcore provider, or ``None``."""
+        if self._llmcore is None:
+            return None
+        try:
+            return self._llmcore.get_provider(None)
+        except Exception as exc:
+            logger.debug("media: active provider unavailable: %s", exc)
+            return None
+
+    def _provider_name(self, provider: Any) -> str:
+        try:
+            return str(provider.get_name())
+        except Exception:
+            return "unknown"
+
+    def _active_model_card(self, provider: Any) -> Any | None:
+        """Return the model card for the provider's default model, or ``None``."""
+        if self._llmcore is None or provider is None:
+            return None
+        model = getattr(provider, "default_model", None)
+        if not model:
+            return None
+        try:
+            return self._llmcore.get_model_card(self._provider_name(provider), str(model))
+        except Exception as exc:
+            logger.debug("media: model card lookup failed: %s", exc)
+            return None
+
+    # ------------------------------------------------------------------
+    # Vision (read-only)
+    # ------------------------------------------------------------------
+
+    @tool(
+        description=(
+            "Load a local image and have the active vision model describe it. "
+            "Returns the model's textual description. Requires a vision-capable "
+            "model; reports 'unsupported' cleanly otherwise."
+        ),
+        risk_level="low",
+        idempotent=True,
+        permissions=["read_fs"],
+        tags=["media", "vision"],
+    )
+    async def read_image(self, path: str) -> dict[str, Any]:
+        """Describe a local image using the active vision model."""
+        return await self._describe_image_impl(path, _DEFAULT_DESCRIBE_PROMPT)
+
+    @tool(
+        description=(
+            "Load a local image and ask the active vision model about it with a "
+            "custom prompt (e.g. 'what error is shown?'). Returns the model's "
+            "answer. Requires a vision-capable model; reports 'unsupported' "
+            "cleanly otherwise."
+        ),
+        risk_level="low",
+        idempotent=True,
+        permissions=["read_fs"],
+        tags=["media", "vision"],
+    )
+    async def describe_image(self, path: str, prompt: str = "") -> dict[str, Any]:
+        """Answer a question about a local image via the active vision model."""
+        return await self._describe_image_impl(path, prompt or _DEFAULT_DESCRIBE_PROMPT)
+
+    async def _describe_image_impl(self, path: str, prompt: str) -> dict[str, Any]:
+        if self._llmcore is None:
+            return {"status": "error", "error": "llmcore is not available"}
+
+        provider = self._active_provider()
+        pname = self._provider_name(provider) if provider is not None else "unknown"
+        card = self._active_model_card(provider)
+        if card is not None:
+            vision = bool(getattr(getattr(card, "capabilities", None), "vision", False))
+            if not vision:
+                model = getattr(provider, "default_model", "?")
+                return {
+                    "status": "unsupported",
+                    "reason": (
+                        f"model '{model}' (provider '{pname}') does not support "
+                        f"image input (vision)"
+                    ),
+                }
+
+        try:
+            image = load_inline_image(path, max_bytes=self._max_bytes)
+        except (FileNotFoundError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+
+        try:
+            from llmcore.models import Message, Role
+        except Exception as exc:  # pragma: no cover - llmcore always present
+            return {"status": "error", "error": f"llmcore models unavailable: {exc}"}
+
+        image_message = Message(
+            role=Role.USER,
+            content="",
+            metadata={"inline_images": [image]},
+        )
+        # Isolated, non-persisted session so the vision sub-call never
+        # pollutes the caller's conversation history.
+        ephemeral_id = f"media-vision-{uuid.uuid4().hex[:12]}"
+        try:
+            response = await self._llmcore.chat(
+                message=prompt,
+                session_id=ephemeral_id,
+                enable_rag=False,
+                save_session=False,
+                extra_messages=[image_message],
+            )
+        except TypeError as exc:
+            # Backend does not accept extra_messages → cannot attach the image.
+            logger.debug("media: describe_image extra_messages unsupported: %s", exc)
+            return {
+                "status": "unsupported",
+                "reason": "the active llmcore backend cannot attach inline images",
+            }
+        except Exception as exc:
+            return {"status": "error", "error": f"vision request failed: {exc}"}
+
+        return {
+            "status": "success",
+            "path": str(path),
+            "media_type": image["media_type"],
+            "description": str(response) if response is not None else "",
+        }
+
+    # ------------------------------------------------------------------
+    # OCR / transcription (read-only)
+    # ------------------------------------------------------------------
+
+    @tool(
+        description=(
+            "Run OCR / document intelligence on a local document (image or PDF) "
+            "using the active provider's OCR API. Returns the extracted text. "
+            "Reports 'unsupported' cleanly when the provider has no OCR."
+        ),
+        risk_level="low",
+        idempotent=True,
+        permissions=["read_fs"],
+        tags=["media", "ocr"],
+    )
+    async def ocr(self, path: str) -> dict[str, Any]:
+        """Extract text from a local document via the provider OCR API."""
+        provider = self._active_provider()
+        if provider is None:
+            return {"status": "error", "error": "no active provider"}
+        pname = self._provider_name(provider)
+        if not _provider_implements(provider, "ocr"):
+            return {"status": "unsupported", "reason": f"OCR not supported by '{pname}'"}
+
+        try:
+            document = _read_bytes(path, self._max_bytes)
+        except (FileNotFoundError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+
+        try:
+            result = await provider.ocr(document)
+        except NotImplementedError:
+            return {"status": "unsupported", "reason": f"OCR not supported by '{pname}'"}
+        except Exception as exc:
+            return {"status": "error", "error": f"OCR failed: {exc}"}
+
+        pages = list(getattr(result, "pages", []) or [])
+        text = "\n\n".join(
+            str(page.get("markdown", "")) for page in pages if isinstance(page, dict)
+        )
+        return {
+            "status": "success",
+            "path": str(path),
+            "provider": pname,
+            "pages": len(pages),
+            "text": text,
+        }
+
+    @tool(
+        description=(
+            "Transcribe a local audio file to text using the active provider's "
+            "speech-to-text API. Returns the transcript. Reports 'unsupported' "
+            "cleanly when the provider has no transcription."
+        ),
+        risk_level="low",
+        idempotent=True,
+        permissions=["read_fs"],
+        tags=["media", "audio", "transcription"],
+    )
+    async def transcribe(self, path: str) -> dict[str, Any]:
+        """Transcribe a local audio file via the provider STT API."""
+        provider = self._active_provider()
+        if provider is None:
+            return {"status": "error", "error": "no active provider"}
+        pname = self._provider_name(provider)
+        if not _provider_implements(provider, "transcribe_audio"):
+            return {
+                "status": "unsupported",
+                "reason": f"transcription not supported by '{pname}'",
+            }
+
+        try:
+            audio_path = str(_validate_readable(path, self._max_bytes))
+        except (FileNotFoundError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+
+        try:
+            result = await provider.transcribe_audio(audio_path)
+        except NotImplementedError:
+            return {
+                "status": "unsupported",
+                "reason": f"transcription not supported by '{pname}'",
+            }
+        except Exception as exc:
+            return {"status": "error", "error": f"transcription failed: {exc}"}
+
+        return {
+            "status": "success",
+            "path": str(path),
+            "provider": pname,
+            "text": str(getattr(result, "text", "") or ""),
+            "language": getattr(result, "language", None),
+        }
+
+    # ------------------------------------------------------------------
+    # Generation (write — approval-gated)
+    # ------------------------------------------------------------------
+
+    @tool(
+        description=(
+            "Generate an image from a text prompt using the active provider's "
+            "image-generation API and WRITE it to out_path. Approval-gated. "
+            "Reports 'unsupported' cleanly when the provider cannot generate images."
+        ),
+        requires_approval=True,
+        risk_level="medium",
+        permissions=["write_fs"],
+        tags=["media", "generation", "image"],
+    )
+    async def generate_image(self, prompt: str, out_path: str) -> dict[str, Any]:
+        """Generate an image and write it to ``out_path`` (approval-gated)."""
+        provider = self._active_provider()
+        if provider is None:
+            return {"status": "error", "error": "no active provider"}
+        pname = self._provider_name(provider)
+        if not _provider_implements(provider, "generate_image"):
+            return {
+                "status": "unsupported",
+                "reason": f"image generation not supported by '{pname}'",
+            }
+
+        try:
+            result = await provider.generate_image(prompt)
+        except NotImplementedError:
+            return {
+                "status": "unsupported",
+                "reason": f"image generation not supported by '{pname}'",
+            }
+        except Exception as exc:
+            return {"status": "error", "error": f"image generation failed: {exc}"}
+
+        images = list(getattr(result, "images", []) or [])
+        if not images:
+            return {"status": "error", "error": "provider returned no images"}
+        first = images[0]
+        data = getattr(first, "data", None)
+        if not data:
+            url = getattr(first, "url", None)
+            if url:
+                return {
+                    "status": "success",
+                    "url": url,
+                    "written": False,
+                    "provider": pname,
+                    "note": "provider returned a URL, not inline bytes; nothing written",
+                }
+            return {"status": "error", "error": "provider image had no data or url"}
+
+        try:
+            written_path = _write_bytes(out_path, base64.b64decode(data))
+        except Exception as exc:
+            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
+
+        return {
+            "status": "success",
+            "path": written_path,
+            "written": True,
+            "provider": pname,
+            "model": getattr(result, "model", None),
+        }
+
+    @tool(
+        description=(
+            "Synthesize speech audio from text using the active provider's "
+            "text-to-speech API and WRITE it to out_path. Approval-gated. "
+            "Reports 'unsupported' cleanly when the provider cannot generate speech."
+        ),
+        requires_approval=True,
+        risk_level="medium",
+        permissions=["write_fs"],
+        tags=["media", "generation", "speech"],
+    )
+    async def generate_speech(self, text: str, out_path: str) -> dict[str, Any]:
+        """Synthesize speech and write it to ``out_path`` (approval-gated)."""
+        provider = self._active_provider()
+        if provider is None:
+            return {"status": "error", "error": "no active provider"}
+        pname = self._provider_name(provider)
+        if not _provider_implements(provider, "generate_speech"):
+            return {
+                "status": "unsupported",
+                "reason": f"speech generation not supported by '{pname}'",
+            }
+
+        try:
+            result = await provider.generate_speech(text)
+        except NotImplementedError:
+            return {
+                "status": "unsupported",
+                "reason": f"speech generation not supported by '{pname}'",
+            }
+        except Exception as exc:
+            return {"status": "error", "error": f"speech generation failed: {exc}"}
+
+        audio = getattr(result, "audio_data", None)
+        if not audio:
+            return {"status": "error", "error": "provider returned no audio"}
+        try:
+            written_path = _write_bytes(out_path, audio)
+        except Exception as exc:
+            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
+
+        return {
+            "status": "success",
+            "path": written_path,
+            "written": True,
+            "provider": pname,
+            "format": getattr(result, "format", None),
+        }
+
+
+__all__ = [
+    "MediaPlugin",
+    "guess_image_media_type",
+    "load_inline_image",
+]
