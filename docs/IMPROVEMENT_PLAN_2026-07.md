@@ -489,7 +489,27 @@ exportable cited reports.
 **Deps:** builds on Tier-2 working memory (done); F6 shares MemoryService
 plumbing; S-3 for per-query cost attribution.
 
-### F10 — Subagents & parallel fan-out — L 🟦
+### F10 — Subagents & parallel fan-out — L 🟦 — 🟡 MVP done (2026-07-06, `c00a525`+`cdd9f29`+`71e6930`+`57ca698`)
+
+> **Status note (2026-07-06):** `wairu.subagents` ships a `SubagentRunner`
+> (each worker = its own llmcore chat session + own `ToolDispatcher` scoped
+> via `scope_tool_entries` — parent-tool intersection, no `task`/`batch_task`
+> recursion, no approval-gated tools, persona-allowlist honored), guarded by
+> `AgentCircuitBreaker` (iteration/cost/repeated-error), run under an S-3
+> correlation child id (`<parent>-sub<N>`), usage folded into the parent
+> `UsageTally` (`merge_session`), unrecoverable failure escalated via
+> `EscalationManager` when wired (else `ok=false`). Returns a structured
+> `SubagentResult {ok, summary, iterations, tools_used, error, usage}`. New
+> builtin `subagents` plugin exposes `task` (one child) + `batch_task`
+> (concurrent fan-out capped at `max_parallel` via `run_subagents_parallel`),
+> both `requires_approval`/risk high. `[wairu.subagents]` `enabled=false`
+> default (advertises nothing), `max_parallel=3`,
+> `max_iterations_per_child=8`, `allow_tools=[]`, `max_cost_per_child=0`.
+> REPL wires the live parent context after building its dispatcher and prints
+> dim `↳ subagent N:` activity lines. Backend seam: `SubagentRunner.run` can
+> later delegate to llmcore Layer 3 without changing the `task` contract.
+> Still open: fly-mode `task` wiring (fly uses its own tool loop, not the
+> dispatcher), child moderation inheritance, TUI progress panel.
 
 **Delivers:** a `task` tool the main agent can call — "spawn 3 explorers over
 this codebase", parallel test-run + fix loops — isolated scoped workers with
