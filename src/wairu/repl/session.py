@@ -44,6 +44,26 @@ from wairu.tui.components import (
 logger = logging.getLogger(__name__)
 console = Console()
 
+#: The runtime engine choices exposed by ``--engine`` / ``/engine`` (task).
+#:
+#: * ``lite``   — every turn uses the default ToolDispatcher path (Darwin OFF).
+#: * ``darwin`` — every turn is forced through the F4 streaming Darwin engine.
+#: * ``auto``   — the F5 router decides per turn (COMPLEX → darwin, else lite);
+#:   the historical ``[wairu.darwin] repl_routing`` behaviour, now switchable.
+VALID_ENGINES: tuple[str, ...] = ("lite", "darwin", "auto")
+
+
+def normalize_engine(value: Optional[str]) -> Optional[str]:
+    """Return a validated lower-cased engine name, or ``None`` when invalid/empty.
+
+    Used by both the ``--engine`` CLI flag and the ``/engine`` command so the
+    two share one parse/validation rule.
+    """
+    if value is None:
+        return None
+    candidate = value.strip().lower()
+    return candidate if candidate in VALID_ENGINES else None
+
 
 def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Recursively merge TOML config dictionaries."""
@@ -76,6 +96,11 @@ class REPLSession:
         router_enabled: F5 router enabled-state override: ``True`` when the
             user passed ``--model auto``; ``None`` (default) defers to the
             ``[wairu.router] enabled`` config key.
+        engine: Runtime engine to START in — ``lite`` (default), ``darwin``,
+            or ``auto``.  ``None`` defers to the config default (``auto`` when
+            ``[wairu.darwin] repl_routing`` is on, else ``lite``); an invalid
+            value is ignored (deferred to the config default).  Switchable at
+            runtime with the ``/engine`` command.
     """
 
     def __init__(
@@ -88,6 +113,7 @@ class REPLSession:
         explicit_model: bool = False,
         router_enabled: Optional[bool] = None,
         persona: Optional[str] = None,
+        engine: Optional[str] = None,
     ):
         self.config_path = config_path
         self.provider = provider
@@ -154,6 +180,12 @@ class REPLSession:
         # gate is on AND a complex turn arrives).
         self._darwin_manager: Optional[Any] = None
         self._darwin_unavailable = False
+        # Runtime engine toggle (task): explicit runtime override of the
+        # per-turn engine.  ``None`` = defer to the config default (see
+        # ``active_engine``); a concrete value is set by ``--engine`` at
+        # startup or the ``/engine`` command mid-session, and then wins over
+        # config.  An invalid ``--engine`` value normalises to ``None``.
+        self._engine_override: Optional[str] = normalize_engine(engine)
         # F12: images staged by /image, attached to the NEXT turn's first
         # chat via the inline_images convention, then cleared. Empty = none.
         self._pending_attachments: list[dict[str, Any]] = []
@@ -198,6 +230,14 @@ class REPLSession:
 
         # Load configuration
         await self._load_config()
+
+        # Runtime engine toggle (task): resolve the concrete startup engine now
+        # that config is loaded.  ``--engine`` (if valid) already pinned the
+        # override in __init__; otherwise fall back to the config default
+        # (``[wairu.darwin] repl_routing`` → auto, else lite) so /engine and the
+        # status line report a concrete value.  Runtime /engine still overrides.
+        if self._engine_override is None:
+            self._engine_override = self._config_default_engine()
 
         # F3: load the project context (WAIRU.md) once for this session.
         self._project_context_block = self._build_project_context_block()
@@ -260,7 +300,14 @@ class REPLSession:
 
         self._running = True
 
-        console.print("\n[dim]Type /help for commands, or just chat![/dim]\n")
+        console.print("\n[dim]Type /help for commands, or just chat![/dim]")
+        # Subtle note when a non-default engine is active (task): lite is the
+        # default and stays silent so the standard REPL banner is unchanged.
+        if self.active_engine != "lite":
+            console.print(
+                f"[dim]Engine: {self.active_engine} — /engine to switch[/dim]"
+            )
+        console.print()
 
         while self._running:
             try:
@@ -874,35 +921,114 @@ class REPLSession:
                 renderer.resume()
 
     # ------------------------------------------------------------------
+    # Runtime engine toggle (task): lite | darwin | auto
+    # ------------------------------------------------------------------
+
+    def _config_default_engine(self) -> str:
+        """Startup engine implied by config: ``auto`` if repl_routing else ``lite``.
+
+        The historical ``[wairu.darwin] repl_routing`` gate (route COMPLEX turns
+        to Darwin via the F5 router) maps exactly onto ``auto`` mode; with it
+        off the default is the ``lite`` ToolDispatcher path.
+        """
+        section = self._wairu_config_section("darwin")
+        return "auto" if bool(section.get("repl_routing", False)) else "lite"
+
+    @property
+    def active_engine(self) -> str:
+        """The engine driving each turn — ``lite`` / ``darwin`` / ``auto`` (task).
+
+        Returns the explicit runtime override (``--engine`` or ``/engine``)
+        when one is set, otherwise the config-derived default.  Always a
+        concrete value after :meth:`initialize`.
+        """
+        return self._engine_override or self._config_default_engine()
+
+    @property
+    def darwin_available(self) -> bool:
+        """Whether the Darwin engine can be used this session (task).
+
+        Best-effort pre-check for the ``/engine`` command: requires a live
+        LLMCore and no prior "Darwin unavailable" marker.  A later per-turn
+        build failure still degrades gracefully (the turn falls back to lite).
+        """
+        return self._llmcore is not None and not self._darwin_unavailable
+
+    def set_engine(self, engine: str) -> tuple[bool, str]:
+        """Switch the runtime engine for subsequent turns (task, ``/engine``).
+
+        Args:
+            engine: One of ``lite`` / ``darwin`` / ``auto`` (case-insensitive).
+
+        Returns:
+            ``(changed, message)`` — ``changed`` is ``True`` when the active
+            engine was updated.  A ``darwin``/``auto`` request while Darwin is
+            unavailable leaves the current engine in place (``changed`` False)
+            with an explanatory message; an invalid name is likewise rejected.
+        """
+        normalized = normalize_engine(engine)
+        if normalized is None:
+            return False, (
+                f"Unknown engine '{engine}'. Choose one of: "
+                f"{', '.join(VALID_ENGINES)}."
+            )
+        # darwin/auto both need a working Darwin manager; lite never does.
+        if normalized in ("darwin", "auto") and not self.darwin_available:
+            reason = (
+                "no LLM is configured"
+                if self._llmcore is None
+                else "the Darwin engine was marked unavailable this session"
+            )
+            return False, (
+                f"Cannot switch to '{normalized}' — {reason}. "
+                f"Staying on '{self.active_engine}'."
+            )
+        if normalized == self.active_engine:
+            return False, f"Engine already '{normalized}'."
+        self._engine_override = normalized
+        return True, f"Engine switched to '{normalized}'."
+
+    # ------------------------------------------------------------------
     # F4: COMPLEX-turn routing to the streaming Darwin engine
     # ------------------------------------------------------------------
 
     async def _maybe_run_darwin_turn(self, message: str) -> Optional[str]:
-        """Route a COMPLEX-classified turn through the streaming Darwin engine.
+        """Route a turn through the streaming Darwin engine per the active engine.
 
-        Gated by ``[wairu.darwin] repl_routing`` (default OFF).  Uses the F5
-        heuristic classifier (via the smart router, which classifies even
-        when tier routing is disabled) — only turns classified ``complex``
-        are routed.  Best-effort: any unavailability or failure returns
-        ``None`` so the turn falls through to the normal dispatcher path.
+        Consults :attr:`active_engine` (task):
+
+        * ``lite``   — never routes; returns ``None`` so the turn takes the
+          default ToolDispatcher path.
+        * ``darwin`` — forces EVERY turn through Darwin (no F5 gate).
+        * ``auto``   — the F5 heuristic classifier decides; only turns
+          classified ``complex`` route (the historical ``repl_routing``
+          behaviour).
+
+        Best-effort: any unavailability or failure returns ``None`` so the turn
+        falls through to the normal dispatcher path.
 
         Returns:
             The Darwin run's final answer text, or ``None`` to handle the
             turn normally.
         """
-        section = self._wairu_config_section("darwin")
-        if not bool(section.get("repl_routing", False)):
+        engine = self.active_engine
+        if engine == "lite":
             return None
-        if self._llmcore is None or self._darwin_unavailable or self._router is None:
+        if self._llmcore is None or self._darwin_unavailable:
             return None
-        try:
-            classification = self._router.classify(message)
-            complexity = getattr(classification, "complexity", None)
-            if str(getattr(complexity, "value", complexity) or "") != "complex":
+        if engine == "auto":
+            # F5 router gate: only COMPLEX turns route in auto mode.
+            if self._router is None:
                 return None
-        except Exception as e:
-            logger.debug(f"Darwin routing classification skipped: {e}")
-            return None
+            try:
+                classification = self._router.classify(message)
+                complexity = getattr(classification, "complexity", None)
+                if str(getattr(complexity, "value", complexity) or "") != "complex":
+                    return None
+            except Exception as e:
+                logger.debug(f"Darwin routing classification skipped: {e}")
+                return None
+        # engine == "darwin" falls through here unconditionally (all turns).
 
         # SF-1: the Darwin path drives llmcore's cognitive cycle directly and
         # returns before ToolDispatcher.run_turn, so the dispatcher's pre-flight
@@ -1013,7 +1139,8 @@ class REPLSession:
             self._darwin_unavailable = True
             return None
 
-        console.print("[dim]complex turn → darwin engine[/dim]")
+        note = "forced" if self.active_engine == "darwin" else "complex turn"
+        console.print(f"[dim]{note} → darwin engine[/dim]")
         final_message: Optional[str] = None
         final_error: Optional[str] = None
         async for update in stream_cognitive_updates(
@@ -1648,6 +1775,7 @@ class REPLSession:
             "tokens_used": self._tokens_used,
             "provider": effective_provider or "default",
             "model": effective_model or "default",
+            "engine": self.active_engine,
         }
 
     # Private helper methods
@@ -1900,4 +2028,4 @@ class REPLSession:
             logger.warning(f"Failed to save session: {e}")
 
 
-__all__ = ["REPLSession"]
+__all__ = ["VALID_ENGINES", "REPLSession", "normalize_engine"]

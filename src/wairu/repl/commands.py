@@ -398,6 +398,9 @@ class REPLCommandHandler:
         table.add_row("Tokens used", f"{info['tokens_used']:,}")
         table.add_row("Provider", info["provider"])
         table.add_row("Model", info["model"])
+        engine = info.get("engine")
+        if engine:
+            table.add_row("Engine", str(engine))
 
         console.print()
         console.print(table)
@@ -518,6 +521,44 @@ class REPLCommandHandler:
             if router is not None and getattr(router, "enabled", False):
                 router.enabled = False
                 console.print("[dim]Smart routing disabled (explicit model set)[/dim]")
+        return True
+
+    @command(
+        "engine",
+        help=(
+            "Show or switch the runtime engine (lite/darwin/auto)\n"
+            "/engine          Show the active engine + Darwin availability\n"
+            "/engine lite     Every turn uses the default tool loop (the default)\n"
+            "/engine darwin   Force every turn through the Darwin cognitive cycle\n"
+            "/engine auto     Let the F5 router pick per turn (complex → darwin)"
+        ),
+    )
+    async def _cmd_engine(self, args: str) -> bool:
+        """Show or switch the runtime engine (lite/darwin/auto) (task)."""
+        args = args.strip()
+        session = self.session
+        if not args:
+            active = getattr(session, "active_engine", "lite")
+            console.print(f"\n[bold]Active engine:[/bold] {active}")
+            available = bool(getattr(session, "darwin_available", False))
+            state = (
+                "[green]available[/green]" if available else "[yellow]unavailable[/yellow]"
+            )
+            console.print(f"[bold]Darwin engine:[/bold] {state}")
+            console.print(
+                "[dim]lite = default tool loop · darwin = full cognitive cycle · "
+                "auto = router picks per turn[/dim]\n"
+            )
+            return True
+        switch = getattr(session, "set_engine", None)
+        if not callable(switch):
+            console.print("[red]Engine switching is not available in this session.[/red]")
+            return True
+        changed, message = switch(args)
+        if changed:
+            console.print(f"[green]✓ {message}[/green]")
+        else:
+            console.print(f"[yellow]{message}[/yellow]")
         return True
 
     @command(
