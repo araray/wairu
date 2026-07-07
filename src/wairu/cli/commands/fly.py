@@ -831,10 +831,16 @@ async def _run_autonomous(
         )
 
         # Optionally write the final agent response to a dedicated file.
-        # Used by `wairu research --output`. Falls back to the last
-        # iteration result if last_response is empty.
+        # Used by `wairu research --output`. Under the research preset this is a
+        # structured, cited report; otherwise the plain final response.
         if final_output_path is not None:
-            _write_final_output(final_output_path, last_response, iteration_results)
+            _write_output(
+                final_output_path,
+                research=research,
+                session=session,
+                last_response=last_response,
+                iteration_results=iteration_results,
+            )
 
     finally:
         # Cleanup: stop heartbeat, close autonomous session, then session manager
@@ -1630,6 +1636,92 @@ def _create_state_manager(
     except Exception as e:
         logger.debug("StateManager creation failed (non-fatal): %s", e)
         return None
+
+
+def _write_output(
+    output_path: Path,
+    *,
+    research: bool,
+    session: Any,
+    last_response: str,
+    iteration_results: list[dict],
+) -> None:
+    """Route ``--output`` to the cited research report or the plain response.
+
+    Under the research preset (``research`` and a live session) a structured,
+    cited markdown report is rendered from the accumulated research state;
+    otherwise the raw final response is written unchanged (F9 keeps the
+    non-research path identical to before).
+    """
+    if research and session is not None:
+        _write_research_report(output_path, session, last_response, iteration_results)
+    else:
+        _write_final_output(output_path, last_response, iteration_results)
+
+
+def _research_topic_from_goal(goal: str) -> str:
+    """Extract the user's topic from a research goal template (best-effort).
+
+    The research preset frames the goal as ``… Topic: <topic>\\n\\n …``; recover
+    just the topic for a clean report title. Returns ``""`` when no ``Topic:``
+    marker is present (a non-research goal), so the caller can fall back.
+    """
+    marker = "Topic:"
+    idx = goal.find(marker)
+    if idx == -1:
+        return ""
+    tail = goal[idx + len(marker) :]
+    return tail.split("\n\n", 1)[0].strip()
+
+
+def _write_research_report(
+    output_path: Path,
+    session: Any,
+    last_response: str,
+    iteration_results: list[dict],
+) -> None:
+    """Write a structured, cited research report to ``output_path`` (F9 Full).
+
+    Renders the accumulated research working memory — executive summary,
+    findings, claim-verification table, numbered bibliography — via
+    :func:`~wairu.sessions.research_state.render_research_report`. Falls back to
+    the final response for the summary when the model kept no separate
+    ``synthesis_draft``. Non-fatal.
+    """
+    from wairu.sessions.research_state import render_research_report
+
+    try:
+        state = dict(session.get_research_state() or {})
+    except Exception as exc:
+        logger.debug("Research-state snapshot unavailable: %s", exc)
+        state = {}
+
+    # Summary falls back to the final response / last iteration text.
+    if not str(state.get("synthesis_draft") or "").strip():
+        summary = last_response
+        if not summary and iteration_results:
+            summary = iteration_results[-1].get("response") or ""
+        state["synthesis_draft"] = summary or ""
+
+    topic = _research_topic_from_goal(str(state.get("goal") or ""))
+    if topic:
+        state["title"] = topic
+
+    accessed = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        report = render_research_report(state, accessed=accessed)
+    except Exception as exc:
+        logger.warning("Failed to render research report: %s", exc)
+        _write_final_output(output_path, last_response, iteration_results)
+        return
+
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(report, encoding="utf-8")
+        console.print(f"[green]Cited research report written to: {output_path}[/green]")
+    except Exception as exc:
+        logger.warning("Failed to write research report to %s: %s", output_path, exc)
+        console.print(f"[yellow]Could not write research report to {output_path}: {exc}[/yellow]")
 
 
 def _write_final_output(
