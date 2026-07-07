@@ -760,6 +760,16 @@ def mcp(
         "--read",
         help="Resource URI to read (for the 'resources' action)",
     ),
+    sse: Optional[str] = typer.Option(
+        None,
+        "--sse",
+        help="Serve over SSE at HOST:PORT (for the 'serve' action)",
+    ),
+    http: Optional[str] = typer.Option(
+        None,
+        "--http",
+        help="Serve over streamable HTTP at HOST:PORT (for the 'serve' action)",
+    ),
 ) -> None:
     r"""
     Manage MCP (Model Context Protocol) servers.
@@ -776,6 +786,8 @@ def mcp(
         test       Connect to a server, list its tools, disconnect
         resources  List a server's MCP resources (--read <uri> to read one)
         prompts    List a server's MCP prompts
+        serve      Expose wairu's builtin tools over MCP (read-only by default;
+                   --allow <tool> exposes a mutating tool; --sse/--http HOST:PORT)
 
     [bold]Examples:[/bold]
         wairu mcp
@@ -784,6 +796,8 @@ def mcp(
         wairu mcp add remote --transport sse --url https://host/sse --allow search
         wairu mcp test semantiscan
         wairu mcp resources semantiscan
+        wairu mcp serve
+        wairu mcp serve --http 127.0.0.1:8000 --allow write_file
         wairu mcp remove semantiscan
     """
     from wairu.cli.commands.mcp import mcp_command
@@ -800,6 +814,8 @@ def mcp(
         url=url,
         header=header,
         read=read,
+        sse=sse,
+        http=http,
     )
 
 

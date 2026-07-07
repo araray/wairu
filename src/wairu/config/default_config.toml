@@ -508,6 +508,15 @@ retrieval_config = {}
 # headers = { Authorization = "Bearer TOKEN" }
 # allow = ["search"]
 
+# Server mode (`wairu mcp serve`) exposes wairu's own builtin plugin tools to
+# other MCP clients (Claude Code, etc.). There is NO interactive approval in
+# server mode, so ONLY read-only tools (risk "low") are exposed by default.
+# Mutating / higher-risk tools must be named explicitly below (or via
+# `wairu mcp serve --allow <tool>`), and even then run without HITL — use with
+# care and prefer running over stdio or a trusted, bound host:port.
+# [wairu.mcp.serve]
+# allow = []
+
 # -----------------------------------------------------------------------------
 # Daemon Mode (wairu daemon)
 # -----------------------------------------------------------------------------

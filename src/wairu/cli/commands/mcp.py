@@ -59,23 +59,28 @@ def mcp_command(
     url: Optional[str] = None,
     header: Optional[list[str]] = None,
     read: Optional[str] = None,
+    sse: Optional[str] = None,
+    http: Optional[str] = None,
 ) -> None:
     """Manage MCP servers.
 
     Args:
         action: Action to perform (list, add, remove, test, resources,
-            prompts).
+            prompts, serve).
         name: Server name (for add/remove/test/resources/prompts).
         command_args: Launch command followed by its arguments (stdio add).
         env: ``KEY=VALUE`` environment entries (stdio add).
-        allow: Tool names exempt from approval (for add).
+        allow: For add — tool names exempt from approval; for serve — extra
+            tool names to expose beyond the read-only default set.
         config: Optional explicit config file (used by list/test/resources/
-            prompts).
+            prompts/serve).
         transport: Client transport for add — ``stdio`` (default), ``sse`` or
             ``http``.
         url: Endpoint URL for the ``sse`` / ``http`` transports (add).
         header: ``KEY=VALUE`` HTTP header entries for sse/http (add).
         read: Resource URI to read (resources action).
+        sse: ``HOST:PORT`` to serve over SSE (serve action).
+        http: ``HOST:PORT`` to serve over streamable HTTP (serve action).
     """
     action = action.lower()
 
@@ -133,10 +138,13 @@ def mcp_command(
             console.print("[dim]Usage: wairu mcp prompts <name>[/dim]")
             raise typer.Exit(1)
         asyncio.run(_show_prompts(name, config))
+    elif action == "serve":
+        _serve(config, allow or [], sse=sse, http=http)
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
         console.print(
-            "[dim]Available actions: list, add, remove, test, resources, prompts[/dim]"
+            "[dim]Available actions: list, add, remove, test, resources, "
+            "prompts, serve[/dim]"
         )
         raise typer.Exit(1)
 
@@ -513,6 +521,137 @@ async def _show_prompts(name: str, config: Optional[Path]) -> None:
         console.print("[dim]Arguments marked * are required.[/dim]")
     finally:
         await source.close()
+
+
+# ------------------------------------------------------------------
+# serve (server mode — expose wairu's builtin tools over MCP)
+# ------------------------------------------------------------------
+
+
+def _parse_host_port(value: str, default_port: int = 8000) -> tuple[str, int]:
+    """Parse a ``HOST:PORT`` / ``HOST`` / ``:PORT`` string.
+
+    Returns:
+        ``(host, port)``, defaulting host to ``127.0.0.1`` and port to
+        ``default_port``.
+    """
+    host, sep, port_str = value.rpartition(":")
+    if not sep:  # bare host or bare port
+        host, port_str = (value, "") if not value.isdigit() else ("", value)
+    host = host.strip() or "127.0.0.1"
+    if port_str.strip():
+        try:
+            port = int(port_str)
+        except ValueError:
+            console.print(f"[red]Error: invalid port in {value!r}[/red]")
+            raise typer.Exit(1) from None
+    else:
+        port = default_port
+    return host, port
+
+
+def _serve_allow_set(config: Optional[Path], allow: list[str]) -> set[str]:
+    """Merge --allow entries (comma-splittable) with ``[wairu.mcp.serve]`` allow."""
+    from wairu.plugins.mcp_bridge import load_mcp_config
+
+    allow_set: set[str] = set()
+    for entry in allow:
+        allow_set.update(part.strip() for part in entry.split(",") if part.strip())
+    serve_cfg = load_mcp_config(config).get("serve", {})
+    if isinstance(serve_cfg, dict):
+        cfg_allow = serve_cfg.get("allow", [])
+        if isinstance(cfg_allow, list):
+            allow_set.update(str(t) for t in cfg_allow)
+    return allow_set
+
+
+def _serve(
+    config: Optional[Path],
+    allow: list[str],
+    *,
+    sse: Optional[str],
+    http: Optional[str],
+) -> None:
+    """Serve wairu's builtin plugin tools over MCP (``wairu mcp serve``).
+
+    Only read-only (risk ``"low"``) tools are exposed by default; mutating /
+    higher-risk tools require explicit allowlisting via ``--allow`` or the
+    ``[wairu.mcp.serve]`` ``allow`` config. Server mode has no interactive
+    HITL, so this boundary is the safety guard.
+    """
+    if not _sdk_available():
+        console.print(
+            "[red]The 'mcp' SDK is not installed.[/red] "
+            "Install it with: pip install 'wairu\\[mcp]'"
+        )
+        raise typer.Exit(1)
+
+    if sse and http:
+        console.print("[red]Error: choose only one of --sse / --http[/red]")
+        raise typer.Exit(1)
+
+    if sse:
+        run_transport = "sse"
+        host, port = _parse_host_port(sse)
+    elif http:
+        run_transport = "streamable-http"
+        host, port = _parse_host_port(http)
+    else:
+        run_transport = "stdio"
+        host, port = "127.0.0.1", 8000
+
+    allow_set = _serve_allow_set(config, allow)
+    asyncio.run(_serve_async(config, allow_set, run_transport, host, port))
+
+
+async def _serve_async(
+    config: Optional[Path],
+    allow_set: set[str],
+    run_transport: str,
+    host: str,
+    port: int,
+) -> None:
+    """Build the plugin registry + FastMCP server and run it (one event loop).
+
+    Diagnostics go to stderr so the stdio transport's stdout stays a clean MCP
+    channel.
+    """
+    from wairu.plugins.mcp_server import build_wairu_mcp_server
+    from wairu.plugins.registry import PluginRegistry
+    from wairu.plugins.sources import RegistryToolSource
+
+    err = Console(stderr=True)
+
+    registry = PluginRegistry(auto_enable_builtin=True)
+    await registry.discover_and_load()
+    source = RegistryToolSource(registry)
+
+    server, exposed, skipped = build_wairu_mcp_server(
+        source, allow=allow_set, host=host, port=port
+    )
+
+    err.print(f"[green]wairu mcp serve[/green] — exposing {len(exposed)} tool(s) over "
+              f"[cyan]{run_transport}[/cyan]")
+    if exposed:
+        err.print(f"[dim]Exposed: {', '.join(exposed)}[/dim]")
+    if skipped:
+        err.print(
+            f"[yellow]Withheld {len(skipped)} non-read-only tool(s)[/yellow] "
+            f"[dim](risk > low, not allowlisted): {', '.join(skipped)}[/dim]"
+        )
+        err.print("[dim]Allow one with: wairu mcp serve --allow <tool>[/dim]")
+    if run_transport != "stdio":
+        err.print(f"[dim]Listening on {host}:{port}[/dim]")
+
+    try:
+        if run_transport == "sse":
+            await server.run_sse_async()
+        elif run_transport == "streamable-http":
+            await server.run_streamable_http_async()
+        else:
+            await server.run_stdio_async()
+    finally:
+        await registry.shutdown()
 
 
 __all__ = ["mcp_command"]
