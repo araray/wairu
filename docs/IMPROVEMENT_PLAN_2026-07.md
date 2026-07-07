@@ -1290,3 +1290,33 @@ installed and degrades with a warning without it.
   findings, coverage 81%. Commits `6ed5efa` (verify), `4cc5c5b` (report),
   `aebe8e7` (tests). **F9 now Full; F-card scorecard: F1 Full, F3 complete, F9
   Full, F12 both halves; F2/F4/F5/F6/F7/F8/F10/F11 at MVP.**
+
+- **2026-07-07 (cont.) — Critical agentic-tooling bug fixed + F9 Full + docs.**
+  A live *agentic* probe (a real tool-using task, not just PONG) exposed a
+  **systemic R-2 bug**: `wairu -p "…use list_dir…" --provider deepseek`
+  returned **HTTP 400 "Messages with role 'tool' must be a response to a
+  preceding message with 'tool_calls'"** — i.e. **agentic tool use was broken
+  on deepseek/mistral/kimi/zai**. Root cause: those providers' llmcore
+  `_build_message_payload` read tool_calls only from `metadata["tool_calls"]`,
+  not the first-class `Message.tool_calls` field the R-2 native tool-role
+  protocol populates (only openai/anthropic got the R-2 mapping; openrouter is
+  fine because it extends OpenAIProvider). Fixed all four inline
+  (`658e610` deepseek, `7b7ac34` mistral/kimi/zai), **live-verified** on
+  deepseek (now calls `list_dir` and answers correctly), and locked with 20
+  llmcore regression tests (`80e5dbd`, 4 assertions × 5 providers). Then:
+  a **live agentic e2e guard** (`598043c` — drives a real tool task against
+  deepseek, asserts non-empty `tool_calls` + a real answer; the guard that
+  would have caught this), **F9 → Full** (`6ed5efa`+`4cc5c5b`+`aebe8e7` —
+  `research_verify` claim-verification tool + `render_research_report`
+  exportable cited markdown report on `research --output`), and a **docs
+  refresh** (`e74f8c3`+`78c4cd4` — README + USAGE rewritten to the full
+  F1–F12 surface, verified against code; corrected a phantom `/mcp` slash
+  command and the stale `llmcore>=0.30`). Review: **zero findings** on both
+  repos. Final: wairu **1916 passed, 9 skipped**, ruff clean, coverage ~81%,
+  **live agentic + PONG smokes green against deepseek**. Lesson reinforced:
+  the two shipped-green end-to-end bugs (stub-masking, R-2 provider gap) both
+  needed a *live* test to surface — the live_llm suite (Q-6) now covers both
+  plain chat and agentic tool use. Follow-up (orthogonal, pre-existing):
+  llmcore has a cross-module test-pollution failure
+  (`tests/providers/test_zai_provider.py::TestTokenCounting` fails only when
+  mistral+kimi+zai run in one batch; present at the parent commit too).
