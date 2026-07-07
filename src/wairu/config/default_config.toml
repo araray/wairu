@@ -535,6 +535,31 @@ enabled = true
 # max_bytes = 20971520
 
 # -----------------------------------------------------------------------------
+# Deep-research preset (wairu research / [wairu.research])
+# -----------------------------------------------------------------------------
+# The research preset accumulates a deduped citations ledger and (opt-in) can
+# ingest fetched documents into a private, ephemeral per-run vector collection
+# for grounded synthesis. `enabled` turns the preset on outside `wairu research`.
+[wairu.research]
+# Force the research preset (structured working memory + citation tools) even
+# in plain `wairu fly`. `wairu research` sets this implicitly. Default OFF.
+# enabled = false
+
+# F9 part B — per-run document ingestion. When true, the research_ingest /
+# research_search tools appear and can extract+chunk+index fetched documents
+# (PDF/EPUB/HTML) into a run-scoped collection "wairu-research-<run-id>" —
+# NEVER the user's main index. OFF by default: it writes to a vector store and
+# may download files.
+ingest = false
+
+# Keep the ephemeral per-run collection after the session ends. Default false:
+# the collection is deleted on completion so runs don't accumulate collections.
+keep_collection = false
+
+# Per-document size ceiling (bytes) for research ingestion (default 10 MiB).
+# max_ingest_bytes = 10485760
+
+# -----------------------------------------------------------------------------
 # Daemon Mode (wairu daemon)
 # -----------------------------------------------------------------------------
 [wairu.daemon]
