@@ -86,6 +86,7 @@ def run_command(
     tui: bool = True,
     early_config: Optional[dict[str, Any]] = None,
     persona: Optional[str] = None,
+    engine: Optional[str] = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -99,6 +100,9 @@ def run_command(
         early_config: Pre-loaded config dict (to avoid re-loading)
         persona: Persona to activate at start (F7); overrides
             [wairu.persona] default. None uses the config default (off).
+        engine: Runtime engine to start in — "lite" (default), "darwin", or
+            "auto". None defers to the config default ([wairu.darwin]
+            repl_routing → auto, else lite). Switchable at runtime via /engine.
     """
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
@@ -114,6 +118,7 @@ def run_command(
                 enable_tui=tui,
                 early_config=early_config,
                 persona=persona,
+                engine=engine,
             )
         )
     except KeyboardInterrupt:
@@ -132,6 +137,7 @@ async def _run_interactive(
     enable_tui: bool,
     early_config: dict[str, Any],
     persona: Optional[str] = None,
+    engine: Optional[str] = None,
 ) -> None:
     """
     Run the interactive session.
@@ -140,7 +146,17 @@ async def _run_interactive(
     It initializes all components and starts the REPL loop.
     """
     from wairu import __version__
+    from wairu.repl.session import VALID_ENGINES, normalize_engine
     from wairu.router import is_auto_model
+
+    # Validate --engine early so a typo warns loudly instead of silently
+    # deferring to the config default inside REPLSession.
+    if engine is not None and normalize_engine(engine) is None:
+        console.print(
+            f"[yellow]Unknown engine '{engine}' — ignoring "
+            f"(choose one of: {', '.join(VALID_ENGINES)}).[/yellow]"
+        )
+        engine = None
 
     # F5 smart router: an explicit CLI --provider or --model pins the session
     # (never routed — same rule as `wairu fly`); the special value
@@ -189,6 +205,7 @@ async def _run_interactive(
         explicit_model=explicit_model,
         router_enabled=router_enabled,
         persona=persona,
+        engine=engine,
     )
 
     try:

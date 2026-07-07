@@ -381,6 +381,11 @@ def run(
         "--persona",
         help="Persona to activate (F7); overrides [wairu.persona] default",
     ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Runtime engine to start in: lite (default), darwin, or auto",
+    ),
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -393,6 +398,7 @@ def run(
         wairu run -p anthropic -m claude-sonnet-4-20250514
         wairu run -s my-session --no-tui
         wairu run --persona reviewer
+        wairu run --engine darwin
     """
     from wairu.cli.commands.run import run_command
 
@@ -406,6 +412,7 @@ def run(
         tui=tui,
         early_config=early_config,
         persona=persona,
+        engine=engine,
     )
 
 
