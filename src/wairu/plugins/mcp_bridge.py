@@ -451,6 +451,78 @@ def call_result_to_value(result: Any, tool_name: str) -> Any:
     return value
 
 
+def resource_to_dict(resource: Any) -> dict[str, Any]:
+    """Map an MCP ``Resource`` to a plain dict for listing/display.
+
+    Args:
+        resource: An object with ``uri`` / ``name`` / ``description`` /
+            ``mimeType`` attributes (the SDK's ``mcp.types.Resource``).
+
+    Returns:
+        A dict with stringified ``uri`` and the available metadata.
+    """
+    return {
+        "uri": str(getattr(resource, "uri", "") or ""),
+        "name": getattr(resource, "name", None) or "",
+        "description": getattr(resource, "description", None) or "",
+        "mimeType": getattr(resource, "mimeType", None) or "",
+    }
+
+
+def prompt_to_dict(prompt: Any) -> dict[str, Any]:
+    """Map an MCP ``Prompt`` to a plain dict for listing/display.
+
+    Args:
+        prompt: An object with ``name`` / ``description`` / ``arguments``
+            attributes (the SDK's ``mcp.types.Prompt``).
+
+    Returns:
+        A dict with the prompt name, description, and its argument specs
+        (``name`` / ``description`` / ``required``).
+    """
+    arguments = []
+    for arg in getattr(prompt, "arguments", None) or []:
+        arguments.append(
+            {
+                "name": getattr(arg, "name", "") or "",
+                "description": getattr(arg, "description", None) or "",
+                "required": bool(getattr(arg, "required", False)),
+            }
+        )
+    return {
+        "name": getattr(prompt, "name", None) or "",
+        "description": getattr(prompt, "description", None) or "",
+        "arguments": arguments,
+    }
+
+
+def read_result_to_value(result: Any, uri: str) -> dict[str, Any]:
+    """Map an MCP ``ReadResourceResult`` to wairu's dict-result convention.
+
+    Args:
+        result: An object with a ``contents`` list whose items carry ``text``
+            (or an undecoded ``blob``) — the SDK's ``ReadResourceResult``.
+        uri: The requested resource URI, echoed into the result.
+
+    Returns:
+        ``{"uri": ..., "text": ...}`` built from the text contents; binary
+        (blob) contents are noted under ``unsupported_content`` rather than
+        decoded.
+    """
+    texts: list[str] = []
+    unsupported: list[str] = []
+    for item in getattr(result, "contents", None) or []:
+        text = getattr(item, "text", None)
+        if isinstance(text, str):
+            texts.append(text)
+        else:
+            unsupported.append(type(item).__name__)
+    value: dict[str, Any] = {"uri": uri, "text": "\n".join(texts)}
+    if unsupported:
+        value["unsupported_content"] = unsupported
+    return value
+
+
 # ---------------------------------------------------------------------------
 # MCPToolSource
 # ---------------------------------------------------------------------------
@@ -481,6 +553,13 @@ class MCPToolSource:
         self.name = f"mcp:{server.name}"
         self._connect_timeout = connect_timeout
         self._definitions: list[ToolDefinition] = []
+        # Qualified name of the synthetic resource-read tool (added only when
+        # ``expose_resources`` is set and the server offers resources).
+        self._resource_tool_name = (
+            f"{server.name}{TOOL_NAME_SEPARATOR}{RESOURCE_TOOL_NAME}"
+        )
+        # Resources cached at connect (only when ``expose_resources`` is set).
+        self._resources: list[dict[str, Any]] = []
         # Lifecycle: "new" → "connected" | "failed" → "closed".
         self._state = "new"
         self._lock = threading.Lock()
@@ -544,12 +623,18 @@ class MCPToolSource:
                 f"Tool {tool_name!r} not found on MCP server {self._server.name!r}"
             )
 
-        prefix = f"{self._server.name}{TOOL_NAME_SEPARATOR}"
-        remote_name = tool_name[len(prefix):] if tool_name.startswith(prefix) else tool_name
-
         loop = self._loop
         if loop is None or self._session is None:
             raise LookupError(f"MCP server {self._server.name!r} connection was lost")
+
+        # The synthetic resource-read tool routes to read_resource, not call_tool.
+        if tool_name == self._resource_tool_name:
+            uri = str((arguments or {}).get("uri", ""))
+            future = asyncio.run_coroutine_threadsafe(self._read_resource_coro(uri), loop)
+            return await asyncio.wrap_future(future)
+
+        prefix = f"{self._server.name}{TOOL_NAME_SEPARATOR}"
+        remote_name = tool_name[len(prefix):] if tool_name.startswith(prefix) else tool_name
         future = asyncio.run_coroutine_threadsafe(
             self._call_tool(remote_name, dict(arguments or {})), loop
         )
@@ -677,6 +762,11 @@ class MCPToolSource:
                         for t in (getattr(listing, "tools", None) or [])
                     ]
                     self._session = session
+                    if self._server.expose_resources:
+                        self._resources = await self._list_resources_coro()
+                        resource_tool = self._build_resource_tool(definitions)
+                        if resource_tool is not None:
+                            definitions.append(resource_tool)
                     self._definitions = definitions
                     self._ready.set()
                     await self._close_event.wait()
@@ -707,6 +797,144 @@ class MCPToolSource:
         result = await session.call_tool(remote_name, arguments)
         return call_result_to_value(result, remote_name)
 
+    # -- Resources / prompts (optional consumption) --------------------------
+
+    def _build_resource_tool(self, existing: list[ToolDefinition]) -> ToolDefinition | None:
+        """Build the synthetic ``<server>__read_resource`` tool, or ``None``.
+
+        Returns ``None`` when the server offered no resources, or when a real
+        tool already occupies the synthetic tool's qualified name (the real
+        tool wins).
+        """
+        if not self._resources:
+            return None
+        if any(td.name == self._resource_tool_name for td in existing):
+            logger.debug(
+                "MCP server %r has a real tool named %r — skipping synthetic "
+                "resource tool",
+                self._server.name,
+                RESOURCE_TOOL_NAME,
+            )
+            return None
+        return ToolDefinition(
+            name=self._resource_tool_name,
+            description=(
+                f"Read a resource exposed by MCP server {self._server.name!r} "
+                f"by its URI ({len(self._resources)} resource(s) available; "
+                "list them with `wairu mcp resources`)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "uri": {
+                        "type": "string",
+                        "description": "URI of the resource to read.",
+                    }
+                },
+                "required": ["uri"],
+            },
+            handler=self._make_handler(self._resource_tool_name),
+            requires_approval=False,
+            risk_level="low",
+            idempotent=True,
+            execution_target="mcp",
+            tags=["mcp", self._server.name, "resource"],
+        )
+
+    async def _list_resources_coro(self) -> list[dict[str, Any]]:
+        """List the server's resources on the worker loop (guarded)."""
+        session = self._session
+        lister = getattr(session, "list_resources", None)
+        if session is None or lister is None:
+            return []
+        try:
+            listing = await lister()
+        except Exception as e:
+            logger.debug(
+                "MCP server %r list_resources unsupported/failed: %s",
+                self._server.name,
+                e,
+            )
+            return []
+        return [resource_to_dict(r) for r in (getattr(listing, "resources", None) or [])]
+
+    async def _list_prompts_coro(self) -> list[dict[str, Any]]:
+        """List the server's prompts on the worker loop (guarded)."""
+        session = self._session
+        lister = getattr(session, "list_prompts", None)
+        if session is None or lister is None:
+            return []
+        try:
+            listing = await lister()
+        except Exception as e:
+            logger.debug(
+                "MCP server %r list_prompts unsupported/failed: %s",
+                self._server.name,
+                e,
+            )
+            return []
+        return [prompt_to_dict(p) for p in (getattr(listing, "prompts", None) or [])]
+
+    async def _read_resource_coro(self, uri: str) -> Any:
+        """Read one resource on the worker loop and map its result."""
+        session = self._session
+        reader = getattr(session, "read_resource", None)
+        if session is None or reader is None:
+            return {"error": f"MCP server {self._server.name!r} does not support resources"}
+        result = await reader(uri)
+        return read_result_to_value(result, uri)
+
+    async def _run_on_worker(self, coro_factory: Callable[[], Any]) -> Any:
+        """Ensure connected, then run a worker-loop coroutine to completion.
+
+        Returns ``None`` when the server is unavailable.
+        """
+        connected = await asyncio.to_thread(self._ensure_connected)
+        loop = self._loop
+        if not connected or loop is None or self._session is None:
+            return None
+        future = asyncio.run_coroutine_threadsafe(coro_factory(), loop)
+        return await asyncio.wrap_future(future)
+
+    async def list_resources(self) -> list[dict[str, Any]]:
+        """List the server's MCP resources (connecting lazily).
+
+        Returns:
+            A list of ``{"uri", "name", "description", "mimeType"}`` dicts, or
+            ``[]`` when the server is unavailable or offers no resources.
+        """
+        result = await self._run_on_worker(self._list_resources_coro)
+        return result or []
+
+    async def list_prompts(self) -> list[dict[str, Any]]:
+        """List the server's MCP prompts (connecting lazily).
+
+        Returns:
+            A list of ``{"name", "description", "arguments"}`` dicts, or ``[]``
+            when the server is unavailable or offers no prompts.
+        """
+        result = await self._run_on_worker(self._list_prompts_coro)
+        return result or []
+
+    async def read_resource(self, uri: str) -> Any:
+        """Read a resource by URI (connecting lazily).
+
+        Args:
+            uri: The resource URI (from :meth:`list_resources`).
+
+        Returns:
+            ``{"uri", "text"}`` (see :func:`read_result_to_value`).
+
+        Raises:
+            LookupError: If the server is unavailable.
+        """
+        result = await self._run_on_worker(lambda: self._read_resource_coro(uri))
+        if result is None:
+            raise LookupError(
+                f"MCP server {self._server.name!r} is unavailable (cannot read {uri!r})"
+            )
+        return result
+
     def _close_sync(self) -> None:
         """Synchronous core of :meth:`close` (safe from any thread)."""
         with self._lock:
@@ -716,6 +944,7 @@ class MCPToolSource:
             self._state = "closed"
             self._stop_worker()
             self._definitions = []
+            self._resources = []
         if was_connected:
             logger.info("MCP server %r disconnected", self._server.name)
 
@@ -787,7 +1016,9 @@ class MCPToolSource:
 
 __all__ = [
     "DEFAULT_CONNECT_TIMEOUT",
+    "RESOURCE_TOOL_NAME",
     "TOOL_NAME_SEPARATOR",
+    "TRANSPORTS",
     "MCPServerConfig",
     "MCPToolSource",
     "build_mcp_sources",
@@ -795,4 +1026,7 @@ __all__ = [
     "load_mcp_config",
     "load_mcp_server_configs",
     "mcp_tool_to_definition",
+    "prompt_to_dict",
+    "read_result_to_value",
+    "resource_to_dict",
 ]

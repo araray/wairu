@@ -755,6 +755,11 @@ def mcp(
         "-H",
         help="KEY=VALUE HTTP header for sse|http (repeatable, for add)",
     ),
+    read: Optional[str] = typer.Option(
+        None,
+        "--read",
+        help="Resource URI to read (for the 'resources' action)",
+    ),
 ) -> None:
     r"""
     Manage MCP (Model Context Protocol) servers.
@@ -765,10 +770,12 @@ def mcp(
     server over sse/http. Requires the mcp SDK: pip install 'wairu\[mcp]'.
 
     [bold]Actions:[/bold]
-        list     Show configured servers and their status
-        add      Add a server to ~/.config/wairu/config.toml
-        remove   Remove a server from the user config
-        test     Connect to a server, list its tools, disconnect
+        list       Show configured servers and their status
+        add        Add a server to ~/.config/wairu/config.toml
+        remove     Remove a server from the user config
+        test       Connect to a server, list its tools, disconnect
+        resources  List a server's MCP resources (--read <uri> to read one)
+        prompts    List a server's MCP prompts
 
     [bold]Examples:[/bold]
         wairu mcp
@@ -776,6 +783,7 @@ def mcp(
         wairu mcp add files uvx -- mcp-server-filesystem /data
         wairu mcp add remote --transport sse --url https://host/sse --allow search
         wairu mcp test semantiscan
+        wairu mcp resources semantiscan
         wairu mcp remove semantiscan
     """
     from wairu.cli.commands.mcp import mcp_command
@@ -791,6 +799,7 @@ def mcp(
         transport=transport,
         url=url,
         header=header,
+        read=read,
     )
 
 

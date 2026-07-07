@@ -31,7 +31,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 from rich.console import Console
@@ -58,20 +58,24 @@ def mcp_command(
     transport: str = "stdio",
     url: Optional[str] = None,
     header: Optional[list[str]] = None,
+    read: Optional[str] = None,
 ) -> None:
     """Manage MCP servers.
 
     Args:
-        action: Action to perform (list, add, remove, test).
-        name: Server name (for add/remove/test).
+        action: Action to perform (list, add, remove, test, resources,
+            prompts).
+        name: Server name (for add/remove/test/resources/prompts).
         command_args: Launch command followed by its arguments (stdio add).
         env: ``KEY=VALUE`` environment entries (stdio add).
         allow: Tool names exempt from approval (for add).
-        config: Optional explicit config file (used by list/test).
+        config: Optional explicit config file (used by list/test/resources/
+            prompts).
         transport: Client transport for add — ``stdio`` (default), ``sse`` or
             ``http``.
         url: Endpoint URL for the ``sse`` / ``http`` transports (add).
         header: ``KEY=VALUE`` HTTP header entries for sse/http (add).
+        read: Resource URI to read (resources action).
     """
     action = action.lower()
 
@@ -117,9 +121,23 @@ def mcp_command(
             console.print("[dim]Usage: wairu mcp test <name>[/dim]")
             raise typer.Exit(1)
         asyncio.run(_test_server(name, config))
+    elif action == "resources":
+        if not name:
+            console.print("[red]Error: server name required for 'resources'[/red]")
+            console.print("[dim]Usage: wairu mcp resources <name> \\[--read <uri>][/dim]")
+            raise typer.Exit(1)
+        asyncio.run(_show_resources(name, config, read))
+    elif action == "prompts":
+        if not name:
+            console.print("[red]Error: server name required for 'prompts'[/red]")
+            console.print("[dim]Usage: wairu mcp prompts <name>[/dim]")
+            raise typer.Exit(1)
+        asyncio.run(_show_prompts(name, config))
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
-        console.print("[dim]Available actions: list, add, remove, test[/dim]")
+        console.print(
+            "[dim]Available actions: list, add, remove, test, resources, prompts[/dim]"
+        )
         raise typer.Exit(1)
 
 
@@ -345,17 +363,17 @@ def _remove_server(name: str) -> None:
 
 
 # ------------------------------------------------------------------
-# test
+# test / resources / prompts (live server inspection)
 # ------------------------------------------------------------------
 
 
-async def _test_server(name: str, config: Optional[Path]) -> None:
-    """Connect to a configured server, list its tools, and disconnect."""
-    from wairu.plugins.mcp_bridge import (
-        MCPToolSource,
-        load_mcp_config,
-        load_mcp_server_configs,
-    )
+def _resolve_server(name: str, config: Optional[Path]) -> Any:
+    """Resolve a configured server by name (or exit); require the mcp SDK.
+
+    Returns:
+        The :class:`MCPServerConfig` for ``name``.
+    """
+    from wairu.plugins.mcp_bridge import load_mcp_config, load_mcp_server_configs
 
     servers = {s.name: s for s in load_mcp_server_configs(load_mcp_config(config))}
     server = servers.get(name)
@@ -373,6 +391,14 @@ async def _test_server(name: str, config: Optional[Path]) -> None:
             "Install it with: pip install 'wairu\\[mcp]'"
         )
         raise typer.Exit(1)
+    return server
+
+
+async def _test_server(name: str, config: Optional[Path]) -> None:
+    """Connect to a configured server, list its tools, and disconnect."""
+    from wairu.plugins.mcp_bridge import MCPToolSource
+
+    server = _resolve_server(name, config)
 
     endpoint = (
         " ".join([server.command, *server.args])
@@ -402,9 +428,91 @@ async def _test_server(name: str, config: Optional[Path]) -> None:
                 )
                 table.add_row(td.name, approval, td.description)
             console.print(table)
+
+        # Additive: note any resources/prompts the server also offers.
+        resources = await source.list_resources()
+        prompts = await source.list_prompts()
+        if resources or prompts:
+            console.print(
+                f"[dim]Also offers {len(resources)} resource(s) and "
+                f"{len(prompts)} prompt(s) — inspect with "
+                f"`wairu mcp resources {name}` / `wairu mcp prompts {name}`.[/dim]"
+            )
     finally:
         await source.close()
     console.print("[dim]Disconnected.[/dim]")
+
+
+async def _show_resources(name: str, config: Optional[Path], read: Optional[str]) -> None:
+    """List a server's MCP resources, or read one with ``--read <uri>``."""
+    from wairu.plugins.mcp_bridge import MCPToolSource
+
+    server = _resolve_server(name, config)
+    source = MCPToolSource(server)
+    try:
+        if read:
+            value = await source.read_resource(read)
+            if source.state != "connected":
+                console.print(f"[red]✗ Could not connect to MCP server '{name}'[/red]")
+                raise typer.Exit(1)
+            text = value.get("text", "") if isinstance(value, dict) else str(value)
+            console.print(f"[green]✓ Read resource[/green] [cyan]{read}[/cyan]")
+            console.print(text or "[dim](empty)[/dim]")
+            return
+
+        resources = await source.list_resources()
+        if source.state != "connected":
+            console.print(f"[red]✗ Could not connect to MCP server '{name}'[/red]")
+            raise typer.Exit(1)
+        if not resources:
+            console.print(f"[dim]Server '{name}' offers no MCP resources.[/dim]")
+            return
+        table = Table(title=f"Resources on '{name}'")
+        table.add_column("URI", style="cyan", no_wrap=True)
+        table.add_column("Name")
+        table.add_column("Type", no_wrap=True)
+        table.add_column("Description")
+        for res in resources:
+            table.add_row(
+                res.get("uri", ""),
+                res.get("name", ""),
+                res.get("mimeType", ""),
+                res.get("description", ""),
+            )
+        console.print(table)
+        console.print(f"[dim]Read one with: wairu mcp resources {name} --read <uri>[/dim]")
+    finally:
+        await source.close()
+
+
+async def _show_prompts(name: str, config: Optional[Path]) -> None:
+    """List a server's MCP prompts."""
+    from wairu.plugins.mcp_bridge import MCPToolSource
+
+    server = _resolve_server(name, config)
+    source = MCPToolSource(server)
+    try:
+        prompts = await source.list_prompts()
+        if source.state != "connected":
+            console.print(f"[red]✗ Could not connect to MCP server '{name}'[/red]")
+            raise typer.Exit(1)
+        if not prompts:
+            console.print(f"[dim]Server '{name}' offers no MCP prompts.[/dim]")
+            return
+        table = Table(title=f"Prompts on '{name}'")
+        table.add_column("Prompt", style="green", no_wrap=True)
+        table.add_column("Arguments")
+        table.add_column("Description")
+        for prompt in prompts:
+            args = ", ".join(
+                a.get("name", "") + ("*" if a.get("required") else "")
+                for a in prompt.get("arguments", [])
+            )
+            table.add_row(prompt.get("name", ""), args or "[dim]none[/dim]", prompt.get("description", ""))
+        console.print(table)
+        console.print("[dim]Arguments marked * are required.[/dim]")
+    finally:
+        await source.close()
 
 
 __all__ = ["mcp_command"]

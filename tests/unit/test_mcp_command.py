@@ -239,6 +239,15 @@ class _FakeSource:
             )
         ]
 
+    async def list_resources(self) -> list[Any]:
+        return []
+
+    async def list_prompts(self) -> list[Any]:
+        return []
+
+    async def read_resource(self, uri: str) -> Any:
+        return {"uri": uri, "text": ""}
+
     async def close(self) -> None:
         self.closed += 1
 

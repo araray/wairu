@@ -497,6 +497,9 @@ retrieval_config = {}
 # enabled = true
 # # Tool names exempt from HITL approval (risk downgraded to "low").
 # allow = []
+# # When true, and the server offers MCP resources, add a read-only
+# # "<name>__read_resource" tool so the agent can fetch resources by URI.
+# expose_resources = false
 #
 # Example remote server over SSE (or "http" for streamable HTTP):
 # [wairu.mcp.servers.remote]
