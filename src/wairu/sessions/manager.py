@@ -1177,6 +1177,18 @@ class AutonomousSession:
                 research_section = self._wairu_config_section("plugins").get("research")
                 research_cfg = dict(research_section) if isinstance(research_section, dict) else {}
                 research_cfg["enabled"] = True
+                # F9 part B: per-run ingestion gating lives under [wairu.research]
+                # (ingest/keep_collection/max_ingest_bytes, all default OFF).
+                research_top = self._wairu_config_section("research")
+                for key in ("ingest", "keep_collection", "max_ingest_bytes"):
+                    if key in research_top:
+                        research_cfg[key] = research_top[key]
+                # The user's default index — the run collection must stay distinct.
+                default_index = self._wairu_config_section("semantiscan").get("collection")
+                if default_index:
+                    research_cfg.setdefault("default_collection", default_index)
+                # Scope the ephemeral per-run collection to this session.
+                research_cfg.setdefault("run_id", self.session_id)
                 plugin_config["research"] = research_cfg
 
             registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
@@ -1220,7 +1232,13 @@ class AutonomousSession:
         if not getattr(self, "_research_mode", False) or self._plugin_registry is None:
             return
         try:
-            from wairu.plugins.registry import inject_research_state_into_plugins
+            from wairu.plugins.registry import (
+                inject_research_run_into_plugins,
+                inject_research_state_into_plugins,
+            )
+
+            # F9 part B: scope the ephemeral per-run corpus collection.
+            inject_research_run_into_plugins(self._plugin_registry, self.session_id)
 
             def _get_sources() -> list[dict[str, Any]]:
                 state = self._agent_state

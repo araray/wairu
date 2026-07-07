@@ -404,6 +404,39 @@ def inject_research_state_into_plugins(
     return injected
 
 
+def inject_research_run_into_plugins(registry: "PluginRegistry", run_id: str) -> int:
+    """Hand the run identifier to research-aware plugins (F9 part B).
+
+    The research plugin scopes its ephemeral per-run corpus collection to this
+    id (``wairu-research-<run-id>``). Only invoked by the session under the
+    research preset. Non-fatal: a plugin without ``set_run_id`` is skipped.
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the run id.
+        run_id: The session / run identifier.
+
+    Returns:
+        The number of plugins that accepted the run id.
+    """
+    if not run_id or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_run_id", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(run_id)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_run_id() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    return injected
+
+
 def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
     """Render an ``--- Available Tools ---`` block for a system prompt.
 
@@ -438,5 +471,6 @@ __all__ = [
     "PluginRegistry",
     "format_tools_for_prompt",
     "inject_llmcore_into_plugins",
+    "inject_research_run_into_plugins",
     "inject_research_state_into_plugins",
 ]

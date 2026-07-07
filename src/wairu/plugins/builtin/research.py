@@ -1,63 +1,143 @@
 # src/wairu/plugins/builtin/research.py
-"""Research Plugin — citation + source-inspection tools for the F9 preset.
+"""Research Plugin — citation, source-inspection, and per-run corpus tools (F9).
 
-Exposes two read-only, agent-callable tools backed by the structured research
-working memory accumulated by :class:`~wairu.sessions.manager.AutonomousSession`
-(the deduped ``sources`` list — see :mod:`wairu.sessions.research_state`):
+Backs the F9 research preset. All tools are **opt-in**: the plugin advertises
+nothing unless enabled, which the research preset does automatically
+(``wairu research``) and a user can force with
+``[wairu.plugins.research] enabled = true``. In plain fly / REPL it is inert.
+
+Two families of tools:
+
+**Citations (part A)** — read-only over the deduped ``sources`` list
+accumulated by :class:`~wairu.sessions.manager.AutonomousSession`:
 
 * ``get_sources``      — inspect the accumulated, deduped sources.
-* ``format_citations`` — render those sources as a numbered citation list
-  (``[n] Title — URL (accessed …)``) whose numbering is off-by-one-safe.
+* ``format_citations`` — render them as a numbered citation list.
 
-**Opt-in.** The plugin advertises **no tools** unless it is enabled — which the
-research preset does automatically (``wairu research``) and which a user can
-force with ``[wairu.plugins.research] enabled = true``. In plain fly / REPL it
-is inert, so the default tool surface is unchanged.
+**Per-run corpus (part B)** — grounded synthesis over documents the run
+itself fetched, gated additionally by ``[wairu.research] ingest = true``
+(default OFF — it writes to a vector store / may download files):
 
-The session hands the plugin a live accessor via :meth:`set_research_state`
-(mirroring the ``set_llmcore`` injection), so the tools always read the current
-accumulated sources without the model having to re-supply them.
+* ``research_ingest`` — extract+chunk+index a URL/path into a **per-run,
+  run-scoped** collection (``wairu-research-<run-id>``), never the user's
+  main index (see :mod:`wairu.sessions.research_corpus`).
+* ``research_search`` — hybrid retrieval over that per-run collection, with
+  results carrying the originating source id back to part A's citations.
+
+The per-run collection is ephemeral: it is deleted on session end unless
+``[wairu.research] keep_collection = true``.
+
+The session injects live accessors via :meth:`set_research_state` (sources),
+:meth:`set_llmcore` (backend), and :meth:`set_run_id` (collection scoping).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, Callable, ClassVar, Optional
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.sessions.research_corpus import (
+    DEFAULT_MAX_INGEST_BYTES,
+    assert_run_scoped,
+    pick_document_extension,
+    research_collection_name,
+    within_size_bound,
+)
 
 logger = logging.getLogger(__name__)
 
+# Tools that are only advertised when per-run ingestion is enabled.
+_INGEST_TOOL_NAMES: frozenset[str] = frozenset({"research_ingest", "research_search"})
+
+_DEFAULT_TOP_K: int = 8
+_DEFAULT_FETCH_TIMEOUT: int = 30
+# Per-run corpus retrieval strategy. Passed EXPLICITLY to semantiscan (its own
+# default is "vector"); research grounding wants hybrid retrieval.
+_RETRIEVAL_STRATEGY: str = "hybrid"
+_DOWNLOAD_UA: str = "Mozilla/5.0 (compatible; WairuResearch/1.0)"
+
 
 class ResearchPlugin(WairuPlugin):
-    """Built-in plugin for research citations and source inspection (F9)."""
+    """Built-in plugin for research citations, source inspection, and per-run
+    corpus ingestion + grounded retrieval (F9)."""
 
     name = "research"
-    version = "1.0.0"
-    description = "Research citation and source-inspection tools"
+    version = "1.1.0"
+    description = "Research citation, source-inspection, and per-run corpus tools"
     author = "Wairu Team"
-    tags: ClassVar[list[str]] = ["research", "citations", "builtin"]
+    tags: ClassVar[list[str]] = ["research", "citations", "rag", "builtin"]
 
     async def initialize(self) -> None:
         self._enabled: bool = bool(self.config.get("enabled", False))
         self._sources_getter: Optional[Callable[[], list[dict[str, Any]]]] = None
+
+        # F9 part B — per-run ingestion gating (all default OFF/conservative).
+        self._ingest_enabled: bool = bool(self.config.get("ingest", False))
+        self._keep_collection: bool = bool(self.config.get("keep_collection", False))
+        self._max_ingest_bytes: int = int(
+            self.config.get("max_ingest_bytes", DEFAULT_MAX_INGEST_BYTES)
+        )
+        self._top_k: int = int(self.config.get("top_k", _DEFAULT_TOP_K))
+        self._fetch_timeout: int = int(self.config.get("fetch_timeout", _DEFAULT_FETCH_TIMEOUT))
+        # The user's default index name — the run collection must never equal it.
+        self._default_collection: str = str(self.config.get("default_collection", "default"))
+
+        self._run_id: str = str(self.config.get("run_id", "") or "")
+        self._llmcore: Any = None
+
+        # Lazy per-run corpus backend + bookkeeping.
+        self._corpus: Any = None
+        self._corpus_override: Any = None  # test seam (an object with the corpus API)
+        self._collection_created: bool = False
+        self._cleaned_up: bool = False
+        # Map an ingested document's on-disk path → its originating source, so
+        # retrieved chunks can be linked back to a part-A citation id.
+        self._ingested: dict[str, dict[str, Any]] = {}
+
         self._initialized = True
 
     async def shutdown(self) -> None:
+        # Best-effort ephemeral-collection cleanup (backstop for on_session_end).
+        await self._cleanup_collection()
         self._sources_getter = None
+
+    async def on_session_end(self, session_id: str) -> None:
+        """Delete the ephemeral per-run collection when the session ends."""
+        await self._cleanup_collection()
+
+    # ------------------------------------------------------------------
+    # Injection hooks (called by the session / registry)
+    # ------------------------------------------------------------------
 
     def set_research_state(self, sources_getter: Callable[[], list[dict[str, Any]]]) -> None:
         """Inject a live accessor returning the accumulated deduped sources."""
         self._sources_getter = sources_getter
 
+    def set_llmcore(self, llmcore: Any) -> None:
+        """Inject the shared LLMCore instance (used to build the corpus backend)."""
+        self._llmcore = llmcore
+
+    def set_run_id(self, run_id: str) -> None:
+        """Inject the run identifier used to scope the per-run collection."""
+        self._run_id = str(run_id or "").strip()
+
     def get_tools(self) -> list[Any]:
-        """Advertise tools only when the research preset enabled this plugin."""
+        """Advertise tools only when enabled; the ingest/search tools only when
+        per-run ingestion is additionally opted in ([wairu.research] ingest)."""
         if not getattr(self, "_enabled", False):
             return []
-        return super().get_tools()
+        tools = super().get_tools()
+        if not getattr(self, "_ingest_enabled", False):
+            return [t for t in tools if t.name not in _INGEST_TOOL_NAMES]
+        return tools
 
     # ------------------------------------------------------------------
-    # Internal
+    # Internal — sources
     # ------------------------------------------------------------------
 
     def _accumulated_sources(self) -> list[dict[str, Any]]:
@@ -73,7 +153,7 @@ class ResearchPlugin(WairuPlugin):
         return [s for s in sources if isinstance(s, dict)]
 
     # ------------------------------------------------------------------
-    # Tools
+    # Tools — citations (part A)
     # ------------------------------------------------------------------
 
     @tool(
@@ -86,12 +166,7 @@ class ResearchPlugin(WairuPlugin):
         idempotent=True,
     )
     async def get_sources(self) -> dict[str, Any]:
-        """Return the accumulated, deduped research sources.
-
-        Returns:
-            Dict with ``status``, ``count`` and ``sources`` (list of
-            ``{id, url, title, snippet, fetched}``).
-        """
+        """Return the accumulated, deduped research sources."""
         sources = self._accumulated_sources()
         return {"status": "success", "count": len(sources), "sources": sources}
 
@@ -106,17 +181,7 @@ class ResearchPlugin(WairuPlugin):
         idempotent=True,
     )
     async def format_citations(self, accessed: str = "") -> dict[str, Any]:
-        """Format the accumulated sources into a numbered citation list.
-
-        Args:
-            accessed: Optional access date stamped on every citation
-                (e.g. ``"2026-07-04"``); omitted from the line when blank.
-
-        Returns:
-            Dict with ``status``, ``count``, ``citations`` (structured
-            entries ``{n, title, url, accessed, text}``) and ``text`` (the
-            newline-joined citation block).
-        """
+        """Format the accumulated sources into a numbered citation list."""
         from wairu.sessions.research_state import render_citations
 
         sources = self._accumulated_sources()
@@ -128,6 +193,383 @@ class ResearchPlugin(WairuPlugin):
             "citations": entries,
             "text": text,
         }
+
+    # ------------------------------------------------------------------
+    # Tools — per-run corpus (part B)
+    # ------------------------------------------------------------------
+
+    @tool(
+        description=(
+            "Fetch a document (PDF/EPUB/HTML) from a URL or local path, extract "
+            "and chunk it, and index it into this research run's private, "
+            "ephemeral corpus. Use for large primary sources you want to ground "
+            "later claims on; then call research_search to retrieve from them. "
+            "Returns {chunks_indexed, collection}."
+        ),
+        risk_level="medium",
+        permissions=["read_fs", "network"],
+    )
+    async def research_ingest(self, source: str, max_bytes: int = 0) -> dict[str, Any]:
+        """Ingest a URL/path into the per-run, run-scoped collection.
+
+        Args:
+            source: A URL (http/https) or local file path to a document.
+            max_bytes: Per-document size cap (0 = configured default).
+
+        Returns:
+            Dict with ``status`` and, on success, ``chunks_indexed`` and
+            ``collection`` (the run-scoped collection name).
+        """
+        if not self._ingest_enabled:
+            # Opt-in guard: never write to a vector store / download when off.
+            return {
+                "status": "disabled",
+                "reason": "per-run ingestion is off; set [wairu.research] ingest = true",
+                "source": source,
+            }
+
+        src = str(source or "").strip()
+        if not src:
+            return {"status": "error", "error": "source is required", "source": source}
+
+        try:
+            collection = research_collection_name(self._run_id)
+            assert_run_scoped(collection, default_collection=self._default_collection)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc), "source": src}
+
+        if self._corpus_override is None and self._llmcore is None:
+            return {
+                "status": "error",
+                "error": "llmcore backend not configured for research ingestion",
+                "source": src,
+            }
+
+        cap = max_bytes if max_bytes > 0 else self._max_ingest_bytes
+        path, err, is_temp = await self._materialize_source(src, cap)
+        if err or path is None:
+            return {"status": "error", "error": err or "could not resolve source", "source": src}
+
+        try:
+            corpus = await self._ensure_corpus()
+            chunks = int(await corpus.ingest(path) or 0)
+            self._register_ingested(src, path, chunks)
+            return {
+                "status": "success",
+                "source": src,
+                "collection": corpus.collection,
+                "chunks_indexed": chunks,
+            }
+        except Exception as exc:
+            logger.warning("research_ingest failed for %s: %s", src, exc)
+            return {"status": "error", "error": str(exc), "source": src}
+        finally:
+            if is_temp and path:
+                self._safe_unlink(path)
+
+    @tool(
+        description=(
+            "Search this research run's private corpus (documents added via "
+            "research_ingest) for passages relevant to a query, using hybrid "
+            "retrieval. Returns ranked passages, each carrying the source id/URL "
+            "it came from so claims can be cited. Use this to ground synthesis "
+            "in the primary sources you ingested."
+        ),
+        risk_level="low",
+        idempotent=True,
+    )
+    async def research_search(self, query: str, top_k: int = 0) -> dict[str, Any]:
+        """Grounded hybrid retrieval over the per-run corpus.
+
+        Args:
+            query: Natural-language query.
+            top_k: Number of passages to return (0 = configured default).
+
+        Returns:
+            Dict with ``status``, ``query``, ``collection``, ``count`` and
+            ``results`` (each ``{content, score, source_file, source_id?, url?,
+            title?}``).
+        """
+        if not self._ingest_enabled:
+            return {
+                "status": "disabled",
+                "reason": "per-run ingestion is off; set [wairu.research] ingest = true",
+                "query": query,
+            }
+        if self._corpus_override is None and self._llmcore is None:
+            return {
+                "status": "error",
+                "error": "llmcore backend not configured for research retrieval",
+                "query": query,
+            }
+        if self._corpus is None and self._corpus_override is None and not self._collection_created:
+            # Nothing has been ingested yet — no corpus to search.
+            return {"status": "success", "query": query, "count": 0, "results": []}
+
+        k = top_k if top_k > 0 else self._top_k
+        try:
+            corpus = await self._ensure_corpus()
+            results = await corpus.retrieve(
+                query=query, top_k=k, strategy=_RETRIEVAL_STRATEGY
+            )
+        except Exception as exc:
+            logger.warning("research_search failed: %s", exc)
+            return {"status": "error", "error": str(exc), "query": query}
+
+        items = [self._result_item(r) for r in (results or [])]
+        return {
+            "status": "success",
+            "query": query,
+            "strategy": _RETRIEVAL_STRATEGY,
+            "collection": corpus.collection,
+            "count": len(items),
+            "results": items,
+        }
+
+    # ------------------------------------------------------------------
+    # Corpus backend
+    # ------------------------------------------------------------------
+
+    async def _ensure_corpus(self) -> Any:
+        """Return the per-run corpus backend, creating its collection once.
+
+        The collection name is asserted run-scoped before any backend touches
+        it, so a bug can never point the run corpus at the user's index.
+        """
+        if self._corpus is None:
+            if self._corpus_override is not None:
+                self._corpus = self._corpus_override
+            else:
+                collection = research_collection_name(self._run_id)
+                assert_run_scoped(collection, default_collection=self._default_collection)
+                self._corpus = self._build_corpus(collection)
+        # Guard: whatever backend we hold must be run-scoped.
+        assert_run_scoped(self._corpus.collection, default_collection=self._default_collection)
+        if not self._collection_created:
+            await self._corpus.create()
+            self._collection_created = True
+        return self._corpus
+
+    def _build_corpus(self, collection: str) -> Any:
+        """Construct the real semantiscan-backed corpus (lazy heavy imports)."""
+        return _SemantiscanResearchCorpus(
+            llmcore=self._llmcore,
+            collection=collection,
+            config=dict(self.config.get("semantiscan_config", {})),
+        )
+
+    async def _cleanup_collection(self) -> None:
+        """Delete the ephemeral run collection (best-effort, idempotent)."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        if self._keep_collection or not self._collection_created or self._corpus is None:
+            return
+        try:
+            await self._corpus.delete()
+            logger.info("Deleted ephemeral research collection: %s", self._corpus.collection)
+        except Exception as exc:
+            logger.debug("research collection cleanup failed (non-fatal): %s", exc)
+
+    # ------------------------------------------------------------------
+    # Source materialization + linkback
+    # ------------------------------------------------------------------
+
+    async def _materialize_source(
+        self, source: str, cap: int
+    ) -> tuple[str | None, str | None, bool]:
+        """Resolve ``source`` to a local file path, downloading URLs if needed.
+
+        Returns ``(path, error, is_temp)`` — ``is_temp`` marks a file the caller
+        must delete. Enforces the ``cap`` byte bound on both branches.
+        """
+        if "://" in source and not source.startswith("file://"):
+            return await self._download_url(source, cap)
+
+        raw = source[len("file://") :] if source.startswith("file://") else source
+        p = Path(raw)
+        if not p.is_file():  # noqa: ASYNC240 — cheap local stat, not a blocking I/O op
+            return None, f"file not found: {raw}", False
+        size = p.stat().st_size  # noqa: ASYNC240 — cheap local stat
+        if not within_size_bound(size, cap):
+            return None, f"file exceeds size bound ({size} > {cap} bytes)", False
+        return str(p), None, False
+
+    async def _download_url(self, url: str, cap: int) -> tuple[str | None, str | None, bool]:
+        """Download ``url`` to a bounded temp file. Returns ``(path, err, is_temp)``."""
+        ext = pick_document_extension(url)
+        fd, tmp = tempfile.mkstemp(prefix="wairu-research-", suffix=ext)
+        os.close(fd)
+        try:
+            args = ["curl", "-sSL", "--max-time", str(self._fetch_timeout), "-A", _DOWNLOAD_UA]
+            if cap > 0:
+                args += ["--max-filesize", str(cap)]
+            args += ["-o", tmp, url]
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=self._fetch_timeout + 5
+            )
+        except FileNotFoundError:
+            self._safe_unlink(tmp)
+            return None, "curl is not installed", False
+        except asyncio.TimeoutError:
+            self._safe_unlink(tmp)
+            return None, f"download timed out after {self._fetch_timeout}s", False
+        except Exception as exc:
+            self._safe_unlink(tmp)
+            return None, f"download failed: {exc}", False
+
+        if proc.returncode != 0:
+            err = (stderr or b"").decode("utf-8", errors="replace")[:200]
+            self._safe_unlink(tmp)
+            return None, f"download failed (curl {proc.returncode}): {err}", False
+
+        size = os.path.getsize(tmp) if os.path.exists(tmp) else 0  # noqa: ASYNC240 — local stat
+        if size == 0:
+            self._safe_unlink(tmp)
+            return None, "downloaded document is empty", False
+        if not within_size_bound(size, cap):
+            self._safe_unlink(tmp)
+            return None, f"downloaded document exceeds size bound ({size} > {cap} bytes)", False
+        return tmp, None, True
+
+    def _register_ingested(self, source: str, path: str, chunks: int) -> None:
+        """Record a path→source link so retrieved chunks map to a citation id."""
+        entry = self._source_link(source)
+        for key in self._path_keys(path):
+            self._ingested[key] = entry
+
+    def _link_source(self, source_file: str) -> dict[str, Any] | None:
+        """Look up the originating source for a retrieved chunk's source_file."""
+        if not source_file:
+            return None
+        for key in self._path_keys(source_file):
+            hit = self._ingested.get(key)
+            if hit:
+                return hit
+        return None
+
+    @staticmethod
+    def _path_keys(path: str) -> list[str]:
+        """Candidate lookup keys for a path (raw, resolved, basename)."""
+        keys = [str(path)]
+        try:
+            keys.append(str(Path(path).resolve()))
+        except Exception:
+            pass
+        keys.append(Path(path).name)
+        # De-dup while preserving order.
+        seen: set[str] = set()
+        out: list[str] = []
+        for k in keys:
+            if k and k not in seen:
+                seen.add(k)
+                out.append(k)
+        return out
+
+    @staticmethod
+    def _source_link(source: str) -> dict[str, Any]:
+        """Build a citation-linkable descriptor for an ingested source."""
+        from wairu.sessions.research_state import make_source
+
+        if "://" in source:
+            rec = make_source(source)
+            if rec:
+                return {"source_id": rec["id"], "url": rec["url"], "title": rec.get("title", "")}
+        # Local path (or unnormalizable URL): synthesize a stable id.
+        import hashlib
+
+        digest = hashlib.sha1(source.encode("utf-8")).hexdigest()[:10]
+        return {"source_id": f"src-{digest}", "url": source, "title": ""}
+
+    def _result_item(self, result: Any) -> dict[str, Any]:
+        """Serialize a retrieval result and attach citation linkback."""
+        source_file = getattr(result, "source_file", "") or ""
+        item: dict[str, Any] = {
+            "content": getattr(result, "content", "") or "",
+            "score": getattr(result, "score", 0.0),
+            "source_file": source_file,
+            "start_line": getattr(result, "start_line", None),
+            "end_line": getattr(result, "end_line", None),
+            "chunk_id": getattr(result, "chunk_id", None),
+        }
+        link = self._link_source(source_file)
+        if link:
+            item["source_id"] = link["source_id"]
+            item["url"] = link["url"]
+            if link.get("title"):
+                item["title"] = link["title"]
+        return item
+
+    @staticmethod
+    def _safe_unlink(path: str) -> None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+class _SemantiscanResearchCorpus:
+    """Real per-run corpus backed by semantiscan (extract+chunk+index+retrieve).
+
+    Wraps a :class:`semantiscan.ingestion.RichDocumentIngestor` (document-aware
+    extraction + hierarchical chunking) and the :class:`SemantiscanAPI` facade
+    (collection lifecycle + hybrid retrieval), sharing one set of llmcore-derived
+    adapters. Heavy imports are deferred to first use so plain fly/REPL never
+    pull in the ingestion stack.
+    """
+
+    def __init__(self, *, llmcore: Any, collection: str, config: dict[str, Any] | None = None) -> None:
+        self._llmcore = llmcore
+        self.collection = collection
+        self._config = config or {}
+        self._api: Any = None
+        self._ingestor: Any = None
+
+    def _ensure_backends(self) -> None:
+        if self._api is not None:
+            return
+        from semantiscan.adapters.llmcore_adapter import create_adapters_from_llmcore
+        from semantiscan.api import SemantiscanAPI
+        from semantiscan.ingestion import RichDocumentIngestor
+
+        adapters = create_adapters_from_llmcore(self._llmcore)
+        self._api = SemantiscanAPI(
+            storage=adapters["storage"],
+            embedder=adapters["embedder"],
+            llm=adapters.get("llm"),
+            tokenizer=adapters.get("tokenizer"),
+        )
+        self._ingestor = RichDocumentIngestor(
+            embedder=adapters["embedder"],
+            storage=adapters["storage"],
+            collection=self.collection,
+            config=self._config,
+        )
+
+    async def create(self) -> None:
+        self._ensure_backends()
+        await self._api.create_collection(self.collection)
+
+    async def ingest(self, path: str) -> int:
+        self._ensure_backends()
+        result = await self._ingestor.ingest(Path(path), incremental=False)
+        return int(getattr(result, "chunks_stored", 0) or 0)
+
+    async def retrieve(self, *, query: str, top_k: int, strategy: str) -> list[Any]:
+        self._ensure_backends()
+        batch = await self._api.retrieve(
+            query, collection=self.collection, top_k=top_k, strategy=strategy
+        )
+        return list(getattr(batch, "results", []) or [])
+
+    async def delete(self) -> None:
+        self._ensure_backends()
+        await self._api.delete_collection(self.collection)
 
 
 __all__ = ["ResearchPlugin"]
