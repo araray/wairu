@@ -75,6 +75,9 @@ class ResearchPlugin(WairuPlugin):
     async def initialize(self) -> None:
         self._enabled: bool = bool(self.config.get("enabled", False))
         self._sources_getter: Optional[Callable[[], list[dict[str, Any]]]] = None
+        # Live accessor to the full research working memory (synthesis_draft /
+        # findings), used by research_verify to auto-extract claims.
+        self._memory_getter: Optional[Callable[[], dict[str, Any]]] = None
 
         # F9 part B — per-run ingestion gating (all default OFF/conservative).
         self._ingest_enabled: bool = bool(self.config.get("ingest", False))
@@ -118,6 +121,14 @@ class ResearchPlugin(WairuPlugin):
         """Inject a live accessor returning the accumulated deduped sources."""
         self._sources_getter = sources_getter
 
+    def set_research_memory(self, memory_getter: Callable[[], dict[str, Any]]) -> None:
+        """Inject a live accessor to the full research working memory.
+
+        Used by ``research_verify`` to auto-extract claims from the current
+        ``synthesis_draft`` / ``findings`` when the caller passes none.
+        """
+        self._memory_getter = memory_getter
+
     def set_llmcore(self, llmcore: Any) -> None:
         """Inject the shared LLMCore instance (used to build the corpus backend)."""
         self._llmcore = llmcore
@@ -151,6 +162,40 @@ class ResearchPlugin(WairuPlugin):
             logger.debug("research source accessor failed: %s", exc)
             return []
         return [s for s in sources if isinstance(s, dict)]
+
+    def _research_memory(self) -> dict[str, Any]:
+        """Return the current research working memory (best-effort; never raises)."""
+        getter = getattr(self, "_memory_getter", None)
+        if not callable(getter):
+            return {}
+        try:
+            memory = getter() or {}
+        except Exception as exc:
+            logger.debug("research memory accessor failed: %s", exc)
+            return {}
+        return memory if isinstance(memory, dict) else {}
+
+    def _corpus_search_available(self) -> bool:
+        """True when a grounded per-run corpus can be queried for verification."""
+        if not self._ingest_enabled:
+            return False
+        if self._corpus_override is not None:
+            return True
+        if self._llmcore is None:
+            return False
+        return self._corpus is not None or self._collection_created
+
+    async def _corpus_hits_for(self, query: str) -> list[dict[str, Any]]:
+        """Best-effort grounded retrieval for verification (never raises)."""
+        try:
+            corpus = await self._ensure_corpus()
+            results = await corpus.retrieve(
+                query=query, top_k=self._top_k, strategy=_RETRIEVAL_STRATEGY
+            )
+        except Exception as exc:
+            logger.debug("research_verify corpus retrieval failed: %s", exc)
+            return []
+        return [self._result_item(r) for r in (results or [])]
 
     # ------------------------------------------------------------------
     # Tools — citations (part A)
@@ -192,6 +237,63 @@ class ResearchPlugin(WairuPlugin):
             "count": len(entries),
             "citations": entries,
             "text": text,
+        }
+
+    @tool(
+        description=(
+            "Verify research claims against the gathered evidence BEFORE writing "
+            "the final report. Pass a list of claims to check, or omit them to "
+            "auto-extract candidate claims from the working draft/findings. Each "
+            "claim is checked against the deduplicated sources and — when a "
+            "per-run corpus exists — grounded retrieval over the ingested "
+            "documents. Returns per claim {claim, status: supported|unsupported|"
+            "uncertain, source_ids}. Use it to catch ungrounded assertions and "
+            "cite the supporting sources by id."
+        ),
+        risk_level="low",
+        idempotent=True,
+    )
+    async def research_verify(self, claims: Optional[list[str]] = None) -> dict[str, Any]:
+        """Check claims against gathered sources and the per-run corpus (F9 Full).
+
+        Args:
+            claims: Explicit claims to verify. When empty/omitted, claims are
+                auto-extracted from the current ``synthesis_draft`` / ``findings``.
+
+        Returns:
+            Dict with ``status``, ``count`` and ``verifications`` — a list of
+            ``{claim, status, source_ids}`` (see :func:`verify_claim`).
+        """
+        from wairu.sessions.research_state import extract_claims, verify_claim
+
+        resolved = [str(c).strip() for c in (claims or []) if str(c).strip()]
+        if not resolved:
+            memory = self._research_memory()
+            resolved = extract_claims(
+                synthesis_draft=str(memory.get("synthesis_draft") or ""),
+                findings=list(memory.get("findings") or []),
+            )
+        if not resolved:
+            return {"status": "success", "count": 0, "verifications": []}
+
+        sources = self._accumulated_sources()
+        corpus_available = self._corpus_search_available()
+
+        verifications: list[dict[str, Any]] = []
+        for claim in resolved:
+            hits = await self._corpus_hits_for(claim) if corpus_available else []
+            verifications.append(
+                verify_claim(
+                    claim,
+                    sources,
+                    corpus_hits=hits,
+                    corpus_searched=corpus_available,
+                )
+            )
+        return {
+            "status": "success",
+            "count": len(verifications),
+            "verifications": verifications,
         }
 
     # ------------------------------------------------------------------

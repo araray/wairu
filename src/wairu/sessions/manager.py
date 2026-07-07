@@ -646,6 +646,32 @@ class AutonomousSession:
         tally = getattr(self._tool_dispatcher, "usage_tally", None)
         return tally if isinstance(tally, UsageTally) else None
 
+    def get_research_state(self) -> dict[str, Any]:
+        """Snapshot the F9 research working memory (goal + typed keys).
+
+        Returns a plain dict of the accumulated research state — ``goal`` plus
+        whichever of ``sources``/``findings``/``open_questions``/``sub_queries``/
+        ``synthesis_draft``/``verifications`` are present. Empty ``{}`` outside
+        the research preset or before the agent state exists. Used to auto-extract
+        verification claims and to render the exported cited report. Never raises.
+        """
+        if not getattr(self, "_research_mode", False):
+            return {}
+        state = self._agent_state
+        if state is None or not hasattr(state, "get_working_memory"):
+            return {}
+        out: dict[str, Any] = {"goal": self.goal}
+        try:
+            from wairu.sessions.research_state import RESEARCH_STATE_DEFAULTS
+
+            for key in RESEARCH_STATE_DEFAULTS:
+                value = state.get_working_memory(key, None)
+                if value is not None:
+                    out[key] = value
+        except Exception as exc:
+            logger.debug("Research-state snapshot failed: %s", exc)
+        return out
+
     def _log_budget_warnings(self) -> None:
         """Log each newly crossed ``[wairu.budget]`` threshold once (F12)."""
         if self._budget_watcher is None:
@@ -1080,6 +1106,7 @@ class AutonomousSession:
                 RESEARCH_STATE_DEFAULTS,
                 merge_sources,
                 sources_from_tool_result,
+                verifications_from_tool_result,
             )
 
             for key, default in RESEARCH_STATE_DEFAULTS.items():
@@ -1095,13 +1122,19 @@ class AutonomousSession:
                 incoming.extend(
                     sources_from_tool_result(entry.get("tool_name"), entry.get("result"))
                 )
-            if not incoming:
-                return
+                # F9 Full: capture the latest research_verify verdicts so the
+                # exported report can render the claim-verification table.
+                verified = verifications_from_tool_result(
+                    entry.get("tool_name"), entry.get("result")
+                )
+                if verified is not None:
+                    state.set_working_memory("verifications", verified)
 
-            existing = list(state.get_working_memory("sources", []) or [])
-            merged, added = merge_sources(existing, incoming)
-            if added or merged != existing:
-                state.set_working_memory("sources", merged)
+            if incoming:
+                existing = list(state.get_working_memory("sources", []) or [])
+                merged, added = merge_sources(existing, incoming)
+                if added or merged != existing:
+                    state.set_working_memory("sources", merged)
         except Exception as e:
             logger.debug(f"Research-state accumulation failed: {e}")
 
@@ -1239,6 +1272,7 @@ class AutonomousSession:
             return
         try:
             from wairu.plugins.registry import (
+                inject_research_memory_into_plugins,
                 inject_research_run_into_plugins,
                 inject_research_state_into_plugins,
             )
@@ -1256,6 +1290,9 @@ class AutonomousSession:
                     return []
 
             inject_research_state_into_plugins(self._plugin_registry, _get_sources)
+            # F9 Full: give research_verify the live draft/findings for claim
+            # auto-extraction.
+            inject_research_memory_into_plugins(self._plugin_registry, self.get_research_state)
         except Exception as e:
             logger.debug(f"Research-state injection skipped: {e}")
 

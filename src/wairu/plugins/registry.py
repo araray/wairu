@@ -437,6 +437,43 @@ def inject_research_run_into_plugins(registry: "PluginRegistry", run_id: str) ->
     return injected
 
 
+def inject_research_memory_into_plugins(
+    registry: "PluginRegistry",
+    memory_getter: Any,
+) -> int:
+    """Hand a live research working-memory accessor to plugins that accept it (F9).
+
+    The research plugin's ``research_verify`` tool reads the current
+    ``synthesis_draft`` / ``findings`` through ``memory_getter`` to auto-extract
+    claims. Only invoked by the session under the research preset. Non-fatal: a
+    plugin without ``set_research_memory`` is skipped.
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the accessor.
+        memory_getter: Zero-arg callable returning the research working memory.
+
+    Returns:
+        The number of plugins that accepted the accessor.
+    """
+    if memory_getter is None or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_research_memory", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(memory_getter)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_research_memory() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    return injected
+
+
 def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
     """Render an ``--- Available Tools ---`` block for a system prompt.
 
@@ -471,6 +508,7 @@ __all__ = [
     "PluginRegistry",
     "format_tools_for_prompt",
     "inject_llmcore_into_plugins",
+    "inject_research_memory_into_plugins",
     "inject_research_run_into_plugins",
     "inject_research_state_into_plugins",
 ]
