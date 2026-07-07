@@ -265,6 +265,11 @@ def main_callback(
         "--permission-mode",
         help="Headless approval policy: default, allow-low, deny-all, or approve-all.",
     ),
+    image: Optional[str] = typer.Option(
+        None,
+        "--image",
+        help="Headless mode: attach a local image to the prompt (needs a vision model).",
+    ),
     provider: Optional[str] = typer.Option(
         None,
         "--provider",
@@ -321,6 +326,7 @@ def main_callback(
                 output_format=output_format,
                 allowed_tools=allowed_tools,
                 permission_mode=permission_mode,
+                image=image,
                 early_config=ctx.obj["early_config"],
             )
         )

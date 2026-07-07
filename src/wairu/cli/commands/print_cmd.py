@@ -70,6 +70,7 @@ def print_command(
     output_format: str = "text",
     allowed_tools: Optional[str] = None,
     permission_mode: str = "default",
+    image: Optional[str] = None,
     early_config: Optional[dict[str, Any]] = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
@@ -83,6 +84,8 @@ def print_command(
         output_format: ``"text"`` or ``"json"``.
         allowed_tools: Comma-separated tool names auto-approved by policy.
         permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
+        image: Optional local image path (F12) attached to the prompt via the
+            ``inline_images`` convention so a vision model can see it.
         early_config: Pre-loaded config dict (to avoid re-loading).
 
     Returns:
@@ -106,6 +109,18 @@ def print_command(
     if not resolved_prompt.strip():
         print("Error: empty prompt", file=sys.stderr)
         return EXIT_FATAL
+
+    # F12: load an attached image up-front so a bad path / oversize file fails
+    # fast with a clear message, before any provider or plugin wiring.
+    attachments: Optional[list[dict[str, Any]]] = None
+    if image:
+        try:
+            from wairu.plugins.builtin.media import load_inline_image
+
+            attachments = [load_inline_image(image)]
+        except (FileNotFoundError, ValueError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return EXIT_FATAL
 
     # Resolve provider/model exactly like the run command: CLI flag first,
     # then [wairu], then [llmcore] config sections.
@@ -182,6 +197,7 @@ def print_command(
                 plugin_config=plugin_config,
                 hooks=hook_runner,
                 moderation=moderation_guard,
+                attachments=attachments,
             )
         )
     except KeyboardInterrupt:
@@ -204,6 +220,7 @@ async def _run_headless(
     plugin_config: Optional[dict[str, dict[str, Any]]] = None,
     hooks: Optional[Any] = None,
     moderation: Optional[Any] = None,
+    attachments: Optional[list[dict[str, Any]]] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -245,7 +262,9 @@ async def _run_headless(
         )
 
         try:
-            turn = await dispatcher.run_turn(prompt, _build_system_prompt(tools))
+            turn = await dispatcher.run_turn(
+                prompt, _build_system_prompt(tools), attachments=attachments
+            )
         except Exception as e:
             logger.exception("Headless turn failed")
             print(f"Error: {e}", file=sys.stderr)

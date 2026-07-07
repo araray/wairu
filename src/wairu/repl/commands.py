@@ -521,6 +521,49 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "image",
+        aliases=("img",),
+        help=(
+            "Attach a local image to the next message: /image <path> [message]\n"
+            "The image rides your next turn via the inline_images convention so a "
+            "vision-capable model can see it. If you add a message after the path, "
+            "it is sent immediately with the image attached."
+        ),
+    )
+    async def _cmd_image(self, args: str) -> bool:
+        """Stage a local image for the next turn (F12)."""
+        parts = args.strip().split(maxsplit=1)
+        if not parts or not parts[0]:
+            console.print("[yellow]Usage:[/yellow] /image <path> [message]")
+            return True
+        path = parts[0]
+        inline_message = parts[1].strip() if len(parts) > 1 else ""
+
+        stage = getattr(self.session, "stage_image_attachment", None)
+        if not callable(stage):
+            console.print("[red]Image attachments are not available in this session.[/red]")
+            return True
+        try:
+            info = stage(path)
+        except FileNotFoundError:
+            console.print(f"[red]Image not found:[/red] {path}")
+            return True
+        except ValueError as e:
+            console.print(f"[red]Cannot attach image:[/red] {e}")
+            return True
+        except Exception as e:  # defensive: never crash the REPL on attach
+            console.print(f"[red]Failed to attach image:[/red] {e}")
+            return True
+
+        console.print(
+            f"[green]Attached[/green] {path} "
+            f"([dim]{info['media_type']}[/dim]) — sent with your next message."
+        )
+        if inline_message:
+            await self.session.process_input(inline_message)
+        return True
+
+    @command(
         "persona",
         help=(
             "Show, switch, or clear the active persona (F7)\n"

@@ -154,6 +154,9 @@ class REPLSession:
         # gate is on AND a complex turn arrives).
         self._darwin_manager: Optional[Any] = None
         self._darwin_unavailable = False
+        # F12: images staged by /image, attached to the NEXT turn's first
+        # chat via the inline_images convention, then cleared. Empty = none.
+        self._pending_attachments: list[dict[str, Any]] = []
 
         # Session state
         self._initialized = False
@@ -304,6 +307,33 @@ class REPLSession:
         # Regular conversation - send to agent
         await self._chat(user_input)
 
+    def stage_image_attachment(self, path: str) -> dict[str, Any]:
+        """Stage a local image for the next turn (F12, used by ``/image``).
+
+        Loads and base64-encodes the image now (surfacing bad paths / oversize
+        files immediately) and queues it; the next chat turn attaches it via
+        the ``inline_images`` convention and then clears the queue.
+
+        Args:
+            path: Path to a local image file.
+
+        Returns:
+            ``{"path", "media_type", "count"}`` describing the staged image
+            and how many images are now queued for the next turn.
+
+        Raises:
+            FileNotFoundError / ValueError: Propagated from image loading.
+        """
+        from wairu.plugins.builtin.media import load_inline_image
+
+        image = load_inline_image(path)
+        self._pending_attachments.append(image)
+        return {
+            "path": path,
+            "media_type": image["media_type"],
+            "count": len(self._pending_attachments),
+        }
+
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
         try:
@@ -429,11 +459,20 @@ class REPLSession:
                             message = f"{section}\n\n{message}"
                     self._persona_overlay_pending = False
                 system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
+                # F12: attach any images staged by /image to THIS turn only,
+                # then clear (a failed turn does not re-send them).  The kwarg
+                # is added ONLY when images are queued, so the text-only path
+                # calls run_turn byte-identically to before.
+                attachments = self._pending_attachments or None
+                self._pending_attachments = []
+                run_kwargs: dict[str, Any] = {
+                    "provider": route.provider if route is not None else None,
+                    "model": route.model if route is not None else None,
+                }
+                if attachments is not None:
+                    run_kwargs["attachments"] = attachments
                 turn = await self._tool_dispatcher.run_turn(
-                    message,
-                    system_prompt,
-                    provider=route.provider if route is not None else None,
-                    model=route.model if route is not None else None,
+                    message, system_prompt, **run_kwargs
                 )
                 return turn.response_text
             except Exception as e:
