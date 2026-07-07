@@ -136,6 +136,27 @@ class UsageTally:
         self.unmetered_calls += 1
         self.turn_unmetered_calls += 1
 
+    def merge_session(self, other: "UsageTally") -> None:
+        """Fold another tally's SESSION totals into this one (F10 subagents).
+
+        A spawned sub-agent runs on its own dispatcher with its own
+        :class:`UsageTally`; when it finishes, its lifetime usage is folded
+        into the parent tally so the parent's ``/cost`` and budget accounting
+        reflect the work done on its behalf.  Only the session-level counters
+        aggregate — the ``turn_*`` slice (which meters the parent's current
+        ``run_turn``) is deliberately left untouched, so a child's cost does
+        not distort the parent's per-turn footer.
+
+        Args:
+            other: The child :class:`UsageTally` to fold in.
+        """
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.calls += other.calls
+        self.unmetered_calls += other.unmetered_calls
+        self.cost_usd += other.cost_usd
+        self.priced_calls += other.priced_calls
+
 
 def format_usage_footer(tally: UsageTally, turn: int) -> Optional[str]:
     """Render the dim one-line per-turn usage footer (F12).
