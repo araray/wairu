@@ -47,6 +47,13 @@ data_dir = ""
 # Interactive Mode (wairu run)
 # -----------------------------------------------------------------------------
 [wairu.interactive]
+# Launch the full-screen Textual TUI (F2 "Full") by default for `wairu run`.
+# Off by default: `wairu run` uses the standard prompt_toolkit REPL. Opt in
+# per-run with `wairu run --tui`, or set this to true to make it the default.
+# Requires the optional `textual` package: pip install 'wairu[tui]'. When
+# textual is absent the launch degrades to the standard REPL with a message.
+tui = false
+
 # Show welcome banner on start
 show_banner = true
 
