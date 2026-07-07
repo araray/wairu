@@ -574,7 +574,9 @@ def _serve(
 ) -> None:
     """Serve wairu's builtin plugin tools over MCP (``wairu mcp serve``).
 
-    Only read-only (risk ``"low"``) tools are exposed by default; mutating /
+    Only genuinely read-only tools are exposed by default — low risk, no
+    approval required, and marked ``idempotent`` (side-effect-free). Mutating
+    tools (even low-risk ones such as ``note_save`` / ``todo_write``) and
     higher-risk tools require explicit allowlisting via ``--allow`` or the
     ``[wairu.mcp.serve]`` ``allow`` config. Server mode has no interactive
     HITL, so this boundary is the safety guard.

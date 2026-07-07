@@ -221,6 +221,7 @@ class MemoryPlugin(WairuPlugin):
             "keys (with sizes) instead of a note body."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def note_load(
         self,

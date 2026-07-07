@@ -117,6 +117,7 @@ class WebPlugin(WairuPlugin):
             "when available and falls back to DuckDuckGo otherwise."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def web_search(
         self,
@@ -167,6 +168,7 @@ class WebPlugin(WairuPlugin):
             "a web page, API endpoint, or document that web_search surfaced."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def web_fetch(
         self,

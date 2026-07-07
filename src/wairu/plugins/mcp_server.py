@@ -10,11 +10,16 @@ ToolDefinition` becomes a FastMCP tool whose call is routed back through the
 source's ``execute`` — the same registry/execute path a wairu session uses.
 
 **Security.** Server mode has *no* interactive HITL, so approval prompts
-cannot be shown.  By default only read-only tools (``risk_level == "low"``)
-are exposed; every mutating / higher-risk tool is withheld unless it is named
-explicitly in the ``allow`` set (``--allow`` flag or ``[wairu.mcp.serve]``
-``allow`` config).  Withheld tools are reported so the operator can see what
-was skipped.
+cannot be shown.  By default only genuinely read-only tools are exposed: a
+tool must be low risk (``risk_level == "low"``), require no approval
+(``not requires_approval``) **and** carry the side-effect-free marker
+(``idempotent``).  ``risk_level`` alone is *not* trusted as a proxy for
+read-only, because several builtin tools are low-risk yet state-mutating
+(e.g. memory ``note_save``/``note_delete``/``memory_store``, todos
+``todo_write``).  Every mutating / higher-risk tool is withheld unless it is
+named explicitly in the ``allow`` set (``--allow`` flag or
+``[wairu.mcp.serve]`` ``allow`` config).  Withheld tools are reported so the
+operator can see what was skipped.
 
 The ``mcp`` SDK is imported lazily inside :func:`build_wairu_mcp_server`; the
 caller is responsible for checking availability and choosing the transport.
@@ -46,11 +51,29 @@ _JSON_TO_PY: dict[str, type] = {
 }
 
 
+def _is_read_only(tool: ToolDefinition) -> bool:
+    """Whether ``tool`` is genuinely side-effect-free (safe to auto-expose).
+
+    Server mode has no HITL, so a tool is only auto-exposable when it is low
+    risk, needs no approval, **and** declares itself ``idempotent`` (the
+    side-effect-free marker).  ``risk_level`` on its own is not trusted: some
+    builtin tools are low-risk yet state-mutating (memory ``note_save`` /
+    ``note_delete`` / ``memory_store``, todos ``todo_write``), and those must
+    not cross the remote MCP boundary without an explicit allowlist entry.
+    """
+    return (
+        tool.risk_level == "low"
+        and not tool.requires_approval
+        and bool(getattr(tool, "idempotent", False))
+    )
+
+
 def tool_is_exposable(tool: ToolDefinition, allow: set[str]) -> bool:
     """Whether ``tool`` may be exposed by ``wairu mcp serve``.
 
-    Read-only tools (``risk_level == "low"``) are exposable by default; any
-    other tool must be named explicitly in ``allow`` (bare tool name).
+    Genuinely read-only tools (see :func:`_is_read_only`) are exposable by
+    default; any other tool — including low-risk but mutating tools — must be
+    named explicitly in ``allow`` (bare tool name).
 
     Args:
         tool: The candidate tool definition.
@@ -59,7 +82,7 @@ def tool_is_exposable(tool: ToolDefinition, allow: set[str]) -> bool:
     Returns:
         True when the tool should be registered on the MCP server.
     """
-    if tool.risk_level == "low":
+    if _is_read_only(tool):
         return True
     return tool.name in allow
 

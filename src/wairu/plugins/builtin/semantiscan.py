@@ -329,6 +329,7 @@ class SemantiscanPlugin(WairuPlugin):
             "relevance scores."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def search_code(
         self,
@@ -403,6 +404,7 @@ class SemantiscanPlugin(WairuPlugin):
             "of how code works, not just raw snippets."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def get_context(
         self,

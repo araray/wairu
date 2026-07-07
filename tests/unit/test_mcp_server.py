@@ -7,10 +7,12 @@ The FastMCP build + in-memory client round-trip is skipped cleanly when the
 ``mcp`` SDK is not installed.
 
 Covers:
-- tool_is_exposable: low-risk exposable by default, others need allowlisting
+- tool_is_exposable: only genuinely read-only tools (low risk + idempotent +
+  no approval) are exposable by default; low-risk-but-mutating tools and
+  higher-risk tools need allowlisting
 - _parameter_specs: decorator param-map and full JSON-schema shapes
-- build_wairu_mcp_server: exposes exactly the low-risk set, --allow extends it
-- an in-process FastMCP client lists + calls a wairu-exposed low-risk tool
+- build_wairu_mcp_server: exposes exactly the read-only set, --allow extends it
+- an in-process FastMCP client lists + calls a wairu-exposed read-only tool
 """
 
 from __future__ import annotations
@@ -27,7 +29,14 @@ from wairu.plugins.mcp_server import (
 )
 
 
-def _td(name: str, risk: str, parameters: dict[str, Any] | None = None) -> ToolDefinition:
+def _td(
+    name: str,
+    risk: str,
+    parameters: dict[str, Any] | None = None,
+    *,
+    idempotent: bool = True,
+    requires_approval: bool = False,
+) -> ToolDefinition:
     async def handler(**kwargs: Any) -> Any:
         return {"tool": name, "args": kwargs}
 
@@ -37,6 +46,8 @@ def _td(name: str, risk: str, parameters: dict[str, Any] | None = None) -> ToolD
         parameters=parameters if parameters is not None else {},
         handler=handler,
         risk_level=risk,
+        idempotent=idempotent,
+        requires_approval=requires_approval,
     )
 
 
@@ -64,8 +75,22 @@ class _FakeSource:
 
 
 class TestToolIsExposable:
-    def test_low_risk_is_exposable_by_default(self):
-        assert tool_is_exposable(_td("read", "low"), set()) is True
+    def test_read_only_low_risk_is_exposable_by_default(self):
+        assert tool_is_exposable(_td("read", "low", idempotent=True), set()) is True
+
+    def test_low_risk_but_mutating_is_withheld(self):
+        # A low-risk yet state-mutating tool (no idempotent marker) — e.g.
+        # note_save / note_delete / memory_store / todo_write — must NOT cross
+        # the HITL-less MCP boundary by default.
+        assert tool_is_exposable(_td("note_save", "low", idempotent=False), set()) is False
+
+    def test_low_risk_requiring_approval_is_withheld(self):
+        assert (
+            tool_is_exposable(
+                _td("gated", "low", idempotent=True, requires_approval=True), set()
+            )
+            is False
+        )
 
     def test_medium_and_high_withheld_by_default(self):
         assert tool_is_exposable(_td("edit", "medium"), set()) is False
@@ -74,6 +99,11 @@ class TestToolIsExposable:
     def test_allowlisted_tool_is_exposable_despite_risk(self):
         assert tool_is_exposable(_td("rm", "high"), {"rm"}) is True
         assert tool_is_exposable(_td("edit", "medium"), {"edit"}) is True
+
+    def test_low_risk_mutating_tool_can_be_allowlisted(self):
+        assert (
+            tool_is_exposable(_td("note_save", "low", idempotent=False), {"note_save"}) is True
+        )
 
     def test_allowlist_is_by_exact_name(self):
         assert tool_is_exposable(_td("rm", "high"), {"other"}) is False
@@ -123,22 +153,36 @@ class TestBuildServer:
             [
                 _td("read_file", "low", {"path": {"type": "string", "required": True}}),
                 _td("web_search", "low", {"q": {"type": "string", "required": True}}),
+                # Low-risk but state-mutating (no idempotent marker) — must be
+                # withheld just like the medium/high tools.
+                _td(
+                    "note_save",
+                    "low",
+                    {"key": {"type": "string", "required": True}},
+                    idempotent=False,
+                ),
                 _td("write_file", "medium", {"path": {"type": "string", "required": True}}),
                 _td("run_shell", "high", {"cmd": {"type": "string", "required": True}}),
             ]
         )
 
-    def test_default_exposes_only_low_risk(self):
+    def test_default_exposes_only_read_only(self):
         source = self._mixed_source()
         _server, exposed, skipped = build_wairu_mcp_server(source)
         assert exposed == ["read_file", "web_search"]
-        assert skipped == ["run_shell", "write_file"]
+        assert skipped == ["note_save", "run_shell", "write_file"]
 
     def test_allow_extends_the_exposed_set(self):
         source = self._mixed_source()
         _server, exposed, skipped = build_wairu_mcp_server(source, allow={"write_file"})
         assert exposed == ["read_file", "web_search", "write_file"]
-        assert skipped == ["run_shell"]
+        assert skipped == ["note_save", "run_shell"]
+
+    def test_allow_extends_to_low_risk_mutating_tool(self):
+        source = self._mixed_source()
+        _server, exposed, skipped = build_wairu_mcp_server(source, allow={"note_save"})
+        assert exposed == ["note_save", "read_file", "web_search"]
+        assert skipped == ["run_shell", "write_file"]
 
     def test_allow_unknown_tool_is_harmless(self):
         source = self._mixed_source()

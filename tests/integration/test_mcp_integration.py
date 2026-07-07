@@ -183,10 +183,10 @@ class TestMCPResourcesPromptsEndToEnd:
 
 
 class TestMCPServeRoundTrip:
-    """`wairu mcp serve` exposes only low-risk builtin tools; a client can
-    list + call one over an in-process FastMCP session."""
+    """`wairu mcp serve` exposes only genuinely read-only builtin tools; a
+    client can list + call one over an in-process FastMCP session."""
 
-    async def test_real_registry_exposes_low_risk_only(self):
+    async def test_real_registry_exposes_read_only_only(self):
         from mcp.shared.memory import create_connected_server_and_client_session as connect
 
         from wairu.plugins.mcp_server import build_wairu_mcp_server
@@ -203,6 +203,15 @@ class TestMCPServeRoundTrip:
             assert "write_file" not in exposed
             assert "run_command" not in exposed
             assert "write_file" in skipped
+            # Security: low-risk BUT state-mutating builtins must not cross the
+            # HITL-less MCP boundary by default (they carry no idempotent
+            # marker), even though their risk_level is "low".
+            for mutating in ("note_save", "note_delete", "todo_write"):
+                assert mutating not in exposed
+                assert mutating in skipped
+            # Their read-only siblings remain exposed.
+            assert "note_load" in exposed
+            assert "todo_read" in exposed
 
             async with connect(server._mcp_server) as client:
                 await client.initialize()

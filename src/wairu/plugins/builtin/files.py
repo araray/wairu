@@ -118,6 +118,7 @@ class FilesPlugin(WairuPlugin):
             "the project structure instead of shelling out to ls."
         ),
         risk_level="low",
+        idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
     )
     async def list_dir(
@@ -162,6 +163,7 @@ class FilesPlugin(WairuPlugin):
             "'src/**/*.toml'). Recursive by default. Returns matching file paths."
         ),
         risk_level="low",
+        idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
     )
     async def glob(
@@ -218,6 +220,7 @@ class FilesPlugin(WairuPlugin):
             "to grep/rg. Searches text files recursively."
         ),
         risk_level="low",
+        idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
     )
     async def grep(
@@ -312,6 +315,7 @@ class FilesPlugin(WairuPlugin):
             "reading the whole file at once."
         ),
         risk_level="low",
+        idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
     )
     async def read_file_lines(

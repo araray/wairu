@@ -137,6 +137,7 @@ class TodosPlugin(WairuPlugin):
             "Use this to review progress before deciding the next step."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def todo_read(self) -> dict[str, Any]:
         """Return the current task list.
