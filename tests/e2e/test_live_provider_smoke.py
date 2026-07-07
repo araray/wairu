@@ -343,3 +343,69 @@ async def test_repl_live_provider_smoke() -> None:
                 await llmcore.close()
             except Exception:  # teardown must never fail the test
                 pass
+
+
+# --------------------------------------------------------------------------- #
+# (c) REPL engine toggle: `/engine darwin` drives a real turn through the full
+#     8-phase Darwin cognitive cycle (the runtime engine-toggle task).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_repl_darwin_engine_live_smoke() -> None:
+    """Switching the REPL to the darwin engine runs a real turn end-to-end.
+
+    Drives the runtime engine toggle the way ``/engine darwin`` does:
+    :meth:`REPLSession.set_engine` flips the active engine to ``darwin`` and
+    then EVERY turn is forced through :meth:`_maybe_run_darwin_turn` (the F4
+    streaming Darwin path). A genuine, non-stub answer proves the cognitive
+    cycle ran against the live provider. Then ``/engine lite`` must skip the
+    Darwin path entirely (no forced routing) — the regression guard that the
+    default stays lite.
+    """
+    from wairu.repl.session import REPLSession
+
+    session = REPLSession(
+        provider=SMOKE_PROVIDER,
+        model=SMOKE_MODEL,
+        enable_tui=False,
+    )
+
+    await session._load_config()
+    assert session._llmcore is not None, (
+        "LLMCore failed to initialise for a configured remote provider "
+        f"({SMOKE_PROVIDER}/{SMOKE_MODEL})"
+    )
+    await session._init_plugins_and_dispatcher()
+
+    # Runtime toggle: default is lite, switch to the full Darwin engine.
+    assert session.active_engine == "lite"
+    changed, message = session.set_engine("darwin")
+    assert changed, f"failed to switch to darwin engine: {message}"
+    assert session.active_engine == "darwin"
+    assert session.darwin_available is True
+
+    try:
+        # In darwin mode every turn is forced through the cognitive cycle, so a
+        # non-None result is a real answer produced by the Darwin path.
+        reply = await session._maybe_run_darwin_turn(SMOKE_PROMPT)
+        _assert_real_answer(reply, context="REPL darwin engine")
+
+        # Back to lite: the Darwin path must be skipped entirely.
+        session.set_engine("lite")
+        assert session.active_engine == "lite"
+        assert await session._maybe_run_darwin_turn(SMOKE_PROMPT) is None
+    finally:
+        registry = session._plugin_registry
+        if registry is not None:
+            try:
+                await registry.notify_session_end(session.session_id)
+                await registry.shutdown()
+            except Exception:  # teardown must never fail the test
+                pass
+        llmcore = session._llmcore
+        if llmcore is not None:
+            try:
+                await llmcore.close()
+            except Exception:  # teardown must never fail the test
+                pass
