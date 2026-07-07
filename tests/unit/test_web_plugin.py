@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
-from wairu.plugins.builtin.web import WebPlugin
+from wairu.plugins.builtin.web import WebPlugin, decide_search_route
 
 
 @pytest.fixture
@@ -152,3 +152,124 @@ class TestSetLlmcore:
         fake = MagicMock()
         initialized_plugin.set_llmcore(fake)
         assert initialized_plugin._llmcore is fake
+
+
+# --------------------------------------------------------------------------
+# F9: native-search routing
+# --------------------------------------------------------------------------
+
+
+class TestDecideSearchRoute:
+    def test_off_always_external(self):
+        assert decide_search_route("off", model_supports_native=True) == "external"
+        assert decide_search_route("off", model_supports_native=False) == "external"
+
+    def test_on_always_native(self):
+        assert decide_search_route("on", model_supports_native=False) == "native"
+        assert decide_search_route("on", model_supports_native=True) == "native"
+
+    def test_auto_follows_support(self):
+        assert decide_search_route("auto", model_supports_native=True) == "native"
+        assert decide_search_route("auto", model_supports_native=False) == "external"
+
+    def test_unknown_mode_defaults_to_auto(self):
+        assert decide_search_route("bogus", model_supports_native=True) == "native"
+        assert decide_search_route("", model_supports_native=False) == "external"
+        assert decide_search_route(None, model_supports_native=False) == "external"
+
+
+def _llmcore_with_support(supported: bool) -> MagicMock:
+    provider = MagicMock()
+    provider.default_model = "some-model"
+    provider.get_name.return_value = "someprov"
+    provider.supports_native_search.return_value = supported
+    llmcore = MagicMock()
+    llmcore.get_provider.return_value = provider
+    llmcore.get_model_card.return_value = None
+    return llmcore
+
+
+class TestModelSupportsNativeSearch:
+    async def test_no_llmcore_returns_false(self, initialized_plugin):
+        assert initialized_plugin._model_supports_native_search() is False
+
+    async def test_provider_reports_support(self, initialized_plugin):
+        initialized_plugin.set_llmcore(_llmcore_with_support(True))
+        assert initialized_plugin._model_supports_native_search() is True
+
+    async def test_provider_reports_no_support(self, initialized_plugin):
+        initialized_plugin.set_llmcore(_llmcore_with_support(False))
+        assert initialized_plugin._model_supports_native_search() is False
+
+
+class TestNativeSearchRouting:
+    async def test_default_mode_is_auto(self, initialized_plugin):
+        assert initialized_plugin.native_search_mode == "auto"
+
+    async def test_auto_supported_routes_native(self, initialized_plugin):
+        initialized_plugin.set_llmcore(_llmcore_with_support(True))
+        assert initialized_plugin._search_route() == "native"
+
+    async def test_auto_unsupported_routes_external(self, initialized_plugin):
+        initialized_plugin.set_llmcore(_llmcore_with_support(False))
+        assert initialized_plugin._search_route() == "external"
+
+    async def test_off_never_probes_llmcore(self):
+        plugin = WebPlugin(config={"native_search": "off"})
+        await plugin.initialize()
+        # A provider that would report support must be ignored in off mode.
+        plugin.set_llmcore(_llmcore_with_support(True))
+        assert plugin._search_route() == "external"
+
+    async def test_on_routes_native_even_if_unsupported(self):
+        plugin = WebPlugin(config={"native_search": "on"})
+        await plugin.initialize()
+        plugin.set_llmcore(_llmcore_with_support(False))
+        assert plugin._search_route() == "native"
+
+    async def test_web_search_native_path_calls_chat(self):
+        plugin = WebPlugin(config={"native_search": "on"})
+        await plugin.initialize()
+        llmcore = _llmcore_with_support(True)
+        llmcore.chat = AsyncMock(return_value="Grounded answer with https://a.com")
+        plugin.set_llmcore(llmcore)
+
+        result = await plugin.web_search(query="latest news")
+        assert result["mode"] == "native"
+        assert result["provider"] == "native-search"
+        assert "Grounded answer" in result["answer"]
+        llmcore.chat.assert_awaited_once()
+        assert llmcore.chat.await_args.kwargs.get("native_search") is True
+
+    async def test_native_failure_falls_back_to_external(self, monkeypatch):
+        plugin = WebPlugin(config={"native_search": "on"})
+        await plugin.initialize()
+        llmcore = _llmcore_with_support(True)
+        llmcore.chat = AsyncMock(side_effect=RuntimeError("no grounding"))
+        plugin.set_llmcore(llmcore)
+
+        called = {"flag": False}
+
+        async def fake_ext(self, query, desired):
+            called["flag"] = True
+            return {"status": "success", "query": query, "count": 0, "results": []}
+
+        monkeypatch.setattr(WebPlugin, "_external_web_search", fake_ext)
+        result = await plugin.web_search(query="x")
+        assert called["flag"] is True
+        assert result["status"] == "success"
+
+    async def test_off_mode_uses_external_exactly_as_today(self, monkeypatch):
+        plugin = WebPlugin(config={"native_search": "off"})
+        await plugin.initialize()
+        llmcore = _llmcore_with_support(True)
+        llmcore.chat = AsyncMock(return_value="should not be called")
+        plugin.set_llmcore(llmcore)
+
+        async def fake_ext(self, query, desired):
+            return {"status": "success", "query": query, "count": 0, "results": []}
+
+        monkeypatch.setattr(WebPlugin, "_external_web_search", fake_ext)
+        result = await plugin.web_search(query="x")
+        assert result["status"] == "success"
+        llmcore.chat.assert_not_awaited()

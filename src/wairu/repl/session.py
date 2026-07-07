@@ -552,6 +552,11 @@ class REPLSession:
             media_section = self._wairu_config_section("plugins").get("media")
             if isinstance(media_section, dict) and media_section:
                 plugin_config["media"] = dict(media_section)
+            # F9: the web plugin resolves native_search routing from
+            # [wairu.plugins.web] (native_search = auto|on|off, default auto).
+            web_section = self._wairu_config_section("plugins").get("web")
+            if isinstance(web_section, dict) and web_section:
+                plugin_config["web"] = dict(web_section)
             # F10: the subagents plugin resolves [wairu.subagents] (enabled +
             # budgets + allow_tools) from THIS session's effective config; it
             # is disabled by default (advertises no tools).

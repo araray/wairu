@@ -21,6 +21,7 @@ Configuration (via ``[wairu.plugins.web]``)::
     default_count = 10       # default number of search results
     fetch_max_chars = 50000  # truncate fetched content to this many characters
     fetch_timeout = 30       # seconds for the fetch fallback
+    native_search = "auto"   # F9 routing: auto|on|off (see decide_search_route)
 """
 
 from __future__ import annotations
@@ -37,6 +38,38 @@ logger = logging.getLogger(__name__)
 _DEFAULT_COUNT: int = 10
 _DEFAULT_FETCH_MAX_CHARS: int = 50_000
 _DEFAULT_FETCH_TIMEOUT: int = 30
+
+#: Valid values for the ``native_search`` routing knob.
+_NATIVE_SEARCH_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
+_DEFAULT_NATIVE_SEARCH_MODE: str = "auto"
+
+
+def decide_search_route(mode: str, model_supports_native: bool) -> str:
+    """Return ``"native"`` or ``"external"`` for a web_search request (F9).
+
+    The routing knob ``[wairu.plugins.web] native_search``:
+
+    * ``"off"``  → always the external search-provider path (today's behaviour);
+    * ``"on"``   → always the provider-native grounding path;
+    * ``"auto"`` (default) → native when the active model advertises a native
+      search surface, external otherwise.
+
+    Args:
+        mode: The configured routing knob (case-insensitive; unknown → auto).
+        model_supports_native: Whether the active model/provider exposes a
+            native web-search surface (only consulted in ``auto`` mode).
+
+    Returns:
+        ``"native"`` or ``"external"``.
+    """
+    normalized = (mode or _DEFAULT_NATIVE_SEARCH_MODE).strip().lower()
+    if normalized not in _NATIVE_SEARCH_MODES:
+        normalized = _DEFAULT_NATIVE_SEARCH_MODE
+    if normalized == "off":
+        return "external"
+    if normalized == "on":
+        return "native"
+    return "native" if model_supports_native else "external"
 
 # Minimal HTML tag stripper used by the curl/scrape fallback. Not a full
 # parser — we only need to reduce noise so the agent can read the page.
@@ -75,6 +108,11 @@ class WebPlugin(WairuPlugin):
         self.fetch_timeout: int = int(
             self.config.get("fetch_timeout", _DEFAULT_FETCH_TIMEOUT)
         )
+        # F9: native web-search routing knob (auto|on|off, default auto).
+        mode = str(self.config.get("native_search", _DEFAULT_NATIVE_SEARCH_MODE)).strip().lower()
+        self.native_search_mode: str = mode if mode in _NATIVE_SEARCH_MODES else (
+            _DEFAULT_NATIVE_SEARCH_MODE
+        )
         self._llmcore: Any = None
         self._initialized = True
 
@@ -104,6 +142,93 @@ class WebPlugin(WairuPlugin):
         except Exception as exc:
             logger.debug("Search provider '%s' unavailable: %s", self.provider or "<default>", exc)
             return None
+
+    # ------------------------------------------------------------------
+    # Native-search routing (F9)
+    # ------------------------------------------------------------------
+
+    def _search_route(self) -> str:
+        """Resolve ``"native"`` vs ``"external"`` for the current request.
+
+        The model-support probe is only consulted in ``auto`` mode, so ``off``
+        never touches the LLMCore instance and ``on`` never blocks on it.
+        """
+        mode = self.native_search_mode
+        supported = self._model_supports_native_search() if mode == "auto" else False
+        return decide_search_route(mode, supported)
+
+    def _model_supports_native_search(self) -> bool:
+        """Whether the active provider/model advertises a native search surface.
+
+        Keyed on ``provider.supports_native_search(model)`` and, as a secondary
+        signal, the model card via ``model_supports_native_search``. Best-effort:
+        any failure returns ``False`` so ``auto`` degrades to the external path.
+        """
+        llmcore = self._llmcore
+        if llmcore is None:
+            return False
+        try:
+            provider = llmcore.get_provider(None)
+        except Exception as exc:
+            logger.debug("native-search probe: provider unavailable: %s", exc)
+            return False
+
+        model = getattr(provider, "default_model", None)
+        try:
+            if provider.supports_native_search(model):
+                return True
+        except Exception as exc:
+            logger.debug("native-search probe: supports_native_search failed: %s", exc)
+
+        try:
+            from llmcore.model_cards import model_supports_native_search
+
+            card = llmcore.get_model_card(provider.get_name(), model)
+            if model_supports_native_search(card):
+                return True
+        except Exception as exc:
+            logger.debug("native-search probe: model-card lookup failed: %s", exc)
+        return False
+
+    async def _native_web_search(self, query: str, desired: int) -> dict[str, Any] | None:
+        """Answer a search via the model's native grounding surface (F9).
+
+        Sends the query through ``LLMCore.chat(native_search=True)`` — llmcore
+        forwards the flag only to providers that expose a native search surface
+        and drops it (a clean no-op) elsewhere. Returns ``None`` on any failure
+        so the caller falls back to the external path.
+        """
+        llmcore = self._llmcore
+        if llmcore is None:
+            return None
+        prompt = (
+            "Use your web-search / grounding capability to answer the following "
+            "query with up-to-date information. Include the source URLs you used. "
+            f"Query: {query}"
+        )
+        try:
+            answer = await llmcore.chat(
+                prompt,
+                native_search=True,
+                save_session=False,
+                stream=False,
+            )
+        except Exception as exc:
+            logger.warning("native web_search failed: %s", exc)
+            return None
+        if not isinstance(answer, str) or not answer.strip():
+            return None
+        return {
+            "status": "success",
+            "query": query,
+            "provider": "native-search",
+            "mode": "native",
+            "count": 1,
+            "results": [
+                {"title": f"Native search: {query}", "url": "", "snippet": answer.strip()}
+            ],
+            "answer": answer.strip(),
+        }
 
     # ------------------------------------------------------------------
     # Tools
@@ -136,6 +261,19 @@ class WebPlugin(WairuPlugin):
         """
         desired = count if count > 0 else self.default_count
 
+        # F9: route to the model's native grounding surface when configured
+        # (and, in auto mode, when the active model supports it). Falls back to
+        # the external path on any failure so behaviour degrades safely.
+        if self._search_route() == "native":
+            native = await self._native_web_search(query, desired)
+            if native is not None:
+                return native
+            logger.info("native web_search unavailable; using external search path")
+
+        return await self._external_web_search(query, desired)
+
+    async def _external_web_search(self, query: str, desired: int) -> dict[str, Any]:
+        """Run a search via the configured provider, falling back to DuckDuckGo."""
         provider = self._resolve_provider()
         if provider is not None:
             try:
@@ -380,4 +518,4 @@ def _url_encode(value: str) -> str:
     return quote_plus(value)
 
 
-__all__ = ["WebPlugin"]
+__all__ = ["WebPlugin", "decide_search_route"]
