@@ -28,9 +28,13 @@ Guardrails:
 
 * marked ``live_llm`` (registered in ``pyproject.toml``); the nightly job
   selects it with ``-m live_llm``.
-* **module-level skip** unless a usable remote provider's API key is set, so
-  the normal ``pytest tests/`` suite is untouched (it skips politely with no
-  key). The provider is read from ``WAIRU_SMOKE_PROVIDER`` (default
+* **opt-in only.** A ``pytest_collection_modifyitems`` gate in
+  ``tests/conftest.py`` skips every ``live_llm`` test unless the run names the
+  marker via ``-m live_llm``, so a normal ``pytest tests/`` never makes a real
+  (paid) provider call — *even when a provider API key is present in the
+  environment*. (A module-level ``skipif`` also skips politely when no key is
+  set, but the conftest gate is what keeps the ordinary suite untouched when a
+  key IS set.) The provider is read from ``WAIRU_SMOKE_PROVIDER`` (default
   ``deepseek``) and the model from ``WAIRU_SMOKE_MODEL`` (default
   ``deepseek-chat``).
 * **REMOTE providers only.** This test NEVER uses or starts Ollama — local

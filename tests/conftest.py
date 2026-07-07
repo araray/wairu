@@ -11,6 +11,46 @@ logging.getLogger("aiosqlite").setLevel(logging.WARNING)
 
 
 # ---------------------------------------------------------------------------
+# Opt-in end-to-end markers (nightly only)
+# ---------------------------------------------------------------------------
+
+#: Markers for end-to-end tests that reach a REAL external backend — a live
+#: remote LLM provider (``live_llm``) or a live Docker sandbox
+#: (``sandbox_e2e``).  They are nightly only and must NEVER run during an
+#: ordinary ``pytest tests/`` — even when the backend happens to be reachable
+#: (e.g. the maintainer exports ``DEEPSEEK_API_KEY`` in their shell, or a Docker
+#: daemon is up) — so a normal suite makes no real/paid calls and starts no
+#: containers.  Their own module-level ``skipif`` only guards the *absent*
+#: backend; this gate is what enforces "nightly only" when it is *present*.
+_OPT_IN_MARKERS: tuple[str, ...] = ("live_llm", "sandbox_e2e")
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config,
+    items: list[pytest.Item],
+) -> None:
+    """Skip opt-in nightly tests unless their marker is explicitly selected.
+
+    A test carrying one of :data:`_OPT_IN_MARKERS` runs only when the run asks
+    for it by name via ``-m`` (e.g. ``-m live_llm``); otherwise it is skipped so
+    a plain ``pytest tests/`` never drives a live provider or a real container,
+    regardless of which backends happen to be reachable in the environment.
+    """
+    markexpr = str(config.getoption("markexpr", default="") or "")
+    for marker in _OPT_IN_MARKERS:
+        # If the run explicitly names this marker in its -m expression, honor
+        # that selection (pytest handles the actual filtering) and leave it be.
+        if marker in markexpr:
+            continue
+        skip = pytest.mark.skip(
+            reason=f"{marker}: opt-in nightly test; select it with -m {marker}",
+        )
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
+
+
+# ---------------------------------------------------------------------------
 # Shared LLMCore double
 # ---------------------------------------------------------------------------
 
