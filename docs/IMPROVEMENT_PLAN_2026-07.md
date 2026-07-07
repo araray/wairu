@@ -466,7 +466,7 @@ run. Full = ritual execution with per-step approval/checkpoints, skill
 sharing via grimoire bundles.
 **Deps:** PR-1; pairs with F3 hooks; grimoire spec work in S-2.
 
-### F9 — Deep-research v2 — L 🟨 — 🟡 MVP done (2026-07-06/07, `effe1c9`+`9a2e105`+`bf58d07`+`8afa34f`+`d736e59`+`416aa40`+`033ab3e`)
+### F9 — Deep-research v2 — L 🟨 — 🟢 Full done (2026-07-06/07, `effe1c9`+`9a2e105`+`bf58d07`+`8afa34f`+`d736e59`+`416aa40`+`033ab3e`; Full `6ed5efa`+`4cc5c5b`+`aebe8e7`)
 
 > **Status note:** the full MVP shipped — a typed research working-memory
 > schema (sources/findings/open_questions/sub_queries/synthesis_draft) with
@@ -480,8 +480,16 @@ sharing via grimoire bundles.
 > cleanup (`research_corpus.py`), all opt-in via `[wairu.research]`.
 > Consumed existing semantiscan APIs with **zero semantiscan changes**.
 > Review fix: the source ledger is now populated on the Darwin engine too
-> (`033ab3e`). Full = claim-verification passes, richer synthesis, exportable
-> cited reports.
+> (`033ab3e`). **Full shipped (2026-07-07):** an opt-in `research_verify` tool
+> (checks explicit or auto-extracted claims against the deduped sources and,
+> when the per-run corpus exists, grounded hybrid retrieval → per claim
+> `{claim, status: supported|unsupported|uncertain, source_ids}`; the goal
+> template now instructs a verification pass before synthesis); and an
+> **exportable cited report** — `wairu research --output PATH` renders a
+> structured markdown report (title/goal, executive summary, findings, a
+> per-claim verification table linking source ids to the numbered bibliography,
+> Sources) via a pure `render_research_report(state)`, while a non-research run
+> writes the plain response unchanged.
 
 **Delivers:** research runs with a citations ledger, source dedup, PDF/EPUB
 ingestion, corpus-grounded synthesis, and provider-native web grounding — a
@@ -1262,3 +1270,23 @@ installed and degrades with a warning without it.
   Remaining is deepening MVPs to "full" (F2 Textual TUI, F1 daemon-hosted
   serve, F9 claim-verification) and the **F4 Darwin-by-default cutover
   decision (maintainer's call).**
+- **2026-07-07 — F9 deep-research v2 promoted MVP → Full.** Two capabilities on
+  top of the MVP citations/corpus substrate: (1) **claim-verification** — an
+  opt-in `research_verify` tool in the research plugin verifies explicit or
+  auto-extracted claims (`extract_claims` over `synthesis_draft`/`findings`)
+  against the deduped sources and, when the per-run corpus exists, grounded
+  hybrid retrieval; the decision logic (`verify_claim`) is pure/hermetic and
+  returns `supported|unsupported|uncertain` + supporting `source_ids`; the
+  research goal template now instructs a verify pass before final synthesis, and
+  verdicts accumulate into `working_memory["verifications"]`. (2) **exportable
+  cited reports** — `wairu research --output` now renders a structured markdown
+  report (executive summary, findings, a per-claim verification table mapping
+  source ids to the numbered bibliography, Sources) via a pure
+  `render_research_report(state)`, routed through `fly._write_output`; a
+  non-research run keeps writing the plain response verbatim. Wiring: new
+  `set_research_memory` plugin injection + `inject_research_memory_into_plugins`
+  + `session.get_research_state()` snapshot. All defaults OFF/opt-in under the
+  research preset. wairu **1916 passed, 9 skipped** (33 new), ruff zero
+  findings, coverage 81%. Commits `6ed5efa` (verify), `4cc5c5b` (report),
+  `aebe8e7` (tests). **F9 now Full; F-card scorecard: F1 Full, F3 complete, F9
+  Full, F12 both halves; F2/F4/F5/F6/F7/F8/F10/F11 at MVP.**
