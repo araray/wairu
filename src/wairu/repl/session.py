@@ -538,6 +538,12 @@ class REPLSession:
             media_section = self._wairu_config_section("plugins").get("media")
             if isinstance(media_section, dict) and media_section:
                 plugin_config["media"] = dict(media_section)
+            # F10: the subagents plugin resolves [wairu.subagents] (enabled +
+            # budgets + allow_tools) from THIS session's effective config; it
+            # is disabled by default (advertises no tools).
+            subagents_section = self._wairu_config_section("subagents")
+            if isinstance(subagents_section, dict) and subagents_section:
+                plugin_config["subagents"] = dict(subagents_section)
 
             registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
             await registry.discover_and_load()
@@ -586,11 +592,56 @@ class REPLSession:
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
                 moderation=self._moderation_guard,
             )
+            # F10: wire the subagents plugin to this session's live parent
+            # context (tool inventory + persona allowlist + usage tally) now
+            # that the dispatcher exists. No-op unless [wairu.subagents] is on.
+            self._configure_subagents_plugin(registry)
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:
             logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
             self._plugin_registry = None
             self._tool_dispatcher = None
+
+    def _configure_subagents_plugin(self, registry: Any) -> None:
+        """Wire the F10 subagents plugin to this session's parent context.
+
+        Hands the plugin the live parent :class:`ToolDispatcher` (source of the
+        child tool inventory, persona allowlist, and usage tally) plus the
+        session provider/model and a live child-activity sink.  Best-effort:
+        any failure (plugin missing/disabled, unexpected shape) leaves the
+        session working with no delegation tools.
+        """
+        try:
+            plugin = registry.get("subagents")
+            if plugin is None or not hasattr(plugin, "configure_parent"):
+                return
+            plugin.configure_parent(
+                dispatcher=self._tool_dispatcher,
+                provider=self.provider,
+                model=self.model,
+                on_child_activity=self._on_child_activity,
+            )
+        except Exception as e:
+            logger.debug(f"Subagents plugin wiring skipped: {e}")
+
+    def _on_child_activity(
+        self, child_index: int, tool_name: str, arguments: dict, status: str
+    ) -> None:
+        """Surface a subagent's tool activity as a dim child-prefixed line (F10/F2).
+
+        Reuses the F2 activity formatter, prefixed with the child ordinal, so
+        live child progress reads like the parent's own tool lines. Best-effort
+        — a rendering failure never disturbs the running worker.
+        """
+        try:
+            if tool_name:
+                self._tools_used.add(str(tool_name))
+            line = format_tool_activity_line(tool_name, arguments, status)
+            if line is None:
+                return
+            console.print(f"[dim]  ↳ subagent {child_index}:[/dim] {line}")
+        except Exception as e:
+            logger.debug(f"Child activity line skipped: {e}")
 
     def _build_mcp_sources(self) -> list[Any]:
         """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).
