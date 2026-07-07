@@ -1435,6 +1435,72 @@ class TestDispatcherToolActivity:
         assert result.tools_executed[0]["success"] is True
 
 
+class _AttachLLMCore:
+    """LLMCore double whose ``chat`` explicitly declares ``extra_messages``.
+
+    Records every call's ``message``/``extra_messages`` so tests can assert
+    that image attachments flow through as an inline_images user message.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        message,
+        session_id,
+        system_message=None,
+        provider_name=None,
+        model_name=None,
+        enable_rag=False,
+        save_session=True,
+        tools=None,
+        extra_messages=None,
+    ):
+        self.calls.append({"message": message, "extra_messages": extra_messages})
+        return "final answer"
+
+    def get_last_raw_response(self, session_id):
+        return None
+
+
+class TestAttachments:
+    """F12: image attachments thread through run_turn as extra_messages.
+
+    The positive path — asserting the inline_images payload actually reaches
+    the backend — lives in test_tool_role_protocol.py, which uses the real
+    llmcore ``Message`` model (this module stubs it out to run standalone).
+    These cover the mechanics that do not depend on that model.
+    """
+
+    async def test_no_attachment_sends_no_extra_messages(self):
+        llm = _AttachLLMCore()
+        d = ToolDispatcher(llm, "sid", tools=[])
+        await d.run_turn("hello", "SYS")
+        assert llm.calls[0]["extra_messages"] is None
+
+    async def test_empty_attachment_list_is_noop(self):
+        llm = _AttachLLMCore()
+        d = ToolDispatcher(llm, "sid", tools=[])
+        await d.run_turn("hello", "SYS", attachments=[])
+        assert llm.calls[0]["extra_messages"] is None
+
+    async def test_attachment_dropped_when_backend_lacks_extra_messages(self):
+        # FakeLLMCore.chat has no extra_messages param → attachments dropped,
+        # the turn still completes normally (no crash).
+        llm = FakeLLMCore(chat_texts=["only answer"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[])
+        img = {"data": "QUJD", "media_type": "image/png"}
+        result = await d.run_turn("look", "SYS", attachments=[img])
+        assert result.response_text == "only answer"
+
+    async def test_attachment_without_data_or_url_ignored(self):
+        llm = _AttachLLMCore()
+        d = ToolDispatcher(llm, "sid", tools=[])
+        await d.run_turn("hello", "SYS", attachments=[{"media_type": "image/png"}])
+        assert llm.calls[0]["extra_messages"] is None
+
+
 # =========================================================================
 # Entry point
 # =========================================================================

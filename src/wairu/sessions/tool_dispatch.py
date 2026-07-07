@@ -890,6 +890,11 @@ class ToolDispatcher:
         # path).  Support detection runs once, lazily, and is cached.
         self._tool_role_mode = "off" if str(tool_role).strip().lower() == "off" else "auto"
         self._tool_role_support_cache: Optional[bool] = None
+        # F12: whether the llmcore backend accepts ``extra_messages`` — the
+        # channel image attachments ride on (an inline_images-carrying user
+        # message submitted ahead of the turn text).  Detected once, cached.
+        # A backend without it silently drops attachments (never crashes).
+        self._extra_messages_support_cache: Optional[bool] = None
         # True when the most recent chat() was consumed as a stream; a
         # streamed response never carries tool calls (tools=None) and the
         # raw-response cache is stale after it, so run_turn must not
@@ -1079,6 +1084,7 @@ class ToolDispatcher:
         max_tool_rounds: int = 5,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -1091,6 +1097,14 @@ class ToolDispatcher:
                 to EVERY ``chat()`` call of this turn (including tool-result
                 feedback rounds); ``None`` keeps the dispatcher default.
             model: Per-turn model override (F5), same scope as ``provider``.
+            attachments: Optional inline media (F12) — a list of image dicts
+                (``{"data": base64, "media_type": ...}`` or ``{"url": ...}``)
+                attached to THIS turn only, via the ``inline_images``
+                convention on a user message submitted ahead of the turn text
+                (so a vision model sees the image). Rides the first ``chat()``
+                of the turn; silently dropped (with a warning) if the llmcore
+                backend cannot carry ``extra_messages``. ``None`` = text-only,
+                byte-identical to before.
 
         Returns:
             A :class:`ToolTurnResult`.
@@ -1124,8 +1138,17 @@ class ToolDispatcher:
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
 
+        # F12: an image/media attachment rides the FIRST chat of the turn as an
+        # extra user message carrying inline_images metadata (None otherwise).
+        attachment_messages = self._build_attachment_messages(attachments)
+
         response = await self._chat(
-            message, system_prompt, tools=llmcore_tools, provider=provider, model=model
+            message,
+            system_prompt,
+            tools=llmcore_tools,
+            provider=provider,
+            model=model,
+            extra_messages=attachment_messages,
         )
         response_text = str(response) if response else ""
 
@@ -1582,6 +1605,65 @@ class ToolDispatcher:
         if chat_with_usage is not None and not self._usage_unsupported:
             return _accepts_kwarg(chat_with_usage, "extra_messages")
         return True
+
+    def _extra_messages_supported(self) -> bool:
+        """Whether image attachments can be carried this run (F12, cached).
+
+        Attachments ride an ``extra_messages`` user message, so support only
+        needs the ``Message`` model plus every chat entry the dispatcher uses
+        explicitly declaring the additive ``extra_messages`` keyword (a bare
+        ``**kwargs`` catch-all does not count).  Independent of the R-2 tool
+        role guard: images work even when ``[wairu.protocol] tool_role=off``.
+        """
+        if self._extra_messages_support_cache is None:
+            self._extra_messages_support_cache = self._detect_extra_messages_support()
+        return self._extra_messages_support_cache
+
+    def _detect_extra_messages_support(self) -> bool:
+        """One-shot probe of the backend for ``extra_messages`` support."""
+        try:
+            from llmcore.models import Message  # noqa: F401
+        except Exception:
+            return False
+        chat = getattr(self._llmcore, "chat", None)
+        if chat is None or not _accepts_kwarg(chat, "extra_messages"):
+            return False
+        chat_with_usage = getattr(self._llmcore, "chat_with_usage", None)
+        if chat_with_usage is not None and not self._usage_unsupported:
+            return _accepts_kwarg(chat_with_usage, "extra_messages")
+        return True
+
+    def _build_attachment_messages(
+        self, attachments: Optional[list[dict[str, Any]]]
+    ) -> Optional[list[Any]]:
+        """Build the inline-image feed message for a turn, or ``None`` (F12).
+
+        Returns a single ``llmcore.models.Message`` (role USER, empty text)
+        whose ``metadata["inline_images"]`` carries the attached images in the
+        provider-agnostic convention, wrapped in a list for ``extra_messages``.
+        ``None`` when there are no usable attachments, the backend cannot carry
+        ``extra_messages``, or construction fails — the turn then proceeds
+        text-only, byte-identically to an unattached turn.
+        """
+        if not attachments:
+            return None
+        images = [
+            a for a in attachments if isinstance(a, dict) and ("data" in a or "url" in a)
+        ]
+        if not images:
+            return None
+        if not self._extra_messages_supported():
+            logger.warning(
+                "Image attachment(s) dropped: llmcore backend lacks extra_messages support"
+            )
+            return None
+        try:
+            from llmcore.models import Message, Role
+
+            return [Message(role=Role.USER, content="", metadata={"inline_images": images})]
+        except Exception as e:
+            logger.warning("Attachment message construction failed (%s) — proceeding text-only", e)
+            return None
 
     def _build_tool_feedback_messages(
         self,

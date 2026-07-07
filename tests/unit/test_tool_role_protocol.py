@@ -40,7 +40,7 @@ def _ensure_real_llmcore() -> None:
 
 _ensure_real_llmcore()
 
-from llmcore.models import Message  # noqa: E402
+from llmcore.models import Message, Role  # noqa: E402
 
 from wairu.sessions.context_window import ContextWindowPolicy  # noqa: E402
 from wairu.sessions.resilience import RetryPolicy  # noqa: E402
@@ -535,3 +535,54 @@ class TestToolRoleStreaming:
         feedback = llm.chat_calls[1]
         assert feedback["stream"] is True
         assert feedback["extra_messages"][1].tool_call_id == "call_1"
+
+
+class TestImageAttachments:
+    """F12: image attachments ride the first chat as an inline_images message."""
+
+    async def test_attachment_flows_as_inline_images(self):
+        llm = ToolRoleLLMCore(chat_texts=["final answer"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[])
+        img = {"data": "QUJD", "media_type": "image/png"}
+
+        result = await d.run_turn("what is this?", "SYS", attachments=[img])
+
+        assert result.response_text == "final answer"
+        assert len(llm.chat_calls) == 1
+        extra = llm.chat_calls[0]["extra_messages"]
+        assert extra is not None and len(extra) == 1
+        # A USER message with empty text carrying the image via inline_images.
+        assert extra[0].role == Role.USER
+        assert extra[0].content == ""
+        assert extra[0].metadata["inline_images"] == [img]
+
+    async def test_attachment_composes_with_tool_round(self):
+        handler = AsyncMock(return_value={"stdout": "ok"})
+        tool = _make_tool("list_dir", handler)
+        llm = ToolRoleLLMCore(
+            chat_texts=["(calling tool)", "done"],
+            raw_seq=[_openai_raw(("call_1", "list_dir", {"path": "."})), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool])
+        img = {"data": "QUJD", "media_type": "image/png"}
+
+        result = await d.run_turn("look and list", "SYS", attachments=[img])
+
+        assert result.response_text == "done"
+        # The image rides ONLY the first chat; the tool-feedback chat carries
+        # the tool-role messages, not the image.
+        first = llm.chat_calls[0]["extra_messages"]
+        assert first[0].metadata["inline_images"] == [img]
+        feedback = llm.chat_calls[1]["extra_messages"]
+        assert all("inline_images" not in (m.metadata or {}) for m in feedback)
+
+    async def test_legacy_backend_drops_attachment(self):
+        llm = LegacyLLMCore(chat_texts=["answer"], raw_seq=[None])
+        d = ToolDispatcher(llm, "sid", tools=[])
+        img = {"data": "QUJD", "media_type": "image/png"}
+
+        result = await d.run_turn("look", "SYS", attachments=[img])
+
+        assert result.response_text == "answer"
+        # LegacyLLMCore.chat has no extra_messages kwarg → attachment dropped.
+        assert "extra_messages" not in llm.chat_calls[0]
