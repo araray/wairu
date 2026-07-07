@@ -24,6 +24,7 @@ from wairu.plugins.mcp_bridge import MCPServerConfig, MCPToolSource
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 ECHO_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_echo_server.py"
+RESOURCE_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_resource_server.py"
 
 
 def _echo_server_config(**overrides: Any) -> MCPServerConfig:
@@ -123,3 +124,109 @@ class TestMCPEndToEnd:
             assert source.state == "connected"
         finally:
             await source.close()
+
+
+def _resource_server_config(**overrides: Any) -> MCPServerConfig:
+    base: dict[str, Any] = {
+        "name": "res",
+        "command": sys.executable,
+        "args": [str(RESOURCE_SERVER)],
+    }
+    base.update(overrides)
+    return MCPServerConfig(**base)
+
+
+class TestMCPResourcesPromptsEndToEnd:
+    """Resources/prompts consumption against a real FastMCP server."""
+
+    async def test_list_resources_and_prompts(self):
+        source = MCPToolSource(_resource_server_config())
+        try:
+            resources = await source.list_resources()
+            assert [r["uri"] for r in resources] == ["mem://doc.txt"]
+            assert resources[0]["name"] == "doc"
+
+            prompts = await source.list_prompts()
+            assert [p["name"] for p in prompts] == ["summarize"]
+            assert prompts[0]["arguments"][0]["name"] == "text"
+        finally:
+            await source.close()
+
+    async def test_read_resource_returns_body(self):
+        source = MCPToolSource(_resource_server_config())
+        try:
+            value = await source.read_resource("mem://doc.txt")
+            assert value["uri"] == "mem://doc.txt"
+            assert "the resource body" in value["text"]
+        finally:
+            await source.close()
+
+    async def test_expose_resources_adds_synthetic_read_tool(self):
+        source = MCPToolSource(_resource_server_config(expose_resources=True))
+        try:
+            names = {td.name for td in source.get_tool_definitions()}
+            assert "res__read_resource" in names
+            # Reading through the synthetic tool routes to read_resource.
+            value = await source.execute("res__read_resource", {"uri": "mem://doc.txt"})
+            assert "the resource body" in value["text"]
+        finally:
+            await source.close()
+
+    async def test_no_synthetic_tool_without_flag(self):
+        source = MCPToolSource(_resource_server_config())
+        try:
+            names = {td.name for td in source.get_tool_definitions()}
+            assert "res__read_resource" not in names
+            assert names == {"res__echo"}
+        finally:
+            await source.close()
+
+
+class TestMCPServeRoundTrip:
+    """`wairu mcp serve` exposes only low-risk builtin tools; a client can
+    list + call one over an in-process FastMCP session."""
+
+    async def test_real_registry_exposes_low_risk_only(self):
+        from mcp.shared.memory import create_connected_server_and_client_session as connect
+
+        from wairu.plugins.mcp_server import build_wairu_mcp_server
+        from wairu.plugins.registry import PluginRegistry
+        from wairu.plugins.sources import RegistryToolSource
+
+        registry = PluginRegistry(auto_enable_builtin=True)
+        await registry.discover_and_load()
+        source = RegistryToolSource(registry)
+        try:
+            server, exposed, skipped = build_wairu_mcp_server(source)
+            # A read-only builtin is exposed; mutating ones are withheld.
+            assert "read_file" in exposed
+            assert "write_file" not in exposed
+            assert "run_command" not in exposed
+            assert "write_file" in skipped
+
+            async with connect(server._mcp_server) as client:
+                await client.initialize()
+                listing = await client.list_tools()
+                names = {t.name for t in listing.tools}
+                assert "read_file" in names
+                assert "write_file" not in names
+                # Call a real low-risk tool end-to-end.
+                result = await client.call_tool("list_dir", {"path": "."})
+                assert result.isError is False
+                assert result.content and result.content[0].text
+        finally:
+            await registry.shutdown()
+
+    async def test_allow_exposes_a_mutating_tool(self):
+        from wairu.plugins.mcp_server import build_wairu_mcp_server
+        from wairu.plugins.registry import PluginRegistry
+        from wairu.plugins.sources import RegistryToolSource
+
+        registry = PluginRegistry(auto_enable_builtin=True)
+        await registry.discover_and_load()
+        source = RegistryToolSource(registry)
+        try:
+            _server, exposed, _skipped = build_wairu_mcp_server(source, allow={"write_file"})
+            assert "write_file" in exposed
+        finally:
+            await registry.shutdown()

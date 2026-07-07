@@ -40,6 +40,9 @@ from wairu.plugins.mcp_bridge import (
     call_result_to_value,
     load_mcp_server_configs,
     mcp_tool_to_definition,
+    prompt_to_dict,
+    read_result_to_value,
+    resource_to_dict,
 )
 
 # =========================================================================
@@ -75,6 +78,13 @@ class SDKRecorder:
         self.call_result: Any = None
         self.session_closed = 0
         self.transport_closed = 0
+        # Non-stdio transports: record the (url, headers) each was opened with.
+        self.sse_connects: list[tuple[str, Any]] = []
+        self.http_connects: list[tuple[str, Any]] = []
+        # Resources / prompts (empty by default → no synthetic tool).
+        self.resources: list[Any] = []
+        self.prompts: list[Any] = []
+        self.reads: list[str] = []
 
 
 @pytest.fixture()
@@ -128,6 +138,37 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
                 structuredContent=None,
             )
 
+        async def list_resources(self):
+            return SimpleNamespace(resources=list(recorder.resources))
+
+        async def list_prompts(self):
+            return SimpleNamespace(prompts=list(recorder.prompts))
+
+        async def read_resource(self, uri: str):
+            recorder.reads.append(str(uri))
+            return SimpleNamespace(contents=[SimpleNamespace(text=f"body:{uri}")])
+
+    @asynccontextmanager
+    async def fake_sse_client(url, headers=None):
+        recorder.sse_connects.append((url, headers))
+        if recorder.spawn_error is not None:
+            raise recorder.spawn_error
+        try:
+            yield ("read-stream", "write-stream")
+        finally:
+            recorder.transport_closed += 1
+
+    @asynccontextmanager
+    async def fake_streamablehttp_client(url, headers=None):
+        recorder.http_connects.append((url, headers))
+        if recorder.spawn_error is not None:
+            raise recorder.spawn_error
+        try:
+            # streamable-http yields a third get-session-id callback.
+            yield ("read-stream", "write-stream", lambda: "session-id")
+        finally:
+            recorder.transport_closed += 1
+
     mcp_mod = types.ModuleType("mcp")
     mcp_mod.ClientSession = FakeClientSession
     mcp_mod.StdioServerParameters = FakeStdioServerParameters
@@ -135,10 +176,16 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
     stdio_mod = types.ModuleType("mcp.client.stdio")
     stdio_mod.stdio_client = fake_stdio_client
     stdio_mod.get_default_environment = lambda: {"PATH": "/usr/bin"}
+    sse_mod = types.ModuleType("mcp.client.sse")
+    sse_mod.sse_client = fake_sse_client
+    http_mod = types.ModuleType("mcp.client.streamable_http")
+    http_mod.streamablehttp_client = fake_streamablehttp_client
 
     monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
     monkeypatch.setitem(sys.modules, "mcp.client", client_mod)
     monkeypatch.setitem(sys.modules, "mcp.client.stdio", stdio_mod)
+    monkeypatch.setitem(sys.modules, "mcp.client.sse", sse_mod)
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", http_mod)
     monkeypatch.setattr(mcp_bridge, "_sdk_warning_emitted", False)
     return recorder
 
@@ -566,3 +613,240 @@ class TestBuildMCPSources:
         section = {"servers": {"bad": {}, "good": {"command": "srv"}}}
         sources = build_mcp_sources(section)
         assert [s.server.name for s in sources] == ["good"]
+
+
+# =========================================================================
+# Transport config parsing (stdio / sse / http)
+# =========================================================================
+
+
+class TestTransportConfig:
+    def test_stdio_is_the_default(self):
+        cfg = MCPServerConfig.from_config("s", {"command": "srv"})
+        assert cfg is not None
+        assert cfg.transport == "stdio"
+        assert cfg.url == ""
+        assert cfg.headers == {}
+
+    def test_sse_section_parsed(self):
+        cfg = MCPServerConfig.from_config(
+            "remote",
+            {
+                "transport": "sse",
+                "url": "https://mcp.example.com/sse",
+                "headers": {"Authorization": "Bearer x", "X-Num": 7},
+                "allow": ["search"],
+            },
+        )
+        assert cfg is not None
+        assert cfg.transport == "sse"
+        assert cfg.url == "https://mcp.example.com/sse"
+        assert cfg.headers == {"Authorization": "Bearer x", "X-Num": "7"}
+        assert cfg.command == ""
+
+    def test_http_section_parsed(self):
+        cfg = MCPServerConfig.from_config("h", {"transport": "HTTP", "url": "https://h/mcp"})
+        assert cfg is not None
+        assert cfg.transport == "http"  # normalised to lower-case
+        assert cfg.url == "https://h/mcp"
+
+    def test_sse_without_url_returns_none(self):
+        assert MCPServerConfig.from_config("s", {"transport": "sse"}) is None
+        assert MCPServerConfig.from_config("s", {"transport": "http", "url": "  "}) is None
+
+    def test_unknown_transport_returns_none(self):
+        assert MCPServerConfig.from_config("s", {"transport": "grpc", "url": "x"}) is None
+
+    def test_stdio_still_requires_command(self):
+        assert MCPServerConfig.from_config("s", {"transport": "stdio"}) is None
+
+    def test_expose_resources_flag_parsed(self):
+        cfg = MCPServerConfig.from_config("s", {"command": "srv", "expose_resources": True})
+        assert cfg is not None and cfg.expose_resources is True
+        cfg2 = MCPServerConfig.from_config("s", {"command": "srv"})
+        assert cfg2 is not None and cfg2.expose_resources is False
+
+
+# =========================================================================
+# Non-stdio transport connect (mock transports)
+# =========================================================================
+
+
+class TestSSEAndHTTPTransports:
+    async def test_sse_connects_via_sse_client(self, sdk: SDKRecorder):
+        source = MCPToolSource(
+            _server(
+                transport="sse",
+                url="https://mcp.example/sse",
+                headers={"Authorization": "Bearer tok"},
+                command="",
+            )
+        )
+        try:
+            definitions = source.get_tool_definitions()
+            assert source.state == "connected"
+            # The sse client — not stdio — was used, with url + headers.
+            assert sdk.spawned == []
+            assert sdk.sse_connects == [("https://mcp.example/sse", {"Authorization": "Bearer tok"})]
+            assert {td.name for td in definitions} == {"demo__echo", "demo__wipe"}
+        finally:
+            await source.close()
+
+    async def test_sse_execute_round_trip(self, sdk: SDKRecorder):
+        source = MCPToolSource(_server(transport="sse", url="https://h/sse", command=""))
+        try:
+            value = await source.execute("demo__echo", {"text": "hi"})
+            assert value == {"text": "echo: hi"}
+            assert len(sdk.sse_connects) == 1
+        finally:
+            await source.close()
+
+    async def test_http_connects_and_handles_three_tuple(self, sdk: SDKRecorder):
+        source = MCPToolSource(_server(transport="http", url="https://h/mcp", command=""))
+        try:
+            # streamable-http yields a 3-tuple; the source must ignore the
+            # third (get-session-id) element and still connect + list tools.
+            definitions = source.get_tool_definitions()
+            assert source.state == "connected"
+            assert sdk.http_connects == [("https://h/mcp", None)]
+            assert {td.name for td in definitions} == {"demo__echo", "demo__wipe"}
+            value = await source.execute("demo__echo", {"text": "x"})
+            assert value == {"text": "echo: x"}
+        finally:
+            await source.close()
+
+    async def test_no_headers_passes_none(self, sdk: SDKRecorder):
+        source = MCPToolSource(_server(transport="sse", url="https://h/sse", command=""))
+        try:
+            source.get_tool_definitions()
+            assert sdk.sse_connects[0] == ("https://h/sse", None)
+        finally:
+            await source.close()
+
+
+# =========================================================================
+# Resources / prompts consumption
+# =========================================================================
+
+
+class TestResourcePromptMapping:
+    def test_resource_to_dict(self):
+        res = SimpleNamespace(
+            uri="mem://a", name="A", description="desc", mimeType="text/plain"
+        )
+        assert resource_to_dict(res) == {
+            "uri": "mem://a",
+            "name": "A",
+            "description": "desc",
+            "mimeType": "text/plain",
+        }
+
+    def test_prompt_to_dict(self):
+        prompt = SimpleNamespace(
+            name="summarize",
+            description="Summarize",
+            arguments=[SimpleNamespace(name="text", description="", required=True)],
+        )
+        assert prompt_to_dict(prompt) == {
+            "name": "summarize",
+            "description": "Summarize",
+            "arguments": [{"name": "text", "description": "", "required": True}],
+        }
+
+    def test_read_result_to_value_text(self):
+        result = SimpleNamespace(
+            contents=[SimpleNamespace(text="one"), SimpleNamespace(text="two")]
+        )
+        assert read_result_to_value(result, "mem://a") == {
+            "uri": "mem://a",
+            "text": "one\ntwo",
+        }
+
+    def test_read_result_binary_noted(self):
+        class Blob:
+            pass
+
+        result = SimpleNamespace(contents=[SimpleNamespace(text="t"), Blob()])
+        value = read_result_to_value(result, "mem://a")
+        assert value["text"] == "t"
+        assert value["unsupported_content"] == ["Blob"]
+
+
+class TestExposeResources:
+    def _resource(self, uri="mem://doc"):
+        return SimpleNamespace(
+            uri=uri, name="doc", description="A doc", mimeType="text/plain"
+        )
+
+    async def test_synthetic_tool_added_when_resources_exist(self, sdk: SDKRecorder):
+        sdk.resources = [self._resource()]
+        source = MCPToolSource(_server(expose_resources=True))
+        try:
+            defs = {td.name for td in source.get_tool_definitions()}
+            assert "demo__read_resource" in defs
+            by_name = {td.name: td for td in source.get_tool_definitions()}
+            tool = by_name["demo__read_resource"]
+            assert tool.requires_approval is False
+            assert tool.risk_level == "low"
+            assert tool.idempotent is True
+            assert tool.parameters["required"] == ["uri"]
+        finally:
+            await source.close()
+
+    async def test_synthetic_tool_reads_via_execute(self, sdk: SDKRecorder):
+        sdk.resources = [self._resource()]
+        source = MCPToolSource(_server(expose_resources=True))
+        try:
+            source.get_tool_definitions()
+            value = await source.execute("demo__read_resource", {"uri": "mem://doc"})
+            assert value == {"uri": "mem://doc", "text": "body:mem://doc"}
+            # Routed to read_resource, NOT call_tool.
+            assert sdk.reads == ["mem://doc"]
+            assert sdk.calls == []
+        finally:
+            await source.close()
+
+    async def test_no_synthetic_tool_when_no_resources(self, sdk: SDKRecorder):
+        sdk.resources = []
+        source = MCPToolSource(_server(expose_resources=True))
+        try:
+            defs = {td.name for td in source.get_tool_definitions()}
+            assert "demo__read_resource" not in defs
+        finally:
+            await source.close()
+
+    async def test_no_synthetic_tool_when_flag_off(self, sdk: SDKRecorder):
+        sdk.resources = [self._resource()]
+        source = MCPToolSource(_server())  # expose_resources defaults False
+        try:
+            defs = {td.name for td in source.get_tool_definitions()}
+            assert "demo__read_resource" not in defs
+            # No resource listing round-trip when the flag is off.
+            assert sdk.reads == []
+        finally:
+            await source.close()
+
+    async def test_public_list_resources_and_prompts(self, sdk: SDKRecorder):
+        sdk.resources = [self._resource("mem://x")]
+        sdk.prompts = [
+            SimpleNamespace(
+                name="p",
+                description="d",
+                arguments=[SimpleNamespace(name="a", description="", required=False)],
+            )
+        ]
+        source = MCPToolSource(_server())  # works even with expose off
+        try:
+            resources = await source.list_resources()
+            assert resources == [
+                {"uri": "mem://x", "name": "doc", "description": "A doc", "mimeType": "text/plain"}
+            ]
+            prompts = await source.list_prompts()
+            assert prompts == [
+                {"name": "p", "description": "d",
+                 "arguments": [{"name": "a", "description": "", "required": False}]}
+            ]
+            value = await source.read_resource("mem://x")
+            assert value == {"uri": "mem://x", "text": "body:mem://x"}
+        finally:
+            await source.close()

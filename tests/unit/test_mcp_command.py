@@ -27,7 +27,9 @@ from typer.testing import CliRunner
 from wairu.cli.commands.mcp import (
     _format_server_block,
     _parse_env_entries,
+    _parse_host_port,
     _remove_server_block,
+    _serve_allow_set,
 )
 from wairu.cli.main import app
 
@@ -299,3 +301,167 @@ class TestHelp:
         assert result.exit_code == 0
         assert "list" in result.output
         assert "add" in result.output
+
+
+# =========================================================================
+# add — sse/http transports
+# =========================================================================
+
+
+class TestAddTransport:
+    def test_add_sse_writes_transport_and_url(self, user_config: Path):
+        result = runner.invoke(
+            app,
+            [
+                "mcp", "add", "remote",
+                "--transport", "sse",
+                "--url", "https://mcp.example/sse",
+                "--header", "Authorization=Bearer x",
+                "--allow", "search",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        parsed = tomllib.loads(user_config.read_text())
+        server = parsed["wairu"]["mcp"]["servers"]["remote"]
+        assert server["transport"] == "sse"
+        assert server["url"] == "https://mcp.example/sse"
+        assert server["headers"] == {"Authorization": "Bearer x"}
+        assert server["allow"] == ["search"]
+        assert "command" not in server
+
+    def test_add_http_transport(self, user_config: Path):
+        result = runner.invoke(
+            app, ["mcp", "add", "h", "--transport", "http", "--url", "https://h/mcp"]
+        )
+        assert result.exit_code == 0, result.output
+        server = tomllib.loads(user_config.read_text())["wairu"]["mcp"]["servers"]["h"]
+        assert server["transport"] == "http"
+        assert server["url"] == "https://h/mcp"
+
+    def test_add_sse_requires_url(self, user_config: Path):
+        result = runner.invoke(app, ["mcp", "add", "remote", "--transport", "sse"])
+        assert result.exit_code == 1
+        assert "--url is required" in result.output
+
+
+# =========================================================================
+# list — transport-aware display
+# =========================================================================
+
+
+class TestListTransport:
+    def test_list_shows_transport_and_endpoint(self, user_config: Path):
+        user_config.write_text(
+            "[wairu.mcp.servers.remote]\n"
+            'transport = "sse"\n'
+            'url = "https://mcp.example/sse"\n'
+        )
+        result = runner.invoke(app, ["mcp"])
+        assert result.exit_code == 0
+        assert "sse" in result.output
+        assert "mcp.example" in result.output
+
+
+# =========================================================================
+# resources / prompts
+# =========================================================================
+
+
+class _ResourcefulSource(_FakeSource):
+    """A source that also offers one resource and one prompt."""
+
+    async def list_resources(self) -> list[Any]:
+        self.state = "connected"
+        return [
+            {"uri": "mem://doc", "name": "doc", "description": "A doc", "mimeType": "text/plain"}
+        ]
+
+    async def list_prompts(self) -> list[Any]:
+        self.state = "connected"
+        return [
+            {"name": "summarize", "description": "Summarize",
+             "arguments": [{"name": "text", "description": "", "required": True}]}
+        ]
+
+    async def read_resource(self, uri: str) -> Any:
+        self.state = "connected"
+        return {"uri": uri, "text": f"contents of {uri}"}
+
+
+class TestResourcesPrompts:
+    def _configure(self, user_config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        user_config.write_text('[wairu.mcp.servers.demo]\ncommand = "demo-mcp"\n')
+        monkeypatch.setattr("wairu.plugins.mcp_bridge.MCPToolSource", _ResourcefulSource)
+        monkeypatch.setattr("wairu.cli.commands.mcp._sdk_available", lambda: True)
+
+    def test_resources_lists(self, user_config: Path, monkeypatch: pytest.MonkeyPatch):
+        self._configure(user_config, monkeypatch)
+        result = runner.invoke(app, ["mcp", "resources", "demo"])
+        assert result.exit_code == 0, result.output
+        assert "mem://doc" in result.output
+
+    def test_resources_read(self, user_config: Path, monkeypatch: pytest.MonkeyPatch):
+        self._configure(user_config, monkeypatch)
+        result = runner.invoke(app, ["mcp", "resources", "demo", "--read", "mem://doc"])
+        assert result.exit_code == 0, result.output
+        assert "contents of mem://doc" in result.output
+
+    def test_prompts_lists(self, user_config: Path, monkeypatch: pytest.MonkeyPatch):
+        self._configure(user_config, monkeypatch)
+        result = runner.invoke(app, ["mcp", "prompts", "demo"])
+        assert result.exit_code == 0, result.output
+        assert "summarize" in result.output
+
+    def test_resources_unknown_server_errors(self, user_config: Path):
+        result = runner.invoke(app, ["mcp", "resources", "ghost"])
+        assert result.exit_code == 1
+        assert "not configured" in result.output
+
+
+# =========================================================================
+# serve
+# =========================================================================
+
+
+class TestServeHelpers:
+    def test_parse_host_port_full(self):
+        assert _parse_host_port("0.0.0.0:9000") == ("0.0.0.0", 9000)
+
+    def test_parse_host_port_bare_port(self):
+        assert _parse_host_port(":8123") == ("127.0.0.1", 8123)
+
+    def test_parse_host_port_bare_host(self):
+        assert _parse_host_port("myhost") == ("myhost", 8000)
+
+    def test_parse_host_port_invalid(self):
+        import typer
+
+        with pytest.raises(typer.Exit):
+            _parse_host_port("host:notaport")
+
+    def test_serve_allow_set_merges_flags_and_config(
+        self, tmp_path: Path
+    ):
+        config = tmp_path / "config.toml"
+        config.write_text("[wairu.mcp.serve]\nallow = [\"write_file\"]\n")
+        allow = _serve_allow_set(config, ["run_command,patch_file", "edit_file"])
+        assert allow == {"write_file", "run_command", "patch_file", "edit_file"}
+
+    def test_serve_allow_set_empty(self, tmp_path: Path):
+        assert _serve_allow_set(tmp_path / "missing.toml", []) == set()
+
+
+class TestServeCLI:
+    def test_serve_without_sdk_errors(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr("wairu.cli.commands.mcp._sdk_available", lambda: False)
+        result = runner.invoke(app, ["mcp", "serve"])
+        assert result.exit_code == 1
+        assert "wairu[mcp]" in result.output
+
+    def test_serve_rejects_both_transports(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr("wairu.cli.commands.mcp._sdk_available", lambda: True)
+        result = runner.invoke(
+            app, ["mcp", "serve", "--sse", "127.0.0.1:9", "--http", "127.0.0.1:10"]
+        )
+        assert result.exit_code == 1
+        assert "only one" in result.output
