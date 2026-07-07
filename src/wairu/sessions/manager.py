@@ -1752,14 +1752,24 @@ class AutonomousSession:
                     prompt_augmentation=prompt_augmentation,
                 )
             else:
-                # Fallback: stub iteration (no LLM available)
-                logger.warning("LLMCore unavailable, running stub iteration")
+                # No LLM configured at all — do not emit silent empty
+                # iterations that look like progress.  Surface it loudly and
+                # stop, rather than "completing" the goal with no work done.
+                logger.error(
+                    "No language model is configured (llmcore unavailable); "
+                    "cannot run the goal. Check the provider/model and API key."
+                )
                 result = {
                     "iteration": self._iteration,
-                    "phase": "stub",
-                    "response": "",
-                    "goal_complete": self._iteration >= self.max_iterations,
-                    "needs_escalation": False,
+                    "phase": "error",
+                    "response": (
+                        "No language model is configured, so the goal cannot "
+                        "run. Set a provider and model whose API key is "
+                        "exported, then retry."
+                    ),
+                    "goal_complete": True,
+                    "needs_escalation": True,
+                    "escalation_message": "No LLM configured; aborting run.",
                     "cost": 0.0,
                     "engine": "lite",
                     "provider": self.provider,

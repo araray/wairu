@@ -428,6 +428,11 @@ class REPLSession:
         if darwin_response is not None:
             return darwin_response
 
+        # Track the last real provider/chat error so a genuine failure
+        # (bad/missing API key, unknown model, network) is surfaced to the
+        # user instead of being masked by the dev-only stub reply.
+        last_error: Optional[Exception] = None
+
         # Preferred path: ToolDispatcher — LLMCore.chat() with native tool
         # calling.  The dispatcher runs the chat → tool-call → execute →
         # feed-back loop and prompts interactively for approval-required tools.
@@ -476,6 +481,7 @@ class REPLSession:
                 )
                 return turn.response_text
             except Exception as e:
+                last_error = e
                 logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
 
         # Fallback: plain LLMCore.chat() without tools.
@@ -500,9 +506,17 @@ class REPLSession:
                     return str(response)
 
             except Exception as e:
-                logger.warning(f"LLMCore chat failed, falling back to simple response: {e}")
+                last_error = e
+                logger.warning(f"LLMCore chat failed: {e}")
 
-        # Fallback for when nothing is available
+        # An LLM was configured but every attempt errored — surface the real
+        # cause instead of masking it behind a canned reply (the historical
+        # bug where a 401 / unknown model looked like a normal answer).
+        if self._tool_dispatcher is not None or self._llmcore is not None:
+            return self._format_llm_error(last_error)
+
+        # No LLM configured at all (llmcore missing or failed to build): the
+        # dev/test stub, clearly labelled as such.
         return await self._simple_response(user_message)
 
     async def _init_plugins_and_dispatcher(self) -> None:
@@ -1442,27 +1456,43 @@ class REPLSession:
                 logger.debug(f"REPL tool-prompt build failed: {e}")
         return prompt
 
+    def _format_llm_error(self, err: Optional[Exception]) -> str:
+        """User-facing message when a *configured* model call failed.
+
+        Surfaces the real cause instead of the dev stub — a missing/invalid
+        API key, an unknown model id, or a network error must never look like
+        a normal reply.
+        """
+        if err is None:
+            return (
+                "⚠  The model returned no response and no error was captured. "
+                "Re-run with `--debug` for the full trace."
+            )
+        detail = str(err).strip() or err.__class__.__name__
+        return (
+            f"⚠  The request to the model failed: {detail}\n\n"
+            "No answer was produced. Common causes: a missing or invalid API "
+            "key for the selected provider, an unknown model id, or a network "
+            "or permission error. Re-run with `--debug` to see the full trace."
+        )
+
     async def _simple_response(self, message: str) -> str:
         """
-        Generate a simple response when full cognitive cycle isn't available.
+        Stub reply used only when *no* language model is configured.
 
-        This is a fallback for testing and development.
+        Reached exclusively when neither a ToolDispatcher nor an LLMCore
+        instance is available (llmcore missing or it failed to initialise) —
+        a real provider/chat error is surfaced by :meth:`_format_llm_error`
+        instead, never by this method.
         """
-        # Check for common patterns
-        if any(word in message.lower() for word in ["hello", "hi", "hey"]):
-            return "Hello! I'm Wairu, your AI assistant. How can I help you today?"
-
-        if "help" in message.lower():
-            return (
-                "I'm here to assist you with various tasks:\n\n"
-                "- **Coding**: I can help write, review, and debug code\n"
-                "- **Analysis**: I can analyze data and provide insights\n"
-                "- **Research**: I can help research topics and summarize information\n"
-                "- **Planning**: I can help break down tasks and create plans\n\n"
-                "Just tell me what you'd like to work on!"
-            )
-
-        return f"I received your message: '{message}'. How can I assist you further?"
+        return (
+            "⚠  No language model is configured, so Wairu can't answer.\n\n"
+            f"(You said: '{message}'.)\n\n"
+            "Start a session with a provider and model whose API key is "
+            "exported — e.g. `wairu run --provider anthropic --model <id>` — "
+            "then try again. Re-run with `--debug` to see why llmcore did not "
+            "initialise."
+        )
 
     async def cleanup(self) -> None:
         """

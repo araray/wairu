@@ -211,37 +211,33 @@ class TestStubIteration:
         result2 = await auto_session.run_iteration()
         assert result2["iteration"] == 2
 
-    async def test_stub_returns_phase_stub(self, auto_session):
-        """Stub iteration returns phase='stub'."""
+    async def test_no_llm_returns_phase_error(self, auto_session):
+        """With no LLM configured, the iteration reports phase='error'."""
         result = await auto_session.run_iteration()
-        assert result["phase"] == "stub"
+        assert result["phase"] == "error"
 
-    async def test_stub_returns_no_response(self, auto_session):
-        """Stub iteration has no LLM response (empty string, not None)."""
+    async def test_no_llm_explains_the_problem(self, auto_session):
+        """With no LLM configured, the response explains what went wrong
+        instead of returning an empty string that looks like silence."""
         result = await auto_session.run_iteration()
-        assert result["response"] == ""
+        assert "no language model" in result["response"].lower()
 
     async def test_stub_returns_zero_cost(self, auto_session):
         """Stub iteration has zero cost."""
         result = await auto_session.run_iteration()
         assert result["cost"] == 0.0
 
-    async def test_stub_completes_at_max_iterations(self, auto_session):
-        """Stub marks goal_complete when max_iterations reached."""
+    async def test_no_llm_aborts_immediately(self, auto_session):
+        """With no LLM the run aborts on the first iteration rather than
+        emitting silent empty iterations that masquerade as progress."""
         auto_session.max_iterations = 3
         r1 = await auto_session.run_iteration()
-        assert r1["goal_complete"] is False
+        assert r1["goal_complete"] is True
 
-        r2 = await auto_session.run_iteration()
-        assert r2["goal_complete"] is False
-
-        r3 = await auto_session.run_iteration()
-        assert r3["goal_complete"] is True
-
-    async def test_stub_no_escalation(self, auto_session):
-        """Stub iteration never triggers escalation."""
+    async def test_no_llm_escalates(self, auto_session):
+        """With no LLM the iteration flags escalation so the failure is loud."""
         result = await auto_session.run_iteration()
-        assert result["needs_escalation"] is False
+        assert result["needs_escalation"] is True
 
 
 # ---------------------------------------------------------------------------

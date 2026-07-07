@@ -87,6 +87,39 @@ class TestREPLSession:
         assert out == "tool-driven answer"
 
     @pytest.mark.asyncio
+    async def test_configured_llm_error_is_surfaced_not_stubbed(self, session):
+        """Regression: a configured-but-failing LLM must show the real error,
+        never the dev echo. A 401/unknown-model/network failure used to be
+        swallowed and replaced with 'I received your message: ...'."""
+        session._plugin_registry = None
+        session._tool_dispatcher = MagicMock()
+        session._tool_dispatcher.run_turn = AsyncMock(
+            side_effect=RuntimeError("API Error (401): Missing Authentication header")
+        )
+        session._llmcore = MagicMock()
+        session._llmcore.chat = AsyncMock(
+            side_effect=RuntimeError("API Error (401): Missing Authentication header")
+        )
+
+        out = await session._run_cognitive_cycle("write a powershell script")
+
+        assert "401" in out and "failed" in out.lower()
+        assert "I received your message" not in out
+
+    @pytest.mark.asyncio
+    async def test_no_llm_configured_says_so(self, session):
+        """With neither dispatcher nor llmcore, the reply states no model is
+        configured — not a fake assistant response."""
+        session._plugin_registry = None
+        session._tool_dispatcher = None
+        session._llmcore = None
+
+        out = await session._run_cognitive_cycle("hello there")
+
+        assert "no language model is configured" in out.lower()
+        assert "I received your message" not in out
+
+    @pytest.mark.asyncio
     async def test_repl_approve_tool_yes_no(self, session):
         """Interactive approval returns True on y/yes, False otherwise."""
         tool = MagicMock()

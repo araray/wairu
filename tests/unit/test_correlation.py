@@ -285,7 +285,7 @@ class TestFlyIterationCorrelation:
 
         result = await session.run_iteration()
 
-        assert result["phase"] == "stub"
+        assert result["phase"] == "error"
         assert result["correlation_id"] == "fly-corr-test-i1"
 
 
