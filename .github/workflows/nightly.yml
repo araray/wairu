@@ -63,3 +63,45 @@ jobs:
       # this workflow has no pull_request trigger.
       - name: Run sandbox e2e smoke
         run: pytest -m sandbox_e2e -rs -v tests/e2e/test_sandbox_smoke.py
+
+  # Live-provider smoke: drive wairu FOR REAL against a REMOTE LLM provider to
+  # guard the class of bug that mocks miss — the REPL once masked a real 401
+  # behind a stub echo and shipped green (fixed in 6af6f59). The test
+  # (tests/e2e/test_live_provider_smoke.py, marked `live_llm`) self-skips
+  # unless a provider API key is set, so this job NEVER blocks: if the
+  # DEEPSEEK_API_KEY secret is absent the test skips politely. Nightly only —
+  # this workflow has no pull_request trigger. It NEVER uses or starts Ollama.
+  live-smoke:
+    name: Live remote-provider smoke
+    runs-on: ubuntu-latest
+    env:
+      # From repo secrets; when unset the test skips (no live provider) and
+      # this job passes without making any model call.
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      # Defaults match the test, but pin them explicitly so the nightly run's
+      # provider/model are visible in the workflow.
+      WAIRU_SMOKE_PROVIDER: deepseek
+      WAIRU_SMOKE_MODEL: deepseek-chat
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Same GitHub-hosted install path as ci.yml (confy/llmcore are not on
+      # PyPI). No extra backends: this test only makes a remote HTTP call.
+      - name: Install ecosystem dependencies from GitHub
+        run: |
+          pip install \
+            "confy @ git+https://github.com/araray/confy.git" \
+            "llmcore @ git+https://github.com/araray/llmcore.git"
+
+      - name: Install wairu
+        run: pip install -e ".[test]"
+
+      # Select ONLY the live_llm-marked test. -rs surfaces skip/pass so the log
+      # shows whether the secret was present. The test self-skips when
+      # DEEPSEEK_API_KEY is absent, keeping this job advisory (never blocks).
+      - name: Run live-provider smoke
+        run: pytest -m live_llm -rs -v tests/e2e/test_live_provider_smoke.py

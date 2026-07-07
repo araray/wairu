@@ -837,6 +837,29 @@ The docker sandbox path (`plugins/builtin/sandbox.py`) is e2e-unverified.
 One **nightly** job: build image, run a canned sandboxed tool call, assert
 output. Gated on docker availability; never blocks merges.
 
+#### Q-6 — Live REMOTE-provider smoke — S 🟦 — ✅ Done (2026-07-06, `c659c18` test+marker; nightly `live-smoke` job)
+
+The whole corpus is mock-based, which once let a real REPL bug ship green
+(the cognitive cycle swallowed a live 401 and returned a hardcoded dev echo
+for every message — fixed `6af6f59`). Mocks cannot catch that class of bug;
+only a real provider call can. `tests/e2e/test_live_provider_smoke.py`
+(marked `live_llm`) drives wairu **for real** along both chat paths —
+headless `wairu -p … --output-format json` (real subprocess) and
+`REPLSession` (`_load_config` → `_init_plugins_and_dispatcher` → one real
+`_run_cognitive_cycle`) — with regression-guard assertions that the answer
+is a genuine reply, NOT the dev echo, the `_simple_response` stub, or the
+`_format_llm_error` string. Provider/model come from `WAIRU_SMOKE_PROVIDER`
+(default `deepseek`) + `WAIRU_SMOKE_MODEL` (default `deepseek-chat`);
+**REMOTE providers only** via a closed allowlist
+(`deepseek→DEEPSEEK_API_KEY`, `openrouter→OPENROUTER_API_KEY`) — it **never**
+uses or starts Ollama. Module-level-skips unless the key is set, so the
+normal suite is untouched. The `nightly.yml` `live-smoke` job provides
+`DEEPSEEK_API_KEY` from repo secrets and self-skips when the secret is
+absent; nightly only, never blocks a merge. **Verified here for real**
+against `deepseek/deepseek-chat` — both paths returned a live `PONG`
+(2 passed; 2 skipped with no key). No wiring bug surfaced — the `6af6f59`
+error-surfacing fix holds end-to-end.
+
 > **Status note:** `.github/workflows/nightly.yml` sandbox-smoke job +
 > `tests/e2e/test_sandbox_smoke.py` (`sandbox_e2e` marker, skipped unless
 > docker+image present). The test **ran for real against a live Docker
@@ -1178,3 +1201,28 @@ installed and degrades with a warning without it.
   started** (its llmcore native-search dependency is now in place). Next:
   a live-provider smoke test (guard against this class of bug), F9
   deep-research v2, and the F4 Darwin-by-default cutover decision (yours).
+
+- **2026-07-06 (live-provider smoke, Q-6):** landed the end-to-end smoke the
+  prior slice flagged as owed — the guard for the mock-blind class of bug
+  that let the REPL's masked-401 stub echo ship green (`6af6f59`).
+  `tests/e2e/test_live_provider_smoke.py` (new `live_llm` marker) drives
+  wairu **for real, no mocks** along both chat paths: headless
+  `wairu -p … --output-format json` as a real subprocess, and `REPLSession`
+  wired as `wairu run` wires it (`_load_config` →
+  `_init_plugins_and_dispatcher` → one real `_run_cognitive_cycle`). The
+  core assertions are regression guards — the answer must be a genuine reply,
+  NOT the `"I received your message"` dev echo, NOT the
+  `"No language model is configured"` stub, NOT the
+  `"The request to the model failed"` `_format_llm_error` string — with loose
+  content checks (non-empty) since models are nondeterministic. **REMOTE
+  providers only**, via a closed allowlist (`deepseek→DEEPSEEK_API_KEY`,
+  `openrouter→OPENROUTER_API_KEY`) read from `WAIRU_SMOKE_PROVIDER`/
+  `WAIRU_SMOKE_MODEL` (defaults `deepseek`/`deepseek-chat`); it **never** uses
+  or starts Ollama, and module-level-skips with no key so the normal suite is
+  untouched. Added a nightly-only `live-smoke` job to `.github/workflows/
+  nightly.yml` (`DEEPSEEK_API_KEY` from repo secrets; self-skips when absent,
+  so it never blocks a merge). **Ran here for real** with the ecosystem
+  `.env` keys loaded: `deepseek/deepseek-chat`, both paths returned a live
+  `PONG` (`2 passed`); with no key, `2 skipped`. **No wiring bug surfaced** —
+  the `6af6f59` error-surfacing fix holds end-to-end. Full suite **1771
+  passed, 7 skipped** (the 5 prior + 2 new live skips), ruff zero findings.
