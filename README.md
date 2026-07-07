@@ -1,235 +1,222 @@
 # Wairu
 
-**Agentic CLI for the Darwin Cognitive Cycle**
-
-Wairu is a command-line interface for interacting with AI agents powered by llmcore's Darwin cognitive cycle. It provides both interactive REPL mode for conversational assistance and autonomous "fly" mode for goal-driven execution.
+**Agentic CLI for AI-assisted development**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-## Features
+Wairu is a command-line agent that pairs a streaming interactive REPL with an
+autonomous "fly" mode, native tool calling with human-in-the-loop approval, and
+a headless one-shot mode for scripting and CI. It is the CLI face of a five-repo
+ecosystem: [llmcore](https://github.com/araray/llmcore) (providers, storage,
+sandbox, and the Darwin cognitive cycle) is the required backbone, with optional
+integrations for [semantiscan](https://github.com/araray/semantiscan)
+(retrieval + long-term memory), [grimoire](https://github.com/araray/grimoire)
+(typed skill/tool contracts), and confy (layered configuration).
 
-- **Interactive REPL Mode** (`wairu run`): Natural conversation with an AI agent using the Darwin cognitive cycle
-- **Autonomous Mode** (`wairu fly`): Goal-driven autonomous execution with resource constraints
-- **Goal Management** (`wairu goal`): Set, track, and manage goals for autonomous operation
-- **Rich TUI**: Beautiful terminal interface with progress indicators and formatted output
-- **Session Persistence**: Save and restore conversation sessions
-- **Plugin Architecture**: Extensible via plugins for custom tools and commands
+## Highlights
+
+- **Interactive REPL** (`wairu run`) — conversational agent with streaming
+  output, native tool calling, interactive approval prompts, session resume,
+  and a rich slash-command set (`/help`, `/tools`, `/cost`, `/undo`,
+  `/persona`, `/memory`, `/skills`, `/resume`, and more).
+- **Autonomous mode** (`wairu fly`) — goal-driven execution with resource
+  constraints (iterations / cost / wall-clock), checkpoint/resume, and
+  transcript export.
+- **Headless / scripting mode** (`wairu -p`) — one agentic turn, no UI, plain
+  text or JSON on stdout, with a non-interactive tool-approval policy. Built
+  for shell pipelines and CI.
+- **MCP client and server** — consume any Model Context Protocol server's tools
+  (`wairu mcp add …`) and expose wairu's own tools to other agents
+  (`wairu mcp serve`).
+- **Deep research** (`wairu research`) — a research-tuned preset with a deduped
+  citation ledger, opt-in per-run document ingestion, a claim-verification
+  pass, and cited-report export (`--output report.md`).
+- **Long-term memory** (opt-in) — cross-session episodic/semantic memory backed
+  by semantiscan, recalled into context before each turn.
+- **Personas & skills** (opt-in) — named prompt/model/toolset bundles (F7) and
+  Grimoire runes/rituals surfaced as skills and recipes (F8).
+- **Multimodal I/O** — attach images to a prompt for vision models; OCR,
+  transcription, and (approval-gated) image / speech generation.
+- **Subagents** — delegate a scoped subtask, or fan a list out in parallel, to
+  isolated child agents (`task` / `batch_task` tools).
+- **Content moderation** (opt-in) — a two-stage input/output gateway on the
+  tool dispatcher.
+- **Two execution engines** — a default lite `chat()` loop and an opt-in Darwin
+  8-phase cognitive engine with a streaming loop (`--engine darwin`).
+
+Every capability beyond the core REPL/fly loop is **off or conservative by
+default**; you opt in per run, per session, or in config. See
+[USAGE.md](USAGE.md) for the full reference and
+[docs/IMPROVEMENT_PLAN_2026-07.md](docs/IMPROVEMENT_PLAN_2026-07.md) for the
+capability roadmap (workstreams F1–F12).
 
 ## Installation
 
 ```bash
-# From source (development)
+# From source (development install)
 pip install -e .
 
-# With llmcore (required)
-pip install llmcore>=0.30.0
+# With optional extras
+pip install -e ".[rag]"     # semantiscan-backed memory / retrieval
+pip install -e ".[mcp]"     # MCP client + server (mcp SDK)
+pip install -e ".[all]"     # everything, including dev tooling
 ```
 
-## Quick Start
+Requires Python 3.11+ and `llmcore>=0.49.14` (pulled in automatically).
 
-### Interactive Mode
+## Quick start
 
-Start an interactive REPL session:
+Wairu talks to whatever LLM provider you configure. API keys are read from
+environment variables — never hardcode them. This example uses the remote
+DeepSeek provider:
 
 ```bash
-wairu run
+# Provide your key via the environment (or load it from a .env file)
+export DEEPSEEK_API_KEY=sk-...
+
+# One-shot headless turn (great for trying it out or scripting)
+wairu -p "List the Python files in src/ and summarize what each does" \
+  --provider deepseek --model deepseek-chat
+
+# Machine-readable output for pipelines
+wairu -p "Find the TODOs in this repo" \
+  --provider deepseek --model deepseek-chat \
+  --output-format json
+
+# Let the agent actually run tools without a human to approve (CI / sandboxes)
+wairu -p "Run the test suite and report failures" \
+  --provider deepseek --model deepseek-chat \
+  --permission-mode approve-all
 ```
 
-Or with specific provider/model:
+Interactive session:
 
 ```bash
-wairu run --provider anthropic --model claude-sonnet-4-20250514
+wairu run --provider deepseek --model deepseek-chat
+# then chat naturally; use /help to list slash commands, /tools to see tools,
+# /quit to exit.
 ```
 
-### Autonomous Mode
-
-Run an autonomous agent with a goal:
+Autonomous goal:
 
 ```bash
-wairu fly "Research and summarize recent AI developments"
+wairu fly "Add missing docstrings to src/wairu/plugins/" \
+  --provider deepseek --model deepseek-chat \
+  --max-iterations 15 --max-cost 2.0
 ```
 
-With resource constraints:
+> The shipped `default_provider` is `ollama` (local, no key). Set your own
+> provider/model in `~/.config/wairu/config.toml` (`wairu init`) or pass
+> `--provider` / `--model` per invocation. Any llmcore-supported provider works
+> (anthropic, openai, google, deepseek, openrouter, mistral, xai, ollama, …).
 
-```bash
-wairu fly "Analyze the codebase and suggest improvements" \
-    --max-iterations 20 \
-    --max-cost 5.0 \
-    --max-hours 2.0
-```
+## Commands at a glance
 
-Dry run (plan only, no execution):
+| Command | Purpose |
+|---------|---------|
+| `wairu run` | Interactive streaming REPL (default when no command is given) |
+| `wairu fly "<goal>"` | Autonomous goal-driven execution |
+| `wairu research "<topic>"` | Deep-research preset (citations + cited report) |
+| `wairu -p "<prompt>"` | Headless one-shot turn (text or JSON) |
+| `wairu goal <action>` | Manage persistent goals |
+| `wairu mcp <action>` | Manage MCP servers; serve wairu's own tools |
+| `wairu status` | Show configuration, providers, storage, sessions |
+| `wairu config <action>` | Inspect / edit / validate configuration |
+| `wairu plugin <action>` | List and toggle plugins |
+| `wairu daemon <action>` | Background 24/7 autonomous operation |
+| `wairu init` | Create `~/.config/wairu/config.toml` (+ `WAIRU.md`) |
 
-```bash
-wairu fly "Refactor the test suite" --dry-run
-```
-
-### Goal Management
-
-```bash
-# List active goals
-wairu goal list
-
-# Set a new primary goal
-wairu goal set "Complete the quarterly report"
-
-# Show detailed progress
-wairu goal progress
-
-# Clear all goals
-wairu goal clear
-```
-
-### System Status
-
-```bash
-wairu status           # Basic status
-wairu status --verbose # Detailed status
-```
-
-## REPL Commands
-
-When in interactive mode, use these slash commands:
-
-| Command | Aliases | Description |
-|---------|---------|-------------|
-| `/help` | `/h`, `/?` | Show help |
-| `/quit` | `/exit`, `/q` | Exit REPL |
-| `/goal [text]` | `/g` | Show or set goal |
-| `/status` | `/s` | Show session status |
-| `/clear` | `/cls` | Clear screen |
-| `/history` | | Show command history |
-| `/session` | | Show session info |
-| `/save` | | Save current session |
-| `/model [name]` | | Show or change model |
+Global flags (before any subcommand): `--version/-v`, `--config/-c`,
+`--verbose/-V`, `--debug`, and the headless set `--print/-p`,
+`--output-format`, `--allowed-tools`, `--permission-mode`, `--image`,
+`--provider`, `--model`. Full details in [USAGE.md](USAGE.md).
 
 ## Configuration
 
-Wairu uses a TOML configuration file. Default location: `~/.config/wairu/config.toml`
-
-```toml
-[wairu]
-provider = "anthropic"
-model = "claude-sonnet-4-20250514"
-tui_enabled = true
-
-[wairu.autonomous]
-execution_engine = "lite"
-warm_up = false
-max_iterations = 10
-max_cost_usd = 10.0
-max_hours = 24.0
-
-[wairu.session]
-data_dir = "~/.local/share/wairu"
-auto_save = true
-```
-
-Environment variables:
+Wairu uses a layered TOML configuration. Resolution order (later wins): package
+defaults → `~/.config/wairu/config.toml` → `--config`/`$WAIRU_CONFIG` file. Run
+`wairu init` to generate a fully-commented starter config, then edit it.
 
 ```bash
-export WAIRU_CONFIG=/path/to/config.toml
-export ANTHROPIC_API_KEY=your-key
-export OPENAI_API_KEY=your-key
+wairu init              # write ~/.config/wairu/config.toml (+ WAIRU.md if in a project)
+wairu config show       # effective config with source annotations
+wairu config path       # where configs are read from
 ```
+
+API keys always come from environment variables, e.g.:
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+export OPENAI_API_KEY=sk-...
+export DEEPSEEK_API_KEY=sk-...
+export OPENROUTER_API_KEY=sk-or-...
+```
+
+Every configurable behavior lives under a `[wairu.*]` section (autonomous,
+darwin, context, resilience, protocol, moderation, budget, project, hooks,
+router, model_tiers, grimoire, persona, memory, semantiscan, mcp, research,
+plugins.*, daemon, solver, transcript). See the
+[configuration reference in USAGE.md](USAGE.md#configuration-reference).
 
 ## Architecture
 
-Wairu is a thin CLI wrapper around llmcore's cognitive infrastructure:
+Wairu is a thin, opinionated CLI over llmcore's cognitive infrastructure:
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                     Wairu CLI                       │
-├─────────────────────────────────────────────────────┤
-│  ┌──────────┐  ┌──────────┐  ┌──────────────────┐  │
-│  │   run    │  │   fly    │  │ goal / status    │  │
-│  │  (REPL)  │  │  (Auto)  │  │   (Mgmt)         │  │
-│  └────┬─────┘  └────┬─────┘  └────────┬─────────┘  │
-│       │             │                  │            │
-│  ┌────┴─────────────┴──────────────────┴─────┐     │
-│  │           Session Manager                  │     │
-│  └────────────────────┬──────────────────────┘     │
-└───────────────────────┼─────────────────────────────┘
-                        │
-┌───────────────────────┼─────────────────────────────┐
-│                    llmcore                          │
-├───────────────────────┼─────────────────────────────┤
-│  ┌────────────────────┴────────────────────────┐   │
-│  │         Darwin Cognitive Cycle              │   │
-│  │  PERCEIVE→PLAN→THINK→VALIDATE→ACT→         │   │
-│  │  OBSERVE→REFLECT→UPDATE                     │   │
-│  └─────────────────────────────────────────────┘   │
-│                                                     │
-│  ┌─────────────┐  ┌─────────────┐  ┌───────────┐   │
-│  │  Providers  │  │   Storage   │  │   Goals   │   │
-│  └─────────────┘  └─────────────┘  └───────────┘   │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                          Wairu CLI                           │
+│  run · fly · research · -p (headless) · mcp · daemon · …      │
+│  ── tool dispatcher (HITL approval, moderation, hooks) ──     │
+│  ── plugins: shell files web semantiscan todos memory        │
+│               media subagents research + MCP bridge ──        │
+└───────────────┬──────────────────────────────────────────────┘
+                │
+   ┌────────────┴───────────┐   ┌──────────────┐   ┌───────────┐
+   │        llmcore         │   │ semantiscan  │   │ grimoire  │
+   │ providers · storage ·  │   │ retrieval +  │   │ typed     │
+   │ sandbox · Darwin       │   │ long-term    │   │ skill/    │
+   │ 8-phase cognitive cycle│   │ memory       │   │ tool runes│
+   └────────────────────────┘   └──────────────┘   └───────────┘
 ```
+
+- **llmcore** (required): provider abstraction, session/vector storage, code
+  sandbox, and the Darwin cognitive cycle
+  (PERCEIVE→PLAN→THINK→VALIDATE→ACT→OBSERVE→REFLECT→UPDATE).
+- **semantiscan** (optional, `[rag]` extra): retrieval strategies and the
+  four-tier memory store behind long-term memory.
+- **grimoire** (optional): typed tool/skill contracts (runes) and recipes
+  (rituals).
 
 ## Development
 
 ```bash
-# Clone and setup
-git clone https://github.com/your-org/wairu.git
+git clone https://github.com/araray/wairu.git
 cd wairu
-python -m venv .venv
-source .venv/bin/activate
-
-# Install with dev dependencies
+python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run tests
-pytest tests/
-
-# Run with coverage
-pytest tests/ --cov=wairu --cov-report=html
-
-# Type checking
-mypy src/wairu
-
-# Linting
-ruff check src/wairu
+pytest tests/                      # run the suite
+pytest tests/ --cov=wairu          # with coverage
+ruff check src/ tests/             # lint (must be clean)
+mypy src/wairu                     # type check
 ```
 
-## Project Structure
-
-```
-wairu/
-├── src/wairu/
-│   ├── __init__.py          # Package version
-│   ├── exceptions.py        # Exception hierarchy
-│   ├── cli/
-│   │   ├── main.py          # CLI entry point
-│   │   └── commands/        # CLI commands
-│   ├── repl/
-│   │   ├── session.py       # REPL session manager
-│   │   └── commands.py      # REPL command handlers
-│   ├── tui/
-│   │   └── components.py    # Rich UI components
-│   ├── sessions/
-│   │   └── manager.py       # Session management
-│   ├── plugins/
-│   │   └── base.py          # Plugin base classes
-│   └── daemon/              # (Phase 5: Background daemon)
-└── tests/
-    ├── unit/
-    └── integration/
-```
+Live-provider and sandbox end-to-end tests are gated behind opt-in markers
+(`live_llm`, `sandbox_e2e`) and are not run by default.
 
 ## Requirements
 
 - Python 3.11+
-- llmcore >= 0.30.0
-- typer >= 0.12.0
-- rich >= 13.0.0
-- prompt_toolkit >= 3.0.0
+- llmcore >= 0.49.14
+- typer >= 0.12, rich >= 14.3, prompt_toolkit >= 3.0, pydantic >= 2.0
+
+## See also
+
+- [USAGE.md](USAGE.md) — full command, slash-command, tool, and config reference
+- [docs/IMPROVEMENT_PLAN_2026-07.md](docs/IMPROVEMENT_PLAN_2026-07.md) — the
+  master plan and capability roadmap (F1–F12)
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
-
-## See Also
-
-- [llmcore](https://github.com/your-org/llmcore) - Core LLM infrastructure
-- [UNIFIED_ECOSYSTEM_SPECIFICATION.md](docs/UNIFIED_ECOSYSTEM_SPECIFICATION.md) - Full system specification
+MIT License — see [LICENSE](LICENSE) for details.
