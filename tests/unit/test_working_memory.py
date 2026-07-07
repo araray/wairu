@@ -257,3 +257,30 @@ def test_inject_research_state_none_getter_noop():
     from wairu.plugins.registry import inject_research_state_into_plugins
 
     assert inject_research_state_into_plugins(MagicMock(), None) == 0
+
+
+def test_inject_research_run_into_plugins():
+    from wairu.plugins.registry import inject_research_run_into_plugins
+
+    plugin = MagicMock()
+    registry = MagicMock()
+    registry.get_enabled.return_value = [plugin]
+
+    count = inject_research_run_into_plugins(registry, "fly-1234")
+    assert count == 1
+    plugin.set_run_id.assert_called_once_with("fly-1234")
+
+
+def test_inject_research_run_skips_plugins_without_hook():
+    from wairu.plugins.registry import inject_research_run_into_plugins
+
+    plugin = MagicMock(spec=[])  # no set_run_id
+    registry = MagicMock()
+    registry.get_enabled.return_value = [plugin]
+    assert inject_research_run_into_plugins(registry, "fly-1234") == 0
+
+
+def test_inject_research_run_blank_id_noop():
+    from wairu.plugins.registry import inject_research_run_into_plugins
+
+    assert inject_research_run_into_plugins(MagicMock(), "") == 0
