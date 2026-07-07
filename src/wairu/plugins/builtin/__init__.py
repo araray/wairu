@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.media import MediaPlugin
 from wairu.plugins.builtin.memory import MemoryPlugin
+from wairu.plugins.builtin.research import ResearchPlugin
 from wairu.plugins.builtin.sandbox import LLMCoreSandboxPlugin
 from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
@@ -35,6 +36,7 @@ BUILTIN_PLUGINS: list[type[WairuPlugin]] = [
     MemoryPlugin,
     MediaPlugin,
     SubagentsPlugin,
+    ResearchPlugin,
     LLMCoreSandboxPlugin,
 ]
 
@@ -44,6 +46,7 @@ __all__ = [
     "LLMCoreSandboxPlugin",
     "MediaPlugin",
     "MemoryPlugin",
+    "ResearchPlugin",
     "SemantiscanPlugin",
     "ShellPlugin",
     "SubagentsPlugin",

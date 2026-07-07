@@ -528,6 +528,10 @@ class AutonomousSession:
         # fail their tools (e.g. get_context returns "LLMCore not configured").
         self._inject_llmcore_into_plugins()
 
+        # 9c. F9: give the research citation plugin a live accessor to the
+        # accumulated deduped sources. No-op outside the research preset.
+        self._inject_research_state_into_plugins()
+
         # 10. Bridge Wairu plugin tools into Darwin's ToolManager when both
         # systems are available.
         await self._register_darwin_plugin_tools()
@@ -1159,6 +1163,19 @@ class AutonomousSession:
             media_section = self._wairu_config_section("plugins").get("media")
             if isinstance(media_section, dict) and media_section:
                 plugin_config["media"] = dict(media_section)
+            # F9: the web plugin resolves native_search routing from
+            # [wairu.plugins.web] (native_search = auto|on|off, default auto).
+            web_section = self._wairu_config_section("plugins").get("web")
+            if isinstance(web_section, dict) and web_section:
+                plugin_config["web"] = dict(web_section)
+            # F9: enable the research citation plugin only under the research
+            # preset ([wairu.research] or `wairu research`); it advertises no
+            # tools otherwise, so plain fly is unchanged.
+            if getattr(self, "_research_mode", False):
+                research_section = self._wairu_config_section("plugins").get("research")
+                research_cfg = dict(research_section) if isinstance(research_section, dict) else {}
+                research_cfg["enabled"] = True
+                plugin_config["research"] = research_cfg
 
             registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
             await registry.discover_and_load()
@@ -1190,6 +1207,31 @@ class AutonomousSession:
         from wairu.plugins.registry import inject_llmcore_into_plugins
 
         inject_llmcore_into_plugins(self._plugin_registry, self._llmcore)
+
+    def _inject_research_state_into_plugins(self) -> None:
+        """Give research-aware plugins a live accessor to the deduped sources (F9).
+
+        No-op outside the research preset. The accessor reads
+        ``EnhancedAgentState.working_memory["sources"]`` live, so the citation
+        tools always see the current accumulation regardless of call order.
+        """
+        if not getattr(self, "_research_mode", False) or self._plugin_registry is None:
+            return
+        try:
+            from wairu.plugins.registry import inject_research_state_into_plugins
+
+            def _get_sources() -> list[dict[str, Any]]:
+                state = self._agent_state
+                if state is None or not hasattr(state, "get_working_memory"):
+                    return []
+                try:
+                    return list(state.get_working_memory("sources", []) or [])
+                except Exception:
+                    return []
+
+            inject_research_state_into_plugins(self._plugin_registry, _get_sources)
+        except Exception as e:
+            logger.debug(f"Research-state injection skipped: {e}")
 
     def _load_runtime_config(self) -> dict[str, Any]:
         """Load Wairu config from defaults plus the active user/config path."""

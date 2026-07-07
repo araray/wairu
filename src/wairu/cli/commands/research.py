@@ -43,12 +43,16 @@ _RESEARCH_GOAL_TEMPLATE = (
     "citations and confidence levels. Use web_search to find sources, "
     "web_fetch to read them, and cross-reference multiple sources before "
     "stating a claim. Topic: {topic}\n\n"
+    "Sources you discover are tracked and deduplicated automatically; call "
+    "get_sources to review what has been gathered, and format_citations to "
+    "produce the numbered reference list for the report.\n\n"
     "Your final response MUST be a markdown report with:\n"
     "- a concise summary (2-3 sentences)\n"
-    "- key findings (bulleted, each with source URL)\n"
+    "- key findings (bulleted, each citing a source by its [n] number)\n"
     "- areas of disagreement or uncertainty\n"
     "- open questions for further research\n"
-    "Cite every claim with a URL. Prefer primary sources over secondary ones."
+    "- a '## References' section produced by format_citations\n"
+    "Cite every claim. Prefer primary sources over secondary ones."
 )
 
 

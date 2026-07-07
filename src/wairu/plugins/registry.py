@@ -367,6 +367,43 @@ def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int
     return injected
 
 
+def inject_research_state_into_plugins(
+    registry: "PluginRegistry",
+    sources_getter: Any,
+) -> int:
+    """Hand a live research-sources accessor to plugins that accept it (F9).
+
+    The research citation plugin reads the session's accumulated, deduped
+    sources through ``sources_getter`` (a zero-arg callable). Only invoked by
+    the session when the research preset is active, so plain fly / REPL never
+    wire it. Non-fatal: a plugin without ``set_research_state`` is skipped.
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the accessor.
+        sources_getter: Zero-arg callable returning the current sources list.
+
+    Returns:
+        The number of plugins that accepted the accessor.
+    """
+    if sources_getter is None or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_research_state", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(sources_getter)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_research_state() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    return injected
+
+
 def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
     """Render an ``--- Available Tools ---`` block for a system prompt.
 
@@ -397,4 +434,9 @@ def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
     )
 
 
-__all__ = ["PluginRegistry", "format_tools_for_prompt", "inject_llmcore_into_plugins"]
+__all__ = [
+    "PluginRegistry",
+    "format_tools_for_prompt",
+    "inject_llmcore_into_plugins",
+    "inject_research_state_into_plugins",
+]
