@@ -5,11 +5,18 @@ and citation rendering. All hermetic (no network / LLM)."""
 from __future__ import annotations
 
 from wairu.sessions.research_state import (
+    CLAIM_STATUS_SUPPORTED,
+    CLAIM_STATUS_UNCERTAIN,
+    CLAIM_STATUS_UNSUPPORTED,
+    extract_claims,
     make_source,
     merge_sources,
     normalize_url,
     render_citations,
+    render_research_report,
     sources_from_tool_result,
+    verifications_from_tool_result,
+    verify_claim,
 )
 
 # --------------------------------------------------------------------------
@@ -201,3 +208,201 @@ class TestRenderCitations:
 
     def test_empty_sources(self):
         assert render_citations([]) == []
+
+
+# --------------------------------------------------------------------------
+# extract_claims
+# --------------------------------------------------------------------------
+
+
+class TestExtractClaims:
+    def test_pulls_bullets_and_sentences_from_draft(self):
+        draft = (
+            "## Summary\n"
+            "- RLHF aligns models to human preferences reliably.\n"
+            "- DPO removes the separate reward model entirely.\n"
+            "short\n"
+            "See http://example.com for more."
+        )
+        claims = extract_claims(draft)
+        assert "RLHF aligns models to human preferences reliably." in claims
+        assert "DPO removes the separate reward model entirely." in claims
+        # Headings, too-short lines, and reference/URL lines are dropped.
+        assert not any(c.startswith("#") for c in claims)
+        assert "short" not in claims
+        assert not any("http" in c.lower() for c in claims)
+
+    def test_falls_back_to_findings_stripping_iter_prefix(self):
+        findings = ["[iter 3] The model achieved ninety percent accuracy overall."]
+        claims = extract_claims("", findings=findings)
+        assert claims == ["The model achieved ninety percent accuracy overall."]
+
+    def test_dedup_and_cap(self):
+        line = "This is a repeated factual claim about the world."
+        draft = "\n".join(f"- {line}" for _ in range(5))
+        assert extract_claims(draft) == [line]
+        many = "\n".join(f"- Distinct claim number {i} about the subject matter." for i in range(30))
+        assert len(extract_claims(many, max_claims=10)) == 10
+
+    def test_empty_inputs_yield_no_claims(self):
+        assert extract_claims("", findings=[]) == []
+        assert extract_claims("   ") == []
+
+
+# --------------------------------------------------------------------------
+# verify_claim
+# --------------------------------------------------------------------------
+
+
+class TestVerifyClaim:
+    def _sources(self):
+        return [
+            make_source(
+                "http://a.com/rlhf",
+                title="RLHF overview",
+                snippet="RLHF aligns language models using human preference reward",
+            ),
+            make_source(
+                "http://b.com/misc",
+                title="Cooking recipes",
+                snippet="how to bake sourdough bread at home",
+            ),
+        ]
+
+    def test_supported_by_matching_source(self):
+        sources = self._sources()
+        out = verify_claim(
+            "RLHF aligns language models using human preference reward signals", sources
+        )
+        assert out["status"] == CLAIM_STATUS_SUPPORTED
+        assert out["source_ids"] == [sources[0]["id"]]
+
+    def test_uncertain_without_corpus_and_no_match(self):
+        out = verify_claim("Quantum teleportation trains large models", self._sources())
+        assert out["status"] == CLAIM_STATUS_UNCERTAIN
+        assert out["source_ids"] == []
+
+    def test_unsupported_when_corpus_searched_but_empty(self):
+        out = verify_claim(
+            "Quantum teleportation trains large models",
+            self._sources(),
+            corpus_hits=[],
+            corpus_searched=True,
+        )
+        assert out["status"] == CLAIM_STATUS_UNSUPPORTED
+        assert out["source_ids"] == []
+
+    def test_supported_by_high_score_corpus_hit(self):
+        hits = [{"source_id": "src-corpus1", "content": "unrelated tokens", "score": 0.92}]
+        out = verify_claim(
+            "some entirely different assertion here",
+            sources=[],
+            corpus_hits=hits,
+            corpus_searched=True,
+        )
+        assert out["status"] == CLAIM_STATUS_SUPPORTED
+        assert out["source_ids"] == ["src-corpus1"]
+
+    def test_supported_by_corpus_content_overlap(self):
+        hits = [
+            {
+                "url": "http://c.com/doc",
+                "content": "transformers scale attention across many tokens efficiently",
+                "score": 0.1,
+            }
+        ]
+        out = verify_claim(
+            "transformers scale attention across tokens efficiently",
+            sources=[],
+            corpus_hits=hits,
+            corpus_searched=True,
+        )
+        assert out["status"] == CLAIM_STATUS_SUPPORTED
+        assert out["source_ids"] == ["http://c.com/doc"]
+
+
+class TestVerificationsFromToolResult:
+    def test_extracts_from_successful_verify(self):
+        result = {
+            "status": "success",
+            "verifications": [{"claim": "c", "status": "supported", "source_ids": ["s"]}],
+        }
+        out = verifications_from_tool_result("research_verify", result)
+        assert out == [{"claim": "c", "status": "supported", "source_ids": ["s"]}]
+
+    def test_none_for_other_tools_or_failures(self):
+        assert verifications_from_tool_result("web_search", {"status": "success"}) is None
+        assert verifications_from_tool_result("research_verify", {"status": "error"}) is None
+        assert verifications_from_tool_result("research_verify", "nope") is None
+
+
+# --------------------------------------------------------------------------
+# render_research_report
+# --------------------------------------------------------------------------
+
+
+class TestRenderResearchReport:
+    def _state(self):
+        sources = [
+            make_source("http://a.com/1", title="First"),
+            make_source("http://b.com/2", title="Second"),
+        ]
+        return {
+            "title": "My Topic",
+            "synthesis_draft": "A crisp executive summary.",
+            "findings": ["[iter 1] finding alpha", "finding beta"],
+            "sources": sources,
+            "verifications": [
+                {"claim": "Claim one", "status": "supported", "source_ids": [sources[1]["id"]]},
+                {"claim": "Claim two", "status": "uncertain", "source_ids": []},
+            ],
+        }
+
+    def test_numbered_bibliography_and_summary(self):
+        report = render_research_report(self._state(), accessed="2026-07-07")
+        assert report.startswith("# Research Report")
+        assert "**Goal:** My Topic" in report
+        assert "## Executive Summary" in report
+        assert "A crisp executive summary." in report
+        # Numbered bibliography, off-by-one-safe.
+        assert "[1] First — http://a.com/1 (accessed 2026-07-07)" in report
+        assert "[2] Second — http://b.com/2 (accessed 2026-07-07)" in report
+
+    def test_findings_rendered_without_iter_prefix(self):
+        report = render_research_report(self._state())
+        assert "- finding alpha" in report
+        assert "[iter 1]" not in report
+
+    def test_verification_table_maps_source_ids_to_citation_numbers(self):
+        report = render_research_report(self._state())
+        assert "## Claim Verification" in report
+        assert "| Claim | Status | Sources |" in report
+        # Claim one supported by the 2nd source -> [2]; claim two -> em dash.
+        assert "| Claim one | supported | [2] |" in report
+        assert "| Claim two | uncertain | — |" in report
+
+    def test_no_verifications_omits_table(self):
+        state = self._state()
+        state["verifications"] = []
+        report = render_research_report(state)
+        assert "## Claim Verification" not in report
+
+    def test_falls_back_on_empty_sections(self):
+        report = render_research_report({})
+        assert "**Goal:** Research Report" in report
+        assert "_No synthesis draft was produced._" in report
+        assert "_No findings were recorded._" in report
+        assert "_No sources were gathered._" in report
+        assert "## Claim Verification" not in report
+
+    def test_pipe_in_claim_is_escaped_in_table(self):
+        state = self._state()
+        state["verifications"] = [
+            {"claim": "a | b table breaker", "status": "supported", "source_ids": []}
+        ]
+        report = render_research_report(state)
+        assert "a \\| b table breaker" in report
+
+    def test_title_from_goal_when_no_title(self):
+        report = render_research_report({"goal": "Investigate X"})
+        assert "**Goal:** Investigate X" in report
