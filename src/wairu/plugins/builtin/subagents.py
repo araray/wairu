@@ -1,0 +1,338 @@
+# src/wairu/plugins/builtin/subagents.py
+"""Subagents Plugin (F10) — the ``task`` / ``batch_task`` delegation tools.
+
+Advertises tools the primary agent can call to spin up ONE (``task``) or
+several concurrent (``batch_task``) short-lived, budget-bounded sub-agents,
+each scoped to a restricted toolset.  All the isolation, scoping, circuit-
+breaker, correlation, and usage-aggregation logic lives in
+:mod:`wairu.subagents`; this plugin is the thin registry surface that wires a
+call to a :class:`~wairu.subagents.SubagentRunner`.
+
+Opt-in and conservative by design (the ``llmcore_sandbox`` gating pattern):
+
+* Advertises **nothing** unless ``[wairu.subagents] enabled = true`` (default
+  ``false``) — so a hallucinated ``task`` call on a stock install resolves to
+  an unknown tool and is blocked.
+* Both tools are ``requires_approval=True`` / ``risk_level="high"`` — they run
+  tools autonomously on the agent's behalf.
+* A child is scoped to the requested tools intersected with the parent's own
+  available tools (never more), minus the delegation tools and any approval-
+  gated tool.  The default allowlist (``allow_tools`` unset) is the parent's
+  low-risk, read-only tools.
+
+Configuration (via ``[wairu.subagents]``)::
+
+    enabled = false               # master switch (default off)
+    max_parallel = 3              # concurrent children for batch_task
+    max_iterations_per_child = 8  # per-child turn budget (ceiling)
+    allow_tools = []              # default child allowlist (empty → low-risk)
+    max_cost_per_child = 0.0      # optional per-child USD budget (0 → off)
+
+The parent session wires the live context after building its dispatcher via
+:meth:`configure_parent` (the parent dispatcher supplies the tool inventory,
+persona allowlist, and usage tally).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, ClassVar, Optional
+
+from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.subagents import (
+    SubagentRunner,
+    run_subagents_parallel,
+    scope_tool_entries,
+)
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_MAX_PARALLEL = 3
+_DEFAULT_MAX_ITERATIONS = 8
+
+
+class SubagentsPlugin(WairuPlugin):
+    """Built-in plugin exposing the F10 ``task`` / ``batch_task`` tools."""
+
+    name = "subagents"
+    version = "1.0.0"
+    description = "Delegate scoped work to short-lived, budget-bounded sub-agents"
+    author = "Wairu Team"
+    tags: ClassVar[list[str]] = ["subagents", "delegation", "fan-out", "builtin"]
+
+    async def initialize(self) -> None:
+        self._enabled: bool = bool(self.config.get("enabled", False))
+        self._max_parallel: int = self._as_positive_int(
+            self.config.get("max_parallel"), _DEFAULT_MAX_PARALLEL
+        )
+        self._max_iterations: int = self._as_positive_int(
+            self.config.get("max_iterations_per_child"), _DEFAULT_MAX_ITERATIONS
+        )
+        allow = self.config.get("allow_tools")
+        self._allow_tools: Optional[list[str]] = (
+            [str(x) for x in allow] if isinstance(allow, list) and allow else None
+        )
+        try:
+            self._max_cost: Optional[float] = float(self.config.get("max_cost_per_child", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            self._max_cost = 0.0
+        if not self._max_cost or self._max_cost <= 0:
+            self._max_cost = None
+
+        # Live parent context (wired post-dispatcher via configure_parent).
+        self._llmcore: Any = None
+        self._parent_dispatcher: Any = None
+        self._provider: Optional[str] = None
+        self._model: Optional[str] = None
+        self._escalation_manager: Any = None
+        self._on_child_activity: Any = None
+        self._child_counter: int = 0
+        self._initialized = True
+
+    # ------------------------------------------------------------------
+    # Wiring
+    # ------------------------------------------------------------------
+
+    def set_llmcore(self, llmcore: Any) -> None:
+        """Inject the shared LLMCore instance (standard plugin hook)."""
+        self._llmcore = llmcore
+
+    def configure_parent(
+        self,
+        *,
+        dispatcher: Any = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        escalation_manager: Any = None,
+        on_child_activity: Any = None,
+    ) -> None:
+        """Wire the live parent-session context (F10).
+
+        Called by the REPL/fly session AFTER its :class:`ToolDispatcher` exists.
+        The parent dispatcher is the source of truth for the tool inventory a
+        child may be scoped to (:meth:`ToolDispatcher.list_tool_entries`), the
+        active persona allowlist, and the usage tally children fold into.
+
+        Args:
+            dispatcher: The parent :class:`ToolDispatcher`.
+            provider / model: Provider/model overrides children inherit.
+            escalation_manager: Optional llmcore ``EscalationManager``.
+            on_child_activity: Optional ``(child_index, tool, args, status)``
+                sink for live child progress in the parent UI.
+        """
+        if dispatcher is not None:
+            self._parent_dispatcher = dispatcher
+        self._provider = provider
+        self._model = model
+        if escalation_manager is not None:
+            self._escalation_manager = escalation_manager
+        if on_child_activity is not None:
+            self._on_child_activity = on_child_activity
+
+    def get_tools(self) -> list[ToolDefinition]:
+        """Advertise the delegation tools only when enabled (default: none)."""
+        if not self._enabled:
+            return []
+        return super().get_tools()
+
+    # ------------------------------------------------------------------
+    # Tools
+    # ------------------------------------------------------------------
+
+    @tool(
+        description=(
+            "Delegate ONE self-contained task to a scoped sub-agent that runs "
+            "autonomously with a restricted toolset and its own budget, then "
+            "returns a concise summary. Optionally pass 'tools' (a subset of "
+            "your own tool names to grant the child) and 'max_iterations'. The "
+            "child cannot spawn further sub-agents. Use this to parallelize "
+            "independent exploration or isolate a risky multi-step subtask."
+        ),
+        requires_approval=True,
+        risk_level="high",
+    )
+    async def task(
+        self,
+        description: str,
+        tools: list = None,  # noqa: RUF013 - optional list arg for tool schema
+        max_iterations: int = 0,
+    ) -> dict[str, Any]:
+        """Spawn one sub-agent and return its structured result.
+
+        Args:
+            description: The self-contained task for the sub-agent.
+            tools: Optional list of tool names to grant (intersected with the
+                parent's own tools). Omit to use the configured default.
+            max_iterations: Optional per-child turn budget (capped at the
+                configured ceiling). 0 uses the configured default.
+
+        Returns:
+            The :class:`~wairu.subagents.SubagentResult` as a dict
+            (``ok``, ``summary``, ``iterations``, ``tools_used``, ...), or an
+            ``{"error": ..., "ok": False}`` payload when unavailable.
+        """
+        guard = self._availability_error()
+        if guard is not None:
+            return guard
+        requested = self._normalize_requested(tools)
+        runner = self._build_runner(requested, max_iterations)
+        if isinstance(runner, dict):  # scoping produced an error payload
+            return runner
+        result = await runner.run(str(description))
+        return result.to_dict()
+
+    @tool(
+        description=(
+            "Fan out SEVERAL independent tasks to concurrent sub-agents (capped "
+            "by the configured max_parallel) and return all their results. Pass "
+            "'tasks' as a list of objects, each with a 'description' and "
+            "optional 'tools' (subset of your tools) and 'max_iterations'. Each "
+            "child is scoped and budget-bounded exactly like 'task'. Use this "
+            "for parallel exploration (e.g. 'summarize each of these 3 files')."
+        ),
+        requires_approval=True,
+        risk_level="high",
+    )
+    async def batch_task(
+        self,
+        tasks: list = None,  # noqa: RUF013 - optional list arg for tool schema
+    ) -> dict[str, Any]:
+        """Spawn several sub-agents concurrently (capped at max_parallel).
+
+        Args:
+            tasks: A list of task specs. Each is either a plain description
+                string or an object ``{"description", "tools"?, "max_iterations"?}``.
+
+        Returns:
+            ``{"count": N, "results": [<SubagentResult dict>, ...]}`` in input
+            order, or an ``{"error": ...}`` payload when unavailable/invalid.
+        """
+        guard = self._availability_error()
+        if guard is not None:
+            return guard
+        if not isinstance(tasks, list) or not tasks:
+            return {"error": "batch_task requires a non-empty 'tasks' list", "ok": False}
+
+        runners: list[SubagentRunner] = []
+        descriptions: list[str] = []
+        for index, spec in enumerate(tasks):
+            description, requested, child_iters = self._parse_batch_spec(spec)
+            if not description:
+                return {"error": f"task {index} has no description", "ok": False}
+            runner = self._build_runner(requested, child_iters)
+            if isinstance(runner, dict):
+                return {"error": f"task {index}: {runner.get('error')}", "ok": False}
+            runners.append(runner)
+            descriptions.append(description)
+
+        results = await run_subagents_parallel(
+            runners, descriptions, max_parallel=self._max_parallel
+        )
+        return {
+            "count": len(results),
+            "results": [r.to_dict() for r in results],
+        }
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _availability_error(self) -> Optional[dict[str, Any]]:
+        """Return an error payload when delegation cannot run, else ``None``."""
+        if not self._enabled:
+            return {
+                "error": "sub-agents are disabled ([wairu.subagents] enabled=false)",
+                "ok": False,
+            }
+        if self._llmcore is None or self._parent_dispatcher is None:
+            return {
+                "error": "sub-agent runner is not wired to a parent session",
+                "ok": False,
+            }
+        return None
+
+    def _build_runner(
+        self,
+        requested: Optional[list[str]],
+        max_iterations: Any,
+    ) -> "SubagentRunner | dict[str, Any]":
+        """Scope tools and build a runner, or return an error payload."""
+        try:
+            parent_entries = self._parent_dispatcher.list_tool_entries()
+            persona_allow = getattr(self._parent_dispatcher, "tool_allowlist", None)
+        except Exception as e:  # pragma: no cover - defensive
+            return {"error": f"could not read parent tools: {e}", "ok": False}
+
+        scoped = scope_tool_entries(
+            parent_entries,
+            requested=requested,
+            allow_default=self._allow_tools,
+            persona_allow=persona_allow,
+        )
+        if not scoped:
+            return {
+                "error": "no tools available to the sub-agent after scoping",
+                "ok": False,
+                "summary": "",
+                "iterations": 0,
+                "tools_used": [],
+            }
+
+        child_iters = self._resolve_iterations(max_iterations)
+        self._child_counter += 1
+        return SubagentRunner(
+            self._llmcore,
+            parent_session_id=str(getattr(self._parent_dispatcher, "session_id", "wairu")),
+            tool_entries=scoped,
+            max_iterations=child_iters,
+            max_cost=self._max_cost,
+            provider=self._provider,
+            model=self._model,
+            child_index=self._child_counter,
+            escalation_manager=self._escalation_manager,
+            parent_usage_tally=getattr(self._parent_dispatcher, "usage_tally", None),
+            on_activity=self._on_child_activity,
+        )
+
+    def _resolve_iterations(self, requested: Any) -> int:
+        """Clamp a requested per-child budget to the configured ceiling."""
+        try:
+            value = int(requested)
+        except (TypeError, ValueError):
+            value = 0
+        if value <= 0:
+            return self._max_iterations
+        return min(value, self._max_iterations)
+
+    def _parse_batch_spec(
+        self, spec: Any
+    ) -> tuple[str, Optional[list[str]], int]:
+        """Extract ``(description, requested_tools, max_iterations)`` from a spec."""
+        if isinstance(spec, str):
+            return spec.strip(), None, 0
+        if isinstance(spec, dict):
+            description = str(spec.get("description", "")).strip()
+            requested = self._normalize_requested(spec.get("tools"))
+            max_iters = spec.get("max_iterations", 0)
+            return description, requested, max_iters if isinstance(max_iters, int) else 0
+        return "", None, 0
+
+    @staticmethod
+    def _normalize_requested(tools: Any) -> Optional[list[str]]:
+        """Coerce a requested-tools argument to a name list, or ``None``."""
+        if isinstance(tools, list) and tools:
+            names = [str(t).strip() for t in tools if str(t).strip()]
+            return names or None
+        return None
+
+    @staticmethod
+    def _as_positive_int(value: Any, default: int) -> int:
+        """Parse a positive int config value, falling back to ``default``."""
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed > 0 else default
+
+
+__all__ = ["SubagentsPlugin"]

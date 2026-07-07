@@ -16,6 +16,7 @@ from wairu.plugins.builtin.memory import MemoryPlugin
 from wairu.plugins.builtin.sandbox import LLMCoreSandboxPlugin
 from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
+from wairu.plugins.builtin.subagents import SubagentsPlugin
 from wairu.plugins.builtin.todos import TodosPlugin
 from wairu.plugins.builtin.web import WebPlugin
 
@@ -33,6 +34,7 @@ BUILTIN_PLUGINS: list[type[WairuPlugin]] = [
     TodosPlugin,
     MemoryPlugin,
     MediaPlugin,
+    SubagentsPlugin,
     LLMCoreSandboxPlugin,
 ]
 
@@ -44,6 +46,7 @@ __all__ = [
     "MemoryPlugin",
     "SemantiscanPlugin",
     "ShellPlugin",
+    "SubagentsPlugin",
     "TodosPlugin",
     "WebPlugin",
 ]
