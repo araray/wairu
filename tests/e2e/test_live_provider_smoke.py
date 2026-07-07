@@ -74,6 +74,20 @@ SMOKE_MODEL = os.environ.get("WAIRU_SMOKE_MODEL", "deepseek-chat").strip()
 #: A short prompt whose answer is trivially non-empty for any working model.
 SMOKE_PROMPT = "Reply with exactly the word PONG and nothing else."
 
+#: An *agentic* prompt that forces one read-only file/dir tool call before the
+#: model can answer. The count itself is never asserted (model output is
+#: nondeterministic) — only that a file/dir tool ran and a real answer came
+#: back. Kept explicit about the tool so the R-2 tool-role round-trip is
+#: exercised rather than the model guessing.
+AGENTIC_PROMPT = (
+    "How many files are in the current working directory? "
+    "Use the list_dir tool, then answer with just the number."
+)
+
+#: Read-only file/dir tools whose presence in ``tool_calls`` proves the model
+#: really invoked a tool and got its result fed back (the R-2 round-trip).
+FILE_DIR_TOOLS: frozenset[str] = frozenset({"list_dir", "glob", "grep"})
+
 
 def _skip_reason() -> str | None:
     """Why to skip, or ``None`` when a real remote provider call is possible."""
@@ -194,6 +208,94 @@ def test_headless_live_provider_smoke() -> None:
     )
     payload = _parse_headless_json(proc.stdout)
     _assert_real_answer(payload.get("response"), context="headless -p")
+
+
+# --------------------------------------------------------------------------- #
+# (a2) Headless AGENTIC path: `wairu -p … --permission-mode approve-all` must
+#      actually invoke a file/dir tool and feed its result back to the model.
+#
+# This is the regression guard for the R-2 provider bug: deepseek/mistral/kimi/
+# zai once dropped first-class ``Message.tool_calls`` from their request
+# payloads, so the provider rejected the tool-role turn (400) and no tool ever
+# ran end-to-end — yet the PONG smoke above stayed green because it never
+# drives a tool. This test MUST fail if that tool-role feedback breaks again.
+# --------------------------------------------------------------------------- #
+
+
+def _find_file_dir_tool_call(tool_calls: object) -> dict:
+    """Return the first ``tool_calls`` record naming a file/dir tool.
+
+    Fails the test (rather than returning ``None``) when the array is missing,
+    not a list, empty, or contains no file/dir tool — each of which is exactly
+    the R-2 regression we are guarding against.
+    """
+    assert isinstance(tool_calls, list), f"'tool_calls' is not a list: {tool_calls!r}"
+    assert tool_calls, (
+        "'tool_calls' is empty — the model never invoked a tool end-to-end "
+        "(R-2 tool-role feedback regression?)"
+    )
+    for call in tool_calls:
+        if isinstance(call, dict) and call.get("name") in FILE_DIR_TOOLS:
+            return call
+    raise AssertionError(
+        "no file/dir tool "
+        f"({', '.join(sorted(FILE_DIR_TOOLS))}) in tool_calls: {tool_calls!r}"
+    )
+
+
+def test_headless_agentic_tool_use_live(tmp_path: Path) -> None:
+    """`wairu -p … approve-all` runs a real tool round-trip against the provider.
+
+    Drives the headless path in a clean temp cwd so ``list_dir`` has a small,
+    well-defined target, with approval auto-granted. Asserts a file/dir tool
+    executed (``approved`` and ``ok`` both true) and that the final response is
+    a genuine answer — the guard against the R-2 tool-role provider bug.
+    """
+    exe = _wairu_executable()
+    # A small, deterministic directory for list_dir to enumerate. The *count*
+    # is never asserted (model output is nondeterministic); this just gives the
+    # tool a clean, cheap target instead of the whole repo.
+    for i in range(3):
+        (tmp_path / f"file_{i}.txt").write_text("x", encoding="utf-8")
+
+    cmd = [
+        exe,
+        "-p",
+        AGENTIC_PROMPT,
+        "--provider",
+        SMOKE_PROVIDER,
+        "--model",
+        SMOKE_MODEL,
+        "--permission-mode",
+        "approve-all",
+        "--output-format",
+        "json",
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+        env=os.environ.copy(),
+    )
+    assert proc.returncode == 0, (
+        f"wairu -p (agentic) exited {proc.returncode}\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    payload = _parse_headless_json(proc.stdout)
+
+    call = _find_file_dir_tool_call(payload.get("tool_calls"))
+    assert call.get("approved") is True, (
+        f"file/dir tool was not approved under --permission-mode approve-all: {call!r}"
+    )
+    assert call.get("ok") is True, (
+        f"file/dir tool ran but did not succeed (ok!=True) — its result likely "
+        f"never fed back to the model (R-2 regression?): {call!r}"
+    )
+
+    _assert_real_answer(payload.get("response"), context="headless agentic -p")
 
 
 # --------------------------------------------------------------------------- #
