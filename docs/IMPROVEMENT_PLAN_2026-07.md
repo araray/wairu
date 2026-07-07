@@ -466,7 +466,22 @@ run. Full = ritual execution with per-step approval/checkpoints, skill
 sharing via grimoire bundles.
 **Deps:** PR-1; pairs with F3 hooks; grimoire spec work in S-2.
 
-### F9 — Deep-research v2 — L 🟨
+### F9 — Deep-research v2 — L 🟨 — 🟡 MVP done (2026-07-06/07, `effe1c9`+`9a2e105`+`bf58d07`+`8afa34f`+`d736e59`+`416aa40`+`033ab3e`)
+
+> **Status note:** the full MVP shipped — a typed research working-memory
+> schema (sources/findings/open_questions/sub_queries/synthesis_draft) with
+> URL normalization + dedup (`research_state.py`); `format_citations` /
+> `get_sources` tools (opt-in `research` plugin); provider-native web-search
+> routing (`[wairu.plugins.web] native_search=auto|on|off`, wiring llmcore's
+> `native_search` — a no-op on unsupported models); and **per-run document
+> ingestion** into a **run-scoped** semantiscan collection
+> (`wairu-research-<run-id>`, never the user's default index — an isolation
+> boundary asserted in code), with grounded hybrid retrieval and best-effort
+> cleanup (`research_corpus.py`), all opt-in via `[wairu.research]`.
+> Consumed existing semantiscan APIs with **zero semantiscan changes**.
+> Review fix: the source ledger is now populated on the Darwin engine too
+> (`033ab3e`). Full = claim-verification passes, richer synthesis, exportable
+> cited reports.
 
 **Delivers:** research runs with a citations ledger, source dedup, PDF/EPUB
 ingestion, corpus-grounded synthesis, and provider-native web grounding — a
@@ -1226,3 +1241,24 @@ installed and degrades with a warning without it.
   `PONG` (`2 passed`); with no key, `2 skipped`. **No wiring bug surfaced** —
   the `6af6f59` error-surfacing fix holds end-to-end. Full suite **1771
   passed, 7 skipped** (the 5 prior + 2 new live skips), ruff zero findings.
+
+- **2026-07-07 — Phase-6 slice: live smoke (remote) + F9 deep-research v2 —
+  every flagship now at least MVP.** After the stub-fallback fix, the user
+  directed all live testing to **remote providers** (deepseek/openrouter/poe,
+  keys in `/av/data/dbs/.env`) — **never Ollama** (it burdens their desktop).
+  Confirmed the stub fix end-to-end against real models: `deepseek/deepseek-chat`
+  and `openrouter/qwen/qwen3-14b` (the user's exact case) both return real
+  answers via wairu's headless **and** REPL paths. Landed: **Q-6 live smoke**
+  (`tests/e2e/test_live_provider_smoke.py`, `live_llm` marker, deepseek default,
+  skips without a key, nightly CI job) — the guard for the mock-only-testing
+  gap that let the stub bug ship; it **ran for real** here (2 passed against
+  deepseek). And **F9 deep-research v2 MVP** — the last unstarted flagship (see
+  the F9 card). Review confirmed 2 findings, both fixed: F9's source ledger
+  wasn't populated on the Darwin engine (`033ab3e`), and the live/sandbox e2e
+  markers needed tighter opt-in gating (`afa0666`). Final state: wairu **1883
+  passed, 8 skipped**, ruff zero findings, coverage ~81%; live smoke green
+  against deepseek. **Flagship scorecard: all 12 F-cards now shipped —
+  F3 complete; F1 Full; F2/F4/F5/F6/F7/F8/F9/F10/F11 at MVP; F12 both halves.**
+  Remaining is deepening MVPs to "full" (F2 Textual TUI, F1 daemon-hosted
+  serve, F9 claim-verification) and the **F4 Darwin-by-default cutover
+  decision (maintainer's call).**
