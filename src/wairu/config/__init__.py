@@ -59,3 +59,19 @@ def load_default_config() -> dict[str, Any]:
             return tomllib.load(f)
 
     return {}
+
+
+def get_bundled_prompts_path():
+    """Path to the bundled ``wairu-core`` grimoire pack (``src/wairu/prompts``).
+
+    Resolves via ``importlib.resources`` so installed wheels and source
+    checkouts both work. Used as the wairu layer of the composed control
+    plane (llmcore-builtin < wairu-core < user).
+    """
+    from pathlib import Path
+
+    if hasattr(importlib.resources, "files"):
+        return Path(str(importlib.resources.files("wairu") / "prompts"))
+    import wairu as _wairu  # pragma: no cover - py<3.9 fallback, unused
+
+    return Path(_wairu.__file__).parent / "prompts"

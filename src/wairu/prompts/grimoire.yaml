@@ -1,5 +1,5 @@
-name: wairu-research-spells
-version: 1.0.0
+name: wairu-core
+version: 2.0.0
 description: >-
   Research-mode prompt spells for wairu: query decomposition, source
   evaluation, finding synthesis, report generation, and citation formatting.

@@ -82,7 +82,7 @@ Documentation = "https://github.com/araray/wairu/blob/main/README.md"
 where = ["src"]
 
 [tool.setuptools.package-data]
-wairu = ["py.typed", "config/*.toml"]
+wairu = ["py.typed", "config/*.toml", "prompts/**/*"]
 
 [tool.ruff]
 exclude = [

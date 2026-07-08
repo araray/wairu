@@ -2,7 +2,7 @@
 """
 Validate the research grimoire spell pack (Tier 2, item 6).
 
-Loads the shipped pack under ``prompts/`` with the real Grimoire and confirms
+Loads the shipped pack under ``src/wairu/prompts/`` with the real Grimoire and confirms
 every spell parses, is discoverable, and renders with sample variables.
 Skipped if grimoire is not installed.
 """
@@ -15,7 +15,7 @@ import pytest
 
 pytest.importorskip("grimoire")
 
-PACK = Path(__file__).resolve().parents[2] / "prompts"
+PACK = Path(__file__).resolve().parents[2] / "src" / "wairu" / "prompts"
 
 SPELL_IDS = {
     "research/query_decomposition",
