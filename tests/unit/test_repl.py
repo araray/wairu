@@ -1253,3 +1253,41 @@ class TestDarwinActivityApproval:
 
         monkeypatch.setattr(session_mod.console, "input", _raise)
         assert s._darwin_activity_approval("approve?") is False
+
+
+class TestCleanAssistantText:
+    """The REPL strips reasoning blocks + control tokens from displayed replies."""
+
+    def test_strips_think_block(self):
+        from wairu.repl.session import clean_assistant_text
+
+        out = clean_assistant_text("<think>secret reasoning</think>The answer is 42.")
+        assert out == "The answer is 42."
+        assert "reasoning" not in out
+
+    def test_strips_control_tokens(self):
+        from wairu.repl.session import clean_assistant_text
+
+        out = clean_assistant_text("The disk is full.\n\nGOAL_COMPLETE.")
+        assert "GOAL_COMPLETE" not in out
+        assert "The disk is full." in out
+
+    def test_strips_needs_markers_keeps_question(self):
+        from wairu.repl.session import clean_assistant_text
+
+        out = clean_assistant_text("NEEDS_CLARIFICATION: which directory?")
+        assert "NEEDS_CLARIFICATION" not in out
+        assert "which directory?" in out
+
+    def test_reasoning_only_falls_back_to_original(self):
+        from wairu.repl.session import clean_assistant_text
+
+        # A response that is ONLY a think block: don't return empty.
+        out = clean_assistant_text("<think>only thoughts</think>")
+        assert out  # non-empty fallback
+
+    def test_empty_passthrough(self):
+        from wairu.repl.session import clean_assistant_text
+
+        assert clean_assistant_text("") == ""
+        assert clean_assistant_text(None) == ""

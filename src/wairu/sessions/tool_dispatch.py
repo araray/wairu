@@ -836,8 +836,15 @@ class ToolDispatcher:
         tool_role: str = "auto",
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
+        continuation_instruction: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
+        # The instruction appended to the tool-results feedback turn.  The
+        # default (fly/autonomous) tells the agent to emit GOAL_COMPLETE /
+        # NEEDS_ESCALATION so the loop can detect completion; interactive
+        # callers pass a plainer one so the model just answers the user
+        # instead of narrating goal-completion scaffolding.
+        self._continuation = continuation_instruction or TOOL_RESULTS_CONTINUATION
         # C-1: windowed mode requires an llmcore session with NO stored
         # history — llmcore's load_or_create_session otherwise loads any
         # session persisted under this id (e.g. by a pre-windowing run via
@@ -1205,7 +1212,7 @@ class ToolDispatcher:
             feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
             if feedback_messages is not None:
                 response = await self._chat(
-                    TOOL_RESULTS_CONTINUATION,
+                    self._continuation,
                     system_prompt,
                     tools=None,
                     provider=provider,

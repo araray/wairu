@@ -16,6 +16,7 @@ This is the core of Wairu's interactive mode.
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +44,40 @@ from wairu.tui.components import (
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+# Display cleanup for model output shown in the REPL.  Reasoning models
+# (e.g. qwen3) emit <think>…</think> blocks, and the tool-results feedback
+# turn instructs the agent to emit control tokens (GOAL_COMPLETE /
+# NEEDS_ESCALATION) that the model then echoes.  None of that is the answer —
+# strip it from what the user sees (the dispatcher keeps the raw text for
+# fly's completion detection).
+_THINK_BLOCK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.IGNORECASE | re.DOTALL)
+_THINK_TAG_RE = re.compile(r"</?think(?:ing)?>", re.IGNORECASE)
+_GOAL_COMPLETE_RE = re.compile(r"(?<![A-Za-z0-9_])GOAL_COMPLETE(?![A-Za-z0-9_])", re.IGNORECASE)
+_NEEDS_MARKER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])NEEDS_(?:ESCALATION|CLARIFICATION)\s*:?\s*", re.IGNORECASE
+)
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def clean_assistant_text(text: Optional[str]) -> str:
+    """Strip reasoning blocks and control tokens from a displayed reply.
+
+    Removes ``<think>…</think>`` reasoning, stray think tags, the
+    ``GOAL_COMPLETE`` completion token, and ``NEEDS_ESCALATION`` /
+    ``NEEDS_CLARIFICATION`` markers (keeping any trailing question text), then
+    collapses the blank lines left behind.  Falls back to the original text if
+    cleaning would empty it (a response that was *only* reasoning).
+    """
+    if not text:
+        return text or ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _THINK_TAG_RE.sub("", cleaned)
+    cleaned = _GOAL_COMPLETE_RE.sub("", cleaned)
+    cleaned = _NEEDS_MARKER_RE.sub("", cleaned)
+    cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned).strip()
+    return cleaned or text.strip()
+
 
 #: The runtime engine choices exposed by ``--engine`` / ``/engine`` (task).
 #:
@@ -502,7 +537,7 @@ class REPLSession:
         # unavailable/failed before producing an answer.
         darwin_response = await self._maybe_run_darwin_turn(user_message)
         if darwin_response is not None:
-            return darwin_response
+            return clean_assistant_text(darwin_response)
 
         # Track the last real provider/chat error so a genuine failure
         # (bad/missing API key, unknown model, network) is surfaced to the
@@ -555,7 +590,7 @@ class REPLSession:
                 turn = await self._tool_dispatcher.run_turn(
                     message, system_prompt, **run_kwargs
                 )
-                return turn.response_text
+                return clean_assistant_text(turn.response_text)
             except Exception as e:
                 last_error = e
                 logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
@@ -577,9 +612,9 @@ class REPLSession:
                     chunks = []
                     async for chunk in response:
                         chunks.append(chunk)
-                    return "".join(chunks)
+                    return clean_assistant_text("".join(chunks))
                 else:
-                    return str(response)
+                    return clean_assistant_text(str(response))
 
             except Exception as e:
                 last_error = e
@@ -686,6 +721,14 @@ class REPLSession:
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
                 moderation=self._moderation_guard,
+                # Interactive chat: answer the user directly with the tool
+                # results — no GOAL_COMPLETE / NEEDS_ESCALATION scaffolding
+                # (that is for the fly loop's completion detection and leaks
+                # into a single-turn REPL reply).
+                continuation_instruction=(
+                    "Use the tool results above to answer the user's request "
+                    "directly and completely. If you need another tool, call it."
+                ),
             )
             # F10: wire the subagents plugin to this session's live parent
             # context (tool inventory + persona allowlist + usage tally) now
