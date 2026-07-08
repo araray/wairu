@@ -60,20 +60,35 @@ def make_update(**overrides: Any) -> SimpleNamespace:
 
 
 class FakeCycle:
-    """CognitiveCycle stand-in yielding scripted updates."""
+    """CognitiveCycle stand-in yielding scripted updates.
 
-    def __init__(self, updates: Optional[list[Any]] = None):
+    ``final_answer`` mirrors real llmcore: on a converged run the cycle sets
+    ``EnhancedAgentState.final_answer`` (the authoritative synthesized answer),
+    which is what the REPL reads — NOT the streaming update ``message``.
+    """
+
+    def __init__(
+        self, updates: Optional[list[Any]] = None, final_answer: Optional[str] = None
+    ):
         self.updates = list(updates or [])
+        self.final_answer = final_answer
         self.calls: list[dict[str, Any]] = []
         self.consumed = 0
         self.closed = False
 
     async def run_streaming(self, **kwargs: Any):
         self.calls.append(kwargs)
+        state = kwargs.get("agent_state")
         try:
             for update in self.updates:
                 self.consumed += 1
                 yield update
+            if self.final_answer is not None and state is not None:
+                try:
+                    state.final_answer = self.final_answer
+                    state.is_finished = True
+                except Exception:
+                    pass
         finally:
             self.closed = True
 
@@ -871,6 +886,8 @@ class TestReplDarwinRouting:
 
     async def test_complex_turn_routed_through_darwin(self):
         session = make_repl_session(repl_routing=True, repl_max_iterations=4)
+        # The final update's `message` is a tool-activity ECHO; the real answer
+        # is on state.final_answer.  The REPL must return the answer, not echo.
         cycle = FakeCycle(
             [
                 make_update(iteration=1),
@@ -878,9 +895,10 @@ class TestReplDarwinRouting:
                     iteration=2,
                     is_final=True,
                     status="complete",
-                    message="darwin answer",
+                    message="Executed web_search with arguments: {...}",
                 ),
-            ]
+            ],
+            final_answer="darwin answer",
         )
         manager = make_darwin_manager(cycle)
         session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
@@ -888,11 +906,54 @@ class TestReplDarwinRouting:
         response = await session._maybe_run_darwin_turn("refactor the whole system")
 
         assert response == "darwin answer"
+        assert "Executed web_search" not in response
         kwargs = cycle.calls[0]
         assert kwargs["max_iterations"] == 4
         assert kwargs["session_id"] == f"repl-darwin-{session.session_id}"
         # Manager cached for later turns.
         assert session._darwin_manager is manager
+
+    async def test_no_final_answer_synthesizes_not_echoes(self):
+        """When the cycle ends WITHOUT a final answer (e.g. it exhausted the
+        iteration budget mid-investigation), the REPL must synthesize a real
+        answer from the run's session — never return the tool-activity echo."""
+        session = make_repl_session(repl_routing=True, repl_max_iterations=3)
+        cycle = FakeCycle(
+            [
+                make_update(iteration=1, message="Executed web_search"),
+                make_update(
+                    iteration=2,
+                    is_final=True,
+                    status="incomplete",
+                    message="Executed run_command with arguments: {...}",
+                ),
+            ],
+            final_answer=None,  # never converged
+        )
+        manager = make_darwin_manager(cycle)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+        # Synthesis fallback calls llmcore.chat over the run's session.
+        session._llmcore.chat = AsyncMock(return_value="synthesized final answer")
+
+        response = await session._maybe_run_darwin_turn("research something hard")
+
+        assert response == "synthesized final answer"
+        assert "Executed" not in response
+        session._llmcore.chat.assert_awaited_once()
+
+    async def test_no_answer_and_failed_synthesis_falls_back(self):
+        """If the cycle produced no answer AND synthesis fails, return None so
+        the turn falls through to the standard chat path (not an echo)."""
+        session = make_repl_session(repl_routing=True)
+        cycle = FakeCycle(
+            [make_update(is_final=True, status="incomplete", message="Executed foo")],
+            final_answer=None,
+        )
+        manager = make_darwin_manager(cycle)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+        session._llmcore.chat = AsyncMock(side_effect=RuntimeError("boom"))
+
+        assert await session._maybe_run_darwin_turn("hard ask") is None
 
     async def test_factory_failure_marks_unavailable(self):
         session = make_repl_session(repl_routing=True)
@@ -1017,7 +1078,8 @@ class TestReplDarwinModeration:
         session = make_repl_session(repl_routing=True, repl_max_iterations=2)
         session._moderation_guard = _StubGuard()
         cycle = FakeCycle(
-            [make_update(is_final=True, status="complete", message="darwin answer")]
+            [make_update(is_final=True, status="complete", message="tool echo")],
+            final_answer="darwin answer",
         )
         manager = make_darwin_manager(cycle)
         session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
@@ -1027,7 +1089,8 @@ class TestReplDarwinModeration:
     async def test_disabled_guard_input_is_no_op(self):
         session = make_repl_session(repl_routing=True)
         cycle = FakeCycle(
-            [make_update(is_final=True, status="complete", message="answer")]
+            [make_update(is_final=True, status="complete", message="echo")],
+            final_answer="answer",
         )
         manager = make_darwin_manager(cycle)
         session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)

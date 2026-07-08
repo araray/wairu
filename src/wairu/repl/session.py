@@ -1185,7 +1185,6 @@ class REPLSession:
             self._ui.system(f"[dim]{note} → darwin engine[/dim]")
         else:
             console.print(f"[dim]{note} → darwin engine[/dim]")
-        final_message: Optional[str] = None
         final_error: Optional[str] = None
         async for update in stream_cognitive_updates(
             manager,
@@ -1205,12 +1204,72 @@ class REPLSession:
                     console.print(line)
             if update.get("is_final"):
                 final_error = update.get("error")
-                final_message = str(update.get("message") or "")
+
+        # The cycle's synthesized answer lives on EnhancedAgentState.final_answer
+        # — the SAME field llmcore's run() returns and the fly path reads.  The
+        # streaming update's `message` is a per-iteration status line: for a
+        # tool-executing final iteration it is a tool-activity ECHO
+        # ("Executed web_search …"), NOT the answer.  Never surface that as the
+        # reply (the historical bug: a Darwin tool turn showed the tool echo).
+        answer = (getattr(state, "final_answer", None) or "").strip()
+        if answer:
+            return answer
 
         if final_error and not getattr(state, "is_finished", False):
             logger.warning(f"Darwin turn ended with error: {final_error}")
             return None
-        return final_message or None
+
+        # The cycle ran but did not synthesize a final answer (e.g. it stopped
+        # on the iteration budget mid-investigation).  Do NOT return the raw
+        # tool-activity echo — synthesize a direct answer from the run's own
+        # session context (which carries the tool observations), falling back
+        # to the normal chat path (None) only if synthesis itself fails.
+        synthesized = await self._synthesize_darwin_answer(message, darwin_session_id)
+        if synthesized:
+            return synthesized
+        logger.info("Darwin turn produced no final answer; falling back to chat")
+        return None
+
+    async def _synthesize_darwin_answer(
+        self, goal: str, darwin_session_id: str
+    ) -> Optional[str]:
+        """Last-resort synthesis when a Darwin run ends without a final answer.
+
+        Asks the model, on the run's own llmcore session (which holds the
+        gathered tool observations), for a direct answer to the goal — so a
+        non-converged multi-tool turn still produces something useful instead
+        of a raw tool-activity echo.  Best-effort: returns ``None`` on failure
+        so the caller falls back to the standard chat path.
+        """
+        if self._llmcore is None:
+            return None
+        prompt = (
+            "Based on everything gathered above, give the user a direct, "
+            f"complete final answer to their request:\n\n{goal}\n\n"
+            "Answer now using what you already found; do not call more tools."
+        )
+        try:
+            if self._ui is not None:
+                self._ui.system("[dim]synthesizing answer…[/dim]")
+            else:
+                console.print("[dim]synthesizing answer…[/dim]")
+            response = await self._llmcore.chat(
+                message=prompt,
+                session_id=darwin_session_id,
+                provider_name=self.provider,
+                model_name=self.model,
+                enable_rag=False,
+            )
+            if hasattr(response, "__aiter__"):
+                chunks = [c async for c in response]
+                text = "".join(chunks)
+            else:
+                text = str(response)
+            text = (text or "").strip()
+            return text or None
+        except Exception as e:
+            logger.warning(f"Darwin answer synthesis failed: {e}")
+            return None
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
