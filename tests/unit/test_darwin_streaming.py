@@ -913,10 +913,11 @@ class TestReplDarwinRouting:
         # Manager cached for later turns.
         assert session._darwin_manager is manager
 
-    async def test_no_final_answer_synthesizes_not_echoes(self):
+    async def test_no_final_answer_falls_back_to_lite_not_echo(self):
         """When the cycle ends WITHOUT a final answer (e.g. it exhausted the
-        iteration budget mid-investigation), the REPL must synthesize a real
-        answer from the run's session — never return the tool-activity echo."""
+        iteration budget), the REPL must NOT return the tool-activity echo and
+        must NOT fabricate one — it returns None so the turn falls back to the
+        reliable lite (ToolDispatcher) path."""
         session = make_repl_session(repl_routing=True, repl_max_iterations=3)
         cycle = FakeCycle(
             [
@@ -932,28 +933,14 @@ class TestReplDarwinRouting:
         )
         manager = make_darwin_manager(cycle)
         session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
-        # Synthesis fallback calls llmcore.chat over the run's session.
-        session._llmcore.chat = AsyncMock(return_value="synthesized final answer")
+        # No fabricated synthesis: llmcore.chat must NOT be called from the
+        # darwin path when the cycle did not converge.
+        session._llmcore.chat = AsyncMock(return_value="should not be used")
 
         response = await session._maybe_run_darwin_turn("research something hard")
 
-        assert response == "synthesized final answer"
-        assert "Executed" not in response
-        session._llmcore.chat.assert_awaited_once()
-
-    async def test_no_answer_and_failed_synthesis_falls_back(self):
-        """If the cycle produced no answer AND synthesis fails, return None so
-        the turn falls through to the standard chat path (not an echo)."""
-        session = make_repl_session(repl_routing=True)
-        cycle = FakeCycle(
-            [make_update(is_final=True, status="incomplete", message="Executed foo")],
-            final_answer=None,
-        )
-        manager = make_darwin_manager(cycle)
-        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
-        session._llmcore.chat = AsyncMock(side_effect=RuntimeError("boom"))
-
-        assert await session._maybe_run_darwin_turn("hard ask") is None
+        assert response is None
+        session._llmcore.chat.assert_not_awaited()
 
     async def test_factory_failure_marks_unavailable(self):
         session = make_repl_session(repl_routing=True)
