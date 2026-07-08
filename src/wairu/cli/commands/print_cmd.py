@@ -264,6 +264,13 @@ async def _run_headless(
             tool_role=tool_role,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=moderation,
+            # Answer the user directly with the tool results — the default
+            # fly continuation ("...say GOAL_COMPLETE") makes some models emit
+            # ONLY the completion token instead of the actual answer.
+            continuation_instruction=(
+                "Use the tool results above to answer the user's request "
+                "directly and completely. If you need another tool, call it."
+            ),
         )
 
         try:

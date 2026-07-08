@@ -1279,12 +1279,15 @@ class TestCleanAssistantText:
         assert "NEEDS_CLARIFICATION" not in out
         assert "which directory?" in out
 
-    def test_reasoning_only_falls_back_to_original(self):
+    def test_reasoning_or_token_only_returns_notice_not_internals(self):
         from wairu.repl.session import clean_assistant_text
 
-        # A response that is ONLY a think block: don't return empty.
+        # A response that is ONLY a think block or a bare control token must
+        # not surface the raw internals — a clear notice instead.
         out = clean_assistant_text("<think>only thoughts</think>")
-        assert out  # non-empty fallback
+        assert out and "<think>" not in out and "only thoughts" not in out
+        out2 = clean_assistant_text("GOAL_COMPLETE")
+        assert out2 and "GOAL_COMPLETE" not in out2
 
     def test_empty_passthrough(self):
         from wairu.repl.session import clean_assistant_text

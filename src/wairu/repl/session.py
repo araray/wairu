@@ -75,8 +75,10 @@ def clean_assistant_text(text: Optional[str]) -> str:
     Removes ``<think>…</think>`` reasoning, stray think tags, the
     ``GOAL_COMPLETE`` completion token, and ``NEEDS_ESCALATION`` /
     ``NEEDS_CLARIFICATION`` markers (keeping any trailing question text), then
-    collapses the blank lines left behind.  Falls back to the original text if
-    cleaning would empty it (a response that was *only* reasoning).
+    collapses the blank lines left behind.  When cleaning empties the text
+    (the model returned ONLY reasoning and/or a bare completion token, with no
+    real answer) it returns a plain notice — never the raw ``<think>`` internals
+    or a lone ``GOAL_COMPLETE``.
     """
     if not text:
         return text or ""
@@ -85,7 +87,12 @@ def clean_assistant_text(text: Optional[str]) -> str:
     cleaned = _GOAL_COMPLETE_RE.sub("", cleaned)
     cleaned = _NEEDS_MARKER_RE.sub("", cleaned)
     cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned).strip()
-    return cleaned or text.strip()
+    if cleaned:
+        return cleaned
+    return (
+        "(The model finished without giving an answer — it returned only "
+        "internal reasoning or a completion signal. Try rephrasing the request.)"
+    )
 
 
 #: The runtime engine choices exposed by ``--engine`` / ``/engine`` (task).
