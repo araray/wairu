@@ -29,6 +29,11 @@ from rich.console import Console
 
 from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
+
+# W1: token detectors come from the single source of truth in
+# wairu.sessions.signals (the same constants the wairu-core spells receive
+# as conjure variables), so prompts and parsers cannot drift.
+from wairu.sessions import signals as _signals
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.tool_dispatch import ToolDispatcher, tool_role_mode_from_config
 from wairu.tui.components import (
@@ -53,9 +58,10 @@ console = Console()
 # fly's completion detection).
 _THINK_BLOCK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.IGNORECASE | re.DOTALL)
 _THINK_TAG_RE = re.compile(r"</?think(?:ing)?>", re.IGNORECASE)
-_GOAL_COMPLETE_RE = re.compile(r"(?<![A-Za-z0-9_])GOAL_COMPLETE(?![A-Za-z0-9_])", re.IGNORECASE)
+_GOAL_COMPLETE_RE = _signals.token_regex(_signals.GOAL_COMPLETE)
 _NEEDS_MARKER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])NEEDS_(?:ESCALATION|CLARIFICATION)\s*:?\s*", re.IGNORECASE
+    rf"(?<![A-Za-z0-9_])(?:{_signals.NEEDS_ESCALATION}|{_signals.NEEDS_CLARIFICATION})\s*:?\s*",
+    re.IGNORECASE,
 )
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 

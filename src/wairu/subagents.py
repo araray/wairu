@@ -46,6 +46,15 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
+from wairu.sessions.signals import (
+    GOAL_COMPLETE as _COMPLETE_MARKER,
+)
+from wairu.sessions.signals import (
+    NEEDS_ESCALATION as _ESCALATE_MARKER,
+)
+from wairu.sessions.signals import (
+    token_regex as _token_regex,
+)
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 logger = logging.getLogger(__name__)
@@ -65,8 +74,9 @@ RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task"})
 
 #: Completion / escalation sentinels the worker is asked to emit.  Mirrors the
 #: convention already used by the dispatcher's tool-results continuation.
-_COMPLETE_MARKER = "GOAL_COMPLETE"
-_ESCALATE_MARKER = "NEEDS_ESCALATION"
+
+_COMPLETE_RE = _token_regex(_COMPLETE_MARKER)
+_ESCALATE_RE = _token_regex(_ESCALATE_MARKER)
 
 #: Risk levels a subagent may run unattended by default (no requested subset).
 _DEFAULT_ALLOWED_RISK: frozenset[str] = frozenset({"low"})
@@ -430,12 +440,12 @@ class SubagentRunner:
                     result.tools_used.append(str(name))
 
             text = turn.response_text or ""
-            if _COMPLETE_MARKER in text:
+            if _COMPLETE_RE.search(text):
                 result.ok = True
                 result.error = None
-                result.summary = text.replace(_COMPLETE_MARKER, "").strip()
+                result.summary = _COMPLETE_RE.sub("", text).strip()
                 break
-            if _ESCALATE_MARKER in text.upper():
+            if _ESCALATE_RE.search(text):
                 result.ok = False
                 result.summary = text.strip()
                 result.error = "subagent requested escalation"
