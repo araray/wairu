@@ -2329,6 +2329,16 @@ class AutonomousSession:
 
         self._darwin_pending_tool_approval = []
         self._reset_darwin_tool_results()
+        # [wairu.darwin] skip_validation (default True): wairu governs every
+        # tool at its bridged handler, so llmcore's internal VALIDATE phase is
+        # redundant; set False to re-enable it as an extra safety layer.
+        sv = self._wairu_config_section("darwin").get("skip_validation")
+        if sv is None:
+            skip_validation = True
+        elif isinstance(sv, bool):
+            skip_validation = sv
+        else:
+            skip_validation = str(sv).strip().lower() in ("1", "true", "yes", "on")
         stream = stream_cognitive_updates(
             self._darwin_manager,
             agent_state=self._agent_state,
@@ -2342,6 +2352,7 @@ class AutonomousSession:
             # F7: apply the persona to the Darwin cognitive cycle when the
             # profile maps to an llmcore builtin (None = default persona).
             persona=self._persona_llmcore_id(),
+            skip_validation=skip_validation,
         )
         try:
             while True:

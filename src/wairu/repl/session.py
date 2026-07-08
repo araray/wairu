@@ -60,6 +60,15 @@ _NEEDS_MARKER_RE = re.compile(
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 
 
+def _as_bool(value: Any, *, default: bool) -> bool:
+    """Coerce a config value (bool / "true"/"false" / 1/0) to bool."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 def clean_assistant_text(text: Optional[str]) -> str:
     """Strip reasoning blocks and control tokens from a displayed reply.
 
@@ -1208,6 +1217,10 @@ class REPLSession:
         from wairu.sessions.darwin_stream import stream_cognitive_updates
 
         section = self._wairu_config_section("darwin")
+        # [wairu.darwin] skip_validation (default True): bypass llmcore's
+        # redundant internal VALIDATE phase (wairu's handler already gates every
+        # tool).  Set False to re-enable llmcore's extra safety layer on top.
+        skip_validation = _as_bool(section.get("skip_validation"), default=True)
         try:
             max_iterations = max(1, int(section.get("repl_max_iterations", 10)))
         except (TypeError, ValueError):
@@ -1238,6 +1251,7 @@ class REPLSession:
             provider=self.provider,
             model=self.model,
             approval_callback=self._darwin_activity_approval,
+            skip_validation=skip_validation,
         ):
             line = format_darwin_stream_line(update)
             if line:

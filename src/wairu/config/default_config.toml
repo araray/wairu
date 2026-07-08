@@ -125,6 +125,15 @@ repl_routing = false
 # Darwin iteration budget for one routed REPL turn.
 repl_max_iterations = 10
 
+# Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
+# (default true).  Wairu already governs every tool at its own handler —
+# HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —
+# so llmcore's separate LLM safety-validator is redundant and was
+# non-deterministically REJECTING legitimate tools, starving the cognitive
+# cycle so it never converged.  Set to false to layer llmcore's extra
+# validation on top of wairu's governance (tools may be rejected more often).
+skip_validation = true
+
 # -----------------------------------------------------------------------------
 # Context Budget (lite-loop prompt bounding, C-1)
 # -----------------------------------------------------------------------------

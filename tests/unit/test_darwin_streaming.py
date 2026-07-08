@@ -427,6 +427,14 @@ class TestRunDarwinStreaming:
         await collect(darwin_session.run_darwin_streaming())
         assert cycle.calls[0]["skip_validation"] is True
 
+    async def test_skip_validation_knob_false(self, darwin_session):
+        """[wairu.darwin] skip_validation=false re-enables llmcore's VALIDATE."""
+        darwin_session._runtime_config = {"wairu": {"darwin": {"skip_validation": False}}}
+        cycle = FakeCycle([make_update(is_final=True, status="complete")])
+        wire_streaming(darwin_session, cycle)
+        await collect(darwin_session.run_darwin_streaming())
+        assert cycle.calls[0]["skip_validation"] is False
+
     async def test_pending_approval_stops_segment(self, darwin_session):
         cycle = FakeCycle([make_update(iteration=1), make_update(iteration=2)])
         wire_streaming(darwin_session, cycle)
