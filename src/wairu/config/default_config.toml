@@ -125,6 +125,17 @@ repl_routing = false
 # Darwin iteration budget for one routed REPL turn.
 repl_max_iterations = 10
 
+# Default execution engine when none is given on the CLI: "lite" (default),
+# "darwin", or "auto".  Read by headless `wairu -p` (F4 × F11) so you can make
+# darwin the default without passing --engine every time.
+engine = "lite"
+
+# Darwin iteration budget for ONE headless `wairu -p --engine darwin` turn
+# (falls back to repl_max_iterations when unset).  Keep this modest: each
+# iteration is ~7 phase LLM calls, so a large budget makes even trivial turns
+# run for minutes.  The Darwin-vs-Lite benchmark uses 5.
+headless_max_iterations = 10
+
 # Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
 # (default true).  Wairu already governs every tool at its own handler —
 # HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —

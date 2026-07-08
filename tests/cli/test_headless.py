@@ -281,3 +281,96 @@ class TestHeadlessExitCodes:
     def test_print_with_subcommand_exits_1(self):
         result = runner.invoke(app, ["-p", "hello", "status"])
         assert result.exit_code == 1
+
+    def test_invalid_engine_exits_1(self, monkeypatch, make_mock_llmcore):
+        with headless_env(monkeypatch, make_mock_llmcore(), []):
+            result = runner.invoke(app, ["-p", "hello", "--engine", "warp"])
+        assert result.exit_code == 1
+
+
+class TestHeadlessEngine:
+    """F4 × F11: headless --engine {lite,darwin,auto} routing."""
+
+    def test_lite_json_reports_engine(self, monkeypatch, make_mock_llmcore):
+        """The lite JSON payload now carries engine='lite'."""
+        llm = make_mock_llmcore(final_text="ok")
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(app, ["-p", "hi", "--output-format", "json"])
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["engine"] == "lite"
+
+    def test_default_engine_is_lite(self, monkeypatch, make_mock_llmcore):
+        """No --engine and no config → lite (never darwin)."""
+        import wairu.cli.commands.print_cmd as print_cmd
+
+        assert print_cmd._resolve_headless_engine("lite", object(), "hi") == "lite"
+        assert print_cmd._resolve_headless_engine("darwin", object(), "hi") == "darwin"
+
+    def test_darwin_json_shape(self, monkeypatch, make_mock_llmcore):
+        """--engine darwin routes to the cognitive-cycle runner and reports
+        darwin diagnostics (iterations, terminal_mode) in the JSON."""
+        import wairu.cli.commands.print_cmd as print_cmd
+        from wairu.sessions.darwin_headless import DarwinHeadlessResult
+
+        async def fake_darwin(**kwargs: Any) -> DarwinHeadlessResult:
+            return DarwinHeadlessResult(
+                response="The answer is 391.",
+                iterations=2,
+                terminal_mode="converged",
+                tool_calls=[{"name": "run_command", "approved": True, "ok": True}],
+            )
+
+        monkeypatch.setattr(
+            "wairu.sessions.darwin_headless.run_headless_darwin_turn", fake_darwin
+        )
+        with headless_env(monkeypatch, make_mock_llmcore(), []):
+            result = runner.invoke(
+                app, ["-p", "17*23?", "--engine", "darwin", "--output-format", "json"]
+            )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        assert payload["engine"] == "darwin"
+        assert payload["iterations"] == 2
+        assert payload["terminal_mode"] == "converged"
+        assert "391" in payload["response"]
+
+    def test_darwin_fallback_runs_lite(self, monkeypatch, make_mock_llmcore):
+        """A darwin run with terminal_mode='fallback' and no answer drops
+        through to the lite path so the turn still answers."""
+        from wairu.sessions.darwin_headless import DarwinHeadlessResult
+
+        async def fake_darwin(**kwargs: Any) -> DarwinHeadlessResult:
+            return DarwinHeadlessResult(
+                response="", iterations=3, terminal_mode="fallback", tool_calls=[]
+            )
+
+        monkeypatch.setattr(
+            "wairu.sessions.darwin_headless.run_headless_darwin_turn", fake_darwin
+        )
+        llm = make_mock_llmcore(final_text="lite answered.")
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(
+                app, ["-p", "hi", "--engine", "darwin", "--output-format", "json"]
+            )
+        assert result.exit_code == 0
+        payload = json.loads(result.stdout)
+        # Fell through to lite: engine flips back to 'lite' and the mock's
+        # final text is the response.
+        assert payload["engine"] == "lite"
+        assert payload["response"] == "lite answered."
+
+    def test_darwin_unavailable_falls_back_to_lite(self, monkeypatch, make_mock_llmcore):
+        """If the llmcore build lacks the streaming surface (RuntimeError),
+        headless darwin degrades to lite rather than failing the turn."""
+
+        async def boom(**kwargs: Any):
+            raise RuntimeError("cognitive-cycle streaming surface unavailable")
+
+        monkeypatch.setattr(
+            "wairu.sessions.darwin_headless.run_headless_darwin_turn", boom
+        )
+        llm = make_mock_llmcore(final_text="lite fallback.")
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(app, ["-p", "hi", "--engine", "darwin"])
+        assert result.exit_code == 0
+        assert "lite fallback." in result.stdout

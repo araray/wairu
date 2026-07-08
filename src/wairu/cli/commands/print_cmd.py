@@ -67,6 +67,10 @@ HEADLESS_SYSTEM_PROMPT = (
 )
 
 
+#: Valid values for ``--engine`` in headless mode.
+ENGINES: tuple[str, ...] = ("lite", "darwin", "auto")
+
+
 def print_command(
     prompt: str,
     config: Optional[Path] = None,
@@ -76,6 +80,7 @@ def print_command(
     allowed_tools: Optional[str] = None,
     permission_mode: str = "default",
     image: Optional[str] = None,
+    engine: Optional[str] = None,
     early_config: Optional[dict[str, Any]] = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
@@ -91,6 +96,10 @@ def print_command(
         permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
         image: Optional local image path (F12) attached to the prompt via the
             ``inline_images`` convention so a vision model can see it.
+        engine: Execution engine — ``"lite"`` (default), ``"darwin"``, or
+            ``"auto"``.  ``None`` defers to ``[wairu.darwin] engine`` (else
+            lite).  ``darwin`` runs one llmcore cognitive-cycle turn; ``auto``
+            classifies and routes complex turns to darwin, simple ones to lite.
         early_config: Pre-loaded config dict (to avoid re-loading).
 
     Returns:
@@ -100,6 +109,13 @@ def print_command(
         print(
             f"Error: invalid --output-format {output_format!r} "
             f"(choose from: {', '.join(OUTPUT_FORMATS)})",
+            file=sys.stderr,
+        )
+        return EXIT_FATAL
+
+    if engine is not None and engine not in ENGINES:
+        print(
+            f"Error: invalid --engine {engine!r} (choose from: {', '.join(ENGINES)})",
             file=sys.stderr,
         )
         return EXIT_FATAL
@@ -146,6 +162,16 @@ def print_command(
         wairu_config.get("protocol", {}) if isinstance(wairu_config, dict) else {}
     )
     tool_role = tool_role_mode_from_config(protocol_section)
+
+    # F4 × F11: resolve the execution engine — CLI flag first, then
+    # [wairu.darwin] engine, else lite.  The darwin section also carries the
+    # single-turn budget and the skip_validation gate.
+    darwin_section = (
+        wairu_config.get("darwin", {}) if isinstance(wairu_config, dict) else {}
+    )
+    if not isinstance(darwin_section, dict):
+        darwin_section = {}
+    effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
     # this run's effective config (which honors --config), not from its own
@@ -203,6 +229,9 @@ def print_command(
                 hooks=hook_runner,
                 moderation=moderation_guard,
                 attachments=attachments,
+                engine=effective_engine,
+                permission_mode=permission_mode,
+                darwin_config=darwin_section,
             )
         )
     except KeyboardInterrupt:
@@ -226,6 +255,9 @@ async def _run_headless(
     hooks: Optional[Any] = None,
     moderation: Optional[Any] = None,
     attachments: Optional[list[dict[str, Any]]] = None,
+    engine: str = "lite",
+    permission_mode: str = "default",
+    darwin_config: Optional[dict[str, Any]] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -247,6 +279,31 @@ async def _run_headless(
     registry: Optional[Any] = None
     try:
         registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
+
+        # F4 × F11: resolve auto → lite/darwin, then route darwin turns to the
+        # cognitive-cycle runner.  A darwin run that produces no answer
+        # (terminal_mode "fallback"/"error") drops through to the lite path so
+        # the turn still returns a best-effort answer.
+        run_engine = _resolve_headless_engine(engine, llmcore, prompt)
+        if run_engine == "darwin":
+            handled, exit_code = await _run_headless_darwin(
+                llmcore=llmcore,
+                session_id=session_id,
+                prompt=prompt,
+                provider=provider,
+                model=model,
+                tools=tools,
+                approval_callback=approval_callback,
+                hooks=hooks,
+                moderation=moderation,
+                permission_mode=permission_mode,
+                darwin_config=darwin_config or {},
+                output_format=output_format,
+                attachments=attachments,
+            )
+            if handled:
+                return exit_code
+            # Not handled → darwin yielded no answer; fall through to lite.
 
         dispatcher = ToolDispatcher(
             llmcore,
@@ -293,6 +350,7 @@ async def _run_headless(
             payload = {
                 "response": response,
                 "session_id": session_id,
+                "engine": "lite",
                 "turns": 1,
                 "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
                 "tool_calls": _summarize_tool_calls(turn),
@@ -312,6 +370,125 @@ async def _run_headless(
             await llmcore.close()
         except Exception as e:
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
+
+
+def _resolve_headless_engine(engine: str, llmcore: Any, prompt: str) -> str:
+    """Resolve the effective engine for a headless turn (``lite`` or ``darwin``).
+
+    ``lite``/``darwin`` pass through.  ``auto`` consults the F5 router
+    classifier (best-effort): a ``complex`` classification routes to darwin,
+    everything else (and any classifier unavailability) stays lite — the safe,
+    cheap default for unattended runs.
+    """
+    if engine != "auto":
+        return "darwin" if engine == "darwin" else "lite"
+    try:
+        from wairu.router import build_router
+
+        router = build_router({}, enabled_override=True)
+        if router is None:
+            return "lite"
+        classification = router.classify(prompt)
+        complexity = getattr(classification, "complexity", None)
+        value = str(getattr(complexity, "value", complexity) or "")
+        return "darwin" if value == "complex" else "lite"
+    except Exception as e:
+        logger.debug("Headless auto-routing unavailable (%s) — using lite", e)
+        return "lite"
+
+
+async def _run_headless_darwin(
+    *,
+    llmcore: Any,
+    session_id: str,
+    prompt: str,
+    provider: Optional[str],
+    model: Optional[str],
+    tools: list[Any],
+    approval_callback: ApprovalCallback,
+    hooks: Optional[Any],
+    moderation: Optional[Any],
+    permission_mode: str,
+    darwin_config: dict[str, Any],
+    output_format: str,
+    attachments: Optional[list[dict[str, Any]]],
+) -> tuple[bool, int]:
+    """Run one headless Darwin turn and print the result.
+
+    Returns:
+        ``(handled, exit_code)``.  ``handled`` is ``True`` when the darwin run
+        produced an answer (or an error worth surfacing) and output was
+        printed — the caller returns ``exit_code`` immediately.  ``False``
+        means the run yielded nothing (terminal_mode ``fallback``); the caller
+        drops through to the lite path so the turn still answers.
+    """
+    from wairu.repl.session import clean_assistant_text
+    from wairu.sessions.darwin_headless import run_headless_darwin_turn
+
+    if attachments:
+        # The cognitive cycle takes a text goal; image attachments have no
+        # seam here.  Note it rather than silently dropping them.
+        print(
+            "Note: --image is ignored by the darwin engine (lite supports it).",
+            file=sys.stderr,
+        )
+
+    def _as_bool(value: Any, default: bool) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return default
+
+    skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
+    try:
+        max_iterations = max(
+            1, int(darwin_config.get("headless_max_iterations", darwin_config.get("repl_max_iterations", 10)))
+        )
+    except (TypeError, ValueError):
+        max_iterations = 10
+
+    try:
+        result = await run_headless_darwin_turn(
+            llmcore=llmcore,
+            session_id=session_id,
+            prompt=prompt,
+            provider=provider,
+            model=model,
+            tools=tools,
+            approval_callback=approval_callback,
+            hooks=hooks,
+            moderation=moderation,
+            skip_validation=skip_validation,
+            max_iterations=max_iterations,
+            activity_fallback_approves=(permission_mode == "approve-all"),
+        )
+    except RuntimeError as e:
+        # Streaming surface unavailable on this llmcore build — fall back to
+        # lite so the turn still runs (matches the REPL's degrade path).
+        logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
+        return False, EXIT_OK
+
+    if result.terminal_mode in ("fallback",) and not result.response:
+        # Nothing to show — let the caller run the lite path instead.
+        return False, EXIT_OK
+
+    response = clean_assistant_text(result.response)
+    if output_format == "json":
+        payload = {
+            "response": response,
+            "session_id": session_id,
+            "engine": "darwin",
+            "turns": 1,
+            "iterations": result.iterations,
+            "terminal_mode": result.terminal_mode,
+            "tokens_used": await _tokens_used(llmcore, session_id),
+            "tool_calls": result.tool_calls,
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(response)
+    return True, EXIT_OK
 
 
 def _resolve_prompt(prompt: str) -> str:

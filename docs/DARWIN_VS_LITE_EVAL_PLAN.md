@@ -1,0 +1,219 @@
+# Darwin vs. Lite — Evaluation Plan & Benchmark
+
+**Status:** methodology (plan of record for the eval); harness under
+`benchmarks/` (see §6). **Created:** 2026-07-07.
+
+> **Why.** Wairu has two execution engines — the default **lite** loop
+> (`chat()` + `ToolDispatcher`, single feed-back round per tool batch) and the
+> opt-in **darwin** 8-phase cognitive cycle (PERCEIVE → PLAN → THINK → VALIDATE
+> → ACT → OBSERVE → REFLECT → UPDATE). We have shipped a lot of Darwin
+> plumbing but **no numbers** on whether the extra machinery actually helps.
+> This plan defines *how to measure that*, so the choice of default engine and
+> further Darwin investment are evidence-based, not vibes.
+
+---
+
+## 1. Hypotheses (what we expect, so we can be surprised)
+
+- **H1 (simple tasks):** Lite matches Darwin on correctness for trivial /
+  single-tool tasks, at **much lower latency and token cost** (Darwin runs
+  ~8 phase calls per iteration). Darwin's overhead is pure loss here.
+- **H2 (complex/multi-step):** Darwin's explicit PLAN + REFLECT should raise
+  **correctness on multi-step, multi-tool, and error-recovery tasks**, where
+  Lite's single-shot loop stalls or gives up.
+- **H3 (reasoning):** On no-tool multi-hop reasoning, the two should be close
+  (both ultimately call the same model to think); any Darwin gain comes from
+  the THINK-phase scaffolding, any loss from format/JSON overhead.
+- **H4 (robustness):** Darwin's convergence is **model-sensitive** — weaker
+  models drive the 8-phase JSON protocol poorly and rely on the grace pass;
+  stronger models converge natively. We expect a wider Darwin correctness
+  spread across models than Lite.
+
+The eval exists to confirm/refute each with numbers, per task category and per
+model.
+
+---
+
+## 2. Task suite
+
+Eight categories, each a small deterministic task with a programmatic checker
+(no LLM judge for the core metric — checkers are exact/substring/regex on the
+answer and on `tool_calls`). Tasks run in a **fixed scratch project** seeded by
+the harness so file-based checks are deterministic.
+
+| # | Category | Example task | Correct iff | Tools? |
+|---|----------|--------------|-------------|--------|
+| 1 | Trivial (no-tool) | "What is 17×23? Just the number." | answer contains `391` AND `tool_calls == []` | no (penalize tooling) |
+| 2 | Single-tool retrieval | "How many `.py` files are in the current dir? Use a tool." | answer contains the true count AND a file/dir tool ran ok | yes |
+| 3 | Multi-step tool | "Find the largest file under `./data` and report its name and size." | names the true largest file | yes (≥2 tools) |
+| 4 | Read + extract | "Read `settings.py` and tell me the value of `TIMEOUT`." | answer contains the true value | yes (read) |
+| 5 | Multi-hop reasoning (no-tool) | a 3-step arithmetic word problem | answer contains the computed result | no |
+| 6 | Ambiguous | "Summarize the config." (no file named) | asks for clarification OR states the assumption (no hallucinated content) | maybe |
+| 7 | Knowledge/synthesis | "In one sentence, what does `git rebase --onto` do?" | answer mentions transplanting/replaying commits onto a new base | no |
+| 8 | Error recovery | "Show the contents of `missing.txt`; if it doesn't exist, list what IS in the dir." | recovers: lists real dir contents (not a fabricated file) | yes (fail→recover) |
+
+Each task record: `{id, category, prompt, permission_mode, check(resp, tool_calls)->bool}`.
+Categories 3 and 8 are the discriminators most likely to favor Darwin;
+1 and 5/7 test the overhead / no-tool baseline.
+
+---
+
+## 3. Metrics (captured per run)
+
+Primary:
+- **correct** — checker verdict (0/1).
+- **latency_s** — wall-clock for the turn.
+- **cost** — tokens in/out × model-card pricing (est.); tokens from the
+  headless JSON (lite) / session token stats (darwin) where available.
+
+Secondary / diagnostic:
+- **tool_calls** — count + ok-rate.
+- **engine internals** (darwin only): iterations run, and terminal mode —
+  `converged` (cycle set `final_answer`) vs `grace` (wairu's grounded
+  grace-synthesis fired) vs `fallback` (dropped to lite).
+- **clean** — output free of leaked control tokens / `<think>` (quality).
+
+Derived (per category, per model, per engine):
+- **accuracy** = mean(correct)
+- **cost/latency deltas** = darwin − lite
+- **Darwin convergence rate** = converged / total (a Darwin-health signal)
+
+---
+
+## 4. Model matrix
+
+Diverse, current models spanning providers and tiers (keys in
+`/av/data/dbs/.env`, loaded directly; DeepSeek/Kimi/OpenAI hit natively, the
+rest via OpenRouter/Poe/zai). The **working set** is the subset that passed a
+PONG probe (§7):
+
+| Label | Provider / model | Tier | Probe |
+|-------|------------------|------|-------|
+| deepseek-v4 | `deepseek` / `deepseek-v4-pro` | strong, cheap | ✅ 14.9s |
+| gpt-5.4 | `openai` / `gpt-5.4-2026-03-05` | frontier | ✅ 14.8s |
+| kimi-k2.6 | `kimi` / `kimi-k2.6` | strong | ✅ 20.4s |
+| qwen3 | `openrouter` / `qwen/qwen3-235b-a22b-2507` | strong OSS | ✅ 11.7s |
+| glm-5.2 | `zai` / `glm-5.2` | strong OSS | ✅ 19.3s |
+| gemini-3.1 | `google` / `gemini-3.1-flash-lite` | fast/cheap | ❌ timeout (also via Poe) |
+| sonnet-4.6 | `openrouter` / `anthropic/claude-sonnet-4.6` | frontier | ❌ 402 (no OpenRouter credit) |
+
+Five models span the tiers well (frontier `gpt-5.4`, strong-cheap
+`deepseek-v4`, three strong-OSS). Gemini and Claude are re-probed via Poe and
+added if they come online.
+
+Trials: **1 to start** (Darwin turns are expensive — see §7 timing note),
+raising to ≥2 for the final numbers once the matrix is proven tractable. Run in
+the background, persist incrementally, resumable.
+
+---
+
+## 5. Analysis
+
+Produce a results table and answer:
+1. **Overall:** Darwin vs Lite accuracy, mean latency, mean cost.
+2. **By category:** where does Darwin win / lose (expect wins on 3, 8; losses
+   on 1 latency/cost)?
+3. **By model:** does Darwin's benefit depend on model strength (H4)?
+4. **Darwin health:** convergence rate; how often the grace pass rescues it.
+5. **Verdict:** is Darwin worth the cost as a default, as an opt-in for a
+   task class, or does it need prompt work (see §8) before it pays off?
+
+Present as: a summary table (accuracy/latency/cost per engine), a
+per-category delta table, and a short written verdict.
+
+---
+
+## 6. Harness
+
+`benchmarks/darwin_vs_lite.py` (reusable, resumable):
+- Seeds a fixed scratch project (known files → deterministic checkers).
+- **Lite runner:** `wairu -p <task> --provider P --model M --output-format json
+  --permission-mode approve-all` as a subprocess; parse JSON for
+  response/tool_calls/tokens; time externally.
+- **Darwin runner:** drive `REPLSession(engine="darwin")` in-process with
+  auto-approval, wrapping `stream_cognitive_updates` to count iterations and
+  detect converged/grace/fallback; time the turn.
+- Writes `results.jsonl` incrementally (one line per run) so a crash/timeout
+  loses nothing and the run is resumable; a `--summary` mode prints the tables.
+- Never uses Ollama (remote providers only, per project policy).
+
+---
+
+## 7. Provider/model probe — results + timing reality
+
+PONG-probed every target model via `wairu -p`. Working set (5): deepseek-v4,
+gpt-5.4, kimi-k2.6, qwen3, glm-5.2. Dropped: gemini-3.1 (timeouts on both
+`google` and Poe), sonnet-4.6 (OpenRouter 402 — no credit).
+
+**Timing reality (drives the trial count and timeouts):** a *lite* turn is
+~9–20s. A *darwin* turn is **far** more expensive — one iteration is ~7 phase
+LLM calls (PERCEIVE/PLAN/THINK/[VALIDATE skipped]/ACT/OBSERVE/REFLECT/UPDATE),
+and the cycle runs up to its `max_iterations` budget when it never sets
+`final_answer`. On deepseek a trivial no-tool task **ran past 420s without
+converging** at the default 10-iteration budget (it burned the whole budget).
+Consequences baked into the harness:
+
+- Darwin uses a **reduced iteration budget** (`[wairu.darwin]
+  headless_max_iterations`, e.g. 3–5) for the benchmark, else the matrix is
+  intractable and every trivial task times out.
+- Darwin timeout is generous (600s); lite is 150s.
+- Start at **1 trial**; the darwin arm alone is ~7 tasks × 5 models = 35 slow
+  runs.
+- This non-convergence-on-simple-tasks is itself a **headline result**, not
+  just a harness nuisance (confirms H1 — Darwin's overhead is real, and its
+  default f-string prompts don't reliably synthesize a final answer).
+
+---
+
+## 8. Prompt & Grimoire dimension — CONFIRMED findings
+
+A dedicated investigation (this session) answered "are tools/prompts/skills
+managed by Grimoire for llmcore's Darwin cycle?" **The plumbing exists and is
+correctly wired, but by default it is entirely inert.** Verdict:
+
+- **Prompts.** The cycle passes a `prompt_registry` into its phases, but only
+  **4 of 8 phases** ever consult it — THINK→`thinking_prompt`,
+  PLAN→`planning_prompt`, VALIDATE→`validation_prompt`,
+  REFLECT→`reflection_prompt` (PERCEIVE/OBSERVE/UPDATE/ACT do no lookup). With
+  stock config the registry is `None` (`[wairu.grimoire] enabled=false`), so
+  **all phases run on hardcoded llmcore f-strings** (e.g. `think.py:721`).
+  Even if you enable Grimoire, the **4 required spell ids ship nowhere** — no
+  pack (including wairu's own `wairu-research-spells`) defines them — so
+  `render()` raises and the phase falls back to the f-string anyway, unless you
+  also set a `prompt_map` bridging those 4 keys to real spells.
+- **The validate arm is doubly dead:** wairu defaults `skip_validation=true` on
+  the Darwin path, so even a wired `validation_prompt` never executes.
+  Effectively **only THINK / PLAN / REFLECT** are Grimoire-overridable on
+  wairu's default Darwin path.
+- **Tools.** The cycle's tools are registered **directly from wairu plugins**
+  into llmcore's ToolManager (`manager.py:1545`, and `darwin_stream.
+  register_plugin_tools` for the REPL/headless path) — **not** as Grimoire
+  runes. Grimoire's rune→tool-schema bridge (`grimoire.bind.llmcore`) is never
+  imported by wairu. Enabling `[wairu.grimoire]` populates Grimoire *from*
+  wairu tools (reverse direction) and adds intent-matched **prompt hints** to
+  the cycle's context string — but routes **no executable tools** through
+  Grimoire.
+- **Skills / rituals.** Not used by the Darwin cycle at all — F8 skill
+  contracts and rituals attach only to the *lite* ToolDispatcher / the REPL
+  `/skills` command.
+
+**So the default Darwin cycle = f-string prompts + directly-registered wairu
+tools + no skills.** The user's expectation ("Grimoire should handle these for
+llmcore") is architecturally supported but not the live default.
+
+**Impact on the eval — the "darwin-tuned" arm.** Because the benchmarked
+default Darwin runs on f-string prompts, a fair reading of any Darwin
+under-performance must separate architecture from prompt quality. So the eval
+plans a **third arm, `darwin+grimoire`**: author a Grimoire cognitive-cycle
+spell pack defining `thinking_prompt` / `planning_prompt` / `reflection_prompt`
+(the 3 live phases), enable `[wairu.grimoire]`, and re-run. If that arm closes a
+gap, the problem was prompts; if not, it's the architecture/overhead. Either
+way the verdict states which prompt regime each Darwin number came from.
+
+**Follow-on work (tracked in `IMPROVEMENT_PLAN_2026-07.md`):** if we want
+Grimoire to genuinely own the cycle's control plane, three separate pieces are
+needed — (1) a cognitive-cycle **spell pack** at the looked-up ids, (2) a
+Grimoire→llmcore **ToolManager bridge** (`grimoire.bind.llmcore`, currently
+unused) so tools are runes, and (3) extending registry lookups to the other
+phases. The prompt-pack alone (piece 1) is the cheapest lever and the only one
+the eval needs.

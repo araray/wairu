@@ -319,6 +319,11 @@ def main_callback(
         "--model",
         help="Model to use (headless mode).",
     ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Headless execution engine: lite (default), darwin, or auto.",
+    ),
 ) -> None:
     """
     Wairu - Agentic CLI for AI-assisted development.
@@ -366,6 +371,7 @@ def main_callback(
                 allowed_tools=allowed_tools,
                 permission_mode=permission_mode,
                 image=image,
+                engine=engine,
                 early_config=ctx.obj["early_config"],
             )
         )
