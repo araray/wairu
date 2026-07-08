@@ -19,6 +19,7 @@ Commands:
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -28,6 +29,26 @@ from rich.console import Console
 
 from wairu import __version__
 from wairu.exceptions import WairuError
+
+
+def _silence_third_party_progress_bars() -> None:
+    """Silence embedding-model progress bars/warnings that otherwise bleed into
+    the interactive REPL and fly output ("Loading weights"/"Batches" tqdm bars
+    from huggingface/sentence-transformers pulled in by semantic context
+    synthesis).  Read at model-load time (runtime), so setting them when this
+    module imports is early enough.  Wairu's own progress is rich-based, never
+    tqdm, so this is safe; ``setdefault`` lets a user re-enable via the env.
+    """
+    for var, val in (
+        ("HF_HUB_DISABLE_PROGRESS_BARS", "1"),
+        ("TQDM_DISABLE", "1"),
+        ("TOKENIZERS_PARALLELISM", "false"),
+        ("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1"),
+    ):
+        os.environ.setdefault(var, val)
+
+
+_silence_third_party_progress_bars()
 
 # Initialize Typer app with rich help formatting
 app = typer.Typer(
