@@ -1443,3 +1443,48 @@ installed and degrades with a warning without it.
        3 .py files …"** (glob ok, clean).
   Suite 1977 passed, ruff clean. Lesson: **live provider-driven eval catches
   what mocks can't** — three shipped-green defects in one poe session.
+
+- **2026-07-08 — Darwin-vs-Lite evaluation + headless Darwin engine + 2 llmcore
+  fixes (user request: "evaluate how much better/worse Darwin vs Lite … plan the
+  evaluation … are tools/prompts/skills managed by Grimoire?").** Providers per
+  directive: DeepSeek/Kimi/OpenAI direct, qwen via OpenRouter, GLM via zai, keys
+  from `/av/data/dbs/.env`, never Ollama (Gemini/Sonnet unreachable — timeout /
+  no OpenRouter credit). Deliverables:
+    1. **Headless Darwin engine (F4×F11):** `wairu -p --engine darwin|auto` — the
+       `-p` callback had NO `--engine` and `print_command` was lite-only. New
+       `sessions/darwin_headless.py` runs one cognitive-cycle turn headlessly,
+       gating tools through the same policy/moderation/hook boundary as lite and
+       emitting darwin diagnostics (iterations, converged/grace/fallback) in the
+       JSON; falls back to lite if darwin yields nothing (wairu `fb20246`, +6
+       tests, suite 1983 green). `[wairu.darwin] engine` + `headless_max_iterations`
+       config knobs added.
+    2. **Benchmark harness** `benchmarks/darwin_vs_lite.py` (resumable, dedup
+       summary) + `docs/DARWIN_VS_LITE_EVAL_PLAN.md` (methodology + §10 results)
+       + committed raw results `benchmarks/results/results_2026-07-08.jsonl`
+       (wairu `3f19b5e`, `<this commit>`).
+    3. **Grimoire investigation (the user's question):** the cycle's control
+       plane is **wired but inert by default** — prompts are llmcore f-strings
+       (only THINK/PLAN/REFLECT are registry-overridable, the 4 spell ids ship
+       nowhere, and `skip_validation=true` kills the validate arm), tools are
+       registered **directly from wairu plugins, not as runes**, skills/rituals
+       are unused by the cycle. So Grimoire does NOT manage the cycle's
+       prompts/tools/skills today. (Eval plan §8.)
+    4. **Two llmcore bugs the mock suite couldn't catch, found + fixed live:**
+       **EpisodeType.TOOL_USE doesn't exist** → every Darwin UPDATE phase threw
+       AttributeError (swallowed) so no episode was ever recorded; now `ACTION`
+       (llmcore `9d8c540`). **kimi 400 "assistant must not be empty"** on every
+       tool turn → pad empty assistant content (llmcore `ca0ce10`, +test);
+       kimi lite tool tasks went 0/4 → 4/4. **Open:** deepseek-v4-pro leaks
+       `<｜｜DSML｜｜tool_calls>` markup as its answer on multi-round turns
+       (needs a provider text-format parser — eval plan §9).
+    5. **Results (5 models × 7 tasks × 2 engines):** **Darwin 97.1% acc @ 87s vs
+       Lite 91.4% @ 12s.** Darwin's entire edge is **error-recovery: 100% vs
+       40%** (multi-round tool use — lite fails on deepseek DSML + gpt early-stop;
+       darwin recovers on all 5). Every other category ties. Darwin over-tools
+       trivial tasks (its only loss) and needs the grace pass 26% of the time
+       (74% native convergence). gpt-5.4 is the best Darwin driver (100% @ 25s);
+       kimi the worst fit (219s/turn). **Verdict:** keep Lite default; Darwin as
+       opt-in for complex/multi-step via `--engine auto`; the next lever is a
+       Grimoire cognitive-cycle spell pack (§8 arm) to cut over-tooling and raise
+       convergence. Lesson reinforced: **live multi-model eval catches what mocks
+       can't** — 2 more shipped-green bugs + a validated engine niche in one run.

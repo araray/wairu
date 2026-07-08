@@ -32,8 +32,8 @@ wire and extend them.
 
 ```
 ┌──────────────────────── Wairu CLI (typer) ────────────────────────┐
-│  run   │  fly   │  research  │  goal  │  status  │  daemon  │ …  │
-└────┬───┴───┬────┴─────┬──────┴───┬────┴────┬─────┴─────────────────┘
+│  run   │  fly   │  research  │  goal  │  status  │  daemon  │ …   │
+└────┬───┴───┬────┴─────┬──────┴───┬────┴────┬─────┴────────────────┘
      │       │          │          │         │
   REPL    Autonomous  Research   GoalMgmt  Daemon/IPC
   session  session     (fly+      CLI       (systemd/

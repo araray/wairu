@@ -1,7 +1,17 @@
 # Darwin vs. Lite — Evaluation Plan & Benchmark
 
-**Status:** methodology (plan of record for the eval); harness under
-`benchmarks/` (see §6). **Created:** 2026-07-07.
+**Status:** methodology + **first results (§10)**; harness under `benchmarks/`
+(see §6). **Created:** 2026-07-07. **First run:** 2026-07-08.
+
+> **TL;DR (§10 for detail).** Across 5 models × 7 tasks (70 runs, 1 trial):
+> **Darwin 97% accuracy but ~87s/turn; Lite 91% at ~12s/turn.** Darwin's whole
+> accuracy edge is one category — **error-recovery: Darwin 100% vs Lite 40%**
+> (multi-round tool use, where Lite's single-shot loop breaks). On every other
+> category the two tie. Darwin's cost is 2–18× latency and 26% of runs needing
+> the grace fallback. **Verdict:** keep Lite the default; make Darwin the
+> opt-in for complex/multi-step/error-prone turns (`--engine auto`). Prompt
+> work (the §8 Grimoire spell pack) is the first lever to cut Darwin's
+> over-tooling and raise native convergence.
 
 > **Why.** Wairu has two execution engines — the default **lite** loop
 > (`chat()` + `ToolDispatcher`, single feed-back round per tool batch) and the
@@ -264,3 +274,101 @@ the eval needs.
 - **Raise trials to ≥2** for the final numbers — the matrix proved tractable
   (darwin turns run 40–210s, not the feared 7 min, after the reduced iteration
   budget + the EpisodeType fix).
+
+---
+
+## 10. Results — first run (2026-07-08)
+
+**Setup.** 5 models (deepseek-v4, gpt-5.4, kimi-k2.6, qwen3, glm-5.2) × 7 tasks
+× 2 engines × 1 trial = 70 runs. Darwin at `headless_max_iterations=5`,
+`skip_validation=true` (default). Includes the EpisodeType + kimi fixes. Reg­en
+with `python benchmarks/darwin_vs_lite.py summary`.
+
+### Overall
+
+| Engine | Runs | Accuracy | Mean latency | Errors |
+|--------|-----:|---------:|-------------:|-------:|
+| **darwin** | 35 | **97.1%** | **87.0s** | 0 |
+| **lite** | 35 | **91.4%** | **12.1s** | 0 |
+
+Darwin is **+5.7pts more accurate** but **~7× slower** (and its tokens aren't
+captured — see §9 — so cost is understated further; each Darwin iteration is
+~7 phase LLM calls).
+
+### Accuracy by category (the whole story is one row)
+
+| Category | Darwin | Lite | Note |
+|----------|:------:|:----:|------|
+| **error-recovery** | **100%** | **40%** | ← the entire Darwin edge |
+| trivial-notool | 80% | 100% | Darwin over-tools (deepseek shelled out for 17×23) |
+| knowledge-notool | 100% | 100% | tie |
+| reasoning-notool | 100% | 100% | tie |
+| single-tool | 100% | 100% | tie |
+| read-extract | 100% | 100% | tie |
+| multi-step-tool | 100% | 100% | tie |
+
+**error-recovery** ("read a missing file; if absent, list the dir") is the
+multi-round tool task. Lite fails it on 2/5 models — deepseek leaks DSML markup
+(bug 3), gpt-5.4 stops after one round saying "I need one more tool call".
+Darwin's iterate-then-grace loop recovers on **all 5**. This is H2 confirmed:
+Darwin's value shows up precisely in multi-round / recover-and-continue work.
+
+### By model (accuracy · mean latency)
+
+| Model | Darwin acc | Lite acc | Darwin lat | Lite lat |
+|-------|:----------:|:--------:|-----------:|---------:|
+| deepseek-v4 | 86% | 86% | 97.6s | 10.4s |
+| gpt-5.4 | **100%** | 86% | **24.8s** | 9.1s |
+| glm-5.2 | **100%** | 86% | 43.3s | 13.8s |
+| kimi-k2.6 | 100% | 100% | **219.1s** | 16.6s |
+| qwen3 | 100% | 100% | 50.2s | 10.4s |
+
+- **Darwin lifts gpt-5.4 and glm-5.2 from 86%→100%** by fixing error-recovery.
+- **gpt-5.4 is the best Darwin driver** — 100% at only 25s/turn (it converges
+  natively and doesn't over-tool).
+- **kimi-k2.6 is the worst fit** — 219s/turn (a thinking model, every phase
+  call is slow); accurate but impractically slow under Darwin.
+- **deepseek ties itself** — Darwin fixes deepseek's error-recovery (lite's
+  DSML leak) but Darwin also over-tools deepseek's trivial task, so 86% = 86%
+  with *different* failures.
+
+### Darwin health
+
+- **Convergence rate 74%** (26/35 set `final_answer` natively; **9/35 needed
+  the grounded grace pass**). Grace is doing real work — without it those 9
+  would have dropped to lite. Raising native convergence is a prompt-tuning
+  goal (§8/§9).
+- **Mean iterations 2.29.**
+- Only Darwin "failure": deepseek trivial_math — right answer ("391") but it
+  used a tool, so it fails the *restraint* criterion. Correct-but-wasteful, not
+  wrong.
+
+### Verdict
+
+1. **Keep Lite the default.** It matches Darwin on 6/7 categories at ~1/7 the
+   latency and is the only engine with token accounting today.
+2. **Make Darwin the opt-in for its niche** — multi-step, recover-and-continue,
+   error-prone turns — via `--engine darwin` or (better) `--engine auto` so the
+   F5 router sends only complex turns to it. The error-recovery result is the
+   concrete justification.
+3. **The architecture is validated *for its niche*, but the default prompts are
+   the bottleneck.** Darwin over-tools simple tasks and converges natively only
+   74% of the time — and it runs on **f-string prompts** (§8), not tuned ones.
+   The highest-value next step is the **§8 `darwin+grimoire` arm**: a
+   cognitive-cycle spell pack whose THINK/PLAN prompts (a) answer directly when
+   no tool is needed and (b) push harder toward a `final_answer`. Then re-run
+   this exact matrix; if over-tooling drops and convergence rises, prompts were
+   the ceiling — and Darwin gets cheaper without losing its error-recovery win.
+4. **Fix the deepseek DSML leak** (bug 3) — it's the only thing making *lite*
+   lose error-recovery on deepseek, and it will bite any multi-round deepseek
+   use regardless of engine.
+
+### Caveats
+
+- **1 trial** — provider noise isn't averaged out yet (§9 wants ≥2). The
+  category signal (error-recovery) is large enough to trust; the per-model
+  latencies are single-sample.
+- **Darwin tokens uncaptured** — cost gap is *understated*.
+- **7 tasks** — a deliberately small, deterministic suite. It cleanly separates
+  the engines on the dimension that matters (multi-round robustness); it is not
+  a broad capability benchmark.
