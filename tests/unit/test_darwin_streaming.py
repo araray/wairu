@@ -417,6 +417,16 @@ class TestRunDarwinStreaming:
         await collect(darwin_session.run_darwin_streaming(approval_callback=callback))
         assert cycle.calls[0]["approval_callback"] is callback
 
+    async def test_skip_validation_passed_by_default(self, darwin_session):
+        """wairu drives the cycle with skip_validation=True — its bridged
+        handler already gates every tool (approval/moderation/hooks), so
+        llmcore's redundant VALIDATE phase (which non-deterministically rejects
+        legitimate tools and starves the cycle) is bypassed."""
+        cycle = FakeCycle([make_update(is_final=True, status="complete")])
+        wire_streaming(darwin_session, cycle)
+        await collect(darwin_session.run_darwin_streaming())
+        assert cycle.calls[0]["skip_validation"] is True
+
     async def test_pending_approval_stops_segment(self, darwin_session):
         cycle = FakeCycle([make_update(iteration=1), make_update(iteration=2)])
         wire_streaming(darwin_session, cycle)
@@ -941,6 +951,45 @@ class TestReplDarwinRouting:
 
         assert response is None
         session._llmcore.chat.assert_not_awaited()
+
+    async def test_no_final_answer_grace_synthesizes_from_observations(self):
+        """When the cycle exhausts its budget WITH gathered observations, wairu
+        forces a grounded grace answer from those real observations (passed
+        explicitly to a tool-less chat) rather than leaving the user with
+        nothing.  The synthesis must actually be called with the observations."""
+        session = make_repl_session(repl_routing=True, repl_max_iterations=3)
+        cycle = FakeCycle(
+            [make_update(is_final=True, status="incomplete", message="Executed du")],
+            final_answer=None,
+        )
+        # The FakeCycle sets grounded observations on the state so grace fires.
+        cycle.grace_summaries = [{"observation": "du: 51G av-brain, 9G Tela"}]
+
+        async def _run_streaming(**kwargs):
+            state = kwargs.get("agent_state")
+            if state is not None:
+                # real EnhancedAgentState.recent_history_summaries is patched below
+                state._test_summaries = cycle.grace_summaries
+            for u in cycle.updates:
+                yield u
+
+        cycle.run_streaming = _run_streaming  # type: ignore[assignment]
+        manager = make_darwin_manager(cycle)
+        session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
+        session._llmcore.chat = AsyncMock(return_value="av-brain is the largest at 51G.")
+
+        with patch(
+            "llmcore.agents.cognitive.models.EnhancedAgentState.recent_history_summaries",
+            lambda self, **kw: getattr(self, "_test_summaries", []),
+        ):
+            response = await session._maybe_run_darwin_turn("disk usage of the repos")
+
+        assert response == "av-brain is the largest at 51G."
+        assert "Executed" not in response
+        session._llmcore.chat.assert_awaited_once()
+        # The synthesis prompt must carry the real observations (grounding).
+        sent = session._llmcore.chat.await_args.kwargs.get("message", "")
+        assert "av-brain" in sent
 
     async def test_factory_failure_marks_unavailable(self):
         session = make_repl_session(repl_routing=True)

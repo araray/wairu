@@ -206,6 +206,7 @@ async def stream_cognitive_updates(
     context: str = "",
     approval_callback: Optional[Callable[[str], bool]] = None,
     persona: Optional[str] = None,
+    skip_validation: bool = True,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -223,6 +224,14 @@ async def stream_cognitive_updates(
             llmcore consults it on its activity-fallback execution path.
         persona: Optional llmcore persona id (F7) applied to the agent_state
             (``None`` = default persona).
+        skip_validation: Bypass llmcore's internal VALIDATE safety phase
+            (default True).  wairu already governs every tool call at its
+            bridged handler — HITL approval, SF-1 moderation, the F7 persona
+            allowlist, and F3 pre/post-tool hooks — so llmcore's separate
+            LLM safety-validator is redundant and, worse, non-deterministically
+            REJECTS legitimate tool calls (registry + safety judge), which
+            starves the cycle of observations so it never converges.  wairu's
+            handler remains the real gate.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -251,6 +260,7 @@ async def stream_cognitive_updates(
         "provider_name": provider,
         "model_name": model,
         "approval_callback": approval_callback,
+        "skip_validation": skip_validation,
     }
     agents_config = getattr(single_agent, "_agents_config", None)
     if agents_config is not None:

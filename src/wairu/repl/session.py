@@ -1261,12 +1261,15 @@ class REPLSession:
         if final_error and not getattr(state, "is_finished", False):
             logger.warning(f"Darwin turn ended with error: {final_error}")
 
-        # The cycle ran but did not synthesize a final answer (it stopped on the
-        # iteration budget or otherwise did not converge).  Do NOT fabricate one
-        # — a synthesis pass here confidently hallucinates when the tool
-        # observations did not reach the model's context.  Return None so the
-        # turn falls back to the reliable lite (ToolDispatcher) path, and tell
-        # the user plainly rather than showing a made-up or echoed answer.
+        # The cycle ran but did not synthesize a final answer (it kept acting
+        # until the iteration budget ran out).  Force a GROUNDED grace answer
+        # from the ACTUAL tool observations it gathered — passed explicitly, so
+        # the model answers from real data (unlike a blind synthesis, which
+        # hallucinates).  Only if that yields nothing do we fall back to lite.
+        grounded = await self._grace_synthesize_darwin(message, state)
+        if grounded:
+            return grounded
+
         note = (
             "[yellow]⚠ The Darwin engine did not reach a final answer for this "
             "turn; answering with the standard engine instead.[/yellow]"
@@ -1277,6 +1280,64 @@ class REPLSession:
         else:
             console.print(note)
         return None
+
+    async def _grace_synthesize_darwin(self, goal: str, state: Any) -> Optional[str]:
+        """Grounded grace answer when a Darwin run exhausts its budget.
+
+        Passes the run's ACTUAL gathered tool observations to a fresh, tool-less
+        chat and asks for a direct final answer from that data only.  Grounding
+        the prompt in the real observations (rather than relying on session
+        memory) is what keeps this from fabricating.  Returns ``None`` when
+        there are no observations to ground on or the call fails, so the caller
+        falls back to the lite path.
+        """
+        if self._llmcore is None:
+            return None
+        try:
+            summaries = state.recent_history_summaries(
+                max_iterations=50,
+                max_observation_chars=4000,
+                max_tool_result_chars=4000,
+                max_argument_chars=400,
+                max_items=50,
+            )
+        except Exception as e:
+            logger.debug(f"Darwin grace: could not read history: {e}")
+            return None
+        if not summaries:
+            return None
+        observations = json.dumps(summaries, ensure_ascii=False)[:16000]
+        prompt = (
+            "You were answering this request:\n"
+            f"{goal}\n\n"
+            "Here is exactly what your tools returned (JSON of your recent "
+            f"iterations):\n{observations}\n\n"
+            "Give the user a direct, complete final answer using ONLY these "
+            "results. Do not call any tools. If the results are incomplete, "
+            "answer with what they show and note briefly what is missing."
+        )
+        try:
+            if self._ui is not None:
+                self._ui.system("[dim]synthesizing answer from tool results…[/dim]")
+            else:
+                console.print("[dim]synthesizing answer from tool results…[/dim]")
+            import uuid
+
+            response = await self._llmcore.chat(
+                message=prompt,
+                session_id=f"repl-darwin-grace-{uuid.uuid4().hex[:8]}",
+                provider_name=self.provider,
+                model_name=self.model,
+                enable_rag=False,
+            )
+            if hasattr(response, "__aiter__"):
+                text = "".join([c async for c in response])
+            else:
+                text = str(response)
+            return (text or "").strip() or None
+        except Exception as e:
+            logger.warning(f"Darwin grace synthesis failed: {e}")
+            return None
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
