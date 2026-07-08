@@ -1417,3 +1417,29 @@ installed and degrades with a warning without it.
   expose `skip_validation` as a config knob for users who want llmcore's extra
   VALIDATE safety layer on top of wairu's; the cycle still often needs the
   grace pass rather than converging natively (model-dependent).
+
+- **2026-07-07 (cont.) — skip_validation knob + poe-driven live evaluation.**
+  Shipped the **`[wairu.darwin] skip_validation`** config knob (default true;
+  set false to re-layer llmcore's internal VALIDATE on top of wairu's tool
+  governance) — threaded into both REPL and fly darwin paths, documented,
+  tested (`58f045d`). Then **drove real wairu with poe/GPT-4o-mini** to
+  evaluate and improve it (poe bot id `GPT-4o-mini` works; `claude-*`/`gemini-*`
+  ids 500 on poe — case/name sensitive). The eval immediately surfaced three
+  real defects, each fixed and re-verified live:
+    1. **Headless output leaked control tokens** — `wairu -p` didn't run
+       `clean_assistant_text` like the REPL, so `GOAL_COMPLETE`/`NEEDS_ESCALATION`
+       appeared in `-p` JSON. Now cleaned (`d9670ed`).
+    2. **Over-tooling trivial requests** — the system prompt ("call tools …
+       instead of guessing") made the model run `run_command` for "17×23" then
+       leak `NEEDS_ESCALATION` when the high-risk tool was denied. Both REPL and
+       headless prompts now say: tool ONLY when the task needs external info or
+       a system/file/web action; answer from knowledge otherwise (`d9670ed`).
+       Re-verified: "17×23" → **"391"** directly, no tool, ~8s.
+    3. **Bare-token replies** — an agentic count returned ONLY `GOAL_COMPLETE`
+       because the headless dispatcher still used the fly continuation; gave it
+       the plain "answer directly" continuation, and `clean_assistant_text` now
+       returns a clear notice instead of surfacing a lone token / `<think>`
+       internals (`2e70ed0`). Re-verified: "count the .py files" → **"There are
+       3 .py files …"** (glob ok, clean).
+  Suite 1977 passed, ruff clean. Lesson: **live provider-driven eval catches
+  what mocks can't** — three shipped-green defects in one poe session.
