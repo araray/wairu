@@ -1342,3 +1342,26 @@ installed and degrades with a warning without it.
   green against deepseek. NOTE: the full interactive TUI UX (rendering,
   key handling in a real terminal) is covered by Textual Pilot tests but
   wants a human eyeball — `wairu run --tui` on your terminal.
+
+- **2026-07-07 (cont.) — Darwin-engine usability fixes (user-reported live).**
+  Using `/engine darwin` on a tool-using task, the REPL showed garbage like
+  `Wairu: Executed: web_search → …` and looked like it "did nothing." Root
+  cause (diagnosed live vs deepseek): `_run_darwin_turn` returned the last
+  streaming update's `message` — a per-iteration status line that for a
+  tool-executing final iteration is a **tool-activity echo** — instead of the
+  cycle's synthesized answer. The cycle *does* converge and set
+  `EnhancedAgentState.final_answer` when tools execute; wairu just wasn't
+  reading it. Fixed (`588998a`): return `state.final_answer` (the field
+  llmcore's `run()` returns and the fly path uses); when the cycle ends without
+  a final answer (exhausted its iteration budget mid-investigation),
+  **synthesize** a direct answer from the run's own session context rather than
+  echo a tool line, falling back to the standard chat path only if synthesis
+  also fails. Live-verified: `/engine darwin` + a tool task now returns a real
+  answer ("Python 3.14.3"). Also fixed the noisy embedding-model tqdm bars
+  ("Loading weights"/"Batches") that leaked into the REPL/fly output
+  (`806b113` — `HF_HUB_DISABLE_PROGRESS_BARS`/`TQDM_DISABLE`/… setdefault at CLI
+  import; wairu's own progress is rich-based). +3 regression tests (echo never
+  returned; synthesis fallback; failed-synthesis → chat fallback). Suite 1970
+  passed, ruff clean. Follow-up noted: deeper live progress feedback for long
+  multi-tool Darwin turns could be richer; the version banner still reads
+  v0.2.0 (a release-bump decision, deliberately not taken).
