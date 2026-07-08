@@ -237,7 +237,7 @@ server mode, per-server allowlists.
 is tool-call-dense. Deliberately **no llmcore changes**: MCP lives at the
 agent layer.
 
-### F2 — Coding-agent REPL UX — M/L 🟦 — 🟡 MVP done (2026-07-05, `5692d23`+`ce1c5d7`+`dd7b819`+`b7fb372`)
+### F2 — Coding-agent REPL UX — M/L 🟦 — ✅ Full done (2026-07-07; MVP `5692d23`+`ce1c5d7`+`dd7b819`+`b7fb372`, TUI `1c1bfe9`+`702bd14`+`1cbac49`+`7bdbb32`+`73c875b`)
 
 > **Status note (2026-07-05):** MVP shipped — decorator-based slash-command
 > registry (plugins contribute via `WairuPlugin.get_commands()`, consumed at
@@ -1320,3 +1320,25 @@ installed and degrades with a warning without it.
   llmcore has a cross-module test-pollution failure
   (`tests/providers/test_zai_provider.py::TestTokenCounting` fails only when
   mistral+kimi+zai run in one batch; present at the parent commit too).
+
+- **2026-07-07 (cont.) — Runtime engine toggle + F2 "Full" Textual TUI (user request).**
+  **`/engine lite|darwin|auto`** REPL command + **`wairu run --engine`** flag —
+  **lite stays the default**; `darwin` forces the full 8-phase cognitive
+  architecture on every turn, `auto` is F5-router-gated, and requesting Darwin
+  when it's unavailable degrades cleanly with a message (no crash). The full
+  Darwin engine was **live-verified against deepseek** (runs THINK, completes)
+  and a `live_llm` `/engine darwin` smoke passes. **F2 → Full:** a full-screen
+  **Textual TUI** (`wairu run --tui`) reusing all REPLSession machinery
+  (streaming, slash commands incl. `/engine`, tool-approval modal with F3 diff,
+  plan/todo sidebar, engine/model/cost status) via a guarded `attach_ui` seam
+  so the default prompt_toolkit REPL is byte-for-byte unchanged. Textual is an
+  **optional `[tui]` extra**, imported lazily — verified `import wairu` and
+  `wairu run --help` work with textual **absent** (minimal-deps CI leg safe),
+  and `--tui` degrades to the standard REPL with a message when it's missing.
+  Review confirmed + fixed 1 real bug: the Darwin activity-approval callback
+  called blocking `input()` on the Textual event loop and would **freeze the
+  TUI** — now UI-aware/fail-closed (`73c875b`). Final: wairu **1968 passed,
+  10 skipped**, ruff clean, coverage ~81%; live engine + agentic + PONG smokes
+  green against deepseek. NOTE: the full interactive TUI UX (rendering,
+  key handling in a real terminal) is covered by Textual Pilot tests but
+  wants a human eyeball — `wairu run --tui` on your terminal.
