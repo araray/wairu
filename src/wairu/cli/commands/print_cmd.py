@@ -55,10 +55,15 @@ OUTPUT_FORMATS: tuple[str, ...] = ("text", "json")
 
 HEADLESS_SYSTEM_PROMPT = (
     "You are Wairu, an AI coding assistant running in non-interactive "
-    "(headless) mode. Complete the user's request in a single turn, using "
-    "the available tools when needed. There is no human available for "
-    "follow-up questions — state any assumptions explicitly and produce "
-    "your best complete answer."
+    "(headless) mode. Complete the user's request in a single turn. "
+    "Use a tool ONLY when the task needs information you do not have or an "
+    "action on the files, system, or web (reading/writing files, running "
+    "commands, searching, fetching URLs). Answer directly from your own "
+    "knowledge for anything you already know — arithmetic, general facts, "
+    "explanations, code you can write from memory — never call a tool to "
+    "compute or recall something you can answer yourself. There is no human "
+    "available for follow-up questions: state any assumptions explicitly and "
+    "produce your best complete answer."
 )
 
 
@@ -270,9 +275,16 @@ async def _run_headless(
             print(f"Error: {e}", file=sys.stderr)
             return EXIT_PROVIDER_UNAVAILABLE if _is_provider_error(e) else EXIT_FATAL
 
+        # Clean control tokens / reasoning blocks from the reply the same way
+        # the REPL does — the tool-results feedback turn's GOAL_COMPLETE /
+        # NEEDS_ESCALATION scaffolding and reasoning-model <think> blocks are
+        # not part of the answer and should not appear in -p output either.
+        from wairu.repl.session import clean_assistant_text
+
+        response = clean_assistant_text(turn.response_text)
         if output_format == "json":
             payload = {
-                "response": turn.response_text,
+                "response": response,
                 "session_id": session_id,
                 "turns": 1,
                 "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
@@ -280,7 +292,7 @@ async def _run_headless(
             }
             print(json.dumps(payload, ensure_ascii=False))
         else:
-            print(turn.response_text)
+            print(response)
         return EXIT_OK
     finally:
         if registry is not None:
