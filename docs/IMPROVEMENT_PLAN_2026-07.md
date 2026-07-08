@@ -1365,3 +1365,27 @@ installed and degrades with a warning without it.
   passed, ruff clean. Follow-up noted: deeper live progress feedback for long
   multi-tool Darwin turns could be richer; the version banner still reads
   v0.2.0 (a release-bump decision, deliberately not taken).
+
+- **2026-07-07 (cont.) — REPL output quality fixes (user-reported live).**
+  Three issues on `wairu run` with openrouter/qwen3-14b: (1) `/engine darwin`
+  gave a **confidently wrong** answer — the synthesis fallback hallucinated
+  when tool observations didn't reach the model; **removed it** — Darwin
+  non-convergence now falls back to the reliable lite engine with a plain
+  notice, never a fabrication (`588998a` earlier + this). (2) Replies leaked
+  the model's chain-of-thought and control tokens (`GOAL_COMPLETE`,
+  `NEEDS_CLARIFICATION`) — the tool-results feedback turn injected fly-style
+  `…say GOAL_COMPLETE… NEEDS_ESCALATION` scaffolding. Gave `ToolDispatcher` a
+  `continuation_instruction`; the REPL now passes a plain "answer the user
+  directly" one (fly keeps the completion-detection default), and added
+  `clean_assistant_text()` to strip `<think>` blocks + control tokens from the
+  displayed reply. Live-verified: output is **pristine on deepseek** (clean
+  markdown table, zero leakage); residual untagged reasoning-preamble on
+  qwen3-14b is a reasoning-model behavior (openrouter returns CoT untagged),
+  not a wairu leak. (3) The `Batches` tqdm bar from sentence-transformers
+  leaked into output — env vars didn't cover its explicit `disable=False`, so
+  `tqdm.__init__` is now wrapped to force-disable (`Loading weights` was
+  already handled by `HF_HUB_DISABLE_PROGRESS_BARS`). +10 tests. Suite 1974
+  passed, ruff clean. **Follow-ups:** the Darwin cognitive cycle's
+  tool-observation feedback is the real weakness (it often doesn't converge on
+  tool tasks — lite is the reliable engine); and llmcore could route reasoning
+  models' `reasoning_content` away from the visible answer.
