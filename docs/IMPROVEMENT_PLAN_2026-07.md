@@ -1389,3 +1389,31 @@ installed and degrades with a warning without it.
   tool-observation feedback is the real weakness (it often doesn't converge on
   tool tasks — lite is the reliable engine); and llmcore could route reasoning
   models' `reasoning_content` away from the visible answer.
+
+- **2026-07-07 (cont.) — Darwin FULL tool support (user request; deep fix).**
+  Investigated why `/engine darwin` couldn't use tools on real tasks
+  (`du`/web-search) despite working on trivial ones. Root cause was a stack of
+  four compounding issues in llmcore's 8-phase cognitive cycle + wairu's
+  bridging: **(1)** llmcore's internal **VALIDATE** phase (an LLM safety-judge +
+  tool-registry check) **non-deterministically REJECTED legitimate tool calls**
+  ("rejected by validation"), starving the cycle of observations — but wairu
+  ALREADY governs every tool at its bridged handler (HITL approval, SF-1
+  moderation, F7 persona allowlist, F3 hooks), so that gate is redundant. wairu
+  now drives the cycle with **`skip_validation=True`** (llmcore `run_streaming`
+  already supported it; wairu just never passed it). **(2)** `_should_continue`
+  treated an empty `plan_steps_status` as "all steps completed" (`all([])`
+  vacuously True), halting after iteration 1 — fixed to require a non-empty
+  list. **(3)** OBSERVE truncated tool results to **500 chars** (a `du`/listing
+  overflows), so the model literally couldn't see the data — raised to 4000,
+  and the THINK history bound 1000→3000. **(4)** wairu's **grounded grace
+  synthesis**: when the cycle still exhausts its budget, the actual gathered
+  observations (`recent_history_summaries`) are passed explicitly to a
+  tool-less chat for a final answer — grounded in real data, not fabricated
+  (the earlier synthesis hallucinated by relying on empty session memory).
+  **Live-verified vs deepseek**: "disk usage per top dir of /av/data/repos" on
+  `--engine darwin` now returns a real per-directory size table (was a tool
+  echo / "directory does not exist"). llmcore `2 files` + wairu; +4 tests;
+  wairu 1976 passed, llmcore cognitive 104 passed, ruff clean. **Follow-up:**
+  expose `skip_validation` as a config knob for users who want llmcore's extra
+  VALIDATE safety layer on top of wairu's; the cycle still often needs the
+  grace pass rather than converging natively (model-dependent).
