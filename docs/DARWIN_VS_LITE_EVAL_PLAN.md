@@ -308,10 +308,13 @@ captured — see §9 — so cost is understated further; each Darwin iteration i
 | multi-step-tool | 100% | 100% | tie |
 
 **error-recovery** ("read a missing file; if absent, list the dir") is the
-multi-round tool task. Lite fails it on 2/5 models — deepseek leaks DSML markup
-(bug 3), gpt-5.4 stops after one round saying "I need one more tool call".
-Darwin's iterate-then-grace loop recovers on **all 5**. This is H2 confirmed:
-Darwin's value shows up precisely in multi-round / recover-and-continue work.
+multi-round tool task. Lite fails it on **3/5** models (40%): deepseek leaks
+DSML markup (bug 3), while gpt-5.4 and glm-5.2 both stop after one round
+announcing "I need one more tool call" / "Let me list what's there instead" and
+never take it (the single-shot stall). The two lite passes are kimi-k2.6 and
+qwen3. Darwin's iterate-then-grace loop recovers on **all 5**. This is H2
+confirmed: Darwin's value shows up precisely in multi-round / recover-and-continue
+work.
 
 ### By model (accuracy · mean latency)
 
