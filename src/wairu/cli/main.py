@@ -47,6 +47,24 @@ def _silence_third_party_progress_bars() -> None:
     ):
         os.environ.setdefault(var, val)
 
+    # sentence-transformers' encode() passes show_progress_bar=True EXPLICITLY
+    # (the "Batches" bar), i.e. disable=False, which overrides both TQDM_DISABLE
+    # and a partialmethod default — so wrap tqdm.__init__ to FORCE disable=True
+    # regardless of the caller, unless the user re-enabled bars via TQDM_DISABLE=0.
+    if os.environ.get("TQDM_DISABLE") not in (None, "", "0", "false", "False"):
+        try:
+            import tqdm as _tqdm
+
+            _orig_tqdm_init = _tqdm.std.tqdm.__init__
+
+            def _forced_disable_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                kwargs["disable"] = True
+                _orig_tqdm_init(self, *args, **kwargs)
+
+            _tqdm.std.tqdm.__init__ = _forced_disable_init  # type: ignore[assignment]
+        except Exception:  # pragma: no cover - defensive; tqdm shape may vary
+            pass
+
 
 _silence_third_party_progress_bars()
 
