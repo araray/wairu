@@ -107,6 +107,29 @@ the background, persist incrementally, resumable.
 
 ---
 
+## 4b. Bugs surfaced by the eval (a benefit in itself)
+
+Running the harness across real providers immediately exposed defects that the
+mock-based test suite never could. Two fixed, one documented:
+
+1. **llmcore `EpisodeType.TOOL_USE` doesn't exist** (FIXED, llmcore
+   `9d8c540`). The Darwin UPDATE phase recorded every iteration as
+   `EpisodeType.TOOL_USE`, but the enum has only THOUGHT/ACTION/OBSERVATION/
+   USER_INTERACTION/AGENT_REFLECTION → `AttributeError` swallowed by a broad
+   except → **no Darwin episode was ever written to episodic memory.** Now
+   records as `ACTION`. (Surfaced in the cap-3 debug log.)
+2. **kimi 400 on every tool turn** (FIXED, llmcore `ca0ce10`). Moonshot rejects
+   empty/null assistant content ("message … must not be empty"); a tool-calls
+   turn (no prose) and the spurious empty-text assistant message wairu stores
+   alongside a tool_calls-only response both tripped it. All 4 kimi *lite* tool
+   tasks 400'd. Fixed by padding empty assistant content to a single space.
+3. **deepseek-v4-pro leaks DSML tool-call markup on multi-round turns** (OPEN —
+   see §9). On the error_recovery task's 2nd round, deepseek emitted a tool
+   call as `<｜｜DSML｜｜tool_calls>…invoke name="list_dir"…>` **text** in
+   `message.content` instead of the structured `tool_calls` field.
+   `extract_tool_calls` reads only the structured field, so the markup fell
+   through as the final answer. Single-round deepseek tool tasks are fine.
+
 ## 5. Analysis
 
 Produce a results table and answer:
@@ -217,3 +240,27 @@ Grimoire→llmcore **ToolManager bridge** (`grimoire.bind.llmcore`, currently
 unused) so tools are runes, and (3) extending registry lookups to the other
 phases. The prompt-pack alone (piece 1) is the cheapest lever and the only one
 the eval needs.
+
+---
+
+## 9. Open follow-ups (feed the improvement plan)
+
+- **deepseek-v4-pro DSML tool-call leak** (bug 3, §4b). The deepseek provider
+  must parse text-format DSML tool calls (`<｜｜DSML｜｜tool_calls>…`) from
+  `message.content` as a fallback when the structured `tool_calls` field is
+  empty, map them to `ToolCall`, and strip the markup from displayed content.
+  Model-specific and format-fiddly → its own focused change with provider
+  tests. Until then, multi-round deepseek tool use can leak markup.
+- **Darwin over-tools / doesn't self-converge.** Early runs show Darwin
+  invoking tools on *no-tool* tasks (a git-knowledge question → 5 tool calls,
+  206s, answer only via grace) and rarely setting `final_answer` itself.
+  Prompt work (the §8 spell pack) is the first lever: a THINK/PLAN prompt that
+  answers directly when no tool is needed, plus a stronger convergence/stop
+  instruction.
+- **Darwin token capture.** `tokens_used` reads 0 for darwin turns (the
+  cognitive-cycle session's token stats aren't populated the way the lite
+  path's are), so cost comparison leans on latency + tool-call counts for now;
+  wiring darwin token accounting is a harness/llmcore follow-up.
+- **Raise trials to ≥2** for the final numbers — the matrix proved tractable
+  (darwin turns run 40–210s, not the feared 7 min, after the reduced iteration
+  budget + the EpisodeType fix).

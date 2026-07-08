@@ -360,18 +360,34 @@ def append_result(results_path: str, result: RunResult) -> None:
 
 
 def load_results(results_path: str) -> list[dict[str, Any]]:
-    p = Path(results_path)
-    if not p.exists():
-        return []
-    out = []
-    for line in p.read_text().splitlines():
-        line = line.strip()
-        if line:
+    """Load results from one or more (comma-separated) JSONL files.
+
+    De-duplicates by ``(task_id, engine, model_label, trial)`` keeping the
+    LAST occurrence, so a corrected re-run (appended later, or in a later
+    file) supersedes an earlier failed row.
+    """
+    latest: dict[tuple, dict[str, Any]] = {}
+    order: list[tuple] = []
+    for path in results_path.split(","):
+        path = path.strip()
+        if not path:
+            continue
+        p = Path(path)
+        if not p.exists():
+            continue
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
             try:
-                out.append(json.loads(line))
+                r = json.loads(line)
             except json.JSONDecodeError:
-                pass
-    return out
+                continue
+            key = (r.get("task_id"), r.get("engine"), r.get("model_label"), r.get("trial"))
+            if key not in latest:
+                order.append(key)
+            latest[key] = r
+    return [latest[k] for k in order]
 
 
 # ---------------------------------------------------------------------------
