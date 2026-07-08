@@ -1338,7 +1338,27 @@ class REPLSession:
             return None
 
     def _darwin_activity_approval(self, prompt: str) -> bool:
-        """Synchronous HITL prompt for llmcore's activity-fallback path."""
+        """Synchronous HITL prompt for llmcore's activity-fallback path.
+
+        llmcore's activity executor invokes this callback *synchronously* from
+        inside the running cognitive-cycle coroutine — i.e. on the event-loop
+        thread.  In the plain REPL that thread is free to block on
+        ``console.input()``.  Under the full-screen Textual TUI, however, stdin
+        is owned by Textual's input driver and this callback runs on the app's
+        event loop, so a blocking ``input()`` here would freeze the whole UI
+        (deadlock) with no way for the user to answer.  A modal cannot be
+        awaited from a synchronous on-loop callback either, so when a UI bridge
+        is attached we degrade fail-closed: surface the request as a system
+        message and deny the activity (consistent with the EOF/interrupt branch
+        below and :meth:`_repl_approve_tool`).
+        """
+        if self._ui is not None:
+            self._ui.system(
+                "[yellow]⚠ Darwin activity approval required but interactive "
+                "prompting is unavailable in the TUI — auto-denied:[/yellow]\n"
+                f"{prompt}"
+            )
+            return False
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.pause()
