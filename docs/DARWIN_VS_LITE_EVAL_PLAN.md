@@ -424,3 +424,29 @@ report no `termination_reason` (early text-answer path telemetry gap — file
 it); native `finish_tool` calls are rare (2/70 — models prefer the text
 contract; acceptable since both are in-cycle convergence); lite's
 error-recovery remains gated on the deepseek DSML provider fix (§9).
+
+## 12. Validation run — 2026-07-09b (fresh 140 runs, same config)
+
+Raw: `benchmarks/results/results_2026-07-09b_validation.jsonl`. Three-way:
+
+| Metric | 07-08 baseline | 07-09 re-run | 07-09b validation |
+|---|---|---|---|
+| Darwin accuracy | 97.1% | 100% | 98.6% |
+| Darwin latency | 87.0s | 75.2s | 69.7s |
+| Darwin tokens/turn | 0 (broken) | 10,503 | 11,635 |
+| Grace rescues | 26% | 0 | 0 |
+| In-cycle forced_finalize | — | 19% | 21% |
+| Native finish_tool | — | 3% | 7% |
+| Error-recovery (darwin/lite) | 100/40 | 100/20 | 90/30 |
+| Lite accuracy | 91.4% | 87.1% | 88.6% |
+
+**Stability verdict:** the post-overhaul gains REPRODUCE. Darwin holds a
+97–100% accuracy band at 70–75s (vs 87s baseline), with zero external
+rescues and honest ~7–8× token cost vs lite. The error-recovery edge
+(+60–70pts) is stable across all three datasets. Residuals: no-tool
+restraint wobbles (76.7–88.6% zero-tool, mean 0.33–0.57 calls — much better
+than the baseline's tool-for-17×23 behavior but prompt-tuning headroom
+remains); one darwin miss this run (glm-5.2 error_recovery trial); the
+`termination_reason` telemetry gap (~17% "(none)") persists on the early
+text-answer path; lite error-recovery stays low pending the deepseek DSML
+provider fix (§9).
