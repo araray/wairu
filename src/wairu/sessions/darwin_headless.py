@@ -16,32 +16,34 @@ exactly like the lite path.
 
 The turn returns a :class:`DarwinHeadlessResult` carrying the final answer
 plus per-turn diagnostics — iteration count, terminal mode
-(``converged`` / ``grace`` / ``fallback`` / ``error``), and the executed
+(``converged`` / ``forced`` / ``fallback`` / ``error``), and the executed
 tool calls — so ``-p --output-format json`` and the Darwin-vs-Lite
 benchmark can compare the two engines on equal footing.
 
-Terminal modes:
+Terminal modes (W5 — the historical ``grace`` mode is RETIRED: llmcore's
+in-cycle forced finalize + synthesis fallback guarantee an answer on every
+forced path, so wairu no longer synthesizes one itself; the mapping lives
+in :func:`~wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`):
 
 ``converged``
-    The cycle set ``EnhancedAgentState.final_answer`` itself (the healthy
-    path — the SAME field ``run()`` returns and the fly path reads).
-``grace``
-    The cycle exhausted its iteration budget without a final answer, so a
-    GROUNDED grace pass synthesized one from the ACTUAL tool observations it
-    gathered (never a blind synthesis — that hallucinates).
+    The cycle converged natively (finish tool / final-answer text / plan
+    complete) and set ``EnhancedAgentState.final_answer`` — the SAME field
+    ``run()`` returns and the fly path reads.
+``forced``
+    The cycle forced an answer at the budget edge (forced finalize /
+    synthesis fallback / max-iterations synthesis) — an answer exists, it
+    just was not a native convergence.
 ``fallback``
-    No answer and nothing to ground a grace pass on; the caller should fall
-    back to the lite engine.
+    No answer (approval pause, update-stop, or an unknown reason); the
+    caller should fall back to the lite engine.
 ``error``
-    The stream raised before producing anything.
+    The stream raised (or the cycle aborted) before producing an answer.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
@@ -56,7 +58,8 @@ class DarwinHeadlessResult:
         response: The final answer text (empty when ``terminal_mode`` is
             ``fallback``/``error`` — the caller then runs the lite path).
         iterations: Highest Darwin iteration number observed in the stream.
-        terminal_mode: ``converged`` | ``grace`` | ``fallback`` | ``error``.
+        terminal_mode: ``converged`` | ``forced`` | ``fallback`` | ``error``
+            (W5 — ``grace`` retired; see the module docstring).
         tool_calls: ``[{"name", "approved", "ok"}]`` for each tool the cycle
             invoked through the bridged handler (same shape the lite path's
             ``_summarize_tool_calls`` emits).
@@ -130,6 +133,7 @@ async def run_headless_darwin_turn(
         register_plugin_tools,
         stream_cognitive_updates,
         streaming_available,
+        terminal_mode_from_termination_reason,
     )
 
     factory = getattr(llmcore, "create_enhanced_agent_manager", None)
@@ -195,6 +199,7 @@ async def run_headless_darwin_turn(
 
     iterations = 0
     final_error: Optional[str] = None
+    final_reason: Optional[str] = None
     try:
         async for update in stream_cognitive_updates(
             manager,
@@ -210,6 +215,7 @@ async def run_headless_darwin_turn(
             iterations = max(iterations, int(update.get("darwin_iteration", 0) or 0))
             if update.get("is_final"):
                 final_error = update.get("error")
+                final_reason = update.get("termination_reason") or final_reason
     except Exception as e:
         logger.warning("Headless Darwin stream failed: %s", e)
         return DarwinHeadlessResult(
@@ -220,36 +226,31 @@ async def run_headless_darwin_turn(
             error=str(e),
         )
 
+    # W5: map WHY the run stopped (the final update's termination_reason,
+    # else the state's) to the terminal mode.  The cycle guarantees an
+    # answer on forced paths, so an empty answer degrades the mode to
+    # fallback/error — never a wairu-side synthesis (grace is retired).
+    reason = getattr(state, "termination_reason", None) or final_reason
+    mode = terminal_mode_from_termination_reason(reason)
     answer = (getattr(state, "final_answer", None) or "").strip()
     if answer:
         return DarwinHeadlessResult(
             response=answer,
             iterations=iterations,
-            terminal_mode="converged",
+            terminal_mode=mode if mode in ("converged", "forced") else "converged",
             tool_calls=executed,
             error=final_error,
         )
 
-    grounded = await _grace_synthesize(
-        llmcore=llmcore,
-        goal=prompt,
-        state=state,
-        provider=provider,
-        model=model,
+    logger.info(
+        "Headless Darwin produced no answer (termination_reason=%s, mode=%s)",
+        reason,
+        mode,
     )
-    if grounded:
-        return DarwinHeadlessResult(
-            response=grounded,
-            iterations=iterations,
-            terminal_mode="grace",
-            tool_calls=executed,
-            error=final_error,
-        )
-
     return DarwinHeadlessResult(
         response="",
         iterations=iterations,
-        terminal_mode="fallback",
+        terminal_mode="error" if mode == "error" else "fallback",
         tool_calls=executed,
         error=final_error,
     )
@@ -266,62 +267,6 @@ async def _invoke_policy_approval(
     except Exception as e:
         logger.warning("Approval policy raised (%s) — denying tool", e)
         return False
-
-
-async def _grace_synthesize(
-    *,
-    llmcore: Any,
-    goal: str,
-    state: Any,
-    provider: Optional[str],
-    model: Optional[str],
-) -> Optional[str]:
-    """Grounded grace answer when a Darwin run exhausts its budget.
-
-    Mirrors :meth:`wairu.repl.session.REPLSession._grace_synthesize_darwin`:
-    pass the run's ACTUAL gathered tool observations to a fresh, tool-less
-    chat and ask for a direct final answer from that data only.  Returns
-    ``None`` when there is nothing to ground on or the call fails.
-    """
-    try:
-        summaries = state.recent_history_summaries(
-            max_iterations=50,
-            max_observation_chars=4000,
-            max_tool_result_chars=4000,
-            max_argument_chars=400,
-            max_items=50,
-        )
-    except Exception as e:
-        logger.debug("Darwin grace: could not read history: %s", e)
-        return None
-    if not summaries:
-        return None
-    observations = json.dumps(summaries, ensure_ascii=False)[:16000]
-    prompt = (
-        "You were answering this request:\n"
-        f"{goal}\n\n"
-        "Here is exactly what your tools returned (JSON of your recent "
-        f"iterations):\n{observations}\n\n"
-        "Give the user a direct, complete final answer using ONLY these "
-        "results. Do not call any tools. If the results are incomplete, "
-        "answer with what they show and note briefly what is missing."
-    )
-    try:
-        response = await llmcore.chat(
-            message=prompt,
-            session_id=f"headless-darwin-grace-{uuid.uuid4().hex[:8]}",
-            provider_name=provider,
-            model_name=model,
-            enable_rag=False,
-        )
-        if hasattr(response, "__aiter__"):
-            text = "".join([chunk async for chunk in response])
-        else:
-            text = str(response)
-        return (text or "").strip() or None
-    except Exception as e:
-        logger.warning("Darwin grace synthesis failed: %s", e)
-        return None
 
 
 __all__ = ["DarwinHeadlessResult", "run_headless_darwin_turn"]

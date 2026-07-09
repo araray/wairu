@@ -106,7 +106,7 @@ def normalize_streaming_update(update: Any) -> dict[str, Any]:
         ``progress``, ``status``, ``is_final``, ``message``, ``phase``,
         ``action``, ``action_args``, ``observation``, ``plan_step``,
         ``step_completed``, ``error``, ``tokens_used``, ``duration_ms``,
-        ``stop_reason``.
+        ``stop_reason``, ``termination_reason``.
     """
     action = _first_attr(update, "action", "action_name")
     action_args = _first_attr(update, "action_args", "action_summary")
@@ -114,6 +114,10 @@ def normalize_streaming_update(update: Any) -> dict[str, Any]:
     phase = _first_attr(update, "phase", "current_phase")
     error = getattr(update, "error", None)
     stop_reason = getattr(update, "stop_reason", None)
+    # W5: llmcore ≥0.52 stamps WHY the run stopped on the final update
+    # (finish_tool / forced_finalize / …); stop_reason mirrors it on final
+    # updates, so fall back to it for older shapes.
+    termination_reason = getattr(update, "termination_reason", None)
     plan_step = getattr(update, "plan_step", None)
 
     def _int(value: Any) -> int:
@@ -145,7 +149,47 @@ def normalize_streaming_update(update: Any) -> dict[str, Any]:
         "tokens_used": _int(getattr(update, "tokens_used", 0)),
         "duration_ms": _float(getattr(update, "duration_ms", 0.0)),
         "stop_reason": str(stop_reason) if stop_reason else None,
+        "termination_reason": str(termination_reason) if termination_reason else None,
     }
+
+
+#: W5 — termination_reason → wairu terminal mode (the "grace" mode is
+#: retired: llmcore's in-cycle forced finalize + synthesis fallback
+#: guarantee an answer on every forced path, so wairu no longer synthesizes
+#: one itself).
+_TERMINAL_MODE_BY_REASON: dict[str, str] = {
+    # Native / healthy convergence.
+    "finish_tool": "converged",
+    "final_answer_text": "converged",
+    "plan_complete": "converged",
+    # The cycle forced an answer at the budget edge — an answer EXISTS.
+    "forced_finalize": "forced",
+    "synthesis_fallback": "forced",
+    "max_iterations": "forced",
+    # Hard error aborted the run.
+    "error": "error",
+}
+
+
+def terminal_mode_from_termination_reason(reason: Any) -> str:
+    """Map an llmcore ``termination_reason`` to wairu's terminal mode (W5).
+
+    ``converged`` (finish_tool / final_answer_text / plan_complete),
+    ``forced`` (forced_finalize / synthesis_fallback / max_iterations —
+    the cycle guarantees an answer on these paths), ``error``, and the
+    defensive ``fallback`` for unknown/missing reasons (including
+    ``human_approval_required`` / ``update_stopped`` / ``circuit_breaker``
+    pauses, where the caller decides what to do next).  The historical
+    ``grace`` mode is retired.
+
+    Args:
+        reason: The ``termination_reason`` string (or enum; ``None`` ok).
+
+    Returns:
+        One of ``"converged"`` | ``"forced"`` | ``"error"`` | ``"fallback"``.
+    """
+    text = str(getattr(reason, "value", reason) or "").strip().lower()
+    return _TERMINAL_MODE_BY_REASON.get(text, "fallback")
 
 
 # ---------------------------------------------------------------------------
@@ -603,5 +647,6 @@ __all__ = [
     "register_plugin_tools",
     "stream_cognitive_updates",
     "streaming_available",
+    "terminal_mode_from_termination_reason",
     "upsert_darwin_tool",
 ]

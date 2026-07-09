@@ -492,12 +492,18 @@ async def _run_headless_darwin(
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
+    JSON output carries ``terminal_mode`` — one of ``converged`` (native
+    convergence), ``forced`` (the cycle forced an answer at the budget
+    edge), ``fallback``, or ``error`` (W5: the historical ``grace`` mode is
+    retired — llmcore's in-cycle forced finalize guarantees an answer on
+    forced paths, so wairu no longer synthesizes one).
+
     Returns:
-        ``(handled, exit_code)``.  ``handled`` is ``True`` when the darwin run
-        produced an answer (or an error worth surfacing) and output was
-        printed — the caller returns ``exit_code`` immediately.  ``False``
-        means the run yielded nothing (terminal_mode ``fallback``); the caller
-        drops through to the lite path so the turn still answers.
+        ``(handled, exit_code)``.  ``handled`` is ``True`` when the darwin
+        run produced an answer and output was printed — the caller returns
+        ``exit_code`` immediately.  ``False`` means the run yielded no
+        answer (terminal_mode ``fallback``/``error``); the caller drops
+        through to the lite path so the turn still answers.
     """
     from wairu.repl.session import clean_assistant_text
     from wairu.sessions.darwin_headless import run_headless_darwin_turn
@@ -548,8 +554,9 @@ async def _run_headless_darwin(
         logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
         return False, EXIT_OK
 
-    if result.terminal_mode in ("fallback",) and not result.response:
-        # Nothing to show — let the caller run the lite path instead.
+    if result.terminal_mode in ("fallback", "error") and not result.response:
+        # Nothing to show — let the caller run the lite path instead (W5:
+        # matches the REPL invariant; an error WITH an answer still prints).
         return False, EXIT_OK
 
     response = clean_assistant_text(result.response)

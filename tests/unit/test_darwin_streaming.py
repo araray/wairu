@@ -960,44 +960,40 @@ class TestReplDarwinRouting:
         assert response is None
         session._llmcore.chat.assert_not_awaited()
 
-    async def test_no_final_answer_grace_synthesizes_from_observations(self):
-        """When the cycle exhausts its budget WITH gathered observations, wairu
-        forces a grounded grace answer from those real observations (passed
-        explicitly to a tool-less chat) rather than leaving the user with
-        nothing.  The synthesis must actually be called with the observations."""
+    async def test_forced_finalize_answer_is_returned_without_grace(self):
+        """W5 invariant: the cycle GUARANTEES an answer on forced paths
+        (in-loop forced finalize / synthesis fallback), so wairu returns
+        ``state.final_answer`` directly — the grace-synthesis crutch is
+        retired and NO extra chat call is ever made from the darwin path."""
         session = make_repl_session(repl_routing=True, repl_max_iterations=3)
         cycle = FakeCycle(
-            [make_update(is_final=True, status="incomplete", message="Executed du")],
-            final_answer=None,
+            [
+                make_update(
+                    is_final=True,
+                    status="incomplete",
+                    message="Executed du",
+                    termination_reason="forced_finalize",
+                )
+            ],
+            final_answer="av-brain is the largest at 51G.",
         )
-        # The FakeCycle sets grounded observations on the state so grace fires.
-        cycle.grace_summaries = [{"observation": "du: 51G av-brain, 9G Tela"}]
-
-        async def _run_streaming(**kwargs):
-            state = kwargs.get("agent_state")
-            if state is not None:
-                # real EnhancedAgentState.recent_history_summaries is patched below
-                state._test_summaries = cycle.grace_summaries
-            for u in cycle.updates:
-                yield u
-
-        cycle.run_streaming = _run_streaming  # type: ignore[assignment]
         manager = make_darwin_manager(cycle)
         session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
-        session._llmcore.chat = AsyncMock(return_value="av-brain is the largest at 51G.")
+        session._llmcore.chat = AsyncMock(return_value="should never be used")
 
-        with patch(
-            "llmcore.agents.cognitive.models.EnhancedAgentState.recent_history_summaries",
-            lambda self, **kw: getattr(self, "_test_summaries", []),
-        ):
-            response = await session._maybe_run_darwin_turn("disk usage of the repos")
+        response = await session._maybe_run_darwin_turn("disk usage of the repos")
 
         assert response == "av-brain is the largest at 51G."
-        assert "Executed" not in response
-        session._llmcore.chat.assert_awaited_once()
-        # The synthesis prompt must carry the real observations (grounding).
-        sent = session._llmcore.chat.await_args.kwargs.get("message", "")
-        assert "av-brain" in sent
+        # Grace is retired: no wairu-side synthesis chat, ever.
+        session._llmcore.chat.assert_not_awaited()
+
+    async def test_grace_synthesis_is_retired(self):
+        """The byte-identical grace helpers are deleted from both surfaces."""
+        from wairu.repl.session import REPLSession
+        from wairu.sessions import darwin_headless
+
+        assert not hasattr(REPLSession, "_grace_synthesize_darwin")
+        assert not hasattr(darwin_headless, "_grace_synthesize")
 
     async def test_factory_failure_marks_unavailable(self):
         session = make_repl_session(repl_routing=True)
@@ -1210,3 +1206,60 @@ class TestFormatDarwinStreamLine:
         from wairu.tui.components import format_darwin_stream_line
 
         assert format_darwin_stream_line({}) is None
+
+
+# ---------------------------------------------------------------------------
+# W5 — terminal_mode_from_termination_reason
+# ---------------------------------------------------------------------------
+
+
+class TestTerminalModeMapping:
+    """W5: llmcore termination_reason → wairu terminal mode (grace retired)."""
+
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [
+            ("finish_tool", "converged"),
+            ("final_answer_text", "converged"),
+            ("plan_complete", "converged"),
+            ("forced_finalize", "forced"),
+            ("synthesis_fallback", "forced"),
+            ("max_iterations", "forced"),
+            ("error", "error"),
+            ("human_approval_required", "fallback"),
+            ("update_stopped", "fallback"),
+            ("circuit_breaker", "fallback"),
+            ("something_new", "fallback"),
+            (None, "fallback"),
+            ("", "fallback"),
+        ],
+    )
+    def test_mapping(self, reason, expected):
+        from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
+
+        assert terminal_mode_from_termination_reason(reason) == expected
+
+    def test_enum_values_accepted(self):
+        from llmcore.agents.cognitive.models import TerminationReason
+
+        from wairu.sessions.darwin_stream import terminal_mode_from_termination_reason
+
+        assert terminal_mode_from_termination_reason(TerminationReason.FINISH_TOOL) == (
+            "converged"
+        )
+        assert terminal_mode_from_termination_reason(
+            TerminationReason.FORCED_FINALIZE
+        ) == "forced"
+
+    def test_grace_mode_is_gone(self):
+        """No reason maps to the retired 'grace' terminal mode."""
+        from wairu.sessions.darwin_stream import _TERMINAL_MODE_BY_REASON
+
+        assert "grace" not in _TERMINAL_MODE_BY_REASON.values()
+
+    def test_normalize_carries_termination_reason(self):
+        update = make_update(is_final=True, termination_reason="forced_finalize")
+        normalized = normalize_streaming_update(update)
+        assert normalized["termination_reason"] == "forced_finalize"
+        # Older update shapes without the field normalize to None.
+        assert normalize_streaming_update(make_update())["termination_reason"] is None

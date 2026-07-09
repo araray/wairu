@@ -40,6 +40,20 @@ contracts (Phase 3 of the Darwin/Grimoire overhaul).
   every Darwin surface.
 
 ### Changed
+- **Darwin terminal modes (JSON enum change):** the ``grace`` terminal
+  mode is RETIRED (W5) — llmcore's in-cycle forced finalize + synthesis
+  fallback now guarantee an answer on every forced path, so wairu's
+  grounded grace-synthesis crutch (`_grace_synthesize_darwin` /
+  `_grace_synthesize`) is deleted. `wairu -p --engine darwin
+  --output-format json` reports `terminal_mode` as one of `converged`
+  (native convergence: finish tool / final-answer text / plan complete),
+  `forced` (NEW: forced finalize / synthesis fallback / max-iterations
+  synthesis), `fallback`, or `error`, mapped from llmcore's
+  `termination_reason` by
+  `wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`.
+  The REPL's falling-back-to-lite notice now fires only for the
+  `fallback`/`error` modes with an empty answer; headless drops through
+  to the lite engine on answerless `fallback`/`error` runs.
 - **Fly approval order (behavior change):** on the fly Darwin path,
   HITL approval used to be the FIRST gate; it now runs AFTER the
   `pre_tool` hook and moderation, so a hook-vetoed or moderation-blocked

@@ -1279,11 +1279,22 @@ class REPLSession:
         dedicated llmcore session id.  Live one-line phase/action/
         observation entries print as iterations land.
 
+        W5: the cycle itself guarantees an answer on forced paths (in-loop
+        forced finalize + synthesis fallback), so wairu's grace-synthesis
+        crutch is retired — an answerless run maps its
+        ``termination_reason`` through
+        :func:`~wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`
+        and only the ``fallback``/``error`` modes surface the
+        falling-back-to-lite notice.
+
         Returns:
             The final answer text, or ``None`` when the run produced no
             final answer (caller falls back to the normal chat path).
         """
-        from wairu.sessions.darwin_stream import stream_cognitive_updates
+        from wairu.sessions.darwin_stream import (
+            stream_cognitive_updates,
+            terminal_mode_from_termination_reason,
+        )
 
         section = self._wairu_config_section("darwin")
         # [wairu.darwin] skip_validation (default True): bypass llmcore's
@@ -1311,6 +1322,7 @@ class REPLSession:
         else:
             console.print(f"[dim]{note} → darwin engine[/dim]")
         final_error: Optional[str] = None
+        final_reason: Optional[str] = None
         async for update in stream_cognitive_updates(
             manager,
             agent_state=state,
@@ -1330,6 +1342,7 @@ class REPLSession:
                     console.print(line)
             if update.get("is_final"):
                 final_error = update.get("error")
+                final_reason = update.get("termination_reason") or final_reason
 
         # The cycle's synthesized answer lives on EnhancedAgentState.final_answer
         # — the SAME field llmcore's run() returns and the fly path reads.  The
@@ -1344,83 +1357,30 @@ class REPLSession:
         if final_error and not getattr(state, "is_finished", False):
             logger.warning(f"Darwin turn ended with error: {final_error}")
 
-        # The cycle ran but did not synthesize a final answer (it kept acting
-        # until the iteration budget ran out).  Force a GROUNDED grace answer
-        # from the ACTUAL tool observations it gathered — passed explicitly, so
-        # the model answers from real data (unlike a blind synthesis, which
-        # hallucinates).  Only if that yields nothing do we fall back to lite.
-        grounded = await self._grace_synthesize_darwin(message, state)
-        if grounded:
-            return grounded
-
-        note = (
-            "[yellow]⚠ The Darwin engine did not reach a final answer for this "
-            "turn; answering with the standard engine instead.[/yellow]"
+        # No answer: since llmcore's in-cycle forced-finalize + synthesis
+        # fallback guarantee one on every forced path, this only happens on
+        # hard errors, approval pauses, or defensive unknowns.  Map the
+        # termination reason and surface the lite-fallback notice only for
+        # the fallback/error modes (an answerless converged/forced exit is a
+        # cycle bug — log it, fall back silently).
+        reason = getattr(state, "termination_reason", None) or final_reason
+        mode = terminal_mode_from_termination_reason(reason)
+        logger.info(
+            "Darwin turn produced no final answer (termination_reason=%s, "
+            "mode=%s); falling back to lite chat",
+            reason,
+            mode,
         )
-        logger.info("Darwin turn produced no final answer; falling back to lite chat")
-        if self._ui is not None:
-            self._ui.system(note)
-        else:
-            console.print(note)
-        return None
-
-    async def _grace_synthesize_darwin(self, goal: str, state: Any) -> Optional[str]:
-        """Grounded grace answer when a Darwin run exhausts its budget.
-
-        Passes the run's ACTUAL gathered tool observations to a fresh, tool-less
-        chat and asks for a direct final answer from that data only.  Grounding
-        the prompt in the real observations (rather than relying on session
-        memory) is what keeps this from fabricating.  Returns ``None`` when
-        there are no observations to ground on or the call fails, so the caller
-        falls back to the lite path.
-        """
-        if self._llmcore is None:
-            return None
-        try:
-            summaries = state.recent_history_summaries(
-                max_iterations=50,
-                max_observation_chars=4000,
-                max_tool_result_chars=4000,
-                max_argument_chars=400,
-                max_items=50,
+        if mode in ("fallback", "error"):
+            note = (
+                "[yellow]⚠ The Darwin engine did not reach a final answer for "
+                "this turn; answering with the standard engine instead.[/yellow]"
             )
-        except Exception as e:
-            logger.debug(f"Darwin grace: could not read history: {e}")
-            return None
-        if not summaries:
-            return None
-        observations = json.dumps(summaries, ensure_ascii=False)[:16000]
-        prompt = (
-            "You were answering this request:\n"
-            f"{goal}\n\n"
-            "Here is exactly what your tools returned (JSON of your recent "
-            f"iterations):\n{observations}\n\n"
-            "Give the user a direct, complete final answer using ONLY these "
-            "results. Do not call any tools. If the results are incomplete, "
-            "answer with what they show and note briefly what is missing."
-        )
-        try:
             if self._ui is not None:
-                self._ui.system("[dim]synthesizing answer from tool results…[/dim]")
+                self._ui.system(note)
             else:
-                console.print("[dim]synthesizing answer from tool results…[/dim]")
-            import uuid
-
-            response = await self._llmcore.chat(
-                message=prompt,
-                session_id=f"repl-darwin-grace-{uuid.uuid4().hex[:8]}",
-                provider_name=self.provider,
-                model_name=self.model,
-                enable_rag=False,
-            )
-            if hasattr(response, "__aiter__"):
-                text = "".join([c async for c in response])
-            else:
-                text = str(response)
-            return (text or "").strip() or None
-        except Exception as e:
-            logger.warning(f"Darwin grace synthesis failed: {e}")
-            return None
+                console.print(note)
+        return None
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.
@@ -2127,7 +2087,6 @@ class REPLSession:
         resumes with real prior context.  Old-format files (without
         ``llmcore_session_id``) restore counters only, exactly as before.
         """
-        import json
 
         session_file = self._session_dir / f"{self.session_id}.json"
 
@@ -2236,7 +2195,6 @@ class REPLSession:
         only records which llmcore session to re-attach to plus lightweight
         display metadata.
         """
-        import json
 
         session_file = self._session_dir / f"{self.session_id}.json"
 
