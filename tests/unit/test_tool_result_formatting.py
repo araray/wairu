@@ -17,6 +17,7 @@ import json
 
 from wairu.sessions.tool_dispatch import (
     _format_result_value,
+    default_tool_results_continuation,
     format_tool_results_as_message,
 )
 
@@ -150,7 +151,9 @@ class TestFormatToolResultsAsMessage:
                 },
             }
         ]
-        msg = format_tool_results_as_message(results)
+        msg = format_tool_results_as_message(
+            results, continuation=default_tool_results_continuation()
+        )
 
         assert "=== run_command executed successfully ===" in msg
         assert "file1.py" in msg
@@ -206,11 +209,30 @@ class TestFormatToolResultsAsMessage:
         assert "=== read_file executed successfully ===" in msg
         assert "import os" in msg
 
-    def test_continuation_prompt_always_present(self):
-        """The continuation instructions must always be at the end."""
-        msg = format_tool_results_as_message([])
+    def test_threaded_continuation_lands_at_the_end(self):
+        """The caller-threaded continuation must be appended verbatim (W2:
+        the formatter no longer hard-appends a fly-flavored constant — the
+        dispatcher threads its ONE resolved continuation to both paths)."""
+        continuation = default_tool_results_continuation()
+        msg = format_tool_results_as_message([], continuation=continuation)
+        assert msg.endswith(continuation)
         assert "GOAL_COMPLETE" in msg
         assert "NEEDS_ESCALATION" in msg
+
+    def test_no_continuation_by_default(self):
+        """Bare formatting appends nothing when no continuation is given."""
+        assert format_tool_results_as_message([]) == ""
+        results = [
+            {
+                "tool_name": "run_command",
+                "call_id": "call_0",
+                "success": True,
+                "result": {"returncode": 0, "stdout": "x", "stderr": ""},
+            }
+        ]
+        msg = format_tool_results_as_message(results)
+        assert "GOAL_COMPLETE" not in msg
+        assert msg.rstrip() == msg  # no dangling separator
 
     def test_no_nested_json_for_commands(self):
         """Command results must NOT contain nested JSON keys.

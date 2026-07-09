@@ -53,6 +53,24 @@ def _strip_think_blocks(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
 
+def _tools_approved_augmentation(session: Any, approved: list[str]) -> str:
+    """Render the post-approval retry augmentation (W2, one helper).
+
+    Replaces the two duplicated inline strings: the
+    ``wairu/fly/retry_tools_approved`` spell is rendered through the
+    session's shared runtime (honoring a user overlay) with the
+    comma-joined approved tool names.
+    """
+    runtime = getattr(session, "grimoire_runtime", None)
+    if runtime is None:
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+
+        runtime = bundled_runtime()
+    return runtime.render(
+        "wairu/fly/retry_tools_approved", approved_tools=", ".join(approved)
+    )
+
+
 def fly_command(
     goal: str,
     config: Optional[Path] = None,
@@ -453,8 +471,14 @@ async def _run_autonomous(
 
                 # Only the DDS-03 [wairu.solver.summarize] policy (C-2) is
                 # forwarded — see _solver_setup_from_config for why the rest
-                # of [wairu.solver] must not be.
-                solver = create_solver(strategy, config=solver_config)
+                # of [wairu.solver] must not be.  The session's Grimoire
+                # runtime rides along so solver correctives honor a user
+                # overlay (W2).
+                solver = create_solver(
+                    strategy,
+                    config=solver_config,
+                    grimoire_runtime=getattr(session, "grimoire_runtime", None),
+                )
                 solver_state = await solver.prepare(goal)
                 console.print(f"[dim]Solver strategy: {solver.mode.value}[/dim]")
             except Exception as e:
@@ -757,12 +781,7 @@ async def _run_autonomous(
                                     ]
                                     if approved:
                                         _tool_retry_augmentation = (
-                                            "IMPORTANT: The following tools have been "
-                                            "approved and are now available for use: "
-                                            + ", ".join(approved)
-                                            + ". Call the appropriate tool to proceed "
-                                            "with the goal. Do NOT merely describe "
-                                            "what you would do — invoke the tool."
+                                            _tools_approved_augmentation(session, approved)
                                         )
                                 if state_mgr is not None:
                                     await _checkpoint_autonomous_state(
@@ -1309,13 +1328,8 @@ async def _run_darwin_streaming_loop(
                             if pa["tool_name"] in session._approved_tools
                         ]
                         if approved:
-                            prompt_augmentation = (
-                                "IMPORTANT: The following tools have been "
-                                "approved and are now available for use: "
-                                + ", ".join(approved)
-                                + ". Call the appropriate tool to proceed "
-                                "with the goal. Do NOT merely describe "
-                                "what you would do — invoke the tool."
+                            prompt_augmentation = _tools_approved_augmentation(
+                                session, approved
                             )
                     if state_mgr is not None:
                         await _checkpoint_autonomous_state(

@@ -54,20 +54,6 @@ EXIT_PROVIDER_UNAVAILABLE = 3
 #: Valid values for ``--output-format``.
 OUTPUT_FORMATS: tuple[str, ...] = ("text", "json")
 
-HEADLESS_SYSTEM_PROMPT = (
-    "You are Wairu, an AI coding assistant running in non-interactive "
-    "(headless) mode. Complete the user's request in a single turn. "
-    "Use a tool ONLY when the task needs information you do not have or an "
-    "action on the files, system, or web (reading/writing files, running "
-    "commands, searching, fetching URLs). Answer directly from your own "
-    "knowledge for anything you already know — arithmetic, general facts, "
-    "explanations, code you can write from memory — never call a tool to "
-    "compute or recall something you can answer yourself. There is no human "
-    "available for follow-up questions: state any assumptions explicitly and "
-    "produce your best complete answer."
-)
-
-
 #: Valid values for ``--engine`` in headless mode.
 ENGINES: tuple[str, ...] = ("lite", "darwin", "auto")
 
@@ -344,15 +330,14 @@ async def _run_headless(
             # Answer the user directly with the tool results — the default
             # fly continuation ("...say GOAL_COMPLETE") makes some models emit
             # ONLY the completion token instead of the actual answer.
-            continuation_instruction=(
-                "Use the tool results above to answer the user's request "
-                "directly and completely. If you need another tool, call it."
+            continuation_instruction=runtime.render(
+                "wairu/turn/continuation_direct_answer"
             ),
         )
 
         try:
             turn = await dispatcher.run_turn(
-                prompt, _build_system_prompt(tools), attachments=attachments
+                prompt, _build_system_prompt(runtime, tools), attachments=attachments
             )
         except Exception as e:
             logger.exception("Headless turn failed")
@@ -585,18 +570,24 @@ async def _load_tools(
         return None, []
 
 
-def _build_system_prompt(tools: list[Any]) -> str:
-    """Build the headless system prompt, including the tool list block."""
+def _build_system_prompt(runtime: Any, tools: list[Any]) -> str:
+    """Build the headless system prompt, including the tool list block.
+
+    The base text is the ``wairu/headless/system`` spell rendered through
+    the shared runtime (W2 — a user overlay can override it); the dynamic
+    tool block stays code-composed so an overlay can never silently drop it.
+    """
+    base = runtime.render_system("wairu/headless/system")
     if tools:
         try:
             from wairu.plugins.registry import format_tools_for_prompt
 
             block = format_tools_for_prompt(tools)
             if block:
-                return f"{HEADLESS_SYSTEM_PROMPT}\n\n{block}"
+                return f"{base}\n\n{block}"
         except Exception as e:
             logger.debug("Headless tool-prompt build failed: %s", e)
-    return HEADLESS_SYSTEM_PROMPT
+    return base
 
 
 def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:

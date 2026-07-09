@@ -92,16 +92,24 @@ TokenCallback = Callable[[str], Any]
 # ``"success"``, ``"error"``, ``"denied"``.  Sync or async.
 ToolActivityCallback = Callable[[str, dict[str, Any], str], Any]
 
-#: Continuation instruction of the tool-results feedback turn.  Appended to
-#: the flattened text block on the legacy path
-#: (:func:`format_tool_results_as_message`), and sent as the follow-up
-#: user message when results travel as native tool-role messages (R-2).
-TOOL_RESULTS_CONTINUATION = (
-    "Analyze the tool output above and continue working toward the goal. "
-    "If you need to use more tools, call the appropriate tool. "
-    "If the goal is complete, say GOAL_COMPLETE. "
-    "If you need human input, say NEEDS_ESCALATION: <reason>."
-)
+def default_tool_results_continuation() -> str:
+    """The default (autonomous/fly) tool-results continuation instruction.
+
+    Rendered from the ``wairu/fly/continuation_tool_results`` spell of the
+    bundled pack with the control tokens from :mod:`wairu.sessions.signals`
+    (W2 — the old ``TOOL_RESULTS_CONTINUATION`` constant is retired).  Used
+    when a dispatcher is constructed without an explicit
+    ``continuation_instruction``; session surfaces pass their own render
+    (which honors a user overlay).
+    """
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions import signals
+
+    return bundled_runtime().render(
+        "wairu/fly/continuation_tool_results",
+        goal_complete_token=signals.GOAL_COMPLETE,
+        needs_escalation_token=signals.NEEDS_ESCALATION,
+    )
 
 #: F7: error returned when a tool call is blocked by the active persona's
 #: tool allowlist.  Enforced at EXECUTION (not just advertisement): the tool
@@ -544,6 +552,7 @@ async def _run_tool_invocation(
 
 def format_tool_results_as_message(
     tool_results: list[dict[str, Any]],
+    continuation: Optional[str] = None,
 ) -> str:
     """Format tool execution results into a user-message string.
 
@@ -556,6 +565,12 @@ def format_tool_results_as_message(
         tool_results: List of dicts, each with ``tool_name``,
             ``call_id``, ``success``, ``result``, and optionally
             ``error``.
+        continuation: The continuation instruction appended after the
+            results block.  The dispatcher ALWAYS threads its resolved
+            continuation here so the legacy text path carries the exact
+            same instruction as the native tool-role path (risk register
+            #4 — no unconditional constant append).  ``None`` appends
+            nothing (bare formatting).
 
     Returns:
         Formatted string describing all tool results.
@@ -580,7 +595,10 @@ def format_tool_results_as_message(
 
         parts.append("")  # blank line separator
 
-    parts.append(TOOL_RESULTS_CONTINUATION)
+    if continuation is not None:
+        parts.append(continuation)
+    elif parts:
+        parts.pop()  # drop the trailing blank-line separator
 
     return "\n".join(parts)
 
@@ -839,12 +857,19 @@ class ToolDispatcher:
         continuation_instruction: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
-        # The instruction appended to the tool-results feedback turn.  The
-        # default (fly/autonomous) tells the agent to emit GOAL_COMPLETE /
-        # NEEDS_ESCALATION so the loop can detect completion; interactive
-        # callers pass a plainer one so the model just answers the user
-        # instead of narrating goal-completion scaffolding.
-        self._continuation = continuation_instruction or TOOL_RESULTS_CONTINUATION
+        # The instruction of the tool-results feedback turn, resolved ONCE
+        # at construction and threaded to BOTH feedback paths (native
+        # tool-role follow-up message AND the legacy flattened text block).
+        # Session surfaces pass their runtime's render: fly passes
+        # "wairu/fly/continuation_tool_results" (GOAL_COMPLETE /
+        # NEEDS_ESCALATION completion scaffolding), REPL/headless pass
+        # "wairu/turn/continuation_direct_answer" (answer directly).  The
+        # default renders the fly spell from the bundled pack.
+        self._continuation = (
+            continuation_instruction
+            if continuation_instruction is not None
+            else default_tool_results_continuation()
+        )
         # C-1: windowed mode requires an llmcore session with NO stored
         # history — llmcore's load_or_create_session otherwise loads any
         # session persisted under this id (e.g. by a pre-windowing run via
@@ -1221,10 +1246,19 @@ class ToolDispatcher:
                     # C-1: the bounded history replays the flattened text form
                     # (never orphan tool-role messages), so tool output still
                     # counts toward the window exactly as on the legacy path.
-                    window_record_text=format_tool_results_as_message(round_results),
+                    window_record_text=format_tool_results_as_message(
+                        round_results, continuation=self._continuation
+                    ),
                 )
             else:
-                results_msg = format_tool_results_as_message(round_results)
+                # Legacy text path: the SAME resolved continuation as the
+                # native path above (risk register #4 — the formatter used to
+                # hard-append a fly-flavored constant here, overriding the
+                # caller's continuation whenever tool_role was "off" or
+                # unsupported).
+                results_msg = format_tool_results_as_message(
+                    round_results, continuation=self._continuation
+                )
                 response = await self._chat(
                     results_msg, system_prompt, tools=None, provider=provider, model=model
                 )
@@ -2164,7 +2198,6 @@ class ToolDispatcher:
 
 
 __all__ = [
-    "TOOL_RESULTS_CONTINUATION",
     "ApprovalCallback",
     "ApprovalContext",
     "TokenCallback",
@@ -2172,6 +2205,7 @@ __all__ = [
     "ToolDispatcher",
     "ToolTurnResult",
     "convert_tools_to_llmcore",
+    "default_tool_results_continuation",
     "execute_source_tool",
     "execute_tool",
     "extract_tool_calls",

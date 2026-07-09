@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.sessions import signals
 from wairu.sessions.context_window import ContextWindowPolicy
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
@@ -639,6 +640,14 @@ class AutonomousSession:
             moderation=self._moderation_guard,
             # F7: active persona tool allowlist (None = all tools allowed).
             tool_allow=self._persona_tool_allow(),
+            # W2: the autonomous tool-results continuation, rendered from the
+            # pack with the signal tokens; resolved once per dispatcher and
+            # threaded to BOTH feedback paths (native tool-role + legacy).
+            continuation_instruction=self._require_grimoire_runtime().render(
+                "wairu/fly/continuation_tool_results",
+                goal_complete_token=signals.GOAL_COMPLETE,
+                needs_escalation_token=signals.NEEDS_ESCALATION,
+            ),
         )
 
     def get_usage_tally(self) -> Optional[Any]:
@@ -1466,6 +1475,28 @@ class AutonomousSession:
         just keeps a reference to hand to ``create_enhanced_agent_manager``.
         """
         self._grimoire_prompt_registry = getattr(self._llmcore, "prompt_registry", None)
+
+    def _require_grimoire_runtime(self) -> Any:
+        """The session's Grimoire runtime, lazily bundled-only if unset.
+
+        ``initialize()`` builds the configured runtime (fail-loud, may
+        include the user overlay); components exercised without a full
+        ``initialize()`` (direct-call tests) fall back to the process-wide
+        bundled-only runtime so prompts still come from the pack.
+        """
+        if self._grimoire_runtime is None:
+            from wairu.integrations.grimoire_runtime import bundled_runtime
+
+            # Prompt-rendering fallback only: self._grimoire (the tool/rune
+            # side) stays None until a real initialize() builds the session
+            # runtime.
+            self._grimoire_runtime = bundled_runtime()
+        return self._grimoire_runtime
+
+    @property
+    def grimoire_runtime(self) -> Optional[Any]:
+        """The shared Grimoire control-plane runtime (W0), or ``None``."""
+        return self._grimoire_runtime
 
     async def _init_semantiscan_memory_backend(self) -> None:
         """Initialize optional Semantiscan memory backend for Darwin PERCEIVE."""
@@ -2788,22 +2819,24 @@ class AutonomousSession:
         # Build system prompt — use synthesizer if available
         system_prompt = await self._build_system_prompt()
 
-        iteration_prompt = (
-            f"Goal: {self.goal}\n\nIteration: {self._iteration} of {self.max_iterations}\n"
-        )
-
-        # Prepend solver augmentation if provided
-        if prompt_augmentation:
-            iteration_prompt = f"{prompt_augmentation}\n\n{iteration_prompt}"
-
+        # W2: per-iteration prompt from the "wairu/fly/iteration" spell.
+        # The conditional sections are computed EXACTLY as the historical
+        # f-string composition (grimoire has no conditionals): the solver
+        # augmentation block and the plan block carry their own trailing
+        # blank lines when present and are empty strings otherwise.
+        augmentation_section = f"{prompt_augmentation}\n\n" if prompt_augmentation else ""
         if self._plan:
             plan_text = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(self._plan))
-            iteration_prompt += f"Current plan:\n{plan_text}\n\n"
-
-        iteration_prompt += (
-            "Analyze the goal and decide what action to take next. "
-            "If tools are available, call the appropriate tool. "
-            "Be specific and actionable."
+            plan_block = f"Current plan:\n{plan_text}\n\n"
+        else:
+            plan_block = ""
+        iteration_prompt = self._require_grimoire_runtime().render(
+            "wairu/fly/iteration",
+            augmentation_section=augmentation_section,
+            goal=self.goal,
+            iteration=str(self._iteration),
+            max_iterations=str(self.max_iterations),
+            plan_block=plan_block,
         )
 
         # ── Run the chat + tool-dispatch loop via the shared dispatcher ──
@@ -2994,49 +3027,17 @@ class AutonomousSession:
     async def _build_system_prompt(self) -> str:
         """Build the system prompt, using ContextSynthesizer if available.
 
-        Falls back to the static prompt when the synthesizer is not
-        initialised or fails.  Plugin tools are appended when available.
+        The static base text is the ``wairu/fly/system`` spell rendered
+        through the shared runtime with the control tokens from
+        :mod:`wairu.sessions.signals` (W2 — a user overlay can override it).
+        Dynamic blocks (context synthesis, persona overlay, project context,
+        tools, procedural hints) stay code-composed so an overlay can never
+        silently drop them.
         """
-        static_prompt = (
-            "You are an autonomous AI agent executing a goal. "
-            "Analyze the goal, reason about the next step, and take action.\n\n"
-            "CORE RULES:\n"
-            "- Gather context before acting: read files, explore the directory "
-            "tree, and search the codebase before writing or editing anything.\n"
-            "- Work through each plan step before moving on.\n"
-            "- Only say 'GOAL_COMPLETE' when ALL plan steps have been executed "
-            "and verified AND you have provided a concrete answer or result. "
-            "Do NOT declare completion prematurely.\n"
-            "- If you need human input, say 'NEEDS_ESCALATION: <reason>'.\n"
-            "- Invoke tools to act — do NOT just describe what you would do.\n\n"
-            "TOOL SELECTION:\n"
-            "- To explore files: list_dir (directory listing), glob (find files "
-            "by name pattern), grep (search file contents).\n"
-            "- To read a file: read_file_lines (paginated, supports offset/limit "
-            "for large files) — prefer it over run_command for reading.\n"
-            "- To edit a file: patch_file (single targeted find-and-replace with "
-            "a uniqueness guard) or edit_file (multiple find-and-replace edits "
-            "in one call) — prefer these over rewriting whole files.\n"
-            "- To write a new file: patch_file with empty old_string, or write_file.\n"
-            "- To run shell commands, build, install, or script: run_command.\n"
-            "- For web information: web_search then web_fetch on the best URL.\n"
-            "- For semantic code search over an indexed codebase: search_code / "
-            "get_context (requires indexing with index_code first).\n"
-            "- To track multi-step work: todo_write (set the plan) and todo_read "
-            "(review progress). Keep one item in_progress at a time.\n"
-            "- To remember findings across iterations: note_save / note_load.\n\n"
-            "RESOURCEFULNESS:\n"
-            "- run_command gives full shell access: curl/wget for HTTP, python3 "
-            "for scripts, pip install for packages, git, make, etc.\n"
-            "- If no specialized tool fits, write and run a script via run_command.\n"
-            "- When an edit fails because old_string is not unique, include more "
-            "surrounding context lines to make it unique.\n\n"
-            "COMPLETION:\n"
-            "- When you have the answer, present it clearly and concisely, then "
-            "say GOAL_COMPLETE.\n"
-            "- If you genuinely cannot accomplish the goal after exhausting "
-            "available approaches, explain what you tried, why it failed, and "
-            "say GOAL_COMPLETE with your best available answer."
+        static_prompt = self._require_grimoire_runtime().render_system(
+            "wairu/fly/system",
+            goal_complete_token=signals.GOAL_COMPLETE,
+            needs_escalation_token=signals.NEEDS_ESCALATION,
         )
 
         prompt = static_prompt

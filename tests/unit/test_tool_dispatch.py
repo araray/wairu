@@ -61,6 +61,7 @@ sys.modules.setdefault("llmcore.models", _FakeModels)
 # Now safe to import
 from wairu.sessions.tool_dispatch import (  # noqa: E402
     convert_tools_to_llmcore,
+    default_tool_results_continuation,
     execute_tool,
     extract_tool_calls,
     find_tool_handler,
@@ -555,7 +556,9 @@ class TestFormatToolResultsAsMessage:
                 "result": "total 4\n-rw-r--r-- 1 user user 100 Jan 1 file.txt",
             }
         ]
-        msg = format_tool_results_as_message(results)
+        msg = format_tool_results_as_message(
+            results, continuation=default_tool_results_continuation()
+        )
         assert "=== run_command executed successfully ===" in msg
         assert "file.txt" in msg
         assert "GOAL_COMPLETE" in msg  # continuation prompt
@@ -607,8 +610,10 @@ class TestFormatToolResultsAsMessage:
         assert '"b"' in msg
         assert '"c"' in msg
 
-    def test_empty_results_still_has_continuation(self):
-        msg = format_tool_results_as_message([])
+    def test_empty_results_with_threaded_continuation(self):
+        msg = format_tool_results_as_message(
+            [], continuation=default_tool_results_continuation()
+        )
         assert "GOAL_COMPLETE" in msg
 
 

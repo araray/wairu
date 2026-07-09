@@ -45,8 +45,8 @@ from llmcore.models import Message, Role  # noqa: E402
 from wairu.sessions.context_window import ContextWindowPolicy  # noqa: E402
 from wairu.sessions.resilience import RetryPolicy  # noqa: E402
 from wairu.sessions.tool_dispatch import (  # noqa: E402
-    TOOL_RESULTS_CONTINUATION,
     ToolDispatcher,
+    default_tool_results_continuation,
     format_tool_result_content,
     format_tool_results_as_message,
     tool_role_mode_from_config,
@@ -258,7 +258,7 @@ class TestToolRoleFeedback:
         assert llm.chat_calls[0]["extra_messages"] is _NOT_PASSED
 
         feedback = llm.chat_calls[1]
-        assert feedback["message"] == TOOL_RESULTS_CONTINUATION
+        assert feedback["message"] == default_tool_results_continuation()
         assert feedback["tools"] is None
         extra = feedback["extra_messages"]
         assert isinstance(extra, list) and len(extra) == 2
@@ -349,7 +349,8 @@ class TestToolRoleLegacyFallback:
                     "success": True,
                     "result": {"stdout": "listed"},
                 }
-            ]
+            ],
+            continuation=default_tool_results_continuation(),
         )
         assert feedback["message"] == expected
 
@@ -373,7 +374,8 @@ class TestToolRoleLegacyFallback:
                     "success": True,
                     "result": {"stdout": "listed"},
                 }
-            ]
+            ],
+            continuation=default_tool_results_continuation(),
         )
         assert feedback["message"] == expected
         # The unsupported kwarg never reaches a legacy backend.
@@ -463,7 +465,8 @@ class TestToolRoleWindowed:
                     "success": True,
                     "result": {"stdout": "listed"},
                 }
-            ]
+            ],
+            continuation=default_tool_results_continuation(),
         )
         assert flattened in staged_texts
         assert all(str(m.role) != "tool" for m in staged)
@@ -586,3 +589,88 @@ class TestImageAttachments:
         assert result.response_text == "answer"
         # LegacyLLMCore.chat has no extra_messages kwarg → attachment dropped.
         assert "extra_messages" not in llm.chat_calls[0]
+
+
+# =========================================================================
+# W2 — ONE resolved continuation threads BOTH feedback paths (risk #4)
+# =========================================================================
+
+
+class TestContinuationThreadsBothPaths:
+    """The dispatcher resolves its continuation ONCE at construction and the
+    legacy text path must carry the SAME instruction as the native path —
+    the historical bug was an unconditional fly-flavored constant appended
+    by the formatter, overriding the caller's continuation whenever
+    tool_role was "off" or the backend was legacy."""
+
+    @staticmethod
+    def _one_call_llm(cls):
+        return cls(
+            chat_texts=["(calling tool)", "final"],
+            raw_seq=[_openai_raw(("call_1", "list_dir", {"path": "."})), None],
+        )
+
+    async def test_off_legacy_path_uses_caller_continuation(self):
+        handler = AsyncMock(return_value={"stdout": "listed"})
+        tool = _make_tool("list_dir", handler)
+        llm = self._one_call_llm(ToolRoleLLMCore)
+        d = ToolDispatcher(
+            llm,
+            "sid",
+            tools=[tool],
+            tool_role="off",
+            continuation_instruction="CUSTOM CONTINUATION",
+        )
+        await d.run_turn("list files", "SYS")
+
+        feedback = llm.chat_calls[1]["message"]
+        assert feedback.endswith("CUSTOM CONTINUATION")
+        # The old constant's text must NOT ride along anymore.
+        assert "Analyze the tool output above" not in feedback
+
+    async def test_off_legacy_path_default_is_the_pack_fly_continuation(self):
+        handler = AsyncMock(return_value={"stdout": "listed"})
+        tool = _make_tool("list_dir", handler)
+        llm = self._one_call_llm(ToolRoleLLMCore)
+        d = ToolDispatcher(llm, "sid", tools=[tool], tool_role="off")
+        await d.run_turn("list files", "SYS")
+
+        feedback = llm.chat_calls[1]["message"]
+        assert feedback.endswith(default_tool_results_continuation())
+
+    async def test_legacy_backend_uses_caller_continuation(self):
+        handler = AsyncMock(return_value={"stdout": "listed"})
+        tool = _make_tool("list_dir", handler)
+        llm = self._one_call_llm(LegacyLLMCore)
+        d = ToolDispatcher(
+            llm,
+            "sid",
+            tools=[tool],
+            continuation_instruction="DIRECT ANSWER PLEASE",
+        )
+        await d.run_turn("list files", "SYS")
+
+        feedback = llm.chat_calls[1]["message"]
+        assert feedback.endswith("DIRECT ANSWER PLEASE")
+        assert "GOAL_COMPLETE" not in feedback
+
+    async def test_native_and_legacy_paths_carry_identical_instruction(self):
+        handler = AsyncMock(return_value={"stdout": "listed"})
+        tool = _make_tool("list_dir", handler)
+
+        native_llm = self._one_call_llm(ToolRoleLLMCore)
+        native = ToolDispatcher(
+            native_llm, "sid", tools=[tool], continuation_instruction="SAME TEXT"
+        )
+        await native.run_turn("list files", "SYS")
+        native_instruction = native_llm.chat_calls[1]["message"]
+
+        legacy_llm = self._one_call_llm(LegacyLLMCore)
+        legacy = ToolDispatcher(
+            legacy_llm, "sid", tools=[tool], continuation_instruction="SAME TEXT"
+        )
+        await legacy.run_turn("list files", "SYS")
+        legacy_feedback = legacy_llm.chat_calls[1]["message"]
+
+        assert native_instruction == "SAME TEXT"
+        assert legacy_feedback.endswith("SAME TEXT")

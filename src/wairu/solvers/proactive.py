@@ -99,11 +99,33 @@ class ProactiveSolver(SolverStrategy):
         self,
         config: dict[str, Any] | None = None,
         summarizer: ObjectiveAwareSummarizer | None = None,
+        grimoire_runtime: Any | None = None,
     ) -> None:
         super().__init__(config)
         self._replan_count = 0
         self._summarize_policy = SummarizePolicy.from_config(self._config.get("summarize"))
         self._summarizer = summarizer
+        # W2: corrective augmentations render from the wairu-core pack.  The
+        # fly command injects the session runtime (so a user overlay
+        # applies); direct construction falls back to the bundled-only
+        # runtime lazily in _render_spell.
+        self._grimoire_runtime = grimoire_runtime
+
+    def _render_spell(self, spell_id: str, **variables: Any) -> str:
+        """Render a solver spell via the injected runtime (bundled fallback)."""
+        runtime = self._grimoire_runtime
+        if runtime is None:
+            from wairu.integrations.grimoire_runtime import bundled_runtime
+
+            runtime = self._grimoire_runtime = bundled_runtime()
+        from wairu.sessions import signals
+
+        return runtime.render(
+            spell_id,
+            goal_complete_token=signals.GOAL_COMPLETE,
+            needs_escalation_token=signals.NEEDS_ESCALATION,
+            **variables,
+        )
 
     @property
     def mode(self) -> SolverMode:
@@ -276,17 +298,19 @@ class ProactiveSolver(SolverStrategy):
                 summary = response_text[:200] if response_text else "completed"
                 next_step = state.advance_step(result_summary=summary)
 
-                corrective = (
-                    "IMPORTANT: Your previous response indicated GOAL_COMPLETE, "
-                    "but the plan is only {progress:.0f}% done. "
-                    "Do NOT declare GOAL_COMPLETE until all plan steps are "
-                    "finished and verified.\n".format(progress=progress * 100)
-                )
                 if next_step:
-                    corrective += (
+                    # W2: the corrective comes from the pack; the next-step
+                    # focus block is computed exactly as the historical
+                    # conditional appended it.
+                    next_step_block = (
                         f"Next step ({next_step.index + 1}/{len(state.plan)}): "
                         f"{next_step.description}\n"
                         "Focus on completing this step now."
+                    )
+                    corrective = self._render_spell(
+                        "wairu/solvers/premature_complete",
+                        progress_pct=f"{progress * 100:.0f}",
+                        next_step_block=next_step_block,
                     )
                 else:
                     # Plan was very short and we just advanced past it.
@@ -536,15 +560,9 @@ class ProactiveSolver(SolverStrategy):
                         f"{verification_round + 1}/{max_verification}"
                     ),
                     confidence=0.7,
-                    prompt_augmentation=(
-                        "IMPORTANT: All plan steps have been executed, but the "
-                        "goal has NOT been verified as complete.\n"
-                        "You MUST now provide a concrete answer or result for "
-                        "the original goal. If you have the answer, present it "
-                        "clearly and say GOAL_COMPLETE. If you cannot fulfill "
-                        "the goal with available tools, explain what you tried, "
-                        "why it failed, and say GOAL_COMPLETE with your best "
-                        "available answer."
+                    # W2: verification push from the pack (token-bearing).
+                    prompt_augmentation=self._render_spell(
+                        "wairu/solvers/plan_exhausted"
                     ),
                 )
                 state.last_action = decision.action

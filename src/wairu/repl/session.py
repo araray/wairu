@@ -751,9 +751,8 @@ class REPLSession:
                 # results — no GOAL_COMPLETE / NEEDS_ESCALATION scaffolding
                 # (that is for the fly loop's completion detection and leaks
                 # into a single-turn REPL reply).
-                continuation_instruction=(
-                    "Use the tool results above to answer the user's request "
-                    "directly and completely. If you need another tool, call it."
+                continuation_instruction=self._require_grimoire_runtime().render(
+                    "wairu/turn/continuation_direct_answer"
                 ),
             )
             # F10: wire the subagents plugin to this session's live parent
@@ -1783,25 +1782,33 @@ class REPLSession:
             logger.debug(f"Long-term memory recall skipped: {e}")
             return ""
 
+    def _require_grimoire_runtime(self) -> Any:
+        """The session's Grimoire runtime, lazily bundled-only if unset.
+
+        ``_load_config`` builds the configured runtime (fail-loud, may
+        include the user overlay); components exercised without a full
+        ``initialize()`` (direct-call tests) fall back to the process-wide
+        bundled-only runtime so prompts still come from the pack.
+        """
+        if self._grimoire_runtime is None:
+            from wairu.integrations.grimoire_runtime import bundled_runtime
+
+            self._grimoire_runtime = bundled_runtime()
+        return self._grimoire_runtime
+
     def _build_repl_system_prompt(self, memory_block: str = "") -> str:
         """Build the interactive system prompt, including the tool list.
+
+        The base text is the ``wairu/repl/system`` spell (W2 — a user
+        overlay can override it); the dynamic blocks below (persona overlay,
+        project context, memory, tools) stay code-composed so an overlay can
+        never silently drop the tools block.
 
         Args:
             memory_block: Optional pre-rendered "Long-term memory" section
                 for this turn (F6); empty string injects nothing.
         """
-        prompt = (
-            "You are Wairu, an interactive AI coding assistant. Help the user with "
-            "coding, analysis, research, and planning. Use a tool ONLY when the "
-            "task needs information you do not have or an action on the files, "
-            "system, or web (reading/writing files, running commands, searching "
-            "code, fetching URLs) — answer directly from your own knowledge for "
-            "anything you already know (arithmetic, general facts, explanations, "
-            "code you can write from memory), and never call a tool to compute or "
-            "recall something you can answer yourself. When you do need context, "
-            "gather it before acting; ask for clarification when a request is "
-            "genuinely ambiguous."
-        )
+        prompt = self._require_grimoire_runtime().render_system("wairu/repl/system")
         # F7: active persona overlay (system_prompt / grimoire spell).  The
         # REPL renders text personas only — grimoire spells degrade to
         # system_prompt/none (grimoire is a fly-manager feature).

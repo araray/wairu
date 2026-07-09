@@ -49,6 +49,7 @@ __all__ = [
     "GrimoireRuntime",
     "RequiredSpell",
     "build_grimoire_runtime",
+    "bundled_runtime",
 ]
 
 #: Layer names of the composed control plane (ascending precedence).
@@ -393,3 +394,48 @@ def build_grimoire_runtime(
         grimoire.layers or [WAIRU_LAYER],
     )
     return runtime
+
+
+_bundled_runtime: Optional[GrimoireRuntime] = None
+_bundled_runtime_lock = threading.Lock()
+
+
+def bundled_runtime() -> GrimoireRuntime:
+    """Process-wide bundled-only runtime (no user overlay), built lazily.
+
+    Fallback for call sites that have no session-configured runtime handy —
+    module-level defaults (the dispatcher's tool-results continuation),
+    directly-constructed components in tests, and depth-1 subagent workers.
+    Session surfaces always prefer their own runtime (which may include the
+    user overlay); this one composes exactly the two bundled packs, whose
+    completeness is a pytest gate, so it never needs startup validation.
+
+    Unlike :func:`build_grimoire_runtime` (strict — a session must compose
+    the full control plane), this helper degrades to a wairu-core-only view
+    when llmcore's pack cannot be located (unit tests stub ``llmcore`` in
+    ``sys.modules``): every wairu-required spell lives in the wairu pack,
+    so wairu renders are unaffected.
+    """
+    global _bundled_runtime
+    if _bundled_runtime is None:
+        with _bundled_runtime_lock:
+            if _bundled_runtime is None:
+                try:
+                    _bundled_runtime = build_grimoire_runtime({}, validate=False)
+                except ImportError as exc:
+                    logger.warning(
+                        "llmcore bundled pack unavailable (%s) — composing the "
+                        "fallback runtime from the wairu-core pack only",
+                        exc,
+                    )
+                    from grimoire import Grimoire
+
+                    from wairu.config import get_bundled_prompts_path
+
+                    grimoire = Grimoire.layered(
+                        [(WAIRU_LAYER, get_bundled_prompts_path(), False)],
+                        strict=True,
+                        load_strict=True,
+                    )
+                    _bundled_runtime = GrimoireRuntime(grimoire)
+    return _bundled_runtime

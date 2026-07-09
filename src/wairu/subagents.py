@@ -66,6 +66,8 @@ __all__ = [
     "SubagentRunner",
     "run_subagents_parallel",
     "scope_tool_entries",
+    "subagent_continuation",
+    "subagent_system_prompt",
 ]
 
 #: Tools a subagent may NEVER receive — the delegation tools themselves.
@@ -81,23 +83,34 @@ _ESCALATE_RE = _token_regex(_ESCALATE_MARKER)
 #: Risk levels a subagent may run unattended by default (no requested subset).
 _DEFAULT_ALLOWED_RISK: frozenset[str] = frozenset({"low"})
 
-#: System prompt handed to every worker.  Deliberately forbids further
-#: delegation and asks for a terminal sentinel so the runner can detect
-#: completion without a real LLM in tests.
-SUBAGENT_SYSTEM_PROMPT = (
-    "You are a focused sub-agent working on ONE scoped task delegated by a "
-    "primary agent. Use the tools available to gather information and make "
-    "progress, then report a concise summary of what you found or did. You "
-    "CANNOT delegate to further sub-agents. When the task is complete, end "
-    "your final message with the exact token GOAL_COMPLETE. If you are blocked "
-    "and cannot proceed, end your message with NEEDS_ESCALATION: <reason>."
-)
+def subagent_system_prompt() -> str:
+    """System prompt handed to every worker (W2, from the pack).
 
-#: Nudge sent on each subsequent worker turn (drives it toward completion).
-SUBAGENT_CONTINUATION = (
-    "Continue working toward the task. If it is already complete, provide your "
-    "concise summary and end with GOAL_COMPLETE."
-)
+    Renders the ``wairu/subagents/worker_system`` spell with the control
+    tokens from :mod:`wairu.sessions.signals` — it forbids further
+    delegation and asks for a terminal sentinel so the runner can detect
+    completion without a real LLM in tests.  Rendered from the bundled-only
+    runtime; a caller holding a session runtime (user overlay) threads its
+    own render via :class:`SubagentRunner`'s ``system_prompt`` parameter.
+    """
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+
+    return bundled_runtime().render_system(
+        "wairu/subagents/worker_system",
+        goal_complete_token=_COMPLETE_MARKER,
+        needs_escalation_token=_ESCALATE_MARKER,
+    )
+
+
+def subagent_continuation() -> str:
+    """Per-turn nudge driving a worker toward completion (W2, from the pack)."""
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+
+    return bundled_runtime().render(
+        "wairu/subagents/continuation",
+        goal_complete_token=_COMPLETE_MARKER,
+        needs_escalation_token=_ESCALATE_MARKER,
+    )
 
 #: Callback surfacing a child's tool activity to the parent UI (F2 lines):
 #: ``(child_index, tool_name, arguments, status)``.  Sync or async.
@@ -307,6 +320,12 @@ class SubagentRunner:
         on_activity: Optional callback surfacing the worker's tool activity to
             the parent UI (F2 live child progress).
         max_tool_rounds: Inner tool-round cap per worker turn.
+        system_prompt: Optional pre-rendered worker system prompt (a caller
+            holding a session Grimoire runtime threads its own render so a
+            user overlay applies).  ``None`` renders
+            ``wairu/subagents/worker_system`` from the bundled pack (W2).
+        continuation: Optional pre-rendered per-turn nudge; ``None`` renders
+            ``wairu/subagents/continuation`` from the bundled pack.
     """
 
     def __init__(
@@ -324,6 +343,8 @@ class SubagentRunner:
         parent_usage_tally: Optional[Any] = None,
         on_activity: Optional[ChildActivityCallback] = None,
         max_tool_rounds: int = 6,
+        system_prompt: Optional[str] = None,
+        continuation: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
         self._parent_session_id = str(parent_session_id)
@@ -344,6 +365,8 @@ class SubagentRunner:
         self._parent_usage_tally = parent_usage_tally
         self._on_activity = on_activity
         self._max_tool_rounds = max(1, int(max_tool_rounds))
+        self._system_prompt = system_prompt if system_prompt is not None else subagent_system_prompt()
+        self._continuation = continuation if continuation is not None else subagent_continuation()
 
     async def run(self, description: str) -> SubagentResult:
         """Drive the worker to completion and return its structured result.
@@ -422,7 +445,7 @@ class SubagentRunner:
             try:
                 turn = await dispatcher.run_turn(
                     message,
-                    SUBAGENT_SYSTEM_PROMPT,
+                    self._system_prompt,
                     max_tool_rounds=self._max_tool_rounds,
                 )
             except Exception as e:
@@ -452,7 +475,7 @@ class SubagentRunner:
                 break
             if text.strip():
                 result.summary = text.strip()
-            message = SUBAGENT_CONTINUATION
+            message = self._continuation
 
         result.iterations = turns
         self._fold_usage(dispatcher, result)

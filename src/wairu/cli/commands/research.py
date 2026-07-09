@@ -38,27 +38,24 @@ _DEPTH_PRESETS: dict[str, tuple[int, float]] = {
     "deep": (40, 15.0),
 }
 
-_RESEARCH_GOAL_TEMPLATE = (
-    "Research the following topic and produce a structured report with "
-    "citations and confidence levels. Use web_search to find sources, "
-    "web_fetch to read them, and cross-reference multiple sources before "
-    "stating a claim. Topic: {topic}\n\n"
-    "Sources you discover are tracked and deduplicated automatically; call "
-    "get_sources to review what has been gathered, and format_citations to "
-    "produce the numbered reference list for the report.\n\n"
-    "Before writing the final report, run a verification pass: call "
-    "research_verify (optionally passing your key claims) to check each claim "
-    "against the gathered sources. Revise or drop any claim it marks "
-    "'unsupported' or 'uncertain', and cite the supporting source ids it "
-    "returns.\n\n"
-    "Your final response MUST be a markdown report with:\n"
-    "- a concise summary (2-3 sentences)\n"
-    "- key findings (bulleted, each citing a source by its [n] number)\n"
-    "- areas of disagreement or uncertainty\n"
-    "- open questions for further research\n"
-    "- a '## References' section produced by format_citations\n"
-    "Cite every claim. Prefer primary sources over secondary ones."
-)
+def _render_research_goal(topic: str, early_config: Optional[dict[str, Any]]) -> str:
+    """Render the ``research/goal`` spell for *topic* (W2).
+
+    Built from the shared control plane composed per ``[wairu.grimoire]``
+    (so a user overlay can override the research framing).  Fail-loud: a
+    broken overlay aborts the command with a clear error instead of
+    silently falling back to a hardcoded template (there is none left).
+    """
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+    wairu_section = (early_config or {}).get("wairu", {})
+    grimoire_section = (
+        wairu_section.get("grimoire", {}) if isinstance(wairu_section, dict) else {}
+    )
+    runtime = build_grimoire_runtime(
+        grimoire_section if isinstance(grimoire_section, dict) else {}
+    )
+    return runtime.render("research/goal", topic=topic.strip())
 
 
 def research_command(
@@ -103,7 +100,11 @@ def research_command(
     # (each sub-goal costs one LLM call up front). Shallow stays single-goal.
     auto_decompose = depth_key in ("medium", "deep")
 
-    goal = _RESEARCH_GOAL_TEMPLATE.format(topic=topic.strip())
+    try:
+        goal = _render_research_goal(topic, early_config)
+    except Exception as e:
+        console.print(f"[red]Grimoire control plane failed to start: {e}[/red]")
+        raise SystemExit(2) from e
 
     console.print(f"[bold magenta]🔬 Research mode[/bold magenta] [dim]({depth_key})[/dim]")
     console.print(f"[dim]Topic: {topic}[/dim]")

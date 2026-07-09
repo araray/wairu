@@ -53,11 +53,16 @@ class HybridSolver(SolverStrategy):
         self,
         config: dict[str, Any] | None = None,
         summarizer: Any | None = None,
+        grimoire_runtime: Any | None = None,
     ) -> None:
         super().__init__(config)
         # The proactive delegate owns the DDS-03 summarize-step wiring
         # (insertion + inline execution); pass the summarizer through.
-        self._proactive = ProactiveSolver(config, summarizer=summarizer)
+        # W2: the Grimoire runtime (corrective-augmentation spells) rides
+        # along to the proactive delegate.
+        self._proactive = ProactiveSolver(
+            config, summarizer=summarizer, grimoire_runtime=grimoire_runtime
+        )
         self._reactive = ReactiveSolver(config)
         self._is_reactive = False
         self._switch_iteration: int | None = None
