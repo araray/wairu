@@ -403,3 +403,24 @@ work.
 - **7 tasks** — a deliberately small, deterministic suite. It cleanly separates
   the engines on the dimension that matters (multi-round robustness); it is not
   a broad capability benchmark.
+
+## 11. Re-run results — 2026-07-09 (post-overhaul, 140 runs, 2 trials)
+
+Raw: `benchmarks/results/results_2026-07-09_rerun.jsonl`. vs the 2026-07-08 baseline:
+
+| Metric | Baseline | Re-run |
+|---|---|---|
+| Darwin accuracy | 97.1% | **100%** (70/70; error-recovery 100% both times) |
+| Darwin mean latency | 87.0s | **75.2s** (−14%) |
+| Darwin mean iterations | 2.29 | **1.67** (−27%) |
+| Darwin tokens/turn | 0 (broken) | **10,503 (real)** — honest cost ≈ 7× lite's 1,461 |
+| Grace rescues | 26% (wairu-side crutch) | **0** — 19% in-cycle `forced_finalize` (by design), grace retired |
+| Trivial over-tooling | darwin 80% restrained | **100% correct; 86.7% zero-tool** across no-tool cats (mean 0.33 calls) |
+| Lite accuracy | 91.4% | 87.1% (error-recovery 20% — the open deepseek DSML leak + single-shot stall dominate both trials) |
+
+Verdict upgrades: Darwin is now **perfect on the suite, faster, self-contained
+(no external rescue), and honestly costed**. Follow-ups: 26% of darwin runs
+report no `termination_reason` (early text-answer path telemetry gap — file
+it); native `finish_tool` calls are rare (2/70 — models prefer the text
+contract; acceptable since both are in-cycle convergence); lite's
+error-recovery remains gated on the deepseek DSML provider fix (§9).
