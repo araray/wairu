@@ -341,29 +341,43 @@ enabled = false
 # capable = { provider = "anthropic", model = "claude-sonnet-4-20250514" }
 
 # -----------------------------------------------------------------------------
-# Optional Grimoire Live-Bind Integration
+# Grimoire control plane (prompts, tool contracts, skills)
 # -----------------------------------------------------------------------------
 [wairu.grimoire]
-# Disabled by default. When enabled, Wairu loads a Grimoire repository and can
-# register enabled plugin tools as in-memory RuneSpec contracts for prompt/rune
-# introspection.
-enabled = false
+# Grimoire is wairu's prompt/tool control plane and is ALWAYS active: every
+# model-facing wairu prompt is a spell in the bundled "wairu-core" pack,
+# layered over llmcore's bundled pack, with an optional user overlay on top:
+#
+#   llmcore-builtin  <  wairu-core  <  user      (highest precedence wins)
+#
+# The composed instance is shared with llmcore (LLMCore.create receives it),
+# so llmcore's Darwin prompts and wairu's surface prompts read one view.
+#
+# DEPRECATED: `enabled` is ignored (warned) — the bundled packs always load.
+# DEPRECATED: `repo_path` is honored as an alias of `user_repo_path` (warned).
 
-# Path to a Grimoire repository root containing grimoire.yaml.
-repo_path = ""
+# Optional USER OVERLAY repository root (a grimoire repo; scaffolded on first
+# use when the directory does not exist). Spells here override the bundled
+# packs by id; deleting an override un-shadows the bundled spell. Fail-loud:
+# an overlay that cannot load, or that breaks a required spell, is a hard
+# startup error naming the spell and the layer — never a silent fallback.
+user_repo_path = ""
 
-# Convert enabled Wairu plugin tools into runtime Grimoire runes.
-register_plugin_tools = true
+# Strict conjuring: a render missing a required spell variable raises instead
+# of leaving the placeholder in the prompt.
+strict = true
 
-# Use the loaded Grimoire repository as llmcore's prompt registry for Darwin.
-register_prompt_registry = true
-
-# Fail fast when a mapped Grimoire spell cannot be rendered.
-strict_prompts = true
-
-# Optional llmcore prompt-template overrides:
-#   prompt_map = { planning_prompt = "agent/planning" }
+# Optional wairu spell-id overrides applied to wairu's own renders:
+#   prompt_map = { "wairu/fly/system" = "my/fly/system" }
+# (llmcore's Darwin template overrides live in the top-level [grimoire]
+# section read by llmcore, not here.)
 prompt_map = {}
+
+# Register enabled Wairu plugin tools (and lazily-discovered MCP tools) as
+# runtime Grimoire runes — the single tool-registration path: the rune
+# carries the final schema + policy (risk/approval/owasp) that BOTH engines
+# (lite dispatcher and Darwin) enforce.
+register_plugin_tools = true
 
 # Prefix used for generated runtime rune IDs:
 #   <rune_id_prefix>/<plugin_name>/<tool_name>
@@ -387,12 +401,22 @@ procedural_max_tool_risk = ""
 procedural_tags = []
 procedural_prompt_context = true
 
-# F8 skills & recipes: consume Grimoire runes as tools and rituals as recipes.
-# This is the reverse of register_plugin_tools — Wairu reads the skill contracts
-# defined in the Grimoire repo above. Runes are CONTRACT-ONLY (no executable
-# binding), so they are surfaced as descriptions via a read-only "skill_describe"
-# tool and the /skills REPL command — never as executable per-command tools.
-# Requires [wairu.grimoire] enabled AND a repo_path. Disabled by default.
+# Per-tool POLICY OVERRIDES applied before runes are created, so the rune —
+# and therefore both engines — carries the final policy. Keys are tool names;
+# values may set requires_approval (bool), risk_level ("low"|"medium"|"high"),
+# and owasp (list of category strings). Example:
+#
+# [wairu.grimoire.tool_policy]
+# run_command = { requires_approval = true, risk_level = "high" }
+# write_file  = { requires_approval = true }
+[wairu.grimoire.tool_policy]
+
+# F8 skills & recipes: consume Grimoire rune CONTRACTS as skills and rituals
+# as recipes. Contract-only runes (authored in the user overlay repo — not
+# wairu's own runtime plugin runes) are surfaced as descriptions via a
+# read-only "skill_describe" tool and the /skills REPL command — never as
+# executable per-command tools. Reads the SHARED composed instance above.
+# Disabled by default.
 [wairu.grimoire.skills]
 enabled = false
 # Optional rune tag filter (empty = all runes in the repo).
@@ -420,8 +444,9 @@ default = ""
 #   description    Shown in /persona list.
 #   system_prompt  Prompt overlay text injected as a persona section.
 #   grimoire_spell Grimoire spell id rendered as the overlay INSTEAD of
-#                  system_prompt (only when [wairu.grimoire] is enabled;
-#                  otherwise it degrades to system_prompt/none with a warning).
+#                  system_prompt (resolved against the shared [wairu.grimoire]
+#                  control plane; a missing/broken spell degrades to
+#                  system_prompt/none with a warning).
 #   tier           F5 model tier to force while active: fast | balanced |
 #                  capable (needs a matching [wairu.model_tiers] entry).
 #   tool_allow     Tool allowlist (list of tool names). Omit for ALL tools;

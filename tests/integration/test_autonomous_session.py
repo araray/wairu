@@ -1300,49 +1300,27 @@ class TestDarwinExecutionEngine:
         assert result["pending_tool_approval"][0]["tool_name"] == "danger_tool"
         assert "requests approval" in result["escalation_message"]
 
-    def test_init_grimoire_prompt_registry_uses_llmcore_adapter(self, darwin_session):
-        """Grimoire config is converted into llmcore's prompt registry adapter."""
-        target = SimpleNamespace()
-        created = []
+    def test_init_grimoire_prompt_registry_adopts_llmcore_adapter(self, darwin_session):
+        """W0: the prompt registry is llmcore's own grimoire-backed adapter.
 
-        class FakeAdapter:
-            def __init__(self, grimoire, **kwargs):
-                self.grimoire = grimoire
-                self.kwargs = kwargs
-                created.append(self)
+        Since llmcore 0.52 the ``GrimoirePromptRegistryAdapter`` is built BY
+        llmcore over the shared instance; wairu just adopts
+        ``LLMCore.prompt_registry``.
+        """
+        adapter = SimpleNamespace(name="llmcore-adapter")
+        darwin_session._llmcore = SimpleNamespace(prompt_registry=adapter)
 
-        llmcore_mod = ModuleType("llmcore")
-        llmcore_mod.__path__ = []
-        agents_mod = ModuleType("llmcore.agents")
-        agents_mod.__path__ = []
-        prompts_mod = ModuleType("llmcore.agents.prompts")
-        prompts_mod.GrimoirePromptRegistryAdapter = FakeAdapter
+        darwin_session._init_grimoire_prompt_registry()
 
-        darwin_session._grimoire = target
+        assert darwin_session._grimoire_prompt_registry is adapter
 
-        with patch.dict(
-            "sys.modules",
-            {
-                "llmcore": llmcore_mod,
-                "llmcore.agents": agents_mod,
-                "llmcore.agents.prompts": prompts_mod,
-            },
-        ):
-            darwin_session._init_grimoire_prompt_registry(
-                {
-                    "register_prompt_registry": True,
-                    "prompt_map": {"planning_prompt": "agent/planning"},
-                    "strict_prompts": False,
-                }
-            )
+    def test_init_grimoire_prompt_registry_without_registry(self, darwin_session):
+        """A prompt_registry-less llmcore double leaves the reference None."""
+        darwin_session._llmcore = SimpleNamespace()
 
-        assert len(created) == 1
-        assert darwin_session._grimoire_prompt_registry is created[0]
-        assert created[0].grimoire is target
-        assert created[0].kwargs == {
-            "template_map": {"planning_prompt": "agent/planning"},
-            "strict": False,
-        }
+        darwin_session._init_grimoire_prompt_registry()
+
+        assert darwin_session._grimoire_prompt_registry is None
 
     async def test_init_semantiscan_memory_backend_uses_llmcore_facade(
         self,

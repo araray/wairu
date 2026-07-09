@@ -386,6 +386,10 @@ class AutonomousSession:
         self._darwin_observability: Optional[Any] = None
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
+        # W0: shared Grimoire control plane — the runtime owns the layered
+        # instance; _grimoire aliases runtime.grimoire (the facade handed to
+        # LLMCore.create and every grimoire consumer in this session).
+        self._grimoire_runtime: Optional[Any] = None
         self._grimoire: Optional[Any] = None
         self._grimoire_prompt_registry: Optional[Any] = None
         self._grimoire_registered_rune_count = 0
@@ -490,16 +494,19 @@ class AutonomousSession:
         # citation plugin is enabled only in research sessions.
         self._research_mode = self._resolve_research_mode()
 
-        # 1. Initialize LLMCore for actual LLM calls
+        # 1. Build the shared Grimoire control plane BEFORE llmcore (W0):
+        # the composed instance is passed into LLMCore.create so llmcore's
+        # prompt registry and wairu's own spell renders read one view.
+        # FAIL-LOUD by design: a broken user overlay aborts initialization
+        # with an error naming the spell/layer — never a silent fallback.
+        await self._init_grimoire()
+
+        # 2. Initialize LLMCore for actual LLM calls (shares the grimoire).
         await self._init_llmcore()
 
-        # 1b. Load the F3 project context (WAIRU.md) once; it is appended
+        # 2b. Load the F3 project context (WAIRU.md) once; it is appended
         # to every system prompt built for this session.
         self._project_context_block = self._build_project_context_block()
-
-        # 2. Initialize optional Grimoire live-bind facade. This happens before
-        # Darwin manager construction so Grimoire can provide the prompt registry.
-        await self._init_grimoire()
 
         # 2b. Resolve the F7 persona (CLI --persona / [wairu.persona] default)
         # after grimoire so a persona's grimoire_spell overlay can render.
@@ -722,7 +729,7 @@ class AutonomousSession:
         return list(self._grimoire_sources)
 
     async def _init_llmcore(self) -> None:
-        """Initialize LLMCore for LLM calls."""
+        """Initialize LLMCore for LLM calls (sharing the grimoire instance)."""
         try:
             from llmcore.api import LLMCore
 
@@ -743,10 +750,28 @@ class AutonomousSession:
             # Darwin-internal context synthesis is not capped by this setting.
 
             config_path = str(self._manager.config_path) if self._manager.config_path else None
-            self._llmcore = await LLMCore.create(
-                config_file_path=config_path,
-                config_overrides=config_overrides if config_overrides else None,
-            )
+            create_kwargs: dict[str, Any] = {
+                "config_file_path": config_path,
+                "config_overrides": config_overrides if config_overrides else None,
+            }
+            # W0: hand llmcore the SHARED layered grimoire so its prompt
+            # registry and wairu's renders (and runtime rune registrations)
+            # read the same composed control plane.
+            if self._grimoire is not None:
+                create_kwargs["grimoire_instance"] = self._grimoire
+            try:
+                self._llmcore = await LLMCore.create(**create_kwargs)
+            except TypeError as exc:
+                if "grimoire_instance" not in create_kwargs or not self._factory_rejected_keyword(
+                    exc, "grimoire_instance"
+                ):
+                    raise
+                logger.debug(
+                    "LLMCore.create rejected grimoire_instance; retrying without it: %s", exc
+                )
+                create_kwargs.pop("grimoire_instance")
+                self._llmcore = await LLMCore.create(**create_kwargs)
+            self._init_grimoire_prompt_registry()
             logger.info("LLMCore initialized for autonomous session")
         except ImportError as e:
             logger.warning(f"llmcore not available for autonomous mode: {e}")
@@ -1414,53 +1439,33 @@ class AutonomousSession:
         return max(0, policy.max_context_tokens)
 
     async def _init_grimoire(self) -> None:
-        """Initialize optional Grimoire live-bind integration."""
-        self._grimoire = None
-        self._grimoire_prompt_registry = None
+        """Build the shared Grimoire control-plane runtime (W0, fail-loud).
+
+        Composes the layered instance (``llmcore-builtin`` < ``wairu-core``
+        < optional user overlay from ``[wairu.grimoire] user_repo_path``)
+        and validates that every wairu-required spell renders.  Deliberately
+        NOT wrapped in try/except: grimoire is infrastructure — a broken
+        overlay must abort startup with an error naming the spell and layer,
+        never degrade to hardcoded prompts (there are none left).
+        """
+        from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
         section = self._wairu_config_section("grimoire")
-        if not bool(section.get("enabled", False)):
-            return
+        self._grimoire_runtime = await asyncio.to_thread(build_grimoire_runtime, section)
+        self._grimoire = self._grimoire_runtime.grimoire
+        logger.info(
+            "Grimoire control plane initialized (layers: %s)",
+            self._grimoire_runtime.grimoire.layers,
+        )
 
-        repo_path = str(section.get("repo_path") or "").strip()
-        if not repo_path:
-            logger.info("Grimoire integration enabled but wairu.grimoire.repo_path is empty")
-            return
+    def _init_grimoire_prompt_registry(self) -> None:
+        """Adopt llmcore's grimoire-backed prompt registry (thin wrapper).
 
-        try:
-            from grimoire import Grimoire
-
-            self._grimoire = Grimoire(Path(repo_path).expanduser())  # noqa: ASYNC240
-            self._init_grimoire_prompt_registry(section)
-            logger.info("Grimoire live-bind integration initialized: %s", repo_path)
-        except ImportError:
-            logger.info("Grimoire integration enabled but grimoire is not installed")
-        except Exception as e:
-            logger.warning("Grimoire integration initialization failed: %s", e)
-
-    def _init_grimoire_prompt_registry(self, section: dict[str, Any]) -> None:
-        """Create llmcore's optional Grimoire prompt registry adapter."""
-        if self._grimoire is None or section.get("register_prompt_registry", True) is False:
-            return
-
-        try:
-            from llmcore.agents.prompts import GrimoirePromptRegistryAdapter
-        except ImportError:
-            logger.info("llmcore Grimoire prompt adapter unavailable")
-            return
-
-        prompt_map = section.get("prompt_map", {})
-        if not isinstance(prompt_map, dict):
-            prompt_map = {}
-
-        try:
-            self._grimoire_prompt_registry = GrimoirePromptRegistryAdapter(
-                self._grimoire,
-                template_map={str(key): str(value) for key, value in prompt_map.items()},
-                strict=bool(section.get("strict_prompts", True)),
-            )
-            logger.info("Grimoire prompt registry adapter initialized")
-        except Exception as e:
-            logger.warning("Grimoire prompt registry initialization failed: %s", e)
+        Since llmcore 0.52 the ``GrimoirePromptRegistryAdapter`` is built BY
+        llmcore over the shared instance (``LLMCore.prompt_registry``); wairu
+        just keeps a reference to hand to ``create_enhanced_agent_manager``.
+        """
+        self._grimoire_prompt_registry = getattr(self._llmcore, "prompt_registry", None)
 
     async def _init_semantiscan_memory_backend(self) -> None:
         """Initialize optional Semantiscan memory backend for Darwin PERCEIVE."""

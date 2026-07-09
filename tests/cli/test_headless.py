@@ -48,7 +48,7 @@ def headless_env(monkeypatch: Any, llm: Any, tools: list[ToolDefinition]):
     """Patch print_cmd's llmcore/tool wiring to the given doubles."""
     import wairu.cli.commands.print_cmd as print_cmd
 
-    async def fake_create(config: Any, provider: Any, model: Any) -> Any:
+    async def fake_create(config: Any, provider: Any, model: Any, **_kwargs: Any) -> Any:
         return llm
 
     async def fake_load(
@@ -235,7 +235,7 @@ class TestHeadlessExitCodes:
     def test_llmcore_unavailable_exits_3(self, monkeypatch):
         import wairu.cli.commands.print_cmd as print_cmd
 
-        async def fake_create(config: Any, provider: Any, model: Any) -> Any:
+        async def fake_create(config: Any, provider: Any, model: Any, **_kwargs: Any) -> Any:
             raise ImportError("No module named 'llmcore'")
 
         monkeypatch.setattr(print_cmd, "_create_llmcore", fake_create)
@@ -245,7 +245,7 @@ class TestHeadlessExitCodes:
     def test_llmcore_none_exits_3(self, monkeypatch):
         import wairu.cli.commands.print_cmd as print_cmd
 
-        async def fake_create(config: Any, provider: Any, model: Any) -> Any:
+        async def fake_create(config: Any, provider: Any, model: Any, **_kwargs: Any) -> Any:
             return None
 
         monkeypatch.setattr(print_cmd, "_create_llmcore", fake_create)
@@ -289,7 +289,7 @@ class TestHeadlessExitCodes:
 
 
 class TestHeadlessEngine:
-    """F4 × F11: headless --engine {lite,darwin,auto} routing."""
+    """F4 x F11: headless --engine {lite,darwin,auto} routing."""
 
     def test_lite_json_reports_engine(self, monkeypatch, make_mock_llmcore):
         """The lite JSON payload now carries engine='lite'."""
@@ -309,7 +309,6 @@ class TestHeadlessEngine:
     def test_darwin_json_shape(self, monkeypatch, make_mock_llmcore):
         """--engine darwin routes to the cognitive-cycle runner and reports
         darwin diagnostics (iterations, terminal_mode) in the JSON."""
-        import wairu.cli.commands.print_cmd as print_cmd
         from wairu.sessions.darwin_headless import DarwinHeadlessResult
 
         async def fake_darwin(**kwargs: Any) -> DarwinHeadlessResult:

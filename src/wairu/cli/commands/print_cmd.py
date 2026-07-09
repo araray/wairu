@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
@@ -163,7 +164,7 @@ def print_command(
     )
     tool_role = tool_role_mode_from_config(protocol_section)
 
-    # F4 × F11: resolve the execution engine — CLI flag first, then
+    # F4 x F11: resolve the execution engine — CLI flag first, then
     # [wairu.darwin] engine, else lite.  The darwin section also carries the
     # single-turn budget and the skip_validation gate.
     darwin_section = (
@@ -215,6 +216,15 @@ def print_command(
         print(f"Error: moderation enabled but unavailable: {e}", file=sys.stderr)
         return EXIT_FATAL
 
+    # W0: [wairu.grimoire] section for the shared control plane built inside
+    # the turn (fail-loud: a broken user overlay aborts the run with a clear
+    # startup error instead of silently degrading to hardcoded prompts).
+    grimoire_section = (
+        wairu_config.get("grimoire", {}) if isinstance(wairu_config, dict) else {}
+    )
+    if not isinstance(grimoire_section, dict):
+        grimoire_section = {}
+
     try:
         return asyncio.run(
             _run_headless(
@@ -232,6 +242,7 @@ def print_command(
                 engine=effective_engine,
                 permission_mode=permission_mode,
                 darwin_config=darwin_section,
+                grimoire_config=grimoire_section,
             )
         )
     except KeyboardInterrupt:
@@ -258,12 +269,21 @@ async def _run_headless(
     engine: str = "lite",
     permission_mode: str = "default",
     darwin_config: Optional[dict[str, Any]] = None,
+    grimoire_config: Optional[dict[str, Any]] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
 
+    # W0: build the shared Grimoire control plane FIRST (llmcore receives the
+    # instance).  Deliberately outside the try below: a broken user overlay is
+    # a configuration error the operator must see (fail-loud), not a
+    # provider-unavailable condition.
+    runtime = await asyncio.to_thread(build_grimoire_runtime, grimoire_config or {})
+
     try:
-        llmcore = await _create_llmcore(config, provider, model)
+        llmcore = await _create_llmcore(
+            config, provider, model, grimoire_instance=runtime.grimoire
+        )
     except Exception as e:
         print(f"Error: llmcore/provider unavailable: {e}", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
@@ -280,7 +300,7 @@ async def _run_headless(
     try:
         registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
 
-        # F4 × F11: resolve auto → lite/darwin, then route darwin turns to the
+        # F4 x F11: resolve auto → lite/darwin, then route darwin turns to the
         # cognitive-cycle runner.  A darwin run that produces no answer
         # (terminal_mode "fallback"/"error") drops through to the lite path so
         # the turn still returns a best-effort answer.
@@ -517,12 +537,15 @@ async def _create_llmcore(
     config: Optional[Path],
     provider: Optional[str],
     model: Optional[str],
+    grimoire_instance: Any = None,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
     Follows the same config-loading path as the REPL: LLMCore loads its
     configuration via confy internally, with CLI provider/model flags
-    applied as config overrides.
+    applied as config overrides.  The shared layered grimoire (W0) is
+    passed through so llmcore's prompt registry reads the same composed
+    control plane wairu renders from.
     """
     from llmcore.api import LLMCore
 
@@ -535,6 +558,7 @@ async def _create_llmcore(
     return await LLMCore.create(
         config_file_path=str(config) if config else None,
         config_overrides=config_overrides or None,
+        grimoire_instance=grimoire_instance,
     )
 
 

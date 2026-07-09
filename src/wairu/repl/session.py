@@ -216,6 +216,10 @@ class REPLSession:
         self._grimoire_sources: list[Any] = []
         self._grimoire: Optional[Any] = None
         self._grimoire_procedural_selector: Optional[Any] = None
+        # W0: shared Grimoire control-plane runtime (llmcore-builtin <
+        # wairu-core < user); built fail-loud in _load_config and handed to
+        # LLMCore.create.  Owns the REPL's spell renders.
+        self._grimoire_runtime: Optional[Any] = None
         # F2: live renderer for the turn currently streaming (if any); the
         # dispatcher's on_token/on_tool_activity callbacks route to it.
         self._stream_renderer: Optional[StreamRenderer] = None
@@ -2028,6 +2032,17 @@ class REPLSession:
         # --config was given, so the REPL honors the same settings as fly.
         self._config = await asyncio.to_thread(self._read_effective_config)
 
+        # W0: build the shared Grimoire control plane BEFORE llmcore so the
+        # composed instance can be handed to LLMCore.create.  Deliberately
+        # outside the try below (fail-loud): a broken [wairu.grimoire] user
+        # overlay must abort REPL startup with an error naming the spell and
+        # layer, never degrade to hardcoded prompts (there are none left).
+        from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+        self._grimoire_runtime = await asyncio.to_thread(
+            build_grimoire_runtime, self._wairu_config_section("grimoire")
+        )
+
         try:
             from llmcore.api import LLMCore
 
@@ -2038,10 +2053,12 @@ class REPLSession:
             if self.model:
                 config_overrides["llmcore.default_model"] = self.model
 
-            # Initialize LLMCore - this loads config via confy internally
+            # Initialize LLMCore - this loads config via confy internally,
+            # sharing the W0 grimoire instance for its prompt registry.
             self._llmcore = await LLMCore.create(
                 config_file_path=str(self.config_path) if self.config_path else None,
                 config_overrides=config_overrides if config_overrides else None,
+                grimoire_instance=self._grimoire_runtime.grimoire,
             )
 
             logger.info("LLMCore initialized with configuration")

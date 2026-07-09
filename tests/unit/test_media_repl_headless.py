@@ -146,7 +146,7 @@ class _CaptureDispatcher:
 def _patch_headless(monkeypatch, llm):
     import wairu.cli.commands.print_cmd as print_cmd
 
-    async def fake_create(config: Any, provider: Any, model: Any) -> Any:
+    async def fake_create(config: Any, provider: Any, model: Any, **_kwargs: Any) -> Any:
         return llm
 
     async def fake_load(llmcore: Any, session_id: str, **_kwargs: Any):
