@@ -1,0 +1,72 @@
+# Changelog
+
+All notable changes to wairu are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/); wairu adheres to semantic
+versioning.
+
+## [Unreleased] — 0.3.0 (Grimoire unification)
+
+Grimoire becomes wairu's single control plane for prompts and tool
+contracts (Phase 3 of the Darwin/Grimoire overhaul).
+
+### Added
+- `wairu.integrations.grimoire_runtime.GrimoireRuntime` (W0): ONE layered
+  Grimoire per surface — `llmcore-builtin < wairu-core < user` — handed to
+  `LLMCore.create(grimoire_instance=…)`; `render()/render_system()`
+  strict-conjure helpers; `validate_startup()` renders every required
+  wairu spell (fail-loud: a broken user overlay aborts startup naming the
+  spell and layer); `reload()` with catalog replay.
+- The bundled `wairu-core` spell pack is always on: every model-facing
+  wairu prompt (headless/REPL/fly system prompts, fly iteration prompt,
+  both tool-results continuations, retry augmentation, research goal,
+  subagent worker prompts, solver correctives) renders from
+  `src/wairu/prompts` spells; a user overlay (`[wairu.grimoire]
+  user_repo_path`) can override any of them by id (W2).
+- `wairu.plugins.rune_catalog.RuneCatalog` (W3): plugins and
+  lazily-discovered MCP tools register ONCE as runtime runes
+  (`wairu/plugins/<plugin>/<tool>`, `wairu/mcp/<server>/<tool>`) on the
+  shared instance; NEW `[wairu.grimoire.tool_policy]` per-tool overrides
+  (`requires_approval`/`risk_level`/`owasp`) are applied BEFORE rune
+  creation so the rune carries the final policy both engines enforce;
+  `ToolDefinition.rune_id` records the registration.
+- `wairu.sessions.darwin_stream.build_darwin_tool_handler` (W4): THE tool
+  handler pipeline for all three Darwin surfaces (fly, REPL, headless)
+  with the fixed enforcement order `persona → pre_tool → moderation →
+  approval → execute → record-result → post_tool` and pluggable
+  `ApprovalStrategy` per surface.
+- Headless (`wairu -p`) now enforces the configured `[wairu.persona]`
+  default's tool allowlist on BOTH engines (W4 — it previously ignored
+  personas entirely), and the F9 raw-result recorder seam is available on
+  every Darwin surface.
+
+### Changed
+- **Fly approval order (behavior change):** on the fly Darwin path,
+  HITL approval used to be the FIRST gate; it now runs AFTER the
+  `pre_tool` hook and moderation, so a hook-vetoed or moderation-blocked
+  tool call no longer queues a pending approval. Approval remains the
+  final gate on the exact call about to execute.
+- Headless Darwin gate order: moderation used to run before the
+  `pre_tool` hook; the operator's deterministic veto now runs first
+  (before paying for remote moderation), matching all other surfaces.
+- The tool-results continuation is resolved ONCE per dispatcher and
+  threaded to BOTH feedback paths — with `[wairu.protocol] tool_role =
+  "off"` (or a legacy backend) the flattened text block now carries the
+  caller's continuation instead of unconditionally appending the
+  autonomous GOAL_COMPLETE instruction (W2, risk register #4).
+- `[wairu.grimoire]` redesigned: grimoire is always-on infrastructure —
+  `enabled` is deprecated/ignored (warned), `repo_path` is a deprecated
+  alias of the new `user_repo_path` overlay; `[wairu.grimoire.skills]`
+  `enabled` alone gates F8 skills, which now read the SHARED composed
+  instance filtered to contract-only runes (`wairu/plugins/`,
+  `wairu/mcp/`, `llmcore/` namespaces excluded).
+- `AutonomousSession.initialize()` builds the Grimoire runtime BEFORE
+  llmcore and registers plugin runes BEFORE the Darwin tool bridge, so
+  both engines consume policy-stamped definitions.
+
+### Removed
+- Hardcoded prompt constants: `HEADLESS_SYSTEM_PROMPT`,
+  `TOOL_RESULTS_CONTINUATION`, `SUBAGENT_SYSTEM_PROMPT`,
+  `SUBAGENT_CONTINUATION`, `_RESEARCH_GOAL_TEMPLATE`, the REPL/fly system
+  prompt literals, the fly retry-augmentation duplicates, and the solver
+  corrective literals — all now spells in the `wairu-core` pack (a grep
+  guard keeps them out of `src/wairu` Python sources).

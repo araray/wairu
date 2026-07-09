@@ -211,6 +211,11 @@ def print_command(
     if not isinstance(grimoire_section, dict):
         grimoire_section = {}
 
+    # W4: resolve the configured [wairu.persona] default so headless enforces
+    # its tool allowlist too (the other surfaces already did).  Best-effort:
+    # a bad name warns and leaves no restriction, matching fly/REPL.
+    persona_tool_allow = _resolve_persona_tool_allow(early_config)
+
     try:
         return asyncio.run(
             _run_headless(
@@ -229,6 +234,7 @@ def print_command(
                 permission_mode=permission_mode,
                 darwin_config=darwin_section,
                 grimoire_config=grimoire_section,
+                persona_tool_allow=persona_tool_allow,
             )
         )
     except KeyboardInterrupt:
@@ -256,6 +262,7 @@ async def _run_headless(
     permission_mode: str = "default",
     darwin_config: Optional[dict[str, Any]] = None,
     grimoire_config: Optional[dict[str, Any]] = None,
+    persona_tool_allow: Optional[list[str]] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -311,6 +318,7 @@ async def _run_headless(
                 output_format=output_format,
                 attachments=attachments,
                 rune_catalog=rune_catalog,
+                persona_tool_allow=persona_tool_allow,
             )
             if handled:
                 return exit_code
@@ -340,6 +348,10 @@ async def _run_headless(
             ),
             # W3: catalog policy stamping (rune-carried, same as darwin).
             rune_catalog=rune_catalog,
+            # W4: the configured persona default's allowlist restricts the
+            # lite headless path too (hidden from the model AND blocked at
+            # dispatch), matching the darwin handler's persona gate.
+            tool_allow=persona_tool_allow,
         )
 
         try:
@@ -382,6 +394,29 @@ async def _run_headless(
             await llmcore.close()
         except Exception as e:
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
+
+
+def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:
+    """Resolve the ``[wairu.persona]`` default's tool allowlist (W4).
+
+    Headless has no interactive persona switching; the configured DEFAULT
+    persona (if any) restricts the toolset exactly as it would in fly/REPL.
+    Best-effort: a missing/bad persona warns and applies no restriction —
+    matching the other surfaces' fail-soft persona resolution.
+    """
+    try:
+        from wairu.personas import default_persona_name, resolve_persona
+
+        config = early_config or {}
+        name = default_persona_name(config)
+        if not name:
+            return None
+        profile = resolve_persona(name, config)
+        allow = getattr(profile, "tool_allow", None)
+        return list(allow) if allow is not None else None
+    except Exception as e:
+        logger.warning("Headless persona resolution failed (%s) — no restriction", e)
+        return None
 
 
 def _build_rune_catalog(
@@ -453,6 +488,7 @@ async def _run_headless_darwin(
     output_format: str,
     attachments: Optional[list[dict[str, Any]]],
     rune_catalog: Optional[Any] = None,
+    persona_tool_allow: Optional[list[str]] = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -504,6 +540,7 @@ async def _run_headless_darwin(
             max_iterations=max_iterations,
             activity_fallback_approves=(permission_mode == "approve-all"),
             rune_catalog=rune_catalog,
+            persona_tool_allow=persona_tool_allow,
         )
     except RuntimeError as e:
         # Streaming surface unavailable on this llmcore build — fall back to

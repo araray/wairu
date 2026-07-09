@@ -25,14 +25,11 @@ from typing import Any, Optional
 from wairu.sessions import signals
 from wairu.sessions.context_window import ContextWindowPolicy
 from wairu.sessions.correlation import correlation_scope
-from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
-    TOOL_NOT_ALLOWED_ERROR,
     ToolDispatcher,
     convert_tools_to_llmcore,
-    execute_tool,
     tool_role_mode_from_config,
 )
 
@@ -1641,66 +1638,45 @@ class AutonomousSession:
             logger.warning("Darwin plugin tool bridge skipped: %s", e)
 
     def _make_darwin_tool_handler(self, tool_def: Any) -> Any:
-        """Create a llmcore ToolManager implementation for a Wairu tool."""
+        """llmcore ToolManager implementation for a Wairu tool (fly surface).
 
-        async def handler(**arguments: Any) -> Any:
-            # F7 security boundary: enforce the active persona's tool
-            # allowlist at EXECUTION on the Darwin path too.  The
-            # ToolDispatcher applies this for the lite engine, but Darwin
-            # drives llmcore's cognitive cycle directly through this bridged
-            # handler — the wairu-owned tool-execution boundary — so a
-            # persona-forbidden tool must be blocked HERE as well, before
-            # approval, hooks, or moderation, or the persona's documented
-            # "blocked at execution" boundary is a no-op on this engine.
-            allow = self._persona_tool_allow()
-            if allow is not None and tool_def.name not in allow:
-                logger.warning(
-                    "Blocked disallowed Darwin tool call %r (not in active persona allowlist)",
-                    tool_def.name,
-                )
-                raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=tool_def.name))
+        W4: a thin wrapper over the ONE
+        :func:`~wairu.sessions.darwin_stream.build_darwin_tool_handler`
+        pipeline (persona → pre_tool → moderation → approval → execute →
+        record → post_tool).  The fly approval strategy queues the pending
+        approval for the escalation UI and raises; pre-approved tool names
+        (:meth:`approve_tool`) pass.  NOTE (behavior change, release-noted):
+        approval now runs AFTER pre_tool/moderation — a vetoed or
+        moderation-blocked call no longer queues a pending approval.
+        """
+        from wairu.sessions.darwin_stream import build_darwin_tool_handler
 
-            requires_approval = (
-                getattr(tool_def, "requires_approval", False)
-                and tool_def.name not in self._approved_tools
-            )
-            if requires_approval:
-                self._add_darwin_pending_tool_approval(tool_def, arguments)
-                raise PermissionError(
-                    f"Tool '{tool_def.name}' requires Wairu approval before execution"
-                )
+        return build_darwin_tool_handler(
+            tool_def,
+            persona_allow=self._persona_tool_allow,
+            hooks=lambda: self._hook_runner,
+            moderation=lambda: self._moderation_guard,
+            approval=self._darwin_approval_strategy,
+            # F9: stash the raw structured result — the one place it is
+            # still a dict (llmcore stringifies + truncates the return
+            # value) — so tool-exec records keep the shape source
+            # extraction needs.
+            recorder=self._record_darwin_tool_result,
+        )
 
-            # F3: [wairu.hooks] pre_tool guards EVERY tool execution — the
-            # Darwin engine's ToolManager path included, not just the lite
-            # ToolDispatcher.  A deliberate non-zero exit blocks the tool.
-            if not await self._run_darwin_pre_tool_hook(tool_def, arguments):
-                raise RuntimeError(f"Tool '{tool_def.name}' {PRE_TOOL_BLOCKED_ERROR}")
+    async def _darwin_approval_strategy(self, tool_def: Any, arguments: dict[str, Any]) -> None:
+        """Fly ApprovalStrategy: queue for the escalation UI, then raise.
 
-            # SF-1: the Darwin engine drives llmcore's cognitive cycle
-            # directly, so it does NOT flow through the ToolDispatcher's
-            # moderation seam.  This bridged handler is the wairu-owned
-            # tool-execution boundary where OUTPUT moderation applies on the
-            # Darwin path — a BLOCK stops the tool exactly like a pre_tool
-            # veto.  Disabled (the default) is a no-op.
-            moderation_reason = await self._run_darwin_moderation(tool_def, arguments)
-            if moderation_reason is not None:
-                raise RuntimeError(f"blocked by moderation: {moderation_reason}")
-
-            result = await execute_tool(tool_def, arguments)
-            # F3: post_tool hook gets a result summary; exit ignored.
-            await self._run_darwin_post_tool_hook(tool_def, result)
-            if result.get("success"):
-                structured = result.get("result")
-                # F9: stash the raw structured result here, the one place it is
-                # still a dict.  llmcore's ToolManager wraps the return value as
-                # str(result) (then truncates it) before it reaches the
-                # iteration summaries, which erases the shape source extraction
-                # needs — so reattach it when building the tool-exec records.
-                self._record_darwin_tool_result(tool_def.name, structured)
-                return structured
-            raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
-
-        return handler
+        Pre-approved names (granted via :meth:`approve_tool` after a prior
+        escalation) pass silently; anything else records the pending
+        approval and raises so the cycle pauses for the human.
+        """
+        if tool_def.name in self._approved_tools:
+            return
+        self._add_darwin_pending_tool_approval(tool_def, arguments)
+        raise PermissionError(
+            f"Tool '{tool_def.name}' requires Wairu approval before execution"
+        )
 
     def _reset_darwin_tool_results(self) -> None:
         """Drop any buffered raw tool results before a fresh Darwin run/stream."""
@@ -1736,76 +1712,6 @@ class AutonomousSession:
         if not bucket:
             return None
         return bucket.pop(0)
-
-    async def _run_darwin_pre_tool_hook(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
-        """Run the ``pre_tool`` hook for a Darwin-dispatched tool (F3).
-
-        Returns ``False`` only when the hook deliberately blocked the tool
-        (non-zero exit); any hook infrastructure failure allows the tool.
-        """
-        runner = self._hook_runner
-        if runner is None or not runner.has_pre_tool:
-            return True
-        try:
-            return await asyncio.to_thread(
-                runner.run_pre_tool,
-                str(tool_def.name),
-                str(getattr(tool_def, "risk_level", "unknown")),
-                arguments,
-            )
-        except Exception as e:
-            logger.warning("pre_tool hook invocation failed: %s — tool allowed", e)
-            return True
-
-    async def _run_darwin_moderation(
-        self,
-        tool_def: Any,
-        arguments: dict[str, Any],
-    ) -> Optional[str]:
-        """Moderate a Darwin-dispatched tool call before execution (SF-1).
-
-        The Darwin engine (bounded ``run(max_iterations=1)`` and the streaming
-        cognitive-cycle path alike) does NOT flow through the ToolDispatcher,
-        so this bridged handler is the wairu-owned tool-execution boundary
-        where output moderation applies.  Moderates the tool call
-        (``name(json-args)`` — the actionable output being gated).
-
-        Returns:
-            The block reason when moderation is enabled and the tool call is
-            BLOCKED; ``None`` when disabled (the default) or allowed.
-            Fail-safe (gateway error while enabled ⇒ BLOCK) is preserved by
-            the guard's ``moderate()`` delegate.
-        """
-        guard = self._moderation_guard
-        if guard is None:
-            return None
-        text = f"{tool_def.name}({json.dumps(arguments, default=str, sort_keys=True)})"
-        decision = await guard.check(text, context="output")
-        return None if decision.allowed else decision.reason
-
-    async def _run_darwin_post_tool_hook(
-        self,
-        tool_def: Any,
-        exec_result: dict[str, Any],
-    ) -> None:
-        """Run the ``post_tool`` hook for a Darwin-dispatched tool (F3).
-
-        Exit code and any failure are ignored (logged by the runner).
-        """
-        runner = self._hook_runner
-        if runner is None or not runner.has_post_tool:
-            return
-        try:
-            from wairu.sessions.hooks import build_post_tool_summary
-
-            await asyncio.to_thread(
-                runner.run_post_tool,
-                str(tool_def.name),
-                str(getattr(tool_def, "risk_level", "unknown")),
-                build_post_tool_summary(str(tool_def.name), exec_result),
-            )
-        except Exception as e:
-            logger.warning("post_tool hook invocation failed: %s — ignored", e)
 
     def _add_darwin_pending_tool_approval(
         self,

@@ -1,0 +1,449 @@
+# tests/unit/test_darwin_handler_builder.py
+"""W4 gates: ONE darwin tool-handler pipeline (plan §3.4).
+
+``build_darwin_tool_handler`` replaces the three divergent per-surface
+closures with a FIXED enforcement order::
+
+    persona → pre_tool → moderation → approval → execute →
+    record-result → post_tool
+
+Covered here:
+
+* the order assertion (instrumented stages record their invocation
+  sequence) for the builder and through each surface's thin wrapper;
+* approval regressions per path — fly queue+raise (and the documented
+  behavior change: a pre_tool-vetoed / moderation-blocked call no longer
+  queues a pending approval), REPL interactive with the diff-preview
+  context, headless policy denial;
+* headless GAINS the persona allowlist check;
+* the F9 recorder fires on success before post_tool;
+* per-call outcome telemetry (the headless ``tool_calls`` diagnostics).
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from wairu.plugins.base import ToolDefinition
+from wairu.sessions.darwin_stream import build_darwin_tool_handler
+
+pytestmark = pytest.mark.asyncio
+
+
+class _Recorder:
+    """Shared event log every instrumented stage appends to."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+
+def _make_tool(
+    recorder: _Recorder,
+    *,
+    name: str = "probe",
+    requires_approval: bool = False,
+    succeed: bool = True,
+) -> ToolDefinition:
+    async def handler(**kwargs: Any) -> Any:
+        recorder.events.append("execute")
+        if not succeed:
+            return {"error": "boom"}
+        return {"out": "fine"}
+
+    return ToolDefinition(
+        name=name,
+        description="",
+        parameters={},
+        handler=handler,
+        requires_approval=requires_approval,
+        risk_level="low",
+    )
+
+
+def _instrumented_stages(recorder: _Recorder, *, approve: bool = True):
+    """persona/hooks/moderation/approval/recorder doubles that log calls."""
+
+    def persona_allow():
+        recorder.events.append("persona")
+        return None  # unrestricted
+
+    hooks = SimpleNamespace(
+        has_pre_tool=True,
+        has_post_tool=True,
+        run_pre_tool=lambda name, risk, args: (recorder.events.append("pre_tool"), True)[1],
+        run_post_tool=lambda name, risk, summary: recorder.events.append("post_tool"),
+    )
+
+    class Guard:
+        async def check(self, text: str, *, context: str):
+            recorder.events.append("moderation")
+            return SimpleNamespace(allowed=True, reason=None)
+
+    async def approval(tool_def, arguments):
+        recorder.events.append("approval")
+        if not approve:
+            raise PermissionError(f"Tool '{tool_def.name}' denied by test")
+
+    def record_result(name, structured):
+        recorder.events.append("record")
+
+    return persona_allow, hooks, Guard(), approval, record_result
+
+
+class TestFixedOrder:
+    async def test_full_pipeline_order(self):
+        recorder = _Recorder()
+        persona, hooks, guard, approval, record = _instrumented_stages(recorder)
+        tool = _make_tool(recorder, requires_approval=True)
+        handler = build_darwin_tool_handler(
+            tool,
+            persona_allow=persona,
+            hooks=lambda: hooks,
+            moderation=lambda: guard,
+            approval=approval,
+            recorder=record,
+        )
+        result = await handler(x="1")
+        assert result == {"out": "fine"}
+        assert recorder.events == [
+            "persona",
+            "pre_tool",
+            "moderation",
+            "approval",
+            "execute",
+            "record",
+            "post_tool",
+        ]
+
+    async def test_no_approval_stage_for_unrestricted_tool(self):
+        recorder = _Recorder()
+        persona, hooks, guard, approval, record = _instrumented_stages(recorder)
+        tool = _make_tool(recorder, requires_approval=False)
+        handler = build_darwin_tool_handler(
+            tool,
+            persona_allow=persona,
+            hooks=lambda: hooks,
+            moderation=lambda: guard,
+            approval=approval,
+            recorder=record,
+        )
+        await handler()
+        assert "approval" not in recorder.events
+        assert recorder.events.index("moderation") < recorder.events.index("execute")
+
+    async def test_persona_block_stops_everything_else(self):
+        recorder = _Recorder()
+        _persona, hooks, guard, approval, record = _instrumented_stages(recorder)
+        tool = _make_tool(recorder, name="forbidden")
+        handler = build_darwin_tool_handler(
+            tool,
+            persona_allow=lambda: ["only_this"],
+            hooks=lambda: hooks,
+            moderation=lambda: guard,
+            approval=approval,
+            recorder=record,
+        )
+        with pytest.raises(PermissionError, match="not permitted by the active persona"):
+            await handler()
+        assert recorder.events == []  # nothing ran
+
+    async def test_pre_tool_veto_blocks_before_moderation_and_approval(self):
+        recorder = _Recorder()
+        persona, hooks, guard, approval, record = _instrumented_stages(recorder)
+        hooks.run_pre_tool = lambda name, risk, args: (
+            recorder.events.append("pre_tool"),
+            False,
+        )[1]
+        tool = _make_tool(recorder, requires_approval=True)
+        handler = build_darwin_tool_handler(
+            tool,
+            persona_allow=persona,
+            hooks=lambda: hooks,
+            moderation=lambda: guard,
+            approval=approval,
+            recorder=record,
+        )
+        with pytest.raises(RuntimeError, match="blocked by pre_tool hook"):
+            await handler()
+        assert recorder.events == ["persona", "pre_tool"]
+
+    async def test_moderation_block_prevents_approval(self):
+        """Never ask a human to approve a call moderation will block."""
+        recorder = _Recorder()
+        persona, hooks, _guard, approval, record = _instrumented_stages(recorder)
+
+        class BlockingGuard:
+            async def check(self, text: str, *, context: str):
+                recorder.events.append("moderation")
+                return SimpleNamespace(allowed=False, reason="flagged")
+
+        tool = _make_tool(recorder, requires_approval=True)
+        handler = build_darwin_tool_handler(
+            tool,
+            persona_allow=persona,
+            hooks=lambda: hooks,
+            moderation=lambda: BlockingGuard(),
+            approval=approval,
+            recorder=record,
+        )
+        with pytest.raises(RuntimeError, match="blocked by moderation: flagged"):
+            await handler()
+        assert "approval" not in recorder.events
+        assert "execute" not in recorder.events
+
+    async def test_recorder_only_on_success_and_before_post_tool(self):
+        recorder = _Recorder()
+        persona, hooks, guard, approval, record = _instrumented_stages(recorder)
+        tool = _make_tool(recorder, succeed=True)
+        # execute_tool wraps the handler: returning {"error": ...} still counts
+        # success=True at the execute_tool level, so use a raising handler for
+        # the failure case instead.
+        failing = ToolDefinition(
+            name="fails",
+            description="",
+            parameters={},
+            handler=AsyncMock(side_effect=RuntimeError("kaput")),
+            risk_level="low",
+        )
+        ok_handler = build_darwin_tool_handler(
+            tool,
+            persona_allow=persona,
+            hooks=lambda: hooks,
+            moderation=lambda: guard,
+            approval=approval,
+            recorder=record,
+        )
+        await ok_handler()
+        assert recorder.events.index("record") < recorder.events.index("post_tool")
+
+        recorder.events.clear()
+        fail_handler = build_darwin_tool_handler(
+            failing,
+            persona_allow=persona,
+            hooks=lambda: hooks,
+            moderation=lambda: guard,
+            approval=approval,
+            recorder=record,
+        )
+        with pytest.raises(RuntimeError):
+            await fail_handler()
+        assert "record" not in recorder.events
+        assert "post_tool" in recorder.events  # post_tool observes failures too
+
+    async def test_suppliers_resolve_per_call(self):
+        """hooks/moderation are suppliers — late-bound state is honored
+        (the fly manager builds handlers before its hook runner exists)."""
+        recorder = _Recorder()
+        state = {"hooks": None}
+        tool = _make_tool(recorder)
+        handler = build_darwin_tool_handler(
+            tool,
+            hooks=lambda: state["hooks"],
+        )
+        await handler()
+        assert recorder.events == ["execute"]
+
+        recorder.events.clear()
+        state["hooks"] = SimpleNamespace(
+            has_pre_tool=True,
+            has_post_tool=False,
+            run_pre_tool=lambda name, risk, args: (
+                recorder.events.append("pre_tool"),
+                True,
+            )[1],
+        )
+        await handler()
+        assert recorder.events == ["pre_tool", "execute"]
+
+
+class TestOutcomeTelemetry:
+    async def test_outcomes_match_the_headless_contract(self):
+        outcomes: list[tuple[str, bool, bool]] = []
+
+        def on_outcome(name, approved, ok):
+            outcomes.append((name, approved, ok))
+
+        recorder = _Recorder()
+        # Success.
+        tool = _make_tool(recorder, name="ok_tool")
+        await build_darwin_tool_handler(tool, on_outcome=on_outcome)()
+        # Persona block.
+        with pytest.raises(PermissionError):
+            await build_darwin_tool_handler(
+                _make_tool(recorder, name="blocked_tool"),
+                persona_allow=lambda: [],
+                on_outcome=on_outcome,
+            )()
+        # Approval denial.
+        async def deny(tool_def, arguments):
+            raise PermissionError("denied by approval policy")
+
+        with pytest.raises(PermissionError):
+            await build_darwin_tool_handler(
+                _make_tool(recorder, name="denied_tool", requires_approval=True),
+                approval=deny,
+                on_outcome=on_outcome,
+            )()
+        # Moderation block reports approved=True (historical headless shape).
+        class BlockingGuard:
+            async def check(self, text, *, context):
+                return SimpleNamespace(allowed=False, reason="flagged")
+
+        with pytest.raises(RuntimeError):
+            await build_darwin_tool_handler(
+                _make_tool(recorder, name="flagged_tool"),
+                moderation=lambda: BlockingGuard(),
+                on_outcome=on_outcome,
+            )()
+
+        assert outcomes == [
+            ("ok_tool", True, True),
+            ("blocked_tool", False, False),
+            ("denied_tool", False, False),
+            ("flagged_tool", True, False),
+        ]
+
+
+class TestFlySurface:
+    def _session(self, tool_allow=None):
+        from wairu.sessions.manager import AutonomousSession
+
+        session = AutonomousSession.__new__(AutonomousSession)
+        session._approved_tools = set()
+        session._hook_runner = None
+        session._darwin_pending_tool_approval = []
+        session._moderation_guard = None
+        session._persona_profile = (
+            None if tool_allow is None else SimpleNamespace(tool_allow=tool_allow)
+        )
+        session._darwin_tool_results = {}
+        return session
+
+    def _gated_tool(self, recorder: _Recorder):
+        return _make_tool(recorder, name="risky", requires_approval=True)
+
+    async def test_unapproved_tool_queues_pending_and_raises(self):
+        recorder = _Recorder()
+        session = self._session()
+        handler = session._make_darwin_tool_handler(self._gated_tool(recorder))
+        with pytest.raises(PermissionError, match="requires Wairu approval"):
+            await handler(cmd="x")
+        assert len(session._darwin_pending_tool_approval) == 1
+        assert session._darwin_pending_tool_approval[0]["tool_name"] == "risky"
+        assert recorder.events == []  # never executed
+
+    async def test_pre_approved_tool_executes_without_queueing(self):
+        recorder = _Recorder()
+        session = self._session()
+        session._approved_tools.add("risky")
+        handler = session._make_darwin_tool_handler(self._gated_tool(recorder))
+        assert await handler(cmd="x") == {"out": "fine"}
+        assert session._darwin_pending_tool_approval == []
+
+    async def test_behavior_change_vetoed_call_no_longer_queues_approval(self):
+        """CHANGELOG'd W4 change: approval runs AFTER pre_tool/moderation —
+        a hook-vetoed call must not queue a pending approval anymore."""
+        recorder = _Recorder()
+        session = self._session()
+        session._hook_runner = SimpleNamespace(
+            has_pre_tool=True,
+            has_post_tool=False,
+            run_pre_tool=lambda name, risk, args: False,
+        )
+        handler = session._make_darwin_tool_handler(self._gated_tool(recorder))
+        with pytest.raises(RuntimeError, match="blocked by pre_tool hook"):
+            await handler(cmd="x")
+        assert session._darwin_pending_tool_approval == []
+
+    async def test_fly_records_raw_result_for_f9(self):
+        recorder = _Recorder()
+        session = self._session()
+        handler = session._make_darwin_tool_handler(_make_tool(recorder, name="reader"))
+        await handler()
+        assert session._take_darwin_tool_result("reader") == {"out": "fine"}
+
+
+class TestHeadlessSurface:
+    async def test_headless_gains_persona_allowlist(self):
+        """W4: the headless darwin runner enforces [wairu.persona] too."""
+        from wairu.sessions.darwin_headless import run_headless_darwin_turn
+
+        # A manager double whose streaming surface immediately finishes; the
+        # registered handler is invoked manually to assert the persona gate.
+        registered: dict[str, Any] = {}
+
+        class FakeToolManager:
+            def get_tool_definitions(self):
+                return []
+
+            def load_default_tools(self):
+                return None
+
+            def register_runtime_tool(self, tool, key, impl, metadata=None):
+                registered[tool.name] = impl
+
+        class FakeCycle:
+            async def run_streaming(self, **kwargs):
+                if False:  # pragma: no cover
+                    yield None
+                return
+
+        fake_manager = SimpleNamespace(
+            single_agent=SimpleNamespace(
+                cognitive_cycle=FakeCycle(), tool_manager=FakeToolManager()
+            ),
+            _tool_manager=FakeToolManager(),
+        )
+
+        class FakeLLMCore:
+            def create_enhanced_agent_manager(self):
+                return fake_manager
+
+        recorder = _Recorder()
+        result = await run_headless_darwin_turn(
+            llmcore=FakeLLMCore(),
+            session_id="t",
+            prompt="goal",
+            provider=None,
+            model=None,
+            tools=[_make_tool(recorder, name="write_file")],
+            approval_callback=None,
+            persona_tool_allow=["read_file"],
+        )
+        assert result.terminal_mode in ("fallback", "error")
+        handler = registered["write_file"]
+        with pytest.raises(PermissionError, match="not permitted by the active persona"):
+            await handler(path="x")
+        # The blocked call landed in the diagnostics.
+        assert {"name": "write_file", "approved": False, "ok": False} in result.tool_calls
+
+    async def test_headless_policy_denial_message(self):
+        async def deny_policy(tool_def, arguments):
+            return False
+
+        outcomes: list[dict] = []
+        tool = _make_tool(_Recorder(), name="gated", requires_approval=True)
+
+        from wairu.sessions.darwin_headless import _invoke_policy_approval
+
+        async def strategy(tool_def, arguments):
+            approved = await _invoke_policy_approval(deny_policy, tool_def, arguments)
+            if not approved:
+                raise PermissionError(
+                    f"Tool '{tool_def.name}' denied by approval policy"
+                )
+
+        handler = build_darwin_tool_handler(
+            tool,
+            approval=strategy,
+            on_outcome=lambda n, a, o: outcomes.append(
+                {"name": n, "approved": a, "ok": o}
+            ),
+        )
+        with pytest.raises(PermissionError, match="denied by approval policy"):
+            await handler()
+        assert outcomes == [{"name": "gated", "approved": False, "ok": False}]

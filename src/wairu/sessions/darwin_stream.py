@@ -36,12 +36,28 @@ reports :func:`streaming_available` ``False`` and callers keep the bounded
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import aclosing
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+#: W4 — the approval strategy contract of :func:`build_darwin_tool_handler`.
+#: Invoked ONLY for ``requires_approval`` tools, with the exact call about
+#: to execute; it RETURNS to approve and RAISES ``PermissionError`` (with the
+#: path's own message) to deny — the three hosts preserve their historical
+#: behaviors through it:
+#:
+#: * fly: pre-approved names pass; otherwise queue the pending approval for
+#:   the escalation UI and raise ("requires Wairu approval before execution").
+#: * REPL: interactive prompt (with the F3 diff-preview ApprovalContext);
+#:   a "no" raises ("denied by user").
+#: * headless: the declarative approval policy decides; a denial raises
+#:   ("denied by approval policy").
+ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable[None]]
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +288,177 @@ async def stream_cognitive_updates(
 
 
 # ---------------------------------------------------------------------------
+# W4 — THE darwin tool-handler builder (one enforcement pipeline)
+# ---------------------------------------------------------------------------
+
+
+def _emit_outcome(
+    on_outcome: Optional[Callable[[str, bool, bool], None]],
+    name: str,
+    approved: bool,
+    ok: bool,
+) -> None:
+    """Best-effort per-call outcome telemetry (headless diagnostics)."""
+    if on_outcome is None:
+        return
+    try:
+        on_outcome(name, approved, ok)
+    except Exception as exc:  # pragma: no cover - telemetry must not kill tools
+        logger.debug("Darwin tool outcome callback failed: %s", exc)
+
+
+def build_darwin_tool_handler(
+    tool_def: Any,
+    *,
+    persona_allow: Optional[Callable[[], Optional[Iterable[str]]]] = None,
+    hooks: Optional[Callable[[], Any]] = None,
+    moderation: Optional[Callable[[], Any]] = None,
+    approval: Optional[ApprovalStrategy] = None,
+    recorder: Optional[Callable[[str, Any], None]] = None,
+    on_outcome: Optional[Callable[[str, bool, bool], None]] = None,
+) -> Callable[..., Awaitable[Any]]:
+    """Build THE llmcore implementation for one bridged Wairu tool (W4).
+
+    Replaces the three divergent per-surface closures (fly manager, REPL,
+    headless) with one pipeline in a FIXED enforcement order:
+
+        persona → pre_tool → moderation → approval → execute →
+        record-result → post_tool
+
+    Rationale (plan §3.4): the persona allowlist is the cheapest security
+    boundary, so it runs first; the operator's deterministic ``pre_tool``
+    veto runs before paying for remote moderation; approval is never asked
+    for a call moderation would block, and gates the EXACT call as the final
+    check before execution; the F9 raw-result recorder runs before the
+    purely observational ``post_tool`` hook.
+
+    NOTE (behavior change, release-noted): on the fly path approval used to
+    run FIRST — it now runs after ``pre_tool``/moderation, so a hook-vetoed
+    or moderation-blocked call no longer queues a pending approval.
+
+    Args:
+        tool_def: The wairu :class:`~wairu.plugins.base.ToolDefinition`.
+        persona_allow: Zero-arg supplier of the ACTIVE persona's tool
+            allowlist, evaluated per call (personas can change mid-session);
+            ``None``/returning ``None`` = no restriction.  A forbidden tool
+            raises ``PermissionError`` before anything else runs.
+        hooks: Zero-arg supplier of the F3
+            :class:`~wairu.sessions.hooks.HookRunner` (suppliers because the
+            fly manager builds handlers before its hook runner exists);
+            ``None``/returning ``None`` disables hooks.  Only a deliberate
+            non-zero ``pre_tool`` exit blocks; hook infrastructure failures
+            allow the tool.
+        moderation: Zero-arg supplier of the SF-1 moderation guard; a BLOCK
+            on the rendered call (``name(json-args)``) raises
+            ``RuntimeError('blocked by moderation: ...')``.
+        approval: The per-surface :data:`ApprovalStrategy`; consulted only
+            when ``tool_def.requires_approval`` and expected to RAISE
+            ``PermissionError`` to deny.  ``None`` skips the gate (caller
+            guarantees the surface has no approval concept).
+        recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
+            called on success BEFORE ``post_tool`` so records carry the dict
+            shape source-extraction needs (fly passes
+            ``_record_darwin_tool_result``; REPL/headless may pass ``None``).
+        on_outcome: Optional per-call telemetry ``(tool_name, approved, ok)``
+            — the headless runner keeps its ``tool_calls`` JSON diagnostics
+            through it.
+
+    Returns:
+        The async handler registered into llmcore's ToolManager.
+    """
+
+    async def handler(**arguments: Any) -> Any:
+        name = str(getattr(tool_def, "name", ""))
+        risk = str(getattr(tool_def, "risk_level", "unknown"))
+
+        # 1. Persona allowlist — the cheapest security boundary, first.
+        allow = persona_allow() if persona_allow is not None else None
+        if allow is not None and name not in allow:
+            logger.warning(
+                "Blocked disallowed Darwin tool call %r (not in active persona allowlist)",
+                name,
+            )
+            _emit_outcome(on_outcome, name, False, False)
+            from wairu.sessions.tool_dispatch import TOOL_NOT_ALLOWED_ERROR
+
+            raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=name))
+
+        # 2. pre_tool — the operator's deterministic veto, before paying for
+        # remote moderation.  Only a deliberate block (falsy return) stops
+        # the tool; hook infrastructure failures allow it.
+        runner = hooks() if hooks is not None else None
+        if runner is not None and getattr(runner, "has_pre_tool", False):
+            try:
+                allowed = await asyncio.to_thread(
+                    runner.run_pre_tool, name, risk, arguments
+                )
+            except Exception as exc:
+                logger.warning("pre_tool hook invocation failed: %s — tool allowed", exc)
+                allowed = True
+            if not allowed:
+                from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
+
+                _emit_outcome(on_outcome, name, False, False)
+                raise RuntimeError(f"Tool '{name}' {PRE_TOOL_BLOCKED_ERROR}")
+
+        # 3. Moderation — never ask a human/policy to approve a call
+        # moderation would block anyway.  Fail-safe (enabled + gateway error
+        # ⇒ BLOCK) is preserved by the guard's moderate() delegate.
+        guard = moderation() if moderation is not None else None
+        if guard is not None:
+            text = f"{name}({json.dumps(arguments, default=str, sort_keys=True)})"
+            decision = await guard.check(text, context="output")
+            if not decision.allowed:
+                _emit_outcome(on_outcome, name, True, False)
+                raise RuntimeError(f"blocked by moderation: {decision.reason}")
+
+        # 4. Approval — the final gate on the EXACT call about to execute.
+        if getattr(tool_def, "requires_approval", False) and approval is not None:
+            try:
+                await approval(tool_def, arguments)
+            except PermissionError:
+                _emit_outcome(on_outcome, name, False, False)
+                raise
+
+        # 5. Execute.
+        from wairu.sessions.tool_dispatch import execute_tool
+
+        result = await execute_tool(tool_def, arguments)
+        ok = bool(result.get("success"))
+        structured = result.get("result")
+
+        # 6. Record the raw structured result (F9) BEFORE the observational
+        # post_tool hook — llmcore stringifies/truncates the return value,
+        # so this is the one place the dict shape still exists.
+        if ok and recorder is not None:
+            try:
+                recorder(name, structured)
+            except Exception as exc:  # pragma: no cover - telemetry only
+                logger.debug("Darwin tool result recorder failed: %s", exc)
+
+        # 7. post_tool — observational; exit code and failures ignored.
+        if runner is not None and getattr(runner, "has_post_tool", False):
+            try:
+                from wairu.sessions.hooks import build_post_tool_summary
+
+                await asyncio.to_thread(
+                    runner.run_post_tool,
+                    name,
+                    risk,
+                    build_post_tool_summary(name, result),
+                )
+            except Exception as exc:
+                logger.warning("post_tool hook invocation failed: %s — ignored", exc)
+
+        _emit_outcome(on_outcome, name, True, ok)
+        if ok:
+            return structured
+        raise RuntimeError(result.get("error") or f"Tool {name} failed")
+
+    return handler
+
+
+# ---------------------------------------------------------------------------
 # Tool bridging (shared metadata/upsert helpers + REPL-side registration)
 # ---------------------------------------------------------------------------
 
@@ -407,6 +594,8 @@ def register_plugin_tools(
 
 
 __all__ = [
+    "ApprovalStrategy",
+    "build_darwin_tool_handler",
     "cognitive_cycle_of",
     "darwin_tool_metadata",
     "normalize_streaming_update",

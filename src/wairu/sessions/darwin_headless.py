@@ -85,6 +85,7 @@ async def run_headless_darwin_turn(
     max_iterations: int = 10,
     activity_fallback_approves: bool = False,
     rune_catalog: Optional[Any] = None,
+    persona_tool_allow: Optional[list[str]] = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -113,6 +114,9 @@ async def run_headless_darwin_turn(
         rune_catalog: Optional W3
             :class:`~wairu.plugins.rune_catalog.RuneCatalog` — stamps the
             rune-carried policy onto the definitions before bridging.
+        persona_tool_allow: The configured ``[wairu.persona]`` default's
+            tool allowlist (W4 — headless GAINS the persona enforcement the
+            other surfaces already had); ``None`` = no restriction.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -122,6 +126,7 @@ async def run_headless_darwin_turn(
             streaming surface (the caller should fall back to lite).
     """
     from wairu.sessions.darwin_stream import (
+        build_darwin_tool_handler,
         register_plugin_tools,
         stream_cognitive_updates,
         streaming_available,
@@ -138,86 +143,34 @@ async def run_headless_darwin_turn(
 
     executed: list[dict[str, Any]] = []
 
+    async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> None:
+        """Headless ApprovalStrategy: the declarative policy decides."""
+        approved = await _invoke_policy_approval(approval_callback, tool_def, arguments)
+        if not approved:
+            raise PermissionError(f"Tool '{tool_def.name}' denied by approval policy")
+
     def make_handler(tool_def: Any) -> Any:
         """Bridged llmcore implementation for one Wairu tool.
 
-        Enforces the same execution-time boundary as the lite dispatcher and
-        the REPL Darwin handler: SF-1 moderation, F3 ``pre_tool`` veto,
-        policy approval for ``requires_approval`` tools, execution, then the
-        F3 ``post_tool`` hook — recording every call for diagnostics.
+        W4: built by the ONE
+        :func:`~wairu.sessions.darwin_stream.build_darwin_tool_handler`
+        pipeline (persona → pre_tool → moderation → approval → execute →
+        record → post_tool).  Headless GAINS the persona allowlist check
+        (the configured ``[wairu.persona]`` default's ``tool_allow``);
+        per-call outcomes feed the ``tool_calls`` diagnostics.
         """
-
-        async def handler(**arguments: Any) -> Any:
-            # SF-1 (output moderation): the Darwin path bypasses the
-            # ToolDispatcher moderation seam, so gate the tool call here.
-            if moderation is not None:
-                text = f"{tool_def.name}({json.dumps(arguments, default=str, sort_keys=True)})"
-                decision = await moderation.check(text, context="output")
-                if not decision.allowed:
-                    executed.append(
-                        {"name": tool_def.name, "approved": True, "ok": False}
-                    )
-                    raise RuntimeError(f"blocked by moderation: {decision.reason}")
-
-            # F3 pre_tool veto (its own errors are non-fatal; only a
-            # deliberate non-zero exit blocks).
-            if hooks is not None and getattr(hooks, "has_pre_tool", False):
-                try:
-                    allowed = await asyncio.to_thread(
-                        hooks.run_pre_tool,
-                        str(tool_def.name),
-                        str(getattr(tool_def, "risk_level", "unknown")),
-                        arguments,
-                    )
-                except Exception as e:
-                    logger.warning("pre_tool hook failed: %s — tool allowed", e)
-                    allowed = True
-                if not allowed:
-                    from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
-
-                    executed.append(
-                        {"name": tool_def.name, "approved": False, "ok": False}
-                    )
-                    raise RuntimeError(f"Tool '{tool_def.name}' {PRE_TOOL_BLOCKED_ERROR}")
-
-            # Policy approval for gated tools (no human — the declarative
-            # policy decides, exactly like the lite headless path).
-            if getattr(tool_def, "requires_approval", False):
-                approved = await _invoke_policy_approval(
-                    approval_callback, tool_def, arguments
-                )
-                if not approved:
-                    executed.append(
-                        {"name": tool_def.name, "approved": False, "ok": False}
-                    )
-                    raise PermissionError(
-                        f"Tool '{tool_def.name}' denied by approval policy"
-                    )
-
-            from wairu.sessions.tool_dispatch import execute_tool
-
-            result = await execute_tool(tool_def, arguments)
-
-            if hooks is not None and getattr(hooks, "has_post_tool", False):
-                try:
-                    from wairu.sessions.hooks import build_post_tool_summary
-
-                    await asyncio.to_thread(
-                        hooks.run_post_tool,
-                        str(tool_def.name),
-                        str(getattr(tool_def, "risk_level", "unknown")),
-                        build_post_tool_summary(str(tool_def.name), result),
-                    )
-                except Exception as e:
-                    logger.warning("post_tool hook failed: %s — ignored", e)
-
-            ok = bool(result.get("success"))
-            executed.append({"name": tool_def.name, "approved": True, "ok": ok})
-            if ok:
-                return result.get("result")
-            raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
-
-        return handler
+        return build_darwin_tool_handler(
+            tool_def,
+            persona_allow=(
+                (lambda: persona_tool_allow) if persona_tool_allow is not None else None
+            ),
+            hooks=lambda: hooks,
+            moderation=lambda: moderation,
+            approval=_policy_approval_strategy,
+            on_outcome=lambda name, approved, ok: executed.append(
+                {"name": name, "approved": approved, "ok": ok}
+            ),
+        )
 
     if tools:
         count = register_plugin_tools(
