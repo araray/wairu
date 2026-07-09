@@ -133,8 +133,9 @@ mock-based test suite never could. Two fixed, one documented:
    turn (no prose) and the spurious empty-text assistant message wairu stores
    alongside a tool_calls-only response both tripped it. All 4 kimi *lite* tool
    tasks 400'd. Fixed by padding empty assistant content to a single space.
-3. **deepseek-v4-pro leaks DSML tool-call markup on multi-round turns** (OPEN —
-   see §9). On the error_recovery task's 2nd round, deepseek emitted a tool
+3. **deepseek-v4-pro leaks DSML tool-call markup on multi-round turns** (FIXED
+   2026-07-09, llmcore: provider-boundary normalization into structured
+   tool_calls; live-verified on the error_recovery repro — see §9). On the error_recovery task's 2nd round, deepseek emitted a tool
    call as `<｜｜DSML｜｜tool_calls>…invoke name="list_dir"…>` **text** in
    `message.content` instead of the structured `tool_calls` field.
    `extract_tool_calls` reads only the structured field, so the markup fell
