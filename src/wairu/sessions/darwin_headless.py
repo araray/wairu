@@ -1,6 +1,6 @@
 # src/wairu/sessions/darwin_headless.py
 """
-Headless single-turn Darwin runner (F4 × F11).
+Headless single-turn Darwin runner (F4 x F11).
 
 ``wairu -p "PROMPT" --engine darwin`` runs ONE turn through llmcore's
 cognitive cycle (PERCEIVE → PLAN → THINK → VALIDATE → ACT → OBSERVE →
@@ -84,6 +84,7 @@ async def run_headless_darwin_turn(
     skip_validation: bool = True,
     max_iterations: int = 10,
     activity_fallback_approves: bool = False,
+    rune_catalog: Optional[Any] = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -109,6 +110,9 @@ async def run_headless_darwin_turn(
             no-matching-tool path.  Headless has no human, so this defaults
             to ``False`` (fail-closed) and is set ``True`` only under an
             ``approve-all`` policy.
+        rune_catalog: Optional W3
+            :class:`~wairu.plugins.rune_catalog.RuneCatalog` — stamps the
+            rune-carried policy onto the definitions before bridging.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -221,6 +225,8 @@ async def run_headless_darwin_turn(
             list(tools),
             impl_key_prefix=f"wairu.headless.{session_id}",
             make_handler=make_handler,
+            # W3: same rune-carried policy as the lite dispatcher.
+            rune_catalog=rune_catalog,
         )
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 

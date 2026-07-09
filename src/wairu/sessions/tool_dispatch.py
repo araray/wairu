@@ -855,8 +855,14 @@ class ToolDispatcher:
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
         continuation_instruction: Optional[str] = None,
+        rune_catalog: Optional[Any] = None,
     ) -> None:
         self._llmcore = llmcore
+        # W3: optional RuneCatalog — the single tool-registration path.
+        # When set, _aggregate_tools stamps catalog policy (rune_id +
+        # requires_approval/risk_level/owasp) onto the direct tool list and
+        # syncs each source's lazily-discovered definitions on first sight.
+        self._rune_catalog = rune_catalog
         # The instruction of the tool-results feedback turn, resolved ONCE
         # at construction and threaded to BOTH feedback paths (native
         # tool-role follow-up message AND the legacy flattened text block).
@@ -1054,12 +1060,24 @@ class ToolDispatcher:
     def _aggregate_tools(self) -> list[tuple[Any, Optional["ToolSource"]]]:
         """Aggregate tool definitions from the direct list and all sources.
 
+        W3 seam: when a :class:`~wairu.plugins.rune_catalog.RuneCatalog` is
+        wired, the direct list gets catalog policy stamped
+        (``apply_catalog_policy``) and each source's definitions go through
+        ``catalog.sync`` — register-on-first-sight for lazily-discovered
+        (MCP) tools, idempotent afterwards.  Both engines then enforce the
+        same rune-carried policy.
+
         Returns:
             Ordered ``(tool_definition, source)`` pairs, where ``source`` is
             ``None`` for tools from the direct ``tools`` list.  On a name
             collision the first definition wins; shadowed definitions are
             dropped with a single warning per (source, tool-name) pair.
         """
+        if self._rune_catalog is not None:
+            try:
+                self._rune_catalog.apply_catalog_policy(self._tools)
+            except Exception as e:
+                logger.warning("Rune catalog policy stamp failed: %s", e)
         entries: list[tuple[Any, Optional[Any]]] = [(td, None) for td in self._tools]
         seen: set[str] = {td.name for td in self._tools}
 
@@ -1070,6 +1088,11 @@ class ToolDispatcher:
             except Exception as e:
                 logger.warning("Tool source %s failed to list tools: %s", label, e)
                 continue
+            if self._rune_catalog is not None and definitions:
+                try:
+                    definitions = self._rune_catalog.sync(label, definitions)
+                except Exception as e:
+                    logger.warning("Rune catalog sync failed for %s: %s", label, e)
             for td in definitions:
                 if td.name in seen:
                     key = f"{label}:{td.name}"

@@ -26,17 +26,19 @@ wairu tools.  The schema mapping + risk floor for a would-be executable command
 is still computed by :func:`rune_command_to_definition` (``requires_approval=
 True``, risk never below ``"medium"``) and reported in the description.
 
-Gating: the source is built only when **both** ``[wairu.grimoire] enabled`` and
-``[wairu.grimoire.skills] enabled`` are true (both default ``false``).  A
-missing grimoire install, an empty/invalid ``repo_path``, or a repo with no
-runes all degrade to an empty tool set after a single warning — sessions keep
-working.
+Gating: the source is built when ``[wairu.grimoire.skills] enabled`` is true
+(default ``false``) — since W3 grimoire itself is always-on infrastructure,
+so the legacy ``[wairu.grimoire] enabled`` master switch is ignored.
+Sessions hand the source their SHARED composed instance (user overlay
+included); a standalone ``repo_path`` load remains as the fallback for
+direct construction.  A missing grimoire install, an unusable instance, or
+a repo with no contract runes all degrade to an empty tool set after a
+single warning — sessions keep working.
 
 Config (see ``[wairu.grimoire.skills]`` in ``default_config.toml``)::
 
     [wairu.grimoire]
-    enabled = true
-    repo_path = "~/my-grimoire"
+    user_repo_path = "~/my-grimoire"   # optional overlay (skills live here)
 
     [wairu.grimoire.skills]
     enabled = false        # master switch for rune-as-tool consumption
@@ -70,6 +72,10 @@ SKILL_DESCRIBE_TOOL = "skill_describe"
 # Ordinal risk comparison; the floor a rune-derived tool is never allowed below.
 _RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 _RISK_FLOOR = "medium"
+
+# W3: rune-id namespaces that are NOT user skills — wairu's own runtime
+# plugin/MCP registrations and llmcore's builtin tool contracts.
+_EXCLUDED_RUNE_PREFIXES = ("wairu/plugins/", "wairu/mcp/", "llmcore/")
 
 # Emit the "grimoire not installed" warning only once per process.
 _import_warning_emitted = False
@@ -107,9 +113,13 @@ class GrimoireSkillsConfig:
     """Parsed ``[wairu.grimoire]`` + ``[wairu.grimoire.skills]`` settings.
 
     Attributes:
-        enabled: True only when *both* ``[wairu.grimoire] enabled`` and
-            ``[wairu.grimoire.skills] enabled`` are true.
-        repo_path: Grimoire repository root (from ``[wairu.grimoire]``).
+        enabled: ``[wairu.grimoire.skills] enabled`` — the ONLY gate since
+            W3 (the legacy master ``[wairu.grimoire] enabled`` switch is
+            deprecated and ignored: grimoire is always-on infrastructure).
+        repo_path: Standalone grimoire repository root — only consulted
+            when no SHARED instance is provided to the source (legacy /
+            direct construction); sessions pass the shared instance, whose
+            layers already include the user overlay.
         tags: Optional rune tag filter applied when listing runes.
     """
 
@@ -127,30 +137,35 @@ class GrimoireSkillsConfig:
                 config — never an exception.
 
         Returns:
-            The parsed config; ``enabled`` is the AND of the two switches.
+            The parsed config; ``enabled`` is ``skills.enabled`` alone (W3).
         """
         if not isinstance(grimoire_section, dict):
             return cls()
-        grimoire_enabled = bool(grimoire_section.get("enabled", False))
 
         skills = grimoire_section.get("skills", {})
         if not isinstance(skills, dict):
             skills = {}
         skills_enabled = bool(skills.get("enabled", False))
 
-        repo_path = str(grimoire_section.get("repo_path") or "").strip()
+        repo_path = str(
+            grimoire_section.get("user_repo_path")
+            or grimoire_section.get("repo_path")
+            or ""
+        ).strip()
 
         raw_tags = skills.get("tags", [])
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
 
         return cls(
-            enabled=grimoire_enabled and skills_enabled,
+            enabled=skills_enabled,
             repo_path=repo_path,
             tags=tags,
         )
 
 
-def build_rune_sources(grimoire_section: Any) -> list[RuneToolSource]:
+def build_rune_sources(
+    grimoire_section: Any, grimoire: Any | None = None
+) -> list[RuneToolSource]:
     """Construct the :class:`RuneToolSource` list for a ``[wairu.grimoire]`` table.
 
     Nothing is loaded here (lazy load on first use), so session startup cost is
@@ -158,10 +173,16 @@ def build_rune_sources(grimoire_section: Any) -> list[RuneToolSource]:
 
     Args:
         grimoire_section: The ``[wairu.grimoire]`` mapping.
+        grimoire: The session's SHARED composed ``grimoire.Grimoire`` facade
+            (W3).  When given, the source reads contract runes from it —
+            filtered to exclude the runtime/internal namespaces
+            (``wairu/plugins/``, ``wairu/mcp/``, ``llmcore/``) — instead of
+            loading a standalone repo from ``repo_path``.
 
     Returns:
-        A single-element list with the rune source when skills are enabled and
-        a ``repo_path`` is set; ``[]`` otherwise.
+        A single-element list with the rune source when skills are enabled
+        (and either a shared instance or a ``repo_path`` is available);
+        ``[]`` otherwise.
     """
     try:
         config = GrimoireSkillsConfig.from_section(grimoire_section)
@@ -170,9 +191,12 @@ def build_rune_sources(grimoire_section: Any) -> list[RuneToolSource]:
         return []
     if not config.enabled:
         return []
+    if grimoire is not None:
+        return [RuneToolSource(config, grimoire=grimoire)]
     if not config.repo_path:
         logger.info(
-            "Grimoire skills enabled but [wairu.grimoire] repo_path is empty — skipped"
+            "Grimoire skills enabled but no shared instance and no "
+            "user_repo_path — skipped"
         )
         return []
     return [RuneToolSource(config)]
@@ -300,8 +324,14 @@ class RuneToolSource:
 
     name = "grimoire-skills"
 
-    def __init__(self, config: GrimoireSkillsConfig) -> None:
+    def __init__(
+        self, config: GrimoireSkillsConfig, grimoire: Any | None = None
+    ) -> None:
         self._config = config
+        # W3: the session's SHARED composed facade (None = legacy standalone
+        # repo_path loading).  Contract runes are read from its composite
+        # view, filtered to exclude the runtime/internal namespaces.
+        self._shared = grimoire
         # Lifecycle: "new" → "loaded" | "empty" | "failed" → "closed".
         self._state = "new"
         self._lock = threading.Lock()
@@ -352,14 +382,25 @@ class RuneToolSource:
     # -- Accessors used by the /skills command -------------------------------
 
     def list_runes(self) -> list[RuneSpec]:
-        """List runes (tag-filtered), or ``[]`` when the repo is unavailable."""
+        """List CONTRACT runes (tag-filtered), or ``[]`` when unavailable.
+
+        Runtime/internal namespaces are excluded (W3): wairu's own plugin
+        and MCP runes (``wairu/plugins/``, ``wairu/mcp/``) are execution
+        bridges, and ``llmcore/`` runes are the engine's builtin tool
+        contracts — none of them are user skills.
+        """
         if self._repo is None:
             return []
         try:
-            return self._repo.list_runes(tags=self._config.tags or None)
+            runes = self._repo.list_runes(tags=self._config.tags or None)
         except Exception as e:  # pragma: no cover - defensive
             logger.debug("Grimoire list_runes failed: %s", e)
             return []
+        return [
+            rune
+            for rune in runes
+            if not str(getattr(rune, "id", "")).startswith(_EXCLUDED_RUNE_PREFIXES)
+        ]
 
     def list_rituals(self) -> list[Ritual]:
         """List rituals, or ``[]`` when the repo is unavailable."""
@@ -381,8 +422,10 @@ class RuneToolSource:
             return None
 
     def get_rune(self, rune_id: str) -> RuneSpec | None:
-        """Look up a rune by id, or ``None`` when missing/unavailable."""
+        """Look up a CONTRACT rune by id, or ``None`` when missing/excluded."""
         if self._repo is None:
+            return None
+        if str(rune_id).startswith(_EXCLUDED_RUNE_PREFIXES):
             return None
         try:
             return self._repo.get_rune(rune_id)
@@ -415,6 +458,26 @@ class RuneToolSource:
                 return True
             if self._state in ("failed", "closed"):
                 return False
+            if self._shared is not None:
+                # W3: read the session's shared composed instance — its
+                # layers already include the user overlay; nothing to load.
+                try:
+                    self._repo = getattr(self._shared, "repo", None) or self._shared
+                    rune_count = len(self.list_runes())
+                except Exception as e:
+                    logger.warning(
+                        "Grimoire skills: shared instance unusable (%s) — "
+                        "rune tools skipped",
+                        e,
+                    )
+                    self._state = "failed"
+                    return False
+                self._state = "loaded" if rune_count else "empty"
+                logger.info(
+                    "Grimoire skills reading the shared instance: %d contract rune(s)",
+                    rune_count,
+                )
+                return True
             try:
                 from grimoire.store.repo import GrimoireRepo
             except ImportError:

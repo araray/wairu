@@ -394,6 +394,9 @@ class AutonomousSession:
         self._grimoire: Optional[Any] = None
         self._grimoire_prompt_registry: Optional[Any] = None
         self._grimoire_registered_rune_count = 0
+        # W3: the session RuneCatalog (single tool-registration path) built
+        # in _register_grimoire_plugin_tools; both engines read its policy.
+        self._rune_catalog: Optional[Any] = None
         self._grimoire_procedural_selector: Optional[Any] = None
         self._grimoire_procedural_selection: Optional[Any] = None
         self._semantiscan_api: Optional[Any] = None
@@ -548,12 +551,15 @@ class AutonomousSession:
         # accumulated deduped sources. No-op outside the research preset.
         self._inject_research_state_into_plugins()
 
-        # 10. Bridge Wairu plugin tools into Darwin's ToolManager when both
-        # systems are available.
-        await self._register_darwin_plugin_tools()
-
-        # 11. Optionally register Wairu plugin tools as in-memory Grimoire runes.
+        # 10. W3: register Wairu plugin tools ONCE as runtime Grimoire runes
+        # through the RuneCatalog — the single tool path.  Runs BEFORE the
+        # Darwin bridge so the [wairu.grimoire.tool_policy] overrides are
+        # already stamped on the definitions both engines consume.
         await self._register_grimoire_plugin_tools()
+
+        # 11. Bridge Wairu plugin tools into Darwin's ToolManager when both
+        # systems are available (policy-stamped by step 10).
+        await self._register_darwin_plugin_tools()
 
         # 12. Ask Grimoire for procedural spell/rune hints after runtime runes
         # have been registered. Recommendations are prompt context only; Wairu
@@ -648,6 +654,9 @@ class AutonomousSession:
                 goal_complete_token=signals.GOAL_COMPLETE,
                 needs_escalation_token=signals.NEEDS_ESCALATION,
             ),
+            # W3: the RuneCatalog stamps rune policy on the direct list and
+            # syncs lazily-discovered (MCP) tools on first aggregation.
+            rune_catalog=self._rune_catalog,
         )
 
     def get_usage_tally(self) -> Optional[Any]:
@@ -721,16 +730,19 @@ class AutonomousSession:
     def _build_grimoire_sources(self) -> list[Any]:
         """Construct Grimoire rune tool sources from ``[wairu.grimoire.skills]`` (F8).
 
-        Sources load their repo lazily on the first dispatcher turn, so this
-        never touches disk; with skills disabled (the default) it returns
-        ``[]`` and the session behaves exactly as before.  Never raises — a
-        broken grimoire config degrades to no rune tools with a warning.
+        W3: the source reads the session's SHARED composed instance (user
+        overlay included), filtered to contract-only runes.  With skills
+        disabled (the default) it returns ``[]`` and the session behaves
+        exactly as before.  Never raises — a broken grimoire config degrades
+        to no rune tools with a warning.
         """
         try:
             from wairu.plugins.grimoire_runes import build_rune_sources
 
             self._grimoire_sources = list(
-                build_rune_sources(self._wairu_config_section("grimoire"))
+                build_rune_sources(
+                    self._wairu_config_section("grimoire"), grimoire=self._grimoire
+                )
             )
         except Exception as e:
             logger.warning("Grimoire rune tool sources skipped: %s", e)
@@ -1854,66 +1866,75 @@ class AutonomousSession:
             metadata,
         )
 
-    async def _register_grimoire_plugin_tools(self) -> None:
-        """Register Wairu plugin tools as runtime Grimoire rune contracts."""
-        self._grimoire_registered_rune_count = 0
-        if self._grimoire is None or self._plugin_registry is None:
-            return
-
+    def _build_rune_catalog(self) -> Optional[Any]:
+        """Construct the session RuneCatalog over the shared instance (W3)."""
+        if self._grimoire_runtime is None and self._grimoire is None:
+            return None
         section = self._wairu_config_section("grimoire")
-        if section.get("register_plugin_tools", True) is False:
-            return
-
         try:
-            from grimoire.bind.wairu import register_wairu_plugin_tools
-        except ImportError:
-            logger.info("Grimoire Wairu adapter unavailable; plugin rune registration skipped")
-            return
+            from wairu.plugins.rune_catalog import RuneCatalog
 
-        rune_id_prefix = str(section.get("rune_id_prefix") or "wairu/plugins")
-        tags = [str(item) for item in section.get("tool_tags", []) or []]
-        overwrite = bool(section.get("overwrite_plugin_runes", True))
-        count = 0
+            runtime = self._grimoire_runtime
+            if runtime is None:
+                # Direct-call/test path: wrap the bare facade so the catalog
+                # can register runes (no reload hook available on a facade).
+                from wairu.integrations.grimoire_runtime import GrimoireRuntime
+
+                runtime = GrimoireRuntime(self._grimoire)
+            return RuneCatalog(
+                runtime,
+                tool_policy=section.get("tool_policy"),
+                rune_id_prefix=str(section.get("rune_id_prefix") or "wairu/plugins"),
+                tool_tags=[str(item) for item in section.get("tool_tags", []) or []],
+                overwrite=bool(section.get("overwrite_plugin_runes", True)),
+                register_runes=section.get("register_plugin_tools", True) is not False,
+            )
+        except Exception as e:
+            logger.warning("Rune catalog construction skipped: %s", e)
+            return None
+
+    async def _register_grimoire_plugin_tools(self) -> None:
+        """Register plugin tools through the RuneCatalog (W3, single path).
+
+        Builds the session :class:`~wairu.plugins.rune_catalog.RuneCatalog`
+        over the shared instance and registers every enabled plugin's tools
+        once — ``[wairu.grimoire.tool_policy]`` overrides are applied to the
+        definitions BEFORE rune creation, so the rune (and both engines)
+        carry the final policy.  MCP tools join lazily via ``catalog.sync``
+        on the dispatcher's first aggregation.
+        """
+        self._grimoire_registered_rune_count = 0
+        self._rune_catalog = self._build_rune_catalog()
+        if self._rune_catalog is None or self._plugin_registry is None:
+            return
 
         get_enabled = getattr(self._plugin_registry, "get_enabled", None)
         if callable(get_enabled):
-            plugins = list(get_enabled())
-            for plugin in plugins:
+            for plugin in list(get_enabled()):
                 try:
                     tools = plugin.get_tools()
                     if not tools:
                         continue
-                    runes = register_wairu_plugin_tools(
-                        self._grimoire,
+                    self._rune_catalog.register_plugin(
+                        str(getattr(plugin, "name", "wairu")),
                         tools,
-                        plugin_name=str(getattr(plugin, "name", "wairu")),
-                        rune_id_prefix=rune_id_prefix,
                         version=str(getattr(plugin, "version", "1.0.0")),
-                        tags=tags,
-                        overwrite=overwrite,
                     )
-                    count += len(runes)
                 except Exception as e:
                     logger.warning(
-                        "Grimoire rune registration failed for plugin %s: %s",
+                        "Rune registration failed for plugin %s: %s",
                         getattr(plugin, "name", "unknown"),
                         e,
                     )
         else:
             try:
-                tools = self._plugin_registry.get_all_tools()
-                runes = register_wairu_plugin_tools(
-                    self._grimoire,
-                    tools,
-                    plugin_name="wairu",
-                    rune_id_prefix=rune_id_prefix,
-                    tags=tags,
-                    overwrite=overwrite,
+                self._rune_catalog.register_plugin(
+                    "wairu", self._plugin_registry.get_all_tools()
                 )
-                count += len(runes)
             except Exception as e:
-                logger.warning("Grimoire plugin rune registration skipped: %s", e)
+                logger.warning("Rune registration skipped: %s", e)
 
+        count = self._rune_catalog.registered_rune_count
         self._grimoire_registered_rune_count = count
         if count:
             logger.info("Registered %d Wairu plugin rune(s) with Grimoire", count)

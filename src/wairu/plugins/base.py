@@ -60,6 +60,10 @@ class ToolDefinition:
         execution_target: Optional execution locality hint such as ``"local"``
             or ``"remote"``.
         tags: Additional tool-level discovery tags.
+        rune_id: Id of the runtime Grimoire rune this tool registered as
+            (W3, stamped by the
+            :class:`~wairu.plugins.rune_catalog.RuneCatalog`); ``None``
+            until cataloged or when rune registration is disabled.
     """
 
     name: str
@@ -73,6 +77,7 @@ class ToolDefinition:
     permissions: list[str] = field(default_factory=list)
     execution_target: str | None = None
     tags: list[str] = field(default_factory=list)
+    rune_id: str | None = None
 
 
 @dataclass

@@ -136,32 +136,45 @@ def _record_console(monkeypatch: pytest.MonkeyPatch, module: Any) -> io.StringIO
 
 
 class TestConfigGating:
-    def test_requires_both_switches(self, repo_path: Path) -> None:
-        both = GrimoireSkillsConfig.from_section(
-            {"enabled": True, "repo_path": str(repo_path), "skills": {"enabled": True}}
+    def test_skills_switch_is_the_only_gate(self, repo_path: Path) -> None:
+        """W3: [wairu.grimoire.skills] enabled alone gates skills — the
+        legacy [wairu.grimoire] enabled master switch is deprecated/ignored
+        (grimoire is always-on infrastructure)."""
+        on = GrimoireSkillsConfig.from_section(
+            {"repo_path": str(repo_path), "skills": {"enabled": True}}
         )
-        assert both.enabled is True
-        assert both.repo_path == str(repo_path)
+        assert on.enabled is True
+        assert on.repo_path == str(repo_path)
 
         skills_off = GrimoireSkillsConfig.from_section(
-            {"enabled": True, "repo_path": str(repo_path), "skills": {"enabled": False}}
+            {"repo_path": str(repo_path), "skills": {"enabled": False}}
         )
         assert skills_off.enabled is False
 
-        grimoire_off = GrimoireSkillsConfig.from_section(
+        # The deprecated master switch no longer vetoes skills.
+        legacy_off = GrimoireSkillsConfig.from_section(
             {"enabled": False, "repo_path": str(repo_path), "skills": {"enabled": True}}
         )
-        assert grimoire_off.enabled is False
+        assert legacy_off.enabled is True
 
         # Missing skills sub-table → disabled by default.
         assert GrimoireSkillsConfig.from_section({"enabled": True}).enabled is False
         # Malformed section never raises.
         assert GrimoireSkillsConfig.from_section("nope").enabled is False
 
+    def test_user_repo_path_preferred_over_legacy_alias(self, repo_path: Path) -> None:
+        config = GrimoireSkillsConfig.from_section(
+            {
+                "user_repo_path": str(repo_path),
+                "repo_path": "/legacy/ignored",
+                "skills": {"enabled": True},
+            }
+        )
+        assert config.repo_path == str(repo_path)
+
     def test_tags_parsed(self, repo_path: Path) -> None:
         config = GrimoireSkillsConfig.from_section(
             {
-                "enabled": True,
                 "repo_path": str(repo_path),
                 "skills": {"enabled": True, "tags": ["devtools"]},
             }
@@ -169,17 +182,55 @@ class TestConfigGating:
         assert config.tags == ["devtools"]
 
     def test_build_rune_sources_gating(self, repo_path: Path) -> None:
-        enabled = {"enabled": True, "repo_path": str(repo_path), "skills": {"enabled": True}}
+        enabled = {"repo_path": str(repo_path), "skills": {"enabled": True}}
         assert len(build_rune_sources(enabled)) == 1
 
         assert build_rune_sources(
-            {"enabled": True, "repo_path": str(repo_path), "skills": {"enabled": False}}
+            {"repo_path": str(repo_path), "skills": {"enabled": False}}
         ) == []
-        assert build_rune_sources(
-            {"enabled": False, "repo_path": str(repo_path), "skills": {"enabled": True}}
-        ) == []
-        # Enabled but no repo_path → nothing.
-        assert build_rune_sources({"enabled": True, "skills": {"enabled": True}}) == []
+        # Enabled but no shared instance and no repo_path → nothing.
+        assert build_rune_sources({"skills": {"enabled": True}}) == []
+
+    def test_shared_instance_wins_over_repo_path(self, repo_path: Path) -> None:
+        """With a shared facade the source reads it (no standalone load)."""
+        from grimoire import Grimoire
+
+        shared = Grimoire(repo_path)
+        sources = build_rune_sources({"skills": {"enabled": True}}, grimoire=shared)
+        assert len(sources) == 1
+        source = sources[0]
+        names = [tool.name for tool in source.get_tool_definitions()]
+        assert names == ["skill_describe"]
+
+    def test_shared_instance_filters_internal_namespaces(self, repo_path: Path) -> None:
+        """Runtime plugin/MCP runes and llmcore contracts are NOT skills."""
+        from grimoire import Grimoire
+        from grimoire.bind.wairu import register_wairu_plugin_tools
+
+        from wairu.plugins.base import ToolDefinition as WairuTool
+
+        async def handler(**kwargs: Any) -> Any:  # pragma: no cover
+            return kwargs
+
+        shared = Grimoire(repo_path)
+        register_wairu_plugin_tools(
+            shared,
+            [
+                WairuTool(
+                    name="probe",
+                    description="p",
+                    parameters={},
+                    handler=handler,
+                )
+            ],
+            plugin_name="p",
+        )
+        source = build_rune_sources({"skills": {"enabled": True}}, grimoire=shared)[0]
+        assert source.get_tool_definitions()  # loads
+        rune_ids = [str(r.id) for r in source.list_runes()]
+        assert "wairu/plugins/p/probe" not in rune_ids
+        assert all(not rid.startswith("llmcore/") for rid in rune_ids)
+        assert source.get_rune("wairu/plugins/p/probe") is None
 
 
 # ---------------------------------------------------------------------------

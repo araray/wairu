@@ -283,6 +283,10 @@ def darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
         "requires_approval": bool(getattr(tool_def, "requires_approval", False)),
         "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
     }
+    # W3: the runtime rune this tool registered as (RuneCatalog stamp).
+    rune_id = getattr(tool_def, "rune_id", None)
+    if rune_id:
+        metadata["rune_id"] = str(rune_id)
     owasp = getattr(tool_def, "owasp", None)
     if owasp:
         metadata["owasp"] = [str(item) for item in owasp]
@@ -347,6 +351,7 @@ def register_plugin_tools(
     *,
     impl_key_prefix: str,
     make_handler: Callable[[Any], Any],
+    rune_catalog: Optional[Any] = None,
 ) -> int:
     """Bridge Wairu plugin tools into a Darwin manager's ToolManager.
 
@@ -355,12 +360,23 @@ def register_plugin_tools(
     receives each Wairu tool definition and returns the async llmcore
     implementation (which is expected to enforce approval and F3 hooks).
 
+    W3 seam: when a :class:`~wairu.plugins.rune_catalog.RuneCatalog` is
+    given, catalog policy (rune_id + requires_approval/risk_level/owasp) is
+    stamped onto the definitions BEFORE handlers/metadata are built, so the
+    Darwin engine enforces the same rune-carried policy as the dispatcher.
+
     Returns:
         Number of tools registered (0 on any unavailability).
     """
     tool_manager = getattr(manager, "_tool_manager", None)
     if tool_manager is None or not wairu_tools:
         return 0
+
+    if rune_catalog is not None:
+        try:
+            wairu_tools = rune_catalog.apply_catalog_policy(list(wairu_tools))
+        except Exception as e:
+            logger.warning("Rune catalog policy stamp failed (darwin bridge): %s", e)
 
     try:
         from llmcore.agents.tools import register_implementations

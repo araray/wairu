@@ -220,6 +220,9 @@ class REPLSession:
         # wairu-core < user); built fail-loud in _load_config and handed to
         # LLMCore.create.  Owns the REPL's spell renders.
         self._grimoire_runtime: Optional[Any] = None
+        # W3: session RuneCatalog (single tool path) — plugin tools register
+        # once as runes; both engines read its policy.
+        self._rune_catalog: Optional[Any] = None
         # F2: live renderer for the turn currently streaming (if any); the
         # dispatcher's on_token/on_tool_activity callbacks route to it.
         self._stream_renderer: Optional[StreamRenderer] = None
@@ -707,6 +710,12 @@ class REPLSession:
             inject_llmcore_into_plugins(registry, self._llmcore)
             self._plugin_registry = registry
 
+            # W3: register plugin tools ONCE as runtime runes through the
+            # session RuneCatalog ([wairu.grimoire.tool_policy] applied
+            # before rune creation); MCP tools join lazily via catalog.sync
+            # on the dispatcher's first aggregation.
+            self._rune_catalog = self._build_rune_catalog(registry)
+
             # F8: optional Grimoire facade + procedural selector for /skills and
             # the one-line skill suggestion hint (needs the plugin registry for
             # tool-inventory filtering). Best-effort; default OFF.
@@ -754,6 +763,8 @@ class REPLSession:
                 continuation_instruction=self._require_grimoire_runtime().render(
                     "wairu/turn/continuation_direct_answer"
                 ),
+                # W3: catalog policy stamping + lazy MCP sync.
+                rune_catalog=self._rune_catalog,
             )
             # F10: wire the subagents plugin to this session's live parent
             # context (tool inventory + persona allowlist + usage tally) now
@@ -764,6 +775,41 @@ class REPLSession:
             logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
             self._plugin_registry = None
             self._tool_dispatcher = None
+
+    def _build_rune_catalog(self, registry: Any) -> Optional[Any]:
+        """Build the session RuneCatalog and register plugin tools (W3).
+
+        Best-effort: a failure leaves the REPL on pass-through policy (the
+        decorator defaults) with a warning — tool execution still works.
+        """
+        try:
+            from wairu.plugins.rune_catalog import RuneCatalog
+
+            section = self._wairu_config_section("grimoire")
+            catalog = RuneCatalog(
+                self._require_grimoire_runtime(),
+                tool_policy=section.get("tool_policy"),
+                rune_id_prefix=str(section.get("rune_id_prefix") or "wairu/plugins"),
+                tool_tags=[str(item) for item in section.get("tool_tags", []) or []],
+                overwrite=bool(section.get("overwrite_plugin_runes", True)),
+                register_runes=section.get("register_plugin_tools", True) is not False,
+            )
+            get_enabled = getattr(registry, "get_enabled", None)
+            if callable(get_enabled):
+                for plugin in list(get_enabled()):
+                    tools = plugin.get_tools()
+                    if tools:
+                        catalog.register_plugin(
+                            str(getattr(plugin, "name", "wairu")),
+                            tools,
+                            version=str(getattr(plugin, "version", "1.0.0")),
+                        )
+            else:
+                catalog.register_plugin("wairu", registry.get_all_tools())
+            return catalog
+        except Exception as e:
+            logger.warning("Rune catalog skipped (pass-through policy): %s", e)
+            return None
 
     def _configure_subagents_plugin(self, registry: Any) -> None:
         """Wire the F10 subagents plugin to this session's parent context.
@@ -834,8 +880,16 @@ class REPLSession:
         try:
             from wairu.plugins.grimoire_runes import build_rune_sources
 
+            # W3: skills read the SHARED composed instance when available.
+            shared = (
+                self._grimoire_runtime.grimoire
+                if self._grimoire_runtime is not None
+                else None
+            )
             self._grimoire_sources = list(
-                build_rune_sources(self._wairu_config_section("grimoire"))
+                build_rune_sources(
+                    self._wairu_config_section("grimoire"), grimoire=shared
+                )
             )
         except Exception as e:
             logger.warning(f"Grimoire rune tool sources skipped: {e}")
@@ -861,22 +915,19 @@ class REPLSession:
         except Exception as e:
             logger.debug("Grimoire skills config skipped: %s", e)
             return
-        if not skills_config.enabled or not skills_config.repo_path:
+        if not skills_config.enabled:
             return
         if section.get("procedural_selection_enabled", True) is False:
             return
         try:
-            from pathlib import Path
-
-            from grimoire import Grimoire
-
             from wairu.integrations.grimoire_procedural import (
                 GrimoireProceduralSelectionConfig,
                 GrimoireProceduralSelector,
             )
 
-            repo_path = Path(skills_config.repo_path).expanduser()  # noqa: ASYNC240
-            self._grimoire = await asyncio.to_thread(Grimoire, repo_path)
+            # W3: read the session's SHARED composed instance (user overlay
+            # included) instead of loading a standalone repo.
+            self._grimoire = self._require_grimoire_runtime().grimoire
             self._grimoire_procedural_selector = GrimoireProceduralSelector(
                 self._grimoire,
                 plugin_registry=self._plugin_registry,
@@ -1208,6 +1259,8 @@ class REPLSession:
                     self._plugin_registry.get_all_tools(),
                     impl_key_prefix=f"wairu.repl.{self.session_id}",
                     make_handler=self._make_repl_darwin_tool_handler,
+                    # W3: same rune-carried policy as the lite dispatcher.
+                    rune_catalog=self._rune_catalog,
                 )
                 logger.info("REPL Darwin routing: bridged %d tool(s)", count)
 

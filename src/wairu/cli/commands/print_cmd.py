@@ -286,6 +286,10 @@ async def _run_headless(
     try:
         registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
 
+        # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
+        # before rune creation) so both engines enforce the same policy.
+        rune_catalog = _build_rune_catalog(runtime, grimoire_config or {}, tools)
+
         # F4 x F11: resolve auto → lite/darwin, then route darwin turns to the
         # cognitive-cycle runner.  A darwin run that produces no answer
         # (terminal_mode "fallback"/"error") drops through to the lite path so
@@ -306,6 +310,7 @@ async def _run_headless(
                 darwin_config=darwin_config or {},
                 output_format=output_format,
                 attachments=attachments,
+                rune_catalog=rune_catalog,
             )
             if handled:
                 return exit_code
@@ -333,6 +338,8 @@ async def _run_headless(
             continuation_instruction=runtime.render(
                 "wairu/turn/continuation_direct_answer"
             ),
+            # W3: catalog policy stamping (rune-carried, same as darwin).
+            rune_catalog=rune_catalog,
         )
 
         try:
@@ -377,6 +384,34 @@ async def _run_headless(
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
 
 
+def _build_rune_catalog(
+    runtime: Any, grimoire_config: dict[str, Any], tools: list[Any]
+) -> Optional[Any]:
+    """Catalog the headless toolset through the RuneCatalog (W3).
+
+    Applies ``[wairu.grimoire.tool_policy]`` overrides before rune creation
+    so both the lite dispatcher and the darwin bridge enforce the same
+    policy.  Best-effort: a failure degrades to pass-through policy.
+    """
+    try:
+        from wairu.plugins.rune_catalog import RuneCatalog
+
+        catalog = RuneCatalog(
+            runtime,
+            tool_policy=grimoire_config.get("tool_policy"),
+            rune_id_prefix=str(grimoire_config.get("rune_id_prefix") or "wairu/plugins"),
+            tool_tags=[str(item) for item in grimoire_config.get("tool_tags", []) or []],
+            overwrite=bool(grimoire_config.get("overwrite_plugin_runes", True)),
+            register_runes=grimoire_config.get("register_plugin_tools", True) is not False,
+        )
+        if tools:
+            catalog.register_plugin("wairu", tools)
+        return catalog
+    except Exception as e:
+        logger.warning("Headless rune catalog skipped (pass-through policy): %s", e)
+        return None
+
+
 def _resolve_headless_engine(engine: str, llmcore: Any, prompt: str) -> str:
     """Resolve the effective engine for a headless turn (``lite`` or ``darwin``).
 
@@ -417,6 +452,7 @@ async def _run_headless_darwin(
     darwin_config: dict[str, Any],
     output_format: str,
     attachments: Optional[list[dict[str, Any]]],
+    rune_catalog: Optional[Any] = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -467,6 +503,7 @@ async def _run_headless_darwin(
             skip_validation=skip_validation,
             max_iterations=max_iterations,
             activity_fallback_approves=(permission_mode == "approve-all"),
+            rune_catalog=rune_catalog,
         )
     except RuntimeError as e:
         # Streaming surface unavailable on this llmcore build — fall back to
