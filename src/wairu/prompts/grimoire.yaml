@@ -1,11 +1,14 @@
 name: wairu-core
 version: 2.0.0
 description: >-
-  Research-mode prompt spells for wairu: query decomposition, source
-  evaluation, finding synthesis, report generation, and citation formatting.
+  Wairu's bundled control-plane pack: every model-facing wairu prompt as
+  spells — headless/REPL/fly system prompts, continuations, solver nudges,
+  subagent worker prompts, and the research-mode workflow (query
+  decomposition, source evaluation, finding synthesis, report generation,
+  citation formatting). Layered above llmcore-builtin, below the user overlay.
 authors: [wairu]
 license: MIT
-tags: [wairu, research]
+tags: [wairu, core, research]
 
 spell_paths: [spells/]
 promptlet_paths: [spells/promptlets/]

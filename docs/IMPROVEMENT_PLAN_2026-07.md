@@ -1488,3 +1488,70 @@ installed and degrades with a warning without it.
        Grimoire cognitive-cycle spell pack (§8 arm) to cut over-tooling and raise
        convergence. Lesson reinforced: **live multi-model eval catches what mocks
        can't** — 2 more shipped-green bugs + a validated engine niche in one run.
+
+- **2026-07-09 — Grimoire-control-plane + Darwin-convergence overhaul
+  completed** (the full plan from the 2026-07-08 deep dive + eval): grimoire
+  is now THE single control plane for prompts and tool contracts across
+  llmcore and wairu, and the Darwin engine's convergence/over-tooling
+  findings are fixed at the source. Released: **grimoire 0.4.0** (tag
+  `v0.4.0`), **llmcore 0.52.0** (tag `v0.52.0`), **wairu 0.3.0** (tag
+  `v0.3.0`).
+    1. **grimoire 0.4.0** (`a538e1e` + CI `0052f6c`/`5445471`): layered
+       control plane — composite read view over ALL artifact types with
+       deterministic precedence, `Grimoire.layered()` facade,
+       strict/deterministic loading, lazy `federation` import (kills the
+       llmcore import-cycle hazard), conjure/catalog caching.
+    2. **llmcore 0.52.0 — control plane** (`8997e19` milestone A, `fe6356a`
+       milestone B, `5739a6e` consumer tail, `3e6be02` release): hard
+       grimoire dep; bundled `llmcore-builtin` pack covering EVERY agent
+       prompt (cognitive phases + the new `finalize`, activity protocol,
+       classifier, fast-path + promptlet canned responses, personas via
+       spell attributes, darwin arbiter/TDD, goal decomposition); f-string
+       fallbacks DELETED, registry required, `[grimoire]` config +
+       fail-loud startup validation naming spell/layer/cause;
+       `GrimoireToolCatalog` builds the 5 builtin tools from rune contracts
+       (real schemas at last); legacy cognitive_cycle/prompt_utils stack
+       deprecated (warning at `run_agent_loop`).
+    3. **llmcore 0.52.0 — Darwin fixes** (plan 2.1-2.7,
+       `4e6c5af`..`0c334ec`): finish-tool convergence + `TerminationReason`
+       telemetry; `remaining_steps` + in-cycle forced finalize ("cannot
+       exit un-converged"); deterministic guards under `skip_validation`;
+       redundant-call detector; conditional PLAN (`complex_only`) + replan
+       budget; grounded structured-JSON REFLECT + reflect gating +
+       `expected_outcome` into OBSERVE; end-to-end token/cost accounting
+       (`PhaseUsage`, CB double-count fix, `api.record_agent_usage`).
+       Deferred: 2.8 loop consolidation.
+    4. **wairu 0.3.0 — unification** (W0-W5 `67e9734`/`77adc37`/`a617867`/
+       `cabb53a`/`b86e946`/`565d11b`/`f0eb8df`, usage+harness `a29f07e`,
+       release `<this commit>`): packaged `wairu-core` pack (all
+       model-facing wairu prompts as spells; control tokens as conjure
+       variables under a `goal_complete_v1` contract test); ONE shared
+       layered `GrimoireRuntime` (`llmcore-builtin < wairu-core < user`)
+       handed to `LLMCore.create(grimoire_instance=…)`; single-source
+       control tokens (`sessions/signals.py`, all four parser sites);
+       `RuneCatalog` as THE tool-registration path (plugins/MCP → runes →
+       both engines, MCP lazy discovery preserved); ONE
+       `build_darwin_tool_handler` pipeline (persona → pre_tool →
+       moderation → approval → execute → record → post_tool; headless
+       gains persona enforcement); **grace crutch deleted** — terminal
+       modes map from `termination_reason`; Darwin usage flushed via
+       `record_agent_usage` at run/segment end (headless `tokens_used` now
+       real); benchmark harness upgraded (restraint-aware `restrained`
+       scoring + restraint tables, `termination_reason` capture, trials).
+    5. **Docs/versions** (llmcore `3e6be02`, wairu `<this commit>`):
+       Darwin_Deep_Dive Parts IV/VII/VIII marked historical/SHIPPED with
+       commit refs + a `[grimoire]` CONFIG_REFERENCE section; eval plan
+       §8/§9 addenda (control plane now default, the `darwin+grimoire` arm
+       is moot, grace retired); prompts README rewritten as the wairu-core
+       override guide; version train pinned (wairu requires
+       `llmcore>=0.52.0`, `grimoire>=0.4.0,<0.5`).
+    6. **Suite state:** grimoire **672 passed**; llmcore agents+api
+       **2095 passed, 29 skipped** (+ autonomous 338, config/tools 88,
+       sessions/context 194 spot-green); wairu **2101 passed, 13
+       skipped**; ruff clean on all touched files. Live smoke (deepseek
+       deepseek-v4-pro, headless JSON): lite → `391`, 3297 tokens; darwin →
+       `391`, `terminal_mode=forced`, `termination_reason=forced_finalize`,
+       **16498 tokens (was always 0)**, **zero tool calls** on the trivial
+       question (over-tooling gone on this probe). **Open:** the ≥2-trial
+       benchmark re-run against `results_2026-07-08.jsonl` (harness ready);
+       deepseek DSML leak; llmcore loop consolidation (plan 2.8).

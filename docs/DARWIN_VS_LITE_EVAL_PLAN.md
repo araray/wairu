@@ -200,6 +200,21 @@ Consequences baked into the harness:
 
 ## 8. Prompt & Grimoire dimension — CONFIRMED findings
 
+> **2026-07-09 addendum — this section is now HISTORICAL.** The July 2026
+> overhaul (grimoire 0.4.0, llmcore 0.52.0, wairu 0.3.0) made the control
+> plane the **always-on default**: llmcore hard-depends on grimoire and ships
+> a bundled `llmcore-builtin` pack covering every cycle prompt (f-string
+> fallbacks DELETED, registry required, fail-loud startup validation); wairu
+> ships the `wairu-core` pack and composes `llmcore-builtin < wairu-core <
+> user` through one shared `GrimoireRuntime` (`[wairu.grimoire] enabled` is
+> deprecated/ignored); plugin/MCP tools register as runes via the single
+> `RuneCatalog` path feeding BOTH engines; builtin tools are catalog-driven
+> from rune contracts. The planned `darwin+grimoire` third arm is therefore
+> moot — **every darwin run is now a grimoire run**. The convergence fixes
+> (finish tool, in-cycle forced finalize, `termination_reason`) also retired
+> wairu's grace crutch (§9). The comparison re-run against the 2026-07-08
+> baseline is still **pending**.
+
 A dedicated investigation (this session) answered "are tools/prompts/skills
 managed by Grimoire for llmcore's Darwin cycle?" **The plumbing exists and is
 correctly wired, but by default it is entirely inert.** Verdict:
@@ -254,6 +269,19 @@ the eval needs.
 ---
 
 ## 9. Open follow-ups (feed the improvement plan)
+
+> **2026-07-09 addendum — status.** Shipped since this list was written:
+> **over-tooling/convergence** — finish-tool convergence, in-cycle forced
+> finalize + `remaining_steps`, conditional PLAN, redundant-call detector,
+> direct-answer THINK spell (llmcore `4e6c5af`..`0c334ec`); **grace is
+> RETIRED** (wairu `f0eb8df`) — terminal modes are now
+> `converged|forced|fallback|error` and the headless JSON carries the raw
+> `termination_reason`; **darwin token capture** — per-phase `PhaseUsage` +
+> `record_agent_usage` flushed by wairu at run/segment end, so headless
+> `tokens_used` is real; **harness** — restraint-aware scoring (`restrained`
+> column + restraint tables), `termination_reason` capture, `--trials`.
+> Still open: the deepseek DSML leak below; the ≥2-trial re-run against the
+> 2026-07-08 baseline.
 
 - **deepseek-v4-pro DSML tool-call leak** (bug 3, §4b). The deepseek provider
   must parse text-format DSML tool calls (`<｜｜DSML｜｜tool_calls>…`) from
