@@ -19,6 +19,8 @@ Output formats:
     text  Final assistant text on stdout (default).
     json  One JSON object: {"response", "session_id", "turns",
           "tokens_used", "tool_calls": [{"name", "approved", "ok"}]}.
+          Darwin turns add {"engine", "iterations", "terminal_mode",
+          "termination_reason"}.
 
 Exit codes:
     0  success
@@ -568,6 +570,9 @@ async def _run_headless_darwin(
             "turns": 1,
             "iterations": result.iterations,
             "terminal_mode": result.terminal_mode,
+            # llmcore's raw stop signal (finish_tool / forced_finalize /
+            # max_iterations / ...) behind the terminal_mode mapping.
+            "termination_reason": getattr(result, "termination_reason", None),
             "tokens_used": await _tokens_used(llmcore, session_id),
             "tool_calls": result.tool_calls,
         }

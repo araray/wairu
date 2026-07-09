@@ -1263,3 +1263,152 @@ class TestTerminalModeMapping:
         assert normalized["termination_reason"] == "forced_finalize"
         # Older update shapes without the field normalize to None.
         assert normalize_streaming_update(make_update())["termination_reason"] is None
+
+
+# ---------------------------------------------------------------------------
+# 2.7 — usage accounting (PhaseUsage → record_agent_usage records)
+# ---------------------------------------------------------------------------
+
+
+def _fake_iteration(**phase_usage: Any) -> Any:
+    """One duck-typed CycleIteration with usage on the named phase outputs."""
+    from types import SimpleNamespace
+
+    outputs = {}
+    for attr in ("plan_output", "think_output", "validate_output", "reflect_output"):
+        usage = phase_usage.get(attr)
+        outputs[attr] = SimpleNamespace(usage=usage) if usage is not None else None
+    return SimpleNamespace(**outputs)
+
+
+def _usage(prompt: int, completion: int, **kw: Any) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        cost=kw.get("cost"),
+        provider=kw.get("provider", "deepseek"),
+        model=kw.get("model", "deepseek-v4-pro"),
+    )
+
+
+class TestUsageRecords:
+    """2.7: PhaseUsage from cycle iterations → session usage records."""
+
+    def test_builds_one_record_per_phase_usage(self):
+        from wairu.sessions.darwin_stream import usage_records_from_iterations
+
+        iterations = [
+            _fake_iteration(
+                think_output=_usage(100, 20, cost=0.001),
+                reflect_output=_usage(50, 10),
+            ),
+            _fake_iteration(plan_output=_usage(200, 40, provider="openai", model="gpt-5.4")),
+        ]
+        records = usage_records_from_iterations(iterations)
+        assert len(records) == 3
+        assert records[0] == {
+            "provider": "deepseek",
+            "model": "deepseek-v4-pro",
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "cost": 0.001,
+        }
+        assert records[2]["provider"] == "openai"
+        assert records[2]["model"] == "gpt-5.4"
+
+    def test_zero_usage_and_missing_outputs_are_skipped(self):
+        from wairu.sessions.darwin_stream import usage_records_from_iterations
+
+        iterations = [
+            _fake_iteration(),  # no outputs at all
+            _fake_iteration(think_output=_usage(0, 0)),  # all-zero usage
+        ]
+        assert usage_records_from_iterations(iterations) == []
+        assert usage_records_from_iterations(None) == []
+
+    def test_real_cycle_iteration_shape(self):
+        """The helper reads llmcore's REAL CycleIteration/PhaseUsage models."""
+        from llmcore.agents.cognitive.models import (
+            CycleIteration,
+            PhaseUsage,
+            ThinkOutput,
+        )
+
+        from wairu.sessions.darwin_stream import usage_records_from_iterations
+
+        iteration = CycleIteration(iteration_number=1)
+        iteration.think_output = ThinkOutput(
+            thought="t",
+            reasoning="r",
+            usage=PhaseUsage(
+                prompt_tokens=11,
+                completion_tokens=7,
+                total_tokens=18,
+                provider="deepseek",
+                model="deepseek-v4-pro",
+            ),
+        )
+        records = usage_records_from_iterations([iteration])
+        assert records == [
+            {
+                "provider": "deepseek",
+                "model": "deepseek-v4-pro",
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+                "cost": None,
+            }
+        ]
+
+
+class TestRecordDarwinUsage:
+    """Best-effort flush through LLMCore.record_agent_usage."""
+
+    async def test_flushes_records(self):
+        from wairu.sessions.darwin_stream import record_darwin_usage
+
+        calls: list[tuple[str, list]] = []
+
+        class FakeLLM:
+            async def record_agent_usage(self, session_id, records):
+                calls.append((session_id, records))
+
+        n = await record_darwin_usage(
+            FakeLLM(), "s1", [_fake_iteration(think_output=_usage(5, 5))]
+        )
+        assert n == 1
+        assert calls and calls[0][0] == "s1"
+        assert calls[0][1][0]["total_tokens"] == 10
+
+    async def test_missing_api_is_skipped(self):
+        from wairu.sessions.darwin_stream import record_darwin_usage
+
+        n = await record_darwin_usage(
+            object(), "s1", [_fake_iteration(think_output=_usage(5, 5))]
+        )
+        assert n == 0
+
+    async def test_recorder_failure_never_raises(self):
+        from wairu.sessions.darwin_stream import record_darwin_usage
+
+        class BrokenLLM:
+            async def record_agent_usage(self, session_id, records):
+                raise RuntimeError("db down")
+
+        n = await record_darwin_usage(
+            BrokenLLM(), "s1", [_fake_iteration(think_output=_usage(5, 5))]
+        )
+        assert n == 0
+
+    async def test_no_usage_no_call(self):
+        from wairu.sessions.darwin_stream import record_darwin_usage
+
+        class FailIfCalled:
+            async def record_agent_usage(self, session_id, records):
+                raise AssertionError("should not be called")
+
+        assert await record_darwin_usage(FailIfCalled(), "s1", []) == 0

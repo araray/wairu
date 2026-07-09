@@ -60,6 +60,10 @@ class DarwinHeadlessResult:
         iterations: Highest Darwin iteration number observed in the stream.
         terminal_mode: ``converged`` | ``forced`` | ``fallback`` | ``error``
             (W5 — ``grace`` retired; see the module docstring).
+        termination_reason: llmcore's raw ``termination_reason`` for WHY the
+            cycle stopped (``finish_tool``, ``forced_finalize``,
+            ``max_iterations``, ...) — the un-mapped signal behind
+            ``terminal_mode``; ``None`` on old llmcore builds.
         tool_calls: ``[{"name", "approved", "ok"}]`` for each tool the cycle
             invoked through the bridged handler (same shape the lite path's
             ``_summarize_tool_calls`` emits).
@@ -69,6 +73,7 @@ class DarwinHeadlessResult:
     response: str
     iterations: int
     terminal_mode: str
+    termination_reason: Optional[str] = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
 
@@ -130,6 +135,7 @@ async def run_headless_darwin_turn(
     """
     from wairu.sessions.darwin_stream import (
         build_darwin_tool_handler,
+        record_darwin_usage,
         register_plugin_tools,
         stream_cognitive_updates,
         streaming_available,
@@ -218,13 +224,24 @@ async def run_headless_darwin_turn(
                 final_reason = update.get("termination_reason") or final_reason
     except Exception as e:
         logger.warning("Headless Darwin stream failed: %s", e)
+        await record_darwin_usage(
+            llmcore, session_id, getattr(state, "iterations", None)
+        )
         return DarwinHeadlessResult(
             response="",
             iterations=iterations,
             terminal_mode="error",
+            termination_reason=_reason_text(
+                getattr(state, "termination_reason", None) or final_reason
+            ),
             tool_calls=executed,
             error=str(e),
         )
+
+    # 2.7: flush the cycle's per-phase token/cost usage into the llmcore
+    # session (best-effort) so get_session_token_stats — and the headless
+    # JSON's tokens_used — report Darwin turns.
+    await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None))
 
     # W5: map WHY the run stopped (the final update's termination_reason,
     # else the state's) to the terminal mode.  The cycle guarantees an
@@ -238,6 +255,7 @@ async def run_headless_darwin_turn(
             response=answer,
             iterations=iterations,
             terminal_mode=mode if mode in ("converged", "forced") else "converged",
+            termination_reason=_reason_text(reason),
             tool_calls=executed,
             error=final_error,
         )
@@ -251,9 +269,16 @@ async def run_headless_darwin_turn(
         response="",
         iterations=iterations,
         terminal_mode="error" if mode == "error" else "fallback",
+        termination_reason=_reason_text(reason),
         tool_calls=executed,
         error=final_error,
     )
+
+
+def _reason_text(reason: Any) -> Optional[str]:
+    """Normalize a termination reason (enum or str) to plain text, or None."""
+    text = str(getattr(reason, "value", reason) or "").strip()
+    return text or None
 
 
 async def _invoke_policy_approval(

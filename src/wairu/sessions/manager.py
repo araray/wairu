@@ -384,6 +384,11 @@ class AutonomousSession:
         self._darwin_observability: Optional[Any] = None
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
+        # 2.7 usage accounting: iterations already flushed to llmcore's
+        # session interactions via record_agent_usage (cursor keyed to the
+        # agent-state object so a fresh state restarts the count).
+        self._darwin_usage_state_key: Optional[int] = None
+        self._darwin_usage_recorded = 0
         # W0: shared Grimoire control plane — the runtime owns the layered
         # instance; _grimoire aliases runtime.grimoire (the facade handed to
         # LLMCore.create and every grimoire consumer in this session).
@@ -2356,6 +2361,43 @@ class AutonomousSession:
                     return
         finally:
             await stream.aclose()
+            # 2.7: flush THIS segment's per-phase token/cost usage into the
+            # llmcore session (best-effort) so token stats cover Darwin runs.
+            await self._flush_darwin_usage()
+
+    async def _flush_darwin_usage(self) -> None:
+        """Flush new Darwin iteration usage into the llmcore session (2.7).
+
+        Called at every streaming-segment end.  The enhanced agent state
+        accumulates ``CycleIteration`` records across segments, so a cursor
+        (reset when the state object changes) ensures each iteration's
+        per-phase ``PhaseUsage`` is recorded exactly once via
+        ``LLMCore.record_agent_usage`` — best-effort, log-on-failure.
+        """
+        state = self._agent_state
+        if state is None or self._llmcore is None:
+            return
+        state_key = id(state)
+        if self._darwin_usage_state_key != state_key:
+            self._darwin_usage_state_key = state_key
+            self._darwin_usage_recorded = 0
+        iterations = list(getattr(state, "iterations", None) or [])
+        new_iterations = iterations[self._darwin_usage_recorded :]
+        if not new_iterations:
+            return
+        self._darwin_usage_recorded = len(iterations)
+
+        from wairu.sessions.darwin_stream import record_darwin_usage
+
+        flushed = await record_darwin_usage(
+            self._llmcore, f"fly-{self.session_id}", new_iterations
+        )
+        if flushed:
+            logger.debug(
+                "Recorded %d Darwin usage record(s) for session fly-%s",
+                flushed,
+                self.session_id,
+            )
 
     def _darwin_streaming_result(self, update: dict[str, Any]) -> dict[str, Any]:
         """Map one normalized streaming update onto the iteration-result shape.

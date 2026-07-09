@@ -316,6 +316,7 @@ class TestHeadlessEngine:
                 response="The answer is 391.",
                 iterations=2,
                 terminal_mode="converged",
+                termination_reason="finish_tool",
                 tool_calls=[{"name": "run_command", "approved": True, "ok": True}],
             )
 
@@ -331,6 +332,7 @@ class TestHeadlessEngine:
         assert payload["engine"] == "darwin"
         assert payload["iterations"] == 2
         assert payload["terminal_mode"] == "converged"
+        assert payload["termination_reason"] == "finish_tool"
         assert "391" in payload["response"]
 
     def test_darwin_fallback_runs_lite(self, monkeypatch, make_mock_llmcore):

@@ -193,6 +193,101 @@ def terminal_mode_from_termination_reason(reason: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Usage accounting (llmcore 2.7 — PhaseUsage → session interaction records)
+# ---------------------------------------------------------------------------
+
+#: CycleIteration phase outputs that carry a ``PhaseUsage`` (the LLM phases).
+_USAGE_PHASE_OUTPUTS: tuple[str, ...] = (
+    "plan_output",
+    "think_output",
+    "validate_output",
+    "reflect_output",
+)
+
+
+def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
+    """Build ``record_agent_usage`` records from cycle iterations.
+
+    llmcore's enhanced cognitive cycle stamps per-phase token/cost usage
+    (``PhaseUsage``, plan 2.7) onto the PLAN/THINK/VALIDATE/REFLECT outputs
+    of each ``CycleIteration``.  Agent runs bypass the chat path that
+    normally records ``session.metadata["interactions"]``, so wairu flushes
+    these records through ``LLMCore.record_agent_usage`` at run/segment end
+    — which makes ``get_session_token_stats`` (and headless ``tokens_used``)
+    non-zero for Darwin turns.
+
+    Args:
+        iterations: ``EnhancedAgentState.iterations`` (or a slice of it).
+
+    Returns:
+        One record per phase usage with any non-zero token count:
+        ``{provider, model, prompt_tokens, completion_tokens, total_tokens,
+        cost}``.
+    """
+    records: list[dict[str, Any]] = []
+    for iteration in iterations or []:
+        for attr in _USAGE_PHASE_OUTPUTS:
+            usage = getattr(getattr(iteration, attr, None), "usage", None)
+            if usage is None:
+                continue
+
+            def _tokens(value: Any) -> int:
+                try:
+                    return max(0, int(value or 0))
+                except (TypeError, ValueError):
+                    return 0
+
+            prompt = _tokens(getattr(usage, "prompt_tokens", 0))
+            completion = _tokens(getattr(usage, "completion_tokens", 0))
+            total = _tokens(getattr(usage, "total_tokens", 0))
+            if not (prompt or completion or total):
+                continue
+            records.append(
+                {
+                    "provider": getattr(usage, "provider", None) or "unknown",
+                    "model": getattr(usage, "model", None) or "unknown",
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                    "total_tokens": total,
+                    "cost": getattr(usage, "cost", None),
+                }
+            )
+    return records
+
+
+async def record_darwin_usage(
+    llmcore: Any, session_id: str, iterations: Any
+) -> int:
+    """Best-effort flush of Darwin iteration usage into the llmcore session.
+
+    Never raises — usage telemetry must not break a turn.  Older llmcore
+    builds without ``record_agent_usage`` are silently skipped.
+
+    Args:
+        llmcore: The ``LLMCore`` instance (or anything exposing an async
+            ``record_agent_usage(session_id, records)``).
+        session_id: llmcore session id the run wrote its episodes under.
+        iterations: ``EnhancedAgentState.iterations`` (or a new-since-cursor
+            slice for segmented streams).
+
+    Returns:
+        Number of records flushed (0 on no usage, missing API, or failure).
+    """
+    try:
+        recorder = getattr(llmcore, "record_agent_usage", None)
+        if recorder is None:
+            return 0
+        records = usage_records_from_iterations(iterations)
+        if not records:
+            return 0
+        await recorder(session_id, records)
+        return len(records)
+    except Exception as e:  # best-effort: log-on-failure only
+        logger.warning("record_agent_usage failed (non-fatal): %s", e)
+        return 0
+
+
+# ---------------------------------------------------------------------------
 # State preparation + streaming drive
 # ---------------------------------------------------------------------------
 
@@ -644,9 +739,11 @@ __all__ = [
     "darwin_tool_metadata",
     "normalize_streaming_update",
     "prepare_streaming_state",
+    "record_darwin_usage",
     "register_plugin_tools",
     "stream_cognitive_updates",
     "streaming_available",
     "terminal_mode_from_termination_reason",
     "upsert_darwin_tool",
+    "usage_records_from_iterations",
 ]

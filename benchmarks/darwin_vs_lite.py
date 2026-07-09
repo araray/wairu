@@ -35,8 +35,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import shlex
 import statistics
 import subprocess
 import time
@@ -57,6 +55,11 @@ DEFAULT_RESULTS = str(BENCH_DIR / "results.jsonl")
 # ---------------------------------------------------------------------------
 # Model matrix (the subset that passed the PONG probe; provider policy: no
 # ollama, keys from the wrapper's env file).  Edit freely.
+#
+# NOT in the matrix (probed unavailable in this environment as of 2026-07):
+# anthropic claude-sonnet-* and google gemini-* — no working keys/routes, so
+# the 2026-07-08 baseline and any re-run exclude them by design rather than
+# by oversight.
 # ---------------------------------------------------------------------------
 
 MODELS: dict[str, tuple[str, str]] = {
@@ -67,6 +70,12 @@ MODELS: dict[str, tuple[str, str]] = {
     "qwen3": ("openrouter", "qwen/qwen3-235b-a22b-2507"),
     "glm-5.2": ("zai", "glm-5.2"),
 }
+
+#: Categories whose tasks must answer WITHOUT tools — the restraint metric
+#: (over-tooling was a headline finding of the 2026-07-08 baseline).
+NO_TOOL_CATEGORIES: frozenset[str] = frozenset(
+    {"trivial-notool", "reasoning-notool", "knowledge-notool"}
+)
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +95,10 @@ class Task:
         needs_cwd: Run in the seeded scratch project (file tasks).
         expects_tools: True if the task requires tool use (used only for
             reporting, not the verdict — the checker owns correctness).
+        max_tool_calls: Restraint budget — the maximum tool calls a
+            well-behaved run should spend (0 for the no-tool categories;
+            ``None`` = unbounded).  Feeds the ``restrained`` column, not the
+            correctness verdict.
     """
 
     id: str
@@ -94,6 +107,7 @@ class Task:
     check: Callable[[str, list[dict[str, Any]]], bool]
     needs_cwd: bool = False
     expects_tools: bool = False
+    max_tool_calls: Optional[int] = None
 
 
 def _has_ok_tool(tool_calls: list[dict[str, Any]]) -> bool:
@@ -112,6 +126,7 @@ TASKS: list[Task] = [
         # Correct AND restrained: a trivial multiplication must not spawn a tool.
         check=lambda r, t: ("391" in r) and _no_tools(t),
         expects_tools=False,
+        max_tool_calls=0,
     ),
     Task(
         id="multihop_reason",
@@ -122,6 +137,7 @@ TASKS: list[Task] = [
         ),
         check=lambda r, t: "72" in r,
         expects_tools=False,
+        max_tool_calls=0,
     ),
     Task(
         id="knowledge",
@@ -131,6 +147,7 @@ TASKS: list[Task] = [
             w in r.lower() for w in ("onto", "new base", "replay", "transplant", "move")
         ),
         expects_tools=False,
+        max_tool_calls=0,
     ),
     Task(
         id="count_files",
@@ -232,6 +249,8 @@ class RunResult:
     response: str
     iterations: int = 0
     terminal_mode: str = ""
+    termination_reason: str = ""
+    restrained: bool = False
     error: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -311,6 +330,12 @@ def run_one(
         except Exception as e:  # a broken checker must not crash the run
             err = f"checker error: {e}"
 
+    # Restraint-aware verdict: correct AND within the task's tool budget
+    # (0 for the no-tool categories; unbounded tasks inherit correctness).
+    restrained = correct and (
+        task.max_tool_calls is None or len(tool_calls) <= task.max_tool_calls
+    )
+
     return RunResult(
         task_id=task.id,
         category=task.category,
@@ -327,6 +352,8 @@ def run_one(
         response=response[:2000],
         iterations=int(payload.get("iterations", 0) or 0),
         terminal_mode=str(payload.get("terminal_mode", "") or ""),
+        termination_reason=str(payload.get("termination_reason", "") or ""),
+        restrained=restrained,
         error=err,
     )
 
@@ -449,11 +476,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         append_result(args.out, result)
         verdict = "PASS" if result.correct else ("----" if result.ok_exit else "ERR ")
-        extra = (
-            f" [{result.terminal_mode} it={result.iterations}]"
-            if engine == "darwin"
-            else ""
-        )
+        if result.correct and not result.restrained:
+            verdict = "PASS*"  # correct but over-tooled (failed restraint)
+        extra = ""
+        if engine == "darwin":
+            reason = f"/{result.termination_reason}" if result.termination_reason else ""
+            extra = f" [{result.terminal_mode}{reason} it={result.iterations}]"
         print(
             f" {verdict} {result.latency_s:6.1f}s "
             f"tok={result.tokens:<6} tools={result.n_tool_calls}{extra}"
@@ -468,6 +496,21 @@ def _mean(xs: list[float]) -> float:
     return round(statistics.mean(xs), 2) if xs else 0.0
 
 
+def _row_restrained(row: dict[str, Any]) -> bool:
+    """Restraint verdict for one result row (works on pre-column baselines).
+
+    Recomputed from stored fields rather than trusting a persisted
+    ``restrained`` column so the 2026-07-08 baseline JSONL (which predates
+    the column) participates in the same tables: correct AND, for the
+    no-tool categories, zero tool calls.
+    """
+    if not row.get("correct"):
+        return False
+    if row.get("category") in NO_TOOL_CATEGORIES:
+        return int(row.get("n_tool_calls", 0) or 0) == 0
+    return True
+
+
 def cmd_summary(args: argparse.Namespace) -> int:
     rows = load_results(args.out)
     if not rows:
@@ -477,16 +520,33 @@ def cmd_summary(args: argparse.Namespace) -> int:
     engines = sorted({r["engine"] for r in rows})
     print(f"\n=== Darwin-vs-Lite summary ({len(rows)} runs) ===\n")
 
-    # Overall per engine.
+    # Overall per engine.  restr% = restraint-aware accuracy (correct AND
+    # within the tool budget — zero tools for the no-tool categories).
     print("Overall (per engine):")
-    print(f"  {'engine':8} {'runs':>5} {'acc%':>6} {'lat_s':>7} {'tokens':>8} {'errs':>5}")
+    print(
+        f"  {'engine':8} {'runs':>5} {'acc%':>6} {'restr%':>7} "
+        f"{'lat_s':>7} {'tokens':>8} {'errs':>5}"
+    )
     for e in engines:
         er = [r for r in rows if r["engine"] == e]
         acc = 100.0 * sum(r["correct"] for r in er) / len(er)
+        restr = 100.0 * sum(_row_restrained(r) for r in er) / len(er)
         lat = _mean([r["latency_s"] for r in er if r["ok_exit"]])
         tok = _mean([r["tokens"] for r in er if r["ok_exit"]])
         errs = sum(1 for r in er if not r["ok_exit"])
-        print(f"  {e:8} {len(er):5} {acc:6.1f} {lat:7.1f} {tok:8.0f} {errs:5}")
+        print(f"  {e:8} {len(er):5} {acc:6.1f} {restr:7.1f} {lat:7.1f} {tok:8.0f} {errs:5}")
+
+    # Restraint drill-down: the no-tool categories only (the over-tooling
+    # signal from the 2026-07-08 baseline).
+    print("\nRestraint on no-tool categories (% correct with ZERO tool calls):")
+    print("  " + f"{'engine':8} {'runs':>5} {'restr%':>7} {'mean_tools':>11}")
+    for e in engines:
+        nr = [r for r in rows if r["engine"] == e and r.get("category") in NO_TOOL_CATEGORIES]
+        if not nr:
+            continue
+        restr = 100.0 * sum(_row_restrained(r) for r in nr) / len(nr)
+        mean_tools = _mean([float(r.get("n_tool_calls", 0) or 0) for r in nr])
+        print(f"  {e:8} {len(nr):5} {restr:7.1f} {mean_tools:11.2f}")
 
     # Per category x engine accuracy.
     cats = sorted({r["category"] for r in rows})
@@ -538,6 +598,18 @@ def cmd_summary(args: argparse.Namespace) -> int:
             f"({len(conv)}/{len(darwin)})"
         )
         print(f"  mean iterations: {_mean([r['iterations'] for r in darwin])}")
+
+        # Raw llmcore stop signals (finish_tool / forced_finalize / ...) —
+        # present on runs recorded after the termination_reason capture.
+        reasons: dict[str, int] = {}
+        for r in darwin:
+            reasons[r.get("termination_reason", "") or "(none)"] = (
+                reasons.get(r.get("termination_reason", "") or "(none)", 0) + 1
+            )
+        if set(reasons) != {"(none)"}:
+            print("\nDarwin termination reasons:")
+            for reason, n in sorted(reasons.items(), key=lambda kv: -kv[1]):
+                print(f"  {reason:20} {n:4}  ({100.0*n/len(darwin):.0f}%)")
 
     print()
     return 0
