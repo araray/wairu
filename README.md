@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/logo_dark_wairu.png">
+    <img src="assets/branding/logo_light_wairu.png" alt="wairu" width="720">
+  </picture>
+</p>
+
 # Wairu
 
 **Agentic CLI for AI-assisted development**
