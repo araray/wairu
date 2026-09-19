@@ -17,9 +17,8 @@ Fix:
 
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -27,6 +26,9 @@ import pytest
 # ---------------------------------------------------------------------------
 # Minimal stubs — enough to exercise the tool dispatch path
 # ---------------------------------------------------------------------------
+#
+# The LLMCore double comes from the shared ``make_mock_llmcore`` factory
+# fixture in tests/conftest.py.
 
 
 @dataclass
@@ -41,55 +43,8 @@ class ToolDefinition:
     risk_level: str = "low"
 
 
-class MockLLMCore:
-    """Mock LLMCore that returns pre-configured responses.
-
-    The first chat() call returns a tool-calling response.
-    Subsequent calls return a text-only follow-up (simulating the
-    model's reply after receiving tool results).
-    """
-
-    def __init__(
-        self,
-        tool_call_response: dict[str, Any],
-        followup_text: str = "I will proceed with the analysis.",
-    ):
-        self._tool_call_response = tool_call_response
-        self._followup_text = followup_text
-        self._call_count = 0
-        self._chat_messages: list[str] = []
-
-    async def chat(self, message: str, **kwargs) -> str:
-        self._chat_messages.append(message)
-        self._call_count += 1
-        if self._call_count == 1:
-            # First call: model decides to call a tool
-            return "Let me list the directory contents."
-        else:
-            # Follow-up calls: model processes tool results
-            return self._followup_text
-
-    def get_last_raw_response(self, session_id: str) -> dict[str, Any] | None:
-        if self._call_count == 1:
-            return self._tool_call_response
-        # After follow-up, no more tool calls
-        return {"message": {"role": "assistant", "content": self._followup_text}}
-
-    def get_last_interaction_context_info(self, session_id: str):
-        return None
-
-    def estimate_cost(self, **kwargs):
-        m = MagicMock()
-        m.pricing_source = "unavailable"
-        m.total_cost = 0.0
-        return m
-
-    async def close(self):
-        pass
-
-
 def _build_session(
-    llm: MockLLMCore,
+    llm: Any,
     tools: list[ToolDefinition],
     escalation_manager: Any = None,
 ) -> Any:
@@ -130,7 +85,7 @@ def _build_session(
 class TestDenialDoesNotPoisonSession:
     """Verify that denied tool calls don't feed errors back to the LLM."""
 
-    TOOL_CALL_RAW = {
+    TOOL_CALL_RAW: ClassVar[dict[str, Any]] = {
         "message": {
             "role": "assistant",
             "content": "",
@@ -146,7 +101,7 @@ class TestDenialDoesNotPoisonSession:
     }
 
     @pytest.mark.asyncio
-    async def test_denied_tool_does_not_trigger_followup_chat(self):
+    async def test_denied_tool_does_not_trigger_followup_chat(self, make_mock_llmcore):
         """When a tool is denied, no follow-up chat() call should be made.
 
         Before the fix, the denial error was formatted and sent to the
@@ -162,7 +117,7 @@ class TestDenialDoesNotPoisonSession:
             risk_level="high",
         )
 
-        llm = MockLLMCore(tool_call_response=self.TOOL_CALL_RAW)
+        llm = make_mock_llmcore(tool_call_response=self.TOOL_CALL_RAW)
         session = _build_session(llm, [tool], escalation_manager=None)
         session._iteration = 0  # will be incremented in run_iteration
 
@@ -174,8 +129,8 @@ class TestDenialDoesNotPoisonSession:
         # Only ONE chat() call should have been made (the initial
         # iteration prompt).  Before the fix, a second call fed
         # the denial error back to the LLM.
-        assert llm._call_count == 1, (
-            f"Expected exactly 1 chat() call, got {llm._call_count}. "
+        assert llm.call_count == 1, (
+            f"Expected exactly 1 chat() call, got {llm.call_count}. "
             "Denial error was fed back to the LLM!"
         )
 
@@ -185,7 +140,7 @@ class TestDenialDoesNotPoisonSession:
         assert result["needs_escalation"] is True
 
     @pytest.mark.asyncio
-    async def test_no_denial_message_in_chat_history(self):
+    async def test_no_denial_message_in_chat_history(self, make_mock_llmcore):
         """Verify the denial message string never reaches the LLM."""
         handler = AsyncMock(return_value="should not run")
         tool = ToolDefinition(
@@ -197,7 +152,7 @@ class TestDenialDoesNotPoisonSession:
             risk_level="high",
         )
 
-        llm = MockLLMCore(tool_call_response=self.TOOL_CALL_RAW)
+        llm = make_mock_llmcore(tool_call_response=self.TOOL_CALL_RAW)
         session = _build_session(llm, [tool], escalation_manager=None)
         session._iteration = 0
 
@@ -205,14 +160,14 @@ class TestDenialDoesNotPoisonSession:
 
         # Check that no chat message contains the denial string
         denial_strings = ["denied", "awaiting user approval", "Tool execution denied"]
-        for msg in llm._chat_messages:
+        for msg in llm.chat_messages:
             for denial in denial_strings:
                 assert denial.lower() not in msg.lower(), (
                     f"Denial string '{denial}' found in chat message: {msg!r}"
                 )
 
     @pytest.mark.asyncio
-    async def test_approved_tool_executes_normally(self):
+    async def test_approved_tool_executes_normally(self, make_mock_llmcore):
         """After pre-approval, tool executes and results ARE fed back."""
         handler = AsyncMock(return_value={"files": ["a.py", "b.py"]})
         tool = ToolDefinition(
@@ -224,9 +179,9 @@ class TestDenialDoesNotPoisonSession:
             risk_level="high",
         )
 
-        llm = MockLLMCore(
+        llm = make_mock_llmcore(
             tool_call_response=self.TOOL_CALL_RAW,
-            followup_text="The directory contains a.py and b.py.",
+            final_text="The directory contains a.py and b.py.",
         )
         session = _build_session(llm, [tool], escalation_manager=None)
         session._iteration = 0
@@ -240,7 +195,7 @@ class TestDenialDoesNotPoisonSession:
         handler.assert_awaited_once()
 
         # Follow-up chat() should have been made (with tool results)
-        assert llm._call_count == 2, "Expected 2 chat() calls (initial + tool result follow-up)"
+        assert llm.call_count == 2, "Expected 2 chat() calls (initial + tool result follow-up)"
 
         # Result should show tool was executed
         assert result.get("tools_executed")
@@ -248,7 +203,7 @@ class TestDenialDoesNotPoisonSession:
         assert result["tools_executed"][0]["success"] is True
 
     @pytest.mark.asyncio
-    async def test_mixed_approval_feeds_back_only_executed(self):
+    async def test_mixed_approval_feeds_back_only_executed(self, make_mock_llmcore):
         """When some tools are approved and others denied,
         only executed tool results are fed back."""
         approved_handler = AsyncMock(return_value="file contents here")
@@ -293,9 +248,9 @@ class TestDenialDoesNotPoisonSession:
             }
         }
 
-        llm = MockLLMCore(
+        llm = make_mock_llmcore(
             tool_call_response=multi_tool_raw,
-            followup_text="I read the file.",
+            final_text="I read the file.",
         )
         session = _build_session(llm, [approved_tool, denied_tool], escalation_manager=None)
         session._iteration = 0
@@ -307,7 +262,7 @@ class TestDenialDoesNotPoisonSession:
         denied_handler.assert_not_awaited()
 
         # Results should have been fed back (because read_file succeeded)
-        assert llm._call_count == 2
+        assert llm.call_count == 2
 
         # Pending approval should be set for run_command
         assert "pending_tool_approval" in result

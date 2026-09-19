@@ -25,7 +25,13 @@ For programmatic use:
     from wairu.cli.commands import run_command
 """
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("wairu")
+except PackageNotFoundError:  # pragma: no cover - package not installed
+    __version__ = "0.0.0+unknown"
+
 __author__ = "Wairu Team"
 __license__ = "MIT"
 

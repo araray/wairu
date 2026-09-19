@@ -211,37 +211,33 @@ class TestStubIteration:
         result2 = await auto_session.run_iteration()
         assert result2["iteration"] == 2
 
-    async def test_stub_returns_phase_stub(self, auto_session):
-        """Stub iteration returns phase='stub'."""
+    async def test_no_llm_returns_phase_error(self, auto_session):
+        """With no LLM configured, the iteration reports phase='error'."""
         result = await auto_session.run_iteration()
-        assert result["phase"] == "stub"
+        assert result["phase"] == "error"
 
-    async def test_stub_returns_no_response(self, auto_session):
-        """Stub iteration has no LLM response (empty string, not None)."""
+    async def test_no_llm_explains_the_problem(self, auto_session):
+        """With no LLM configured, the response explains what went wrong
+        instead of returning an empty string that looks like silence."""
         result = await auto_session.run_iteration()
-        assert result["response"] == ""
+        assert "no language model" in result["response"].lower()
 
     async def test_stub_returns_zero_cost(self, auto_session):
         """Stub iteration has zero cost."""
         result = await auto_session.run_iteration()
         assert result["cost"] == 0.0
 
-    async def test_stub_completes_at_max_iterations(self, auto_session):
-        """Stub marks goal_complete when max_iterations reached."""
+    async def test_no_llm_aborts_immediately(self, auto_session):
+        """With no LLM the run aborts on the first iteration rather than
+        emitting silent empty iterations that masquerade as progress."""
         auto_session.max_iterations = 3
         r1 = await auto_session.run_iteration()
-        assert r1["goal_complete"] is False
+        assert r1["goal_complete"] is True
 
-        r2 = await auto_session.run_iteration()
-        assert r2["goal_complete"] is False
-
-        r3 = await auto_session.run_iteration()
-        assert r3["goal_complete"] is True
-
-    async def test_stub_no_escalation(self, auto_session):
-        """Stub iteration never triggers escalation."""
+    async def test_no_llm_escalates(self, auto_session):
+        """With no LLM the iteration flags escalation so the failure is loud."""
         result = await auto_session.run_iteration()
-        assert result["needs_escalation"] is False
+        assert result["needs_escalation"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -277,11 +273,17 @@ class TestLLMCoreIteration:
         assert call_kwargs["model_name"] == "qwen3:1.7b"
 
     async def test_llmcore_iteration_uses_correct_session_id(self, session_with_llm):
-        """LLMCore.chat() uses fly-prefixed session ID."""
+        """LLMCore.chat() uses a fly-prefixed session ID.
+
+        With context windowing enabled (the default), the dispatcher adds a
+        unique suffix so a resumed session never replays history persisted
+        under the plain id by pre-windowing runs (C-1).
+        """
         await session_with_llm.run_iteration()
 
         call_kwargs = session_with_llm._llmcore.chat.call_args.kwargs
-        assert call_kwargs["session_id"] == "fly-test-auto-001"
+        assert call_kwargs["session_id"].startswith("fly-test-auto-001-w")
+        assert call_kwargs["session_id"] == session_with_llm._tool_dispatcher.session_id
 
     async def test_llmcore_iteration_disables_rag(self, session_with_llm):
         """LLMCore.chat() is called with enable_rag=False."""
@@ -713,6 +715,97 @@ class TestDarwinExecutionEngine:
             }
         ]
         assert result["darwin_iteration_summaries"][0]["action"]["name"] == "inspect_file"
+
+    def test_darwin_tools_executed_reattaches_structured_result(self, darwin_session):
+        """A buffered raw tool result is reattached as the record's dict result.
+
+        llmcore stringifies (and truncates) tool results into the iteration
+        summaries, so ``tool_result.content`` is only a str.  The bridged
+        handler stashes the raw dict; ``_darwin_tools_executed`` must reattach
+        it so F9 source extraction (which needs a dict) works on Darwin.
+        """
+        search_result = {
+            "results": [
+                {"title": "A", "url": "http://a.com/1", "snippet": "sa"},
+            ]
+        }
+        darwin_session._record_darwin_tool_result("web_search", search_result)
+
+        summaries = [
+            {
+                "iteration_number": 1,
+                "action": {"name": "web_search", "arguments": {"query": "q"}},
+                "tool_result": {
+                    "content": "{'results': [{'title': 'A', 'url': 'http://a.co...",
+                    "is_error": False,
+                    "execution_success": True,
+                },
+            }
+        ]
+        records = darwin_session._darwin_tools_executed(summaries)
+        assert records[0]["result"] == search_result
+        # The buffer is consumed FIFO, so a second build falls back to content.
+        records2 = darwin_session._darwin_tools_executed(summaries)
+        assert isinstance(records2[0]["result"], str)
+
+    async def test_darwin_research_sources_populate_from_structured_result(
+        self,
+        darwin_session,
+    ):
+        """End to end: a Darwin web_search populates the F9 source ledger.
+
+        Reproduces the reported regression — before the fix the record carried
+        a stringified ``content``, so ``sources_from_tool_result`` returned
+        ``[]`` and the ledger stayed empty on the Darwin engine.
+        """
+        from llmcore.agents.cognitive.models import EnhancedAgentState
+
+        darwin_session._research_mode = True
+        darwin_session._iteration = 1
+        darwin_session._agent_state = EnhancedAgentState(goal="g")
+
+        search_result = {
+            "results": [
+                {"title": "A", "url": "http://a.com/1?utm_source=x", "snippet": "sa"},
+                {"title": "B", "url": "http://b.com/2", "snippet": "sb"},
+            ]
+        }
+        darwin_session._record_darwin_tool_result("web_search", search_result)
+        records = darwin_session._darwin_tools_executed(
+            [
+                {
+                    "iteration_number": 1,
+                    "action": {"name": "web_search", "arguments": {"query": "q"}},
+                    "tool_result": {
+                        "content": "truncated str repr…",
+                        "is_error": False,
+                        "execution_success": True,
+                    },
+                }
+            ]
+        )
+        darwin_session._accumulate_working_memory(
+            {"response": "found things", "tools_executed": records}
+        )
+        sources = darwin_session._agent_state.get_working_memory("sources")
+        assert [s["url"] for s in sources] == ["http://a.com/1", "http://b.com/2"]
+
+    def test_darwin_streaming_result_reattaches_structured_result(self, darwin_session):
+        """The streaming Darwin record also carries the raw dict, not the summary."""
+        search_result = {"results": [{"title": "A", "url": "http://a.com/1", "snippet": "s"}]}
+        darwin_session._record_darwin_tool_result("web_search", search_result)
+
+        result = darwin_session._darwin_streaming_result(
+            {
+                "status": "in_progress",
+                "is_final": False,
+                "action": "web_search",
+                "observation": "Searched: 2 results",
+                "message": "searching",
+                "phase": "act",
+            }
+        )
+        assert result["tools_executed"][0]["result"] == search_result
 
     async def test_darwin_iteration_includes_agent_state_snapshot(self, darwin_session):
         """Darwin iteration result carries bounded state for checkpointing."""
@@ -1207,49 +1300,27 @@ class TestDarwinExecutionEngine:
         assert result["pending_tool_approval"][0]["tool_name"] == "danger_tool"
         assert "requests approval" in result["escalation_message"]
 
-    def test_init_grimoire_prompt_registry_uses_llmcore_adapter(self, darwin_session):
-        """Grimoire config is converted into llmcore's prompt registry adapter."""
-        target = SimpleNamespace()
-        created = []
+    def test_init_grimoire_prompt_registry_adopts_llmcore_adapter(self, darwin_session):
+        """W0: the prompt registry is llmcore's own grimoire-backed adapter.
 
-        class FakeAdapter:
-            def __init__(self, grimoire, **kwargs):
-                self.grimoire = grimoire
-                self.kwargs = kwargs
-                created.append(self)
+        Since llmcore 0.52 the ``GrimoirePromptRegistryAdapter`` is built BY
+        llmcore over the shared instance; wairu just adopts
+        ``LLMCore.prompt_registry``.
+        """
+        adapter = SimpleNamespace(name="llmcore-adapter")
+        darwin_session._llmcore = SimpleNamespace(prompt_registry=adapter)
 
-        llmcore_mod = ModuleType("llmcore")
-        llmcore_mod.__path__ = []
-        agents_mod = ModuleType("llmcore.agents")
-        agents_mod.__path__ = []
-        prompts_mod = ModuleType("llmcore.agents.prompts")
-        prompts_mod.GrimoirePromptRegistryAdapter = FakeAdapter
+        darwin_session._init_grimoire_prompt_registry()
 
-        darwin_session._grimoire = target
+        assert darwin_session._grimoire_prompt_registry is adapter
 
-        with patch.dict(
-            "sys.modules",
-            {
-                "llmcore": llmcore_mod,
-                "llmcore.agents": agents_mod,
-                "llmcore.agents.prompts": prompts_mod,
-            },
-        ):
-            darwin_session._init_grimoire_prompt_registry(
-                {
-                    "register_prompt_registry": True,
-                    "prompt_map": {"planning_prompt": "agent/planning"},
-                    "strict_prompts": False,
-                }
-            )
+    def test_init_grimoire_prompt_registry_without_registry(self, darwin_session):
+        """A prompt_registry-less llmcore double leaves the reference None."""
+        darwin_session._llmcore = SimpleNamespace()
 
-        assert len(created) == 1
-        assert darwin_session._grimoire_prompt_registry is created[0]
-        assert created[0].grimoire is target
-        assert created[0].kwargs == {
-            "template_map": {"planning_prompt": "agent/planning"},
-            "strict": False,
-        }
+        darwin_session._init_grimoire_prompt_registry()
+
+        assert darwin_session._grimoire_prompt_registry is None
 
     async def test_init_semantiscan_memory_backend_uses_llmcore_facade(
         self,

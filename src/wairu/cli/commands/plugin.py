@@ -70,6 +70,25 @@ def plugin_command(
 # ------------------------------------------------------------------
 
 
+def _read_plugin_config(config: Optional[Path]) -> dict:
+    """Read ``[wairu.plugins]`` from a TOML config file (best-effort, sync)."""
+    if not config or not config.exists():
+        return {}
+    try:
+        try:
+            import tomllib
+        except ImportError:
+            import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+
+        with open(config, "rb") as f:
+            data = tomllib.load(f)
+
+        wairu_cfg = data.get("wairu", {})
+        return wairu_cfg.get("plugins", {})
+    except Exception:
+        return {}
+
+
 async def _get_registry(config: Optional[Path] = None):
     """Create and populate a PluginRegistry.
 
@@ -81,22 +100,8 @@ async def _get_registry(config: Optional[Path] = None):
     """
     from wairu.plugins.registry import PluginRegistry
 
-    # Optionally load plugin config from TOML
-    plugin_config: dict = {}
-    if config and config.exists():
-        try:
-            try:
-                import tomllib
-            except ImportError:
-                import tomli as tomllib  # type: ignore[import-not-found,no-redef]
-
-            with open(config, "rb") as f:
-                data = tomllib.load(f)
-
-            wairu_cfg = data.get("wairu", {})
-            plugin_config = wairu_cfg.get("plugins", {})
-        except Exception:
-            pass
+    # Optionally load plugin config from TOML (blocking IO off the loop).
+    plugin_config: dict = await asyncio.to_thread(_read_plugin_config, config)
 
     registry = PluginRegistry(plugin_config=plugin_config)
     await registry.discover_and_load()

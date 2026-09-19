@@ -47,6 +47,13 @@ data_dir = ""
 # Interactive Mode (wairu run)
 # -----------------------------------------------------------------------------
 [wairu.interactive]
+# Launch the full-screen Textual TUI (F2 "Full") by default for `wairu run`.
+# Off by default: `wairu run` uses the standard prompt_toolkit REPL. Opt in
+# per-run with `wairu run --tui`, or set this to true to make it the default.
+# Requires the optional `textual` package: pip install 'wairu[tui]'. When
+# textual is absent the launch degrades to the standard REPL with a message.
+tui = false
+
 # Show welcome banner on start
 show_banner = true
 
@@ -101,29 +108,276 @@ escalation_mode = "prompt"
 resource_throttle_wait_seconds = 0.0
 
 # -----------------------------------------------------------------------------
-# Optional Grimoire Live-Bind Integration
+# Darwin engine (F4) — only relevant when execution_engine is "darwin"/"auto"
 # -----------------------------------------------------------------------------
-[wairu.grimoire]
-# Disabled by default. When enabled, Wairu loads a Grimoire repository and can
-# register enabled plugin tools as in-memory RuneSpec contracts for prompt/rune
-# introspection.
+[wairu.darwin]
+# Streaming cognitive loop for `wairu fly --engine darwin`: live
+# perceive → plan → act phase updates per iteration. The darwin engine is
+# itself opt-in, so streaming defaults ON for it; set to false to restore
+# the bounded one-iteration-at-a-time loop.
+streaming = true
+
+# Route COMPLEX-classified REPL turns through the streaming Darwin engine
+# (requires llmcore's enhanced agent manager; uses the F5 heuristic
+# classifier — no [wairu.model_tiers] config needed). Default OFF.
+repl_routing = false
+
+# Darwin iteration budget for one routed REPL turn.
+repl_max_iterations = 10
+
+# Default execution engine when none is given on the CLI: "lite" (default),
+# "darwin", or "auto".  Read by headless `wairu -p` (F4 × F11) so you can make
+# darwin the default without passing --engine every time.
+engine = "lite"
+
+# Darwin iteration budget for ONE headless `wairu -p --engine darwin` turn
+# (falls back to repl_max_iterations when unset).  Keep this modest: each
+# iteration is ~7 phase LLM calls, so a large budget makes even trivial turns
+# run for minutes.  The Darwin-vs-Lite benchmark uses 5.
+headless_max_iterations = 10
+
+# Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
+# (default true).  Wairu already governs every tool at its own handler —
+# HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —
+# so llmcore's separate LLM safety-validator is redundant and was
+# non-deterministically REJECTING legitimate tools, starving the cognitive
+# cycle so it never converged.  Set to false to layer llmcore's extra
+# validation on top of wairu's governance (tools may be rejected more often).
+skip_validation = true
+
+# -----------------------------------------------------------------------------
+# Context Budget (lite-loop prompt bounding, C-1)
+# -----------------------------------------------------------------------------
+[wairu.context]
+# Master switch. When false, the lite loop falls back to the legacy behavior:
+# llmcore replays the FULL stored session history every iteration, bounded
+# only by the model's context window (the P1 context explosion).
+enabled = true
+
+# Layer 1 — absolute cap on the prompt payload Wairu assembles per LLM call
+# (system prompt + replayed history + current message). Also used as the
+# ContextSynthesizer budget for the lite loop's system prompt. llmcore's own
+# chat path has no absolute prompt-token knob (it truncates only to the model
+# window), so this cap is enforced where Wairu assembles the payload: the
+# dispatcher's sliding window shrinks until the total fits. NOTE: it does NOT
+# bound the Darwin engine's internal context synthesis — llmcore exposes no
+# runtime knob for that. Set to 0 to disable.
+max_context_tokens = 32000
+
+# Layer 2 — sliding window over the conversation history the lite-loop
+# dispatcher replays per iteration. The window keeps the most recent turns;
+# older content is replaced by a single "[N older turns elided]" marker line.
+# Maximum number of recent turns replayed (0 = no turn cap).
+max_history_turns = 40
+
+# Maximum tokens of replayed history, counted with llmcore's token counter
+# (0 = no token cap).
+max_history_tokens = 24000
+
+# -----------------------------------------------------------------------------
+# Resilience (retry/backoff for LLM chat calls and tool execution)
+# -----------------------------------------------------------------------------
+[wairu.resilience]
+# Total attempts per network call, including the first (1 = no retries).
+# Only transient failures (network blips, timeouts, 5xx) and rate limits
+# are retried; fatal errors (auth, bad request, context length) never are.
+max_attempts = 3
+
+# Backoff delay in seconds before the second attempt. Subsequent delays grow
+# exponentially with jitter. A server-provided Retry-After always wins.
+base_delay = 1.0
+
+# Upper bound in seconds for any single backoff delay.
+max_delay = 30.0
+
+# -----------------------------------------------------------------------------
+# LLM message protocol (R-2)
+# -----------------------------------------------------------------------------
+[wairu.protocol]
+# How tool results are fed back to the model after tool execution.
+#   "auto" (default): use native tool-role messages (an assistant message
+#           carrying the round's tool_calls plus one role="tool" result per
+#           call, paired by tool_call_id) whenever the installed llmcore
+#           supports them; otherwise fall back to the legacy user-role text
+#           block automatically.
+#   "off":  always use the legacy user-role text block.
+tool_role = "auto"
+
+# -----------------------------------------------------------------------------
+# Content moderation (SF-1): two-stage gateway on the tool dispatcher
+# -----------------------------------------------------------------------------
+[wairu.moderation]
+# Master switch. Disabled by default: no gateway is built and the dispatcher
+# runs the byte-identical no-moderation path. When enabled, the ToolDispatcher
+# moderates the turn input BEFORE calling the model (a block returns a clear
+# "Blocked by moderation: ..." message and makes no LLM call) and the model
+# output BEFORE executing any tool of a round (a block replaces every tool
+# result of that round with {"error": "blocked by moderation: <reason>"} and
+# runs no tool). One seam covers both the lite loop and the R-2 native
+# tool-role feedback path; decisions are emitted on the shared event spine
+# (S-3) under the active turn/iteration correlation id.
+#
+# WARNING: enabling this with provider = "openai" sends every moderated input
+# and model output to OpenAI's moderation endpoint and requires OPENAI_API_KEY.
+# An enabled-but-unbuildable gateway (unknown provider, missing SDK/key) fails
+# loudly at session start rather than silently running unmoderated.
 enabled = false
 
-# Path to a Grimoire repository root containing grimoire.yaml.
-repo_path = ""
+# Moderation backend: "openai" (OpenAI's moderation endpoint) or "noop" (a
+# gateway that never flags — for wiring/dry-run only; nothing is blocked).
+provider = "openai"
 
-# Convert enabled Wairu plugin tools into runtime Grimoire runes.
-register_plugin_tools = true
+# Fail-safe: when the gateway errors (timeout, auth, transport) WHILE ENABLED,
+# block rather than silently allow. true is the safe default; false (fail-open)
+# is an explicit, logged opt-out.
+fail_safe = true
 
-# Use the loaded Grimoire repository as llmcore's prompt registry for Darwin.
-register_prompt_registry = true
+# Action taken when content triggers the policy: "block" (default) or "warn"
+# (surfaced but allowed to proceed).
+default_action = "block"
 
-# Fail fast when a mapped Grimoire spell cannot be rendered.
-strict_prompts = true
+# Optional score threshold (0.0-1.0) applied to categories without an explicit
+# per-category threshold below. When unset, unlisted categories defer to the
+# provider's own flag. Uncomment to set:
+# default_threshold = 0.9
 
-# Optional llmcore prompt-template overrides:
-#   prompt_map = { planning_prompt = "agent/planning" }
+# OpenAI backend settings (used when provider = "openai"):
+# model = "omni-moderation-latest"   # moderation model
+# timeout = 30.0                      # request timeout (seconds)
+# max_retries = 2                     # SDK-level retries
+# api_key_env_var = "OPENAI_API_KEY"  # env var to read the key from
+
+# Optional per-category score thresholds (inclusive). A category listed here
+# triggers purely on its score, ignoring the provider's own flag — this is how
+# you raise or lower sensitivity per category.
+# [wairu.moderation.thresholds]
+# violence = 0.8
+# self_harm = 0.5
+
+# -----------------------------------------------------------------------------
+# Budget warnings (F12): one-shot alerts when session usage crosses a threshold
+# -----------------------------------------------------------------------------
+[wairu.budget]
+# When the session's accumulated token/cost tally (metered LLM calls of this
+# run) crosses a threshold, wairu warns ONCE per threshold: the REPL prints a
+# yellow line after the turn, fly logs a warning. 0 disables (the default).
+# Total tokens (input + output) across the session.
+warn_tokens = 0
+
+# Best-effort estimated cost in USD (llmcore model-card pricing; local models
+# without pricing data never trigger this).
+warn_usd = 0.0
+
+# -----------------------------------------------------------------------------
+# Project intelligence (F3): WAIRU.md context injection + git awareness
+# -----------------------------------------------------------------------------
+[wairu.project]
+# When true, Wairu looks for a project context file (WAIRU.md by default) at
+# session start — in the working directory or any parent up to the git root,
+# nearest wins — and injects its content into the system prompt as a clearly
+# delimited section.
+enabled = true
+
+# Name of the project context file. `wairu init` generates one when missing.
+context_file = "WAIRU.md"
+
+# Maximum number of characters injected from the context file; longer files
+# are truncated with a marker. Set to 0 to disable the cap.
+max_chars = 8000
+
+# Also inject a short "Repository state" block (current branch, dirty-file
+# count, last 5 commit subjects) when the working directory is inside a git
+# repository. Silently skipped outside a git repo or when git is missing.
+git = true
+
+# -----------------------------------------------------------------------------
+# Lifecycle hooks (F3): user-configurable shell commands, disabled by default
+# -----------------------------------------------------------------------------
+[wairu.hooks]
+# Each hook is a shell command string (run through the shell) or an argv list
+# (run directly). All hooks are optional; with no commands configured this
+# section does nothing. Each run is bounded by `timeout` seconds (default 10);
+# hook failures (spawn errors, timeouts) are logged and never fatal.
+#
+# session_start — runs once at session init. Env: WAIRU_SESSION_ID.
+#                 Stdin: {"session_id": "..."} as JSON.
+# pre_tool      — runs before EVERY tool execution. Env: WAIRU_TOOL_NAME,
+#                 WAIRU_TOOL_RISK. Stdin: the tool arguments as JSON.
+#                 A non-zero exit BLOCKS the tool: the model receives
+#                 {"error": "blocked by pre_tool hook"} instead of a result.
+# post_tool     — runs after every tool execution with a JSON result summary
+#                 ({"tool", "success", "error", "result"}) on stdin. Its exit
+#                 code is ignored.
+#
+# session_start = "notify-send 'wairu session started'"
+# pre_tool = ["/usr/local/bin/wairu-tool-guard"]
+# post_tool = "logger -t wairu-tool"
+# timeout = 10
+
+# -----------------------------------------------------------------------------
+# Smart model router (F5): heuristic goal classification → model tier
+# -----------------------------------------------------------------------------
+[wairu.router]
+# Disabled by default. When enabled (and [wairu.model_tiers] is configured),
+# each REPL turn / fly goal is classified with llmcore's heuristic
+# GoalClassifier (pure regex/length matching — no extra LLM call) and run on
+# the model configured for the suggested tier: trivial → fast,
+# simple/moderate → balanced, complex → capable.
+#
+# Runtime controls:
+#   REPL: /model auto toggles routing for the session.
+#   fly:  --model auto enables routing for the run.
+# An explicit --provider or --model NAME always wins — routing is never
+# applied over either pin.
+enabled = false
+
+[wairu.model_tiers]
+# Tier → model mapping used by the router. Each entry needs both provider and
+# model; tiers left unconfigured are simply never routed to (the current
+# default model is used instead). Empty section = routing unavailable.
+#
+# fast = { provider = "ollama", model = "gemma3:4b" }
+# balanced = { provider = "ollama", model = "qwen2.5:14b" }
+# capable = { provider = "anthropic", model = "claude-sonnet-4-20250514" }
+
+# -----------------------------------------------------------------------------
+# Grimoire control plane (prompts, tool contracts, skills)
+# -----------------------------------------------------------------------------
+[wairu.grimoire]
+# Grimoire is wairu's prompt/tool control plane and is ALWAYS active: every
+# model-facing wairu prompt is a spell in the bundled "wairu-core" pack,
+# layered over llmcore's bundled pack, with an optional user overlay on top:
+#
+#   llmcore-builtin  <  wairu-core  <  user      (highest precedence wins)
+#
+# The composed instance is shared with llmcore (LLMCore.create receives it),
+# so llmcore's Darwin prompts and wairu's surface prompts read one view.
+#
+# DEPRECATED: `enabled` is ignored (warned) — the bundled packs always load.
+# DEPRECATED: `repo_path` is honored as an alias of `user_repo_path` (warned).
+
+# Optional USER OVERLAY repository root (a grimoire repo; scaffolded on first
+# use when the directory does not exist). Spells here override the bundled
+# packs by id; deleting an override un-shadows the bundled spell. Fail-loud:
+# an overlay that cannot load, or that breaks a required spell, is a hard
+# startup error naming the spell and the layer — never a silent fallback.
+user_repo_path = ""
+
+# Strict conjuring: a render missing a required spell variable raises instead
+# of leaving the placeholder in the prompt.
+strict = true
+
+# Optional wairu spell-id overrides applied to wairu's own renders:
+#   prompt_map = { "wairu/fly/system" = "my/fly/system" }
+# (llmcore's Darwin template overrides live in the top-level [grimoire]
+# section read by llmcore, not here.)
 prompt_map = {}
+
+# Register enabled Wairu plugin tools (and lazily-discovered MCP tools) as
+# runtime Grimoire runes — the single tool-registration path: the rune
+# carries the final schema + policy (risk/approval/owasp) that BOTH engines
+# (lite dispatcher and Darwin) enforce.
+register_plugin_tools = true
 
 # Prefix used for generated runtime rune IDs:
 #   <rune_id_prefix>/<plugin_name>/<tool_name>
@@ -146,6 +400,92 @@ procedural_include_requires_approval = true
 procedural_max_tool_risk = ""
 procedural_tags = []
 procedural_prompt_context = true
+
+# Per-tool POLICY OVERRIDES applied before runes are created, so the rune —
+# and therefore both engines — carries the final policy. Keys are tool names;
+# values may set requires_approval (bool), risk_level ("low"|"medium"|"high"),
+# and owasp (list of category strings). Example:
+#
+# [wairu.grimoire.tool_policy]
+# run_command = { requires_approval = true, risk_level = "high" }
+# write_file  = { requires_approval = true }
+[wairu.grimoire.tool_policy]
+
+# F8 skills & recipes: consume Grimoire rune CONTRACTS as skills and rituals
+# as recipes. Contract-only runes (authored in the user overlay repo — not
+# wairu's own runtime plugin runes) are surfaced as descriptions via a
+# read-only "skill_describe" tool and the /skills REPL command — never as
+# executable per-command tools. Reads the SHARED composed instance above.
+# Disabled by default.
+[wairu.grimoire.skills]
+enabled = false
+# Optional rune tag filter (empty = all runes in the repo).
+tags = []
+
+# -----------------------------------------------------------------------------
+# Personas & profiles (F7): named bundles of prompt, model tier, and toolset
+# -----------------------------------------------------------------------------
+[wairu.persona]
+# Default persona for new sessions. Empty (the default) = no persona: nothing
+# about a session changes until one is applied.
+#
+# Runtime controls:
+#   REPL: /persona use <name> | /persona list | /persona show | /persona off
+#   run:  wairu run --persona <name>
+#   fly:  wairu fly "<goal>" --persona <name>
+#
+# A persona resolves in this order: a [wairu.personas.<name>] profile below,
+# then an llmcore builtin of the same id (assistant / analyst / developer /
+# researcher / creative).
+default = ""
+
+# Define custom personas as [wairu.personas.<name>] sub-tables. Each key is
+# optional:
+#   description    Shown in /persona list.
+#   system_prompt  Prompt overlay text injected as a persona section.
+#   grimoire_spell Grimoire spell id rendered as the overlay INSTEAD of
+#                  system_prompt (resolved against the shared [wairu.grimoire]
+#                  control plane; a missing/broken spell degrades to
+#                  system_prompt/none with a warning).
+#   tier           F5 model tier to force while active: fast | balanced |
+#                  capable (needs a matching [wairu.model_tiers] entry).
+#   tool_allow     Tool allowlist (list of tool names). Omit for ALL tools;
+#                  the dispatcher hides non-allowed tools AND blocks them if
+#                  called anyway (a security boundary). An empty list = no
+#                  tools.
+#   llmcore_persona  llmcore builtin id passed to the Darwin cognitive cycle.
+#
+# [wairu.personas.reviewer]
+# description = "Careful code reviewer; read-only tools"
+# system_prompt = "You are a meticulous code reviewer. Point out bugs, risks, and unclear code. Do not modify files."
+# tier = "capable"
+# tool_allow = ["read_file_lines", "glob", "grep", "list_dir"]
+
+# -----------------------------------------------------------------------------
+# Long-term memory (F6): opt-in cross-session memory via semantiscan
+# -----------------------------------------------------------------------------
+[wairu.memory]
+# Master switch. Disabled by default: nothing is stored, no memory tools are
+# advertised, and no context is injected. When enabled (and semantiscan is
+# installed), the agent gains memory_store/memory_recall tools, one episodic
+# memory is written when a session ends, relevant memories are recalled into
+# context before each turn/iteration, and /memory manages the store.
+# WARNING: enabling this writes to a real metastore (SQLite by default).
+long_term = false
+
+# Memory scope (semantiscan workspace). All wairu memories live under the
+# "wairu" tenant, so collections are named mem_wairu_<namespace>.
+# Special value "auto" scopes memories per project (current directory name).
+namespace = "wairu"
+
+# Number of memories injected as pre-turn context (REPL turns / fly iterations).
+recall_top_k = 3
+
+# MetaStore passthrough to semantiscan's factory (defaults shown).
+# [wairu.memory.metastore]
+# backend = "sqlite"                        # or "postgres"
+# sqlite_path = "~/.llmcore/metastore.db"
+# postgres_url = ""
 
 # -----------------------------------------------------------------------------
 # Optional Semantiscan Memory Integration
@@ -175,6 +515,101 @@ workspace = ""
 collections = []
 filters = {}
 retrieval_config = {}
+
+# -----------------------------------------------------------------------------
+# MCP Servers (Model Context Protocol tool bridges, F1)
+# -----------------------------------------------------------------------------
+# Each [wairu.mcp.servers.<name>] block exposes one MCP server's tools on the
+# agent tool bus (REPL and fly) under the name "<name>__<tool>". Servers
+# connect lazily on first use; a server that fails to start is skipped with a
+# warning and never breaks a session.
+#
+# Transport: `transport` is "stdio" (default), "sse", or "http". The stdio
+# transport launches `command`/`args`/`env` as a subprocess; the sse/http
+# transports connect to a running server at `url` (with optional `headers`).
+#
+# Safety: every MCP tool defaults to requires_approval = true with risk level
+# "high". List tool names (bare "tool" or qualified "<name>__<tool>") in
+# `allow` to downgrade them to auto-approved / risk "low".
+#
+# Manage entries with: wairu mcp list | add | remove | test
+# Requires the mcp SDK:  pip install "wairu[mcp]"
+#
+# Example (disabled — uncomment and adjust to enable):
+# [wairu.mcp.servers.semantiscan]
+# # Transport: "stdio" (default), "sse", or "http".
+# transport = "stdio"
+# # Executable that speaks MCP over stdio (stdio transport only).
+# command = "semantiscan-mcp"
+# # Command-line arguments (stdio transport only).
+# args = []
+# # Extra environment variables (merged over a minimal safe environment).
+# env = {}
+# # Set to false to keep the entry but skip the server.
+# enabled = true
+# # Tool names exempt from HITL approval (risk downgraded to "low").
+# allow = []
+# # When true, and the server offers MCP resources, add a read-only
+# # "<name>__read_resource" tool so the agent can fetch resources by URI.
+# expose_resources = false
+#
+# Example remote server over SSE (or "http" for streamable HTTP):
+# [wairu.mcp.servers.remote]
+# transport = "sse"
+# url = "https://mcp.example.com/sse"
+# headers = { Authorization = "Bearer TOKEN" }
+# allow = ["search"]
+
+# Server mode (`wairu mcp serve`) exposes wairu's own builtin plugin tools to
+# other MCP clients (Claude Code, etc.). There is NO interactive approval in
+# server mode, so ONLY read-only tools (risk "low") are exposed by default.
+# Mutating / higher-risk tools must be named explicitly below (or via
+# `wairu mcp serve --allow <tool>`), and even then run without HITL — use with
+# care and prefer running over stdio or a trusted, bound host:port.
+# [wairu.mcp.serve]
+# allow = []
+
+# -----------------------------------------------------------------------------
+# Multimodal Media Plugin (F12)
+# -----------------------------------------------------------------------------
+# Vision + media tools bridged onto the agent tool bus. The read-only vision
+# tools (read_image / describe_image), OCR (ocr), and transcription
+# (transcribe) are advertised whenever `enabled` is true; each reports a typed
+# "unsupported" result at call time if the active model/provider lacks the
+# capability (never crashes). The generation tools (generate_image /
+# generate_speech) WRITE files and always stay behind HITL approval.
+[wairu.plugins.media]
+# Advertise the media tools. Read-only tools are safe defaults; generation
+# stays approval-gated regardless.
+enabled = true
+
+# Cap (bytes) on files this plugin reads / base64-encodes (default 20 MiB).
+# max_bytes = 20971520
+
+# -----------------------------------------------------------------------------
+# Deep-research preset (wairu research / [wairu.research])
+# -----------------------------------------------------------------------------
+# The research preset accumulates a deduped citations ledger and (opt-in) can
+# ingest fetched documents into a private, ephemeral per-run vector collection
+# for grounded synthesis. `enabled` turns the preset on outside `wairu research`.
+[wairu.research]
+# Force the research preset (structured working memory + citation tools) even
+# in plain `wairu fly`. `wairu research` sets this implicitly. Default OFF.
+# enabled = false
+
+# F9 part B — per-run document ingestion. When true, the research_ingest /
+# research_search tools appear and can extract+chunk+index fetched documents
+# (PDF/EPUB/HTML) into a run-scoped collection "wairu-research-<run-id>" —
+# NEVER the user's main index. OFF by default: it writes to a vector store and
+# may download files.
+ingest = false
+
+# Keep the ephemeral per-run collection after the session ends. Default false:
+# the collection is deleted on completion so runs don't accumulate collections.
+keep_collection = false
+
+# Per-document size ceiling (bytes) for research ingestion (default 10 MiB).
+# max_ingest_bytes = 10485760
 
 # -----------------------------------------------------------------------------
 # Daemon Mode (wairu daemon)

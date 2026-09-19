@@ -1,4 +1,8 @@
-# tests/unit/test_moltbook_plugin.py
+# examples/plugins/wairu_plugin_moltbook/test_moltbook_plugin.py
+#
+# Reference tests for the example Moltbook plugin. Not part of the main
+# wairu test suite; run explicitly with:
+#     pytest examples/plugins/wairu_plugin_moltbook/test_moltbook_plugin.py
 """
 Tests for the Moltbook Reference Plugin.
 
@@ -24,7 +28,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
+# Make the example package importable when running this file directly.
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # ---------------------------------------------------------------------------
 # Ensure ``from llmcore.autonomous.heartbeat import HeartbeatTask`` succeeds

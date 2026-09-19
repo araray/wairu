@@ -17,6 +17,7 @@ Configuration (via ``[wairu.plugins.semantiscan]``)::
     collection = "default"           # vector collection name
     target_path = "."                # default path to index
     top_k = 10                       # default number of chunks to retrieve
+    strategy = "hybrid"              # retrieval strategy (vector, hybrid, hyde, ...)
     rewrite_queries = true           # enable query rewriting
     max_context_tokens = 8000        # max tokens for context assembly
 
@@ -43,6 +44,33 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TOP_K: int = 10
 _DEFAULT_MAX_CONTEXT_TOKENS: int = 8000
 _DEFAULT_COLLECTION: str = "default"
+# Wairu intends hybrid retrieval by default (see [wairu.semantiscan] in
+# default_config.toml); semantiscan itself defaults to "vector", so the
+# strategy is always passed explicitly rather than relying on that default.
+_DEFAULT_STRATEGY: str = "hybrid"
+
+# semantiscan's validated RetrievalConfig.strategy only accepts these
+# literals; the retrieve() kwarg additionally accepts aliases such as
+# "vector" and "multi_query".  Values written into the config dict must be
+# translated to the config vocabulary or pydantic validation fails at
+# pipeline construction (breaking every tool).
+_CONFIG_STRATEGIES: frozenset[str] = frozenset({"dense", "sparse", "hybrid", "hyde", "multiquery"})
+_CONFIG_STRATEGY_ALIASES: dict[str, str] = {
+    "vector": "dense",
+    "multi_query": "multiquery",
+}
+
+
+def _to_config_strategy(strategy: str) -> str | None:
+    """Translate a retrieve()-vocabulary strategy to config vocabulary.
+
+    Returns ``None`` when the value has no config-model equivalent (e.g.
+    ``"sota"``, ``"graph_enhanced"``) — such strategies are only passed as
+    the explicit ``retrieve(strategy=...)`` kwarg, never into the validated
+    config.
+    """
+    normalized = _CONFIG_STRATEGY_ALIASES.get(strategy, strategy)
+    return normalized if normalized in _CONFIG_STRATEGIES else None
 
 
 class SemantiscanPlugin(WairuPlugin):
@@ -62,6 +90,7 @@ class SemantiscanPlugin(WairuPlugin):
         collection = "default"
         target_path = "."
         top_k = 10
+        strategy = "hybrid"
         rewrite_queries = true
         max_context_tokens = 8000
     """
@@ -77,6 +106,7 @@ class SemantiscanPlugin(WairuPlugin):
         self.collection: str = self.config.get("collection", _DEFAULT_COLLECTION)
         self.target_path: str = self.config.get("target_path", ".")
         self.top_k: int = int(self.config.get("top_k", _DEFAULT_TOP_K))
+        self.strategy: str = self._resolve_strategy()
         self.rewrite_queries: bool = self.config.get("rewrite_queries", True)
         self.max_context_tokens: int = int(
             self.config.get("max_context_tokens", _DEFAULT_MAX_CONTEXT_TOKENS)
@@ -89,10 +119,12 @@ class SemantiscanPlugin(WairuPlugin):
         self._semantiscan_available: bool | None = None
 
         self._initialized = True
+        # Log the effective retrieval strategy once per session.
         logger.info(
-            "SemantiscanPlugin initialized: collection=%s, top_k=%d",
+            "SemantiscanPlugin initialized: collection=%s, top_k=%d, strategy=%s",
             self.collection,
             self.top_k,
+            self.strategy,
         )
 
     async def shutdown(self) -> None:
@@ -121,6 +153,22 @@ class SemantiscanPlugin(WairuPlugin):
             )
         return self._semantiscan_available
 
+    def _resolve_strategy(self) -> str:
+        """Resolve the effective retrieval strategy from plugin config.
+
+        Precedence: explicit plugin ``strategy`` key, then any strategy in
+        the raw ``semantiscan_config.retrieval`` passthrough, then wairu's
+        default (``hybrid``).  Semantiscan's own ``vector`` default is
+        deliberately never relied upon.
+        """
+        configured = str(self.config.get("strategy") or "").strip()
+        if not configured:
+            passthrough = self.config.get("semantiscan_config") or {}
+            retrieval = passthrough.get("retrieval") or {}
+            if isinstance(retrieval, dict):
+                configured = str(retrieval.get("strategy") or "").strip()
+        return configured or _DEFAULT_STRATEGY
+
     def _get_config_dict(self) -> dict[str, Any]:
         """Build a semantiscan-compatible config dict from plugin config.
 
@@ -130,6 +178,24 @@ class SemantiscanPlugin(WairuPlugin):
         base = dict(self.config.get("semantiscan_config", {}))
         # Ensure collection is set
         base.setdefault("collection_name", self.collection)
+        # Make the retrieval strategy explicit so pipelines that read it
+        # from config (e.g. QueryPipeline.run) use wairu's intended one.
+        # The plugin's strategy uses the retrieve()-kwarg vocabulary
+        # ("vector", "multi_query", ...); semantiscan's validated config
+        # model only accepts its own literals, so translate — and skip
+        # config injection entirely for untranslatable values (they are
+        # still passed explicitly to retrieve()).
+        config_strategy = _to_config_strategy(self.strategy)
+        if config_strategy is not None:
+            retrieval = dict(base.get("retrieval") or {})
+            retrieval["strategy"] = config_strategy
+            base["retrieval"] = retrieval
+        else:
+            logger.debug(
+                "Retrieval strategy %r has no semantiscan config equivalent; "
+                "passing it only as the explicit retrieve() argument",
+                self.strategy,
+            )
         return base
 
     def _ensure_ingest_pipeline(self) -> Any:
@@ -263,6 +329,7 @@ class SemantiscanPlugin(WairuPlugin):
             "relevance scores."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def search_code(
         self,
@@ -293,7 +360,7 @@ class SemantiscanPlugin(WairuPlugin):
         k = top_k if top_k > 0 else self.top_k
 
         try:
-            chunks = pipeline.retrieve(query=query, top_k=k)
+            chunks = _retrieve_chunks(pipeline, query=query, top_k=k, strategy=self.strategy)
 
             results = []
             for chunk in chunks:
@@ -337,6 +404,7 @@ class SemantiscanPlugin(WairuPlugin):
             "of how code works, not just raw snippets."
         ),
         risk_level="low",
+        idempotent=True,
     )
     async def get_context(
         self,
@@ -419,6 +487,24 @@ def _citation_from_chunk(chunk: Any) -> dict[str, Any] | None:
     if citation is None:
         citation = getattr(chunk, "citation", None)
     return _plain_dict(citation)
+
+
+def _retrieve_chunks(pipeline: Any, *, query: str, top_k: int, strategy: str) -> Any:
+    """Call ``pipeline.retrieve`` passing ``strategy`` explicitly when supported.
+
+    Older semantiscan releases lack the ``strategy`` kwarg; for those the
+    pipeline falls back to its own configured strategy (which
+    :meth:`SemantiscanPlugin._get_config_dict` also sets explicitly).
+    """
+    retrieve = pipeline.retrieve
+    kwargs: dict[str, Any] = {"query": query, "top_k": top_k}
+    try:
+        parameters = inspect.signature(retrieve).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if strategy and "strategy" in parameters:
+        kwargs["strategy"] = strategy
+    return retrieve(**kwargs)
 
 
 def _run_query_pipeline(pipeline: Any, *, query: str, top_k: int) -> Any:

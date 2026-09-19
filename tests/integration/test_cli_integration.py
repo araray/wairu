@@ -203,11 +203,13 @@ class TestGlobalOptionsIntegration:
 
     def test_version_exits_early(self):
         """Test version flag exits immediately."""
+        from wairu import __version__
+
         result = runner.invoke(app, ["--version", "status"])
 
         # --version should exit before running status
         assert result.exit_code == 0
-        assert "0.1.0" in result.stdout
+        assert __version__ in result.stdout
 
 
 class TestHelpMessages:

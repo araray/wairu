@@ -1,0 +1,725 @@
+# src/wairu/cli/commands/print_cmd.py
+"""
+Wairu Print Command — Headless/CI Mode (F11)
+
+``wairu -p "PROMPT"`` runs ONE agentic turn (chat → tool calls → tool
+results → final text) through the same :class:`ToolDispatcher` machinery
+as the REPL, then exits.  No interactive UI, no prompt_toolkit: tool
+approval comes from a declarative policy
+(:mod:`wairu.sessions.approval_policy`) driven by ``--permission-mode``
+and ``--allowed-tools``.
+
+Usage:
+    wairu -p "summarize the failing tests"
+    wairu -p - < prompt.txt
+    git diff | wairu -p "review this diff" --output-format json
+    wairu -p "fix lint" --allowed-tools run_command --permission-mode default
+
+Output formats:
+    text  Final assistant text on stdout (default).
+    json  One JSON object: {"response", "session_id", "turns",
+          "tokens_used", "tool_calls": [{"name", "approved", "ok"}]}.
+          Darwin turns add {"engine", "iterations", "terminal_mode",
+          "termination_reason"}.
+
+Exit codes:
+    0  success
+    1  fatal error (bad flags, empty prompt, turn failure)
+    3  provider / llmcore unavailable
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+from wairu.sessions.approval_policy import build_approval_callback
+from wairu.sessions.tool_dispatch import (
+    ApprovalCallback,
+    ToolDispatcher,
+    ToolTurnResult,
+    tool_role_mode_from_config,
+)
+
+logger = logging.getLogger(__name__)
+
+EXIT_OK = 0
+EXIT_FATAL = 1
+EXIT_PROVIDER_UNAVAILABLE = 3
+
+#: Valid values for ``--output-format``.
+OUTPUT_FORMATS: tuple[str, ...] = ("text", "json")
+
+#: Valid values for ``--engine`` in headless mode.
+ENGINES: tuple[str, ...] = ("lite", "darwin", "auto")
+
+
+def print_command(
+    prompt: str,
+    config: Optional[Path] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    output_format: str = "text",
+    allowed_tools: Optional[str] = None,
+    permission_mode: str = "default",
+    image: Optional[str] = None,
+    engine: Optional[str] = None,
+    early_config: Optional[dict[str, Any]] = None,
+) -> int:
+    """Run one headless agentic turn and return a process exit code.
+
+    Args:
+        prompt: The user prompt; ``"-"`` reads it from stdin, and piped
+            stdin content is appended to a literal prompt.
+        config: Path to configuration file (same chain as ``wairu run``).
+        provider: LLM provider override.
+        model: Model override.
+        output_format: ``"text"`` or ``"json"``.
+        allowed_tools: Comma-separated tool names auto-approved by policy.
+        permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
+        image: Optional local image path (F12) attached to the prompt via the
+            ``inline_images`` convention so a vision model can see it.
+        engine: Execution engine — ``"lite"`` (default), ``"darwin"``, or
+            ``"auto"``.  ``None`` defers to ``[wairu.darwin] engine`` (else
+            lite).  ``darwin`` runs one llmcore cognitive-cycle turn; ``auto``
+            classifies and routes complex turns to darwin, simple ones to lite.
+        early_config: Pre-loaded config dict (to avoid re-loading).
+
+    Returns:
+        Process exit code (0 ok, 1 fatal, 3 provider/llmcore unavailable).
+    """
+    if output_format not in OUTPUT_FORMATS:
+        print(
+            f"Error: invalid --output-format {output_format!r} "
+            f"(choose from: {', '.join(OUTPUT_FORMATS)})",
+            file=sys.stderr,
+        )
+        return EXIT_FATAL
+
+    if engine is not None and engine not in ENGINES:
+        print(
+            f"Error: invalid --engine {engine!r} (choose from: {', '.join(ENGINES)})",
+            file=sys.stderr,
+        )
+        return EXIT_FATAL
+
+    try:
+        approval_callback = build_approval_callback(permission_mode, allowed_tools)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_FATAL
+
+    resolved_prompt = _resolve_prompt(prompt)
+    if not resolved_prompt.strip():
+        print("Error: empty prompt", file=sys.stderr)
+        return EXIT_FATAL
+
+    # F12: load an attached image up-front so a bad path / oversize file fails
+    # fast with a clear message, before any provider or plugin wiring.
+    attachments: Optional[list[dict[str, Any]]] = None
+    if image:
+        try:
+            from wairu.plugins.builtin.media import load_inline_image
+
+            attachments = [load_inline_image(image)]
+        except (FileNotFoundError, ValueError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return EXIT_FATAL
+
+    # Resolve provider/model exactly like the run command: CLI flag first,
+    # then [wairu], then [llmcore] config sections.
+    early_config = early_config or {}
+    wairu_config = early_config.get("wairu", {})
+    llmcore_config = early_config.get("llmcore", {})
+    effective_provider = (
+        provider
+        or wairu_config.get("default_provider")
+        or llmcore_config.get("default_provider")
+    )
+    effective_model = (
+        model or wairu_config.get("default_model") or llmcore_config.get("default_model")
+    )
+
+    # R-2: [wairu.protocol] tool_role guard ("auto" default).
+    protocol_section = (
+        wairu_config.get("protocol", {}) if isinstance(wairu_config, dict) else {}
+    )
+    tool_role = tool_role_mode_from_config(protocol_section)
+
+    # F4 x F11: resolve the execution engine — CLI flag first, then
+    # [wairu.darwin] engine, else lite.  The darwin section also carries the
+    # single-turn budget and the skip_validation gate.
+    darwin_section = (
+        wairu_config.get("darwin", {}) if isinstance(wairu_config, dict) else {}
+    )
+    if not isinstance(darwin_section, dict):
+        darwin_section = {}
+    effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
+
+    # F6: the memory plugin resolves its [wairu.memory] long_term gate from
+    # this run's effective config (which honors --config), not from its own
+    # user-config fallback.
+    memory_section = wairu_config.get("memory", {}) if isinstance(wairu_config, dict) else {}
+    plugin_config: dict[str, dict[str, Any]] = {}
+    if isinstance(memory_section, dict) and memory_section:
+        plugin_config["memory"] = dict(memory_section)
+    # F12: honor [wairu.plugins.media] (enabled + max_bytes); default enabled.
+    plugins_cfg = wairu_config.get("plugins", {}) if isinstance(wairu_config, dict) else {}
+    media_section = plugins_cfg.get("media", {}) if isinstance(plugins_cfg, dict) else {}
+    if isinstance(media_section, dict) and media_section:
+        plugin_config["media"] = dict(media_section)
+
+    # F3: [wairu.hooks] — headless tool execution honors the same pre/post
+    # tool guard as the REPL and fly (None = hooks disabled, the default).
+    # Unattended runs are exactly where a configured pre_tool veto matters
+    # most, so dropping it here would silently bypass the user's guard.
+    hook_runner: Optional[Any] = None
+    try:
+        from wairu.sessions.hooks import build_hook_runner
+
+        hooks_section = wairu_config.get("hooks", {}) if isinstance(wairu_config, dict) else {}
+        hook_runner = build_hook_runner(hooks_section)
+    except Exception as e:
+        logger.warning("Hook config skipped: %s", e)
+        hook_runner = None
+
+    # SF-1: [wairu.moderation] guard (None = disabled, the default).  Unlike
+    # the best-effort hooks above, an enabled-but-unbuildable gateway is NOT
+    # swallowed — an unattended run must not silently proceed unmoderated when
+    # moderation was requested.  It fails the run with a clear message instead.
+    try:
+        from wairu.sessions.moderation import build_moderation_guard
+
+        moderation_section = (
+            wairu_config.get("moderation", {}) if isinstance(wairu_config, dict) else {}
+        )
+        moderation_guard = build_moderation_guard(moderation_section)
+    except Exception as e:
+        print(f"Error: moderation enabled but unavailable: {e}", file=sys.stderr)
+        return EXIT_FATAL
+
+    # W0: [wairu.grimoire] section for the shared control plane built inside
+    # the turn (fail-loud: a broken user overlay aborts the run with a clear
+    # startup error instead of silently degrading to hardcoded prompts).
+    grimoire_section = (
+        wairu_config.get("grimoire", {}) if isinstance(wairu_config, dict) else {}
+    )
+    if not isinstance(grimoire_section, dict):
+        grimoire_section = {}
+
+    # W4: resolve the configured [wairu.persona] default so headless enforces
+    # its tool allowlist too (the other surfaces already did).  Best-effort:
+    # a bad name warns and leaves no restriction, matching fly/REPL.
+    persona_tool_allow = _resolve_persona_tool_allow(early_config)
+
+    try:
+        return asyncio.run(
+            _run_headless(
+                prompt=resolved_prompt,
+                config=config,
+                provider=effective_provider,
+                model=effective_model,
+                output_format=output_format,
+                approval_callback=approval_callback,
+                tool_role=tool_role,
+                plugin_config=plugin_config,
+                hooks=hook_runner,
+                moderation=moderation_guard,
+                attachments=attachments,
+                engine=effective_engine,
+                permission_mode=permission_mode,
+                darwin_config=darwin_section,
+                grimoire_config=grimoire_section,
+                persona_tool_allow=persona_tool_allow,
+            )
+        )
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
+    except Exception as e:
+        logger.exception("Headless run failed")
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_FATAL
+
+
+async def _run_headless(
+    prompt: str,
+    config: Optional[Path],
+    provider: Optional[str],
+    model: Optional[str],
+    output_format: str,
+    approval_callback: ApprovalCallback,
+    tool_role: str = "auto",
+    plugin_config: Optional[dict[str, dict[str, Any]]] = None,
+    hooks: Optional[Any] = None,
+    moderation: Optional[Any] = None,
+    attachments: Optional[list[dict[str, Any]]] = None,
+    engine: str = "lite",
+    permission_mode: str = "default",
+    darwin_config: Optional[dict[str, Any]] = None,
+    grimoire_config: Optional[dict[str, Any]] = None,
+    persona_tool_allow: Optional[list[str]] = None,
+) -> int:
+    """Async core of the headless turn: wire llmcore + tools, run, print."""
+    session_id = f"headless-{uuid.uuid4().hex[:8]}"
+
+    # W0: build the shared Grimoire control plane FIRST (llmcore receives the
+    # instance).  Deliberately outside the try below: a broken user overlay is
+    # a configuration error the operator must see (fail-loud), not a
+    # provider-unavailable condition.
+    runtime = await asyncio.to_thread(build_grimoire_runtime, grimoire_config or {})
+
+    try:
+        llmcore = await _create_llmcore(
+            config, provider, model, grimoire_instance=runtime.grimoire
+        )
+    except Exception as e:
+        print(f"Error: llmcore/provider unavailable: {e}", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
+    if llmcore is None:
+        print("Error: llmcore/provider unavailable", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
+
+    # F3: session_start fires once at init, matching the REPL/fly seams
+    # (hook failures are logged inside the runner, never fatal).
+    if hooks is not None:
+        await asyncio.to_thread(hooks.run_session_start, session_id)
+
+    registry: Optional[Any] = None
+    try:
+        registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
+
+        # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
+        # before rune creation) so both engines enforce the same policy.
+        rune_catalog = _build_rune_catalog(runtime, grimoire_config or {}, tools)
+
+        # F4 x F11: resolve auto → lite/darwin, then route darwin turns to the
+        # cognitive-cycle runner.  A darwin run that produces no answer
+        # (terminal_mode "fallback"/"error") drops through to the lite path so
+        # the turn still returns a best-effort answer.
+        run_engine = _resolve_headless_engine(engine, llmcore, prompt)
+        if run_engine == "darwin":
+            handled, exit_code = await _run_headless_darwin(
+                llmcore=llmcore,
+                session_id=session_id,
+                prompt=prompt,
+                provider=provider,
+                model=model,
+                tools=tools,
+                approval_callback=approval_callback,
+                hooks=hooks,
+                moderation=moderation,
+                permission_mode=permission_mode,
+                darwin_config=darwin_config or {},
+                output_format=output_format,
+                attachments=attachments,
+                rune_catalog=rune_catalog,
+                persona_tool_allow=persona_tool_allow,
+            )
+            if handled:
+                return exit_code
+            # Not handled → darwin yielded no answer; fall through to lite.
+
+        dispatcher = ToolDispatcher(
+            llmcore,
+            session_id,
+            provider=provider,
+            model=model,
+            tools=tools,
+            approval_callback=approval_callback,
+            # Single-turn mode: feed denials back so the model can still
+            # produce a final answer within this turn (REPL semantics).
+            defer_pending_approvals=False,
+            # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
+            hooks=hooks,
+            # R-2: [wairu.protocol] tool_role guard ("auto" default).
+            tool_role=tool_role,
+            # SF-1: [wairu.moderation] guard (None = disabled, the default).
+            moderation=moderation,
+            # Answer the user directly with the tool results — the default
+            # fly continuation ("...say GOAL_COMPLETE") makes some models emit
+            # ONLY the completion token instead of the actual answer.
+            continuation_instruction=runtime.render(
+                "wairu/turn/continuation_direct_answer"
+            ),
+            # W3: catalog policy stamping (rune-carried, same as darwin).
+            rune_catalog=rune_catalog,
+            # W4: the configured persona default's allowlist restricts the
+            # lite headless path too (hidden from the model AND blocked at
+            # dispatch), matching the darwin handler's persona gate.
+            tool_allow=persona_tool_allow,
+        )
+
+        try:
+            turn = await dispatcher.run_turn(
+                prompt, _build_system_prompt(runtime, tools), attachments=attachments
+            )
+        except Exception as e:
+            logger.exception("Headless turn failed")
+            print(f"Error: {e}", file=sys.stderr)
+            return EXIT_PROVIDER_UNAVAILABLE if _is_provider_error(e) else EXIT_FATAL
+
+        # Clean control tokens / reasoning blocks from the reply the same way
+        # the REPL does — the tool-results feedback turn's GOAL_COMPLETE /
+        # NEEDS_ESCALATION scaffolding and reasoning-model <think> blocks are
+        # not part of the answer and should not appear in -p output either.
+        from wairu.repl.session import clean_assistant_text
+
+        response = clean_assistant_text(turn.response_text)
+        if output_format == "json":
+            payload = {
+                "response": response,
+                "session_id": session_id,
+                "engine": "lite",
+                "turns": 1,
+                "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
+                "tool_calls": _summarize_tool_calls(turn),
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(response)
+        return EXIT_OK
+    finally:
+        if registry is not None:
+            try:
+                await registry.notify_session_end(session_id)
+                await registry.shutdown()
+            except Exception as e:
+                logger.debug("Headless plugin shutdown error: %s", e)
+        try:
+            await llmcore.close()
+        except Exception as e:
+            logger.debug("Headless llmcore close error (safe to ignore): %s", e)
+
+
+def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:
+    """Resolve the ``[wairu.persona]`` default's tool allowlist (W4).
+
+    Headless has no interactive persona switching; the configured DEFAULT
+    persona (if any) restricts the toolset exactly as it would in fly/REPL.
+    Best-effort: a missing/bad persona warns and applies no restriction —
+    matching the other surfaces' fail-soft persona resolution.
+    """
+    try:
+        from wairu.personas import default_persona_name, resolve_persona
+
+        config = early_config or {}
+        name = default_persona_name(config)
+        if not name:
+            return None
+        profile = resolve_persona(name, config)
+        allow = getattr(profile, "tool_allow", None)
+        return list(allow) if allow is not None else None
+    except Exception as e:
+        logger.warning("Headless persona resolution failed (%s) — no restriction", e)
+        return None
+
+
+def _build_rune_catalog(
+    runtime: Any, grimoire_config: dict[str, Any], tools: list[Any]
+) -> Optional[Any]:
+    """Catalog the headless toolset through the RuneCatalog (W3).
+
+    Applies ``[wairu.grimoire.tool_policy]`` overrides before rune creation
+    so both the lite dispatcher and the darwin bridge enforce the same
+    policy.  Best-effort: a failure degrades to pass-through policy.
+    """
+    try:
+        from wairu.plugins.rune_catalog import RuneCatalog
+
+        catalog = RuneCatalog(
+            runtime,
+            tool_policy=grimoire_config.get("tool_policy"),
+            rune_id_prefix=str(grimoire_config.get("rune_id_prefix") or "wairu/plugins"),
+            tool_tags=[str(item) for item in grimoire_config.get("tool_tags", []) or []],
+            overwrite=bool(grimoire_config.get("overwrite_plugin_runes", True)),
+            register_runes=grimoire_config.get("register_plugin_tools", True) is not False,
+        )
+        if tools:
+            catalog.register_plugin("wairu", tools)
+        return catalog
+    except Exception as e:
+        logger.warning("Headless rune catalog skipped (pass-through policy): %s", e)
+        return None
+
+
+def _resolve_headless_engine(engine: str, llmcore: Any, prompt: str) -> str:
+    """Resolve the effective engine for a headless turn (``lite`` or ``darwin``).
+
+    ``lite``/``darwin`` pass through.  ``auto`` consults the F5 router
+    classifier (best-effort): a ``complex`` classification routes to darwin,
+    everything else (and any classifier unavailability) stays lite — the safe,
+    cheap default for unattended runs.
+    """
+    if engine != "auto":
+        return "darwin" if engine == "darwin" else "lite"
+    try:
+        from wairu.router import build_router
+
+        router = build_router({}, enabled_override=True)
+        if router is None:
+            return "lite"
+        classification = router.classify(prompt)
+        complexity = getattr(classification, "complexity", None)
+        value = str(getattr(complexity, "value", complexity) or "")
+        return "darwin" if value == "complex" else "lite"
+    except Exception as e:
+        logger.debug("Headless auto-routing unavailable (%s) — using lite", e)
+        return "lite"
+
+
+async def _run_headless_darwin(
+    *,
+    llmcore: Any,
+    session_id: str,
+    prompt: str,
+    provider: Optional[str],
+    model: Optional[str],
+    tools: list[Any],
+    approval_callback: ApprovalCallback,
+    hooks: Optional[Any],
+    moderation: Optional[Any],
+    permission_mode: str,
+    darwin_config: dict[str, Any],
+    output_format: str,
+    attachments: Optional[list[dict[str, Any]]],
+    rune_catalog: Optional[Any] = None,
+    persona_tool_allow: Optional[list[str]] = None,
+) -> tuple[bool, int]:
+    """Run one headless Darwin turn and print the result.
+
+    JSON output carries ``terminal_mode`` — one of ``converged`` (native
+    convergence), ``forced`` (the cycle forced an answer at the budget
+    edge), ``fallback``, or ``error`` (W5: the historical ``grace`` mode is
+    retired — llmcore's in-cycle forced finalize guarantees an answer on
+    forced paths, so wairu no longer synthesizes one).
+
+    Returns:
+        ``(handled, exit_code)``.  ``handled`` is ``True`` when the darwin
+        run produced an answer and output was printed — the caller returns
+        ``exit_code`` immediately.  ``False`` means the run yielded no
+        answer (terminal_mode ``fallback``/``error``); the caller drops
+        through to the lite path so the turn still answers.
+    """
+    from wairu.repl.session import clean_assistant_text
+    from wairu.sessions.darwin_headless import run_headless_darwin_turn
+
+    if attachments:
+        # The cognitive cycle takes a text goal; image attachments have no
+        # seam here.  Note it rather than silently dropping them.
+        print(
+            "Note: --image is ignored by the darwin engine (lite supports it).",
+            file=sys.stderr,
+        )
+
+    def _as_bool(value: Any, default: bool) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return default
+
+    skip_validation = _as_bool(darwin_config.get("skip_validation"), default=True)
+    try:
+        max_iterations = max(
+            1, int(darwin_config.get("headless_max_iterations", darwin_config.get("repl_max_iterations", 10)))
+        )
+    except (TypeError, ValueError):
+        max_iterations = 10
+
+    try:
+        result = await run_headless_darwin_turn(
+            llmcore=llmcore,
+            session_id=session_id,
+            prompt=prompt,
+            provider=provider,
+            model=model,
+            tools=tools,
+            approval_callback=approval_callback,
+            hooks=hooks,
+            moderation=moderation,
+            skip_validation=skip_validation,
+            max_iterations=max_iterations,
+            activity_fallback_approves=(permission_mode == "approve-all"),
+            rune_catalog=rune_catalog,
+            persona_tool_allow=persona_tool_allow,
+        )
+    except RuntimeError as e:
+        # Streaming surface unavailable on this llmcore build — fall back to
+        # lite so the turn still runs (matches the REPL's degrade path).
+        logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
+        return False, EXIT_OK
+
+    if result.terminal_mode in ("fallback", "error") and not result.response:
+        # Nothing to show — let the caller run the lite path instead (W5:
+        # matches the REPL invariant; an error WITH an answer still prints).
+        return False, EXIT_OK
+
+    response = clean_assistant_text(result.response)
+    if output_format == "json":
+        payload = {
+            "response": response,
+            "session_id": session_id,
+            "engine": "darwin",
+            "turns": 1,
+            "iterations": result.iterations,
+            "terminal_mode": result.terminal_mode,
+            # llmcore's raw stop signal (finish_tool / forced_finalize /
+            # max_iterations / ...) behind the terminal_mode mapping.
+            "termination_reason": getattr(result, "termination_reason", None),
+            "tokens_used": await _tokens_used(llmcore, session_id),
+            "tool_calls": result.tool_calls,
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(response)
+    return True, EXIT_OK
+
+
+def _resolve_prompt(prompt: str) -> str:
+    """Combine the ``-p`` argument with piped stdin content.
+
+    ``"-"`` means the whole prompt comes from stdin.  Otherwise, when
+    stdin is piped (not a TTY), its content is appended to the literal
+    prompt as extra context — e.g. ``git diff | wairu -p "review this"``.
+    """
+    stdin_text = ""
+    try:
+        if prompt == "-" or not sys.stdin.isatty():
+            stdin_text = sys.stdin.read()
+    except Exception:  # stdin closed/unreadable — treat as no piped input
+        stdin_text = ""
+
+    if prompt == "-":
+        return stdin_text.strip()
+    stdin_text = stdin_text.strip()
+    if stdin_text:
+        return f"{prompt}\n\n{stdin_text}"
+    return prompt
+
+
+async def _create_llmcore(
+    config: Optional[Path],
+    provider: Optional[str],
+    model: Optional[str],
+    grimoire_instance: Any = None,
+) -> Any:
+    """Create the LLMCore instance (module-level indirection for tests).
+
+    Follows the same config-loading path as the REPL: LLMCore loads its
+    configuration via confy internally, with CLI provider/model flags
+    applied as config overrides.  The shared layered grimoire (W0) is
+    passed through so llmcore's prompt registry reads the same composed
+    control plane wairu renders from.
+    """
+    from llmcore.api import LLMCore
+
+    config_overrides: dict[str, Any] = {}
+    if provider:
+        config_overrides["llmcore.default_provider"] = provider
+    if model:
+        config_overrides["llmcore.default_model"] = model
+
+    return await LLMCore.create(
+        config_file_path=str(config) if config else None,
+        config_overrides=config_overrides or None,
+        grimoire_instance=grimoire_instance,
+    )
+
+
+async def _load_tools(
+    llmcore: Any,
+    session_id: str,
+    plugin_config: Optional[dict[str, dict[str, Any]]] = None,
+) -> tuple[Optional[Any], list[Any]]:
+    """Load the builtin plugin toolset (module-level indirection for tests).
+
+    Best-effort: returns ``(registry, tools)``, or ``(None, [])`` on any
+    failure, in which case the turn runs as plain chat without tools.
+    """
+    try:
+        from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
+
+        registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
+        await registry.discover_and_load()
+        await registry.notify_session_start(session_id)
+        inject_llmcore_into_plugins(registry, llmcore)
+        return registry, registry.get_all_tools()
+    except Exception as e:
+        logger.warning("Headless plugin load failed (running without tools): %s", e)
+        return None, []
+
+
+def _build_system_prompt(runtime: Any, tools: list[Any]) -> str:
+    """Build the headless system prompt, including the tool list block.
+
+    The base text is the ``wairu/headless/system`` spell rendered through
+    the shared runtime (W2 — a user overlay can override it); the dynamic
+    tool block stays code-composed so an overlay can never silently drop it.
+    """
+    base = runtime.render_system("wairu/headless/system")
+    if tools:
+        try:
+            from wairu.plugins.registry import format_tools_for_prompt
+
+            block = format_tools_for_prompt(tools)
+            if block:
+                return f"{base}\n\n{block}"
+        except Exception as e:
+            logger.debug("Headless tool-prompt build failed: %s", e)
+    return base
+
+
+def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
+    """Flatten a turn's tool activity into ``{name, approved, ok}`` records.
+
+    Executed tools were either approval-free or policy-approved; denied
+    (pending) ones were gated and rejected by the policy.
+    """
+    calls: list[dict[str, Any]] = [
+        {
+            "name": executed.get("tool_name"),
+            "approved": True,
+            "ok": bool(executed.get("success")),
+        }
+        for executed in turn.tools_executed
+    ]
+    calls.extend(
+        {"name": pending.get("tool_name"), "approved": False, "ok": False}
+        for pending in turn.pending_approvals
+    )
+    return calls
+
+
+async def _tokens_used(llmcore: Any, session_id: str) -> int:
+    """Best-effort token count for the turn (0 when unavailable)."""
+    try:
+        stats = await llmcore.get_session_token_stats(session_id)
+        total = int(getattr(stats, "total_tokens", 0) or 0)
+        if total:
+            return total
+    except Exception:
+        pass
+    try:
+        info = llmcore.get_last_interaction_context_info(session_id)
+        return int(getattr(info, "total_tokens", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _is_provider_error(exc: Exception) -> bool:
+    """True when *exc* is an llmcore ProviderError (exit code 3)."""
+    try:
+        from llmcore.exceptions import ProviderError
+    except ImportError:
+        return False
+    return isinstance(exc, ProviderError)
+
+
+__all__ = ["print_command"]

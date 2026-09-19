@@ -1,0 +1,395 @@
+# tests/unit/test_media_plugin.py
+"""
+Unit tests for MediaPlugin (F12 multimodal).
+
+Vision, OCR, transcription, and media generation are exercised against
+lightweight llmcore/provider doubles — no real model calls, no real media
+files beyond tiny byte fixtures written to ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+import base64
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from wairu.plugins.builtin.media import (
+    MediaPlugin,
+    guess_image_media_type,
+    load_inline_image,
+)
+
+# A minimal (invalid but non-empty) PNG-ish byte payload.
+_TINY_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+# ---------------------------------------------------------------------------
+# Doubles
+# ---------------------------------------------------------------------------
+
+
+def _card(vision: bool) -> Any:
+    return SimpleNamespace(capabilities=SimpleNamespace(vision=vision))
+
+
+class FakeProvider:
+    """Plain provider double; media methods are attached per-test.
+
+    ``_provider_implements`` compares the class attribute against
+    ``BaseProvider``'s, so simply *defining* a method here marks the
+    capability as supported, and omitting it marks it unsupported.
+    """
+
+    default_model = "fake-model"
+
+    def get_name(self) -> str:
+        return "fakeprov"
+
+
+class FakeLLMCore:
+    """LLMCore double exposing the surfaces MediaPlugin reaches for."""
+
+    def __init__(self, provider: Any, card: Any = None, chat_error: Exception | None = None):
+        self._provider = provider
+        self._card = card
+        self._chat_error = chat_error
+        self.chat_calls: list[dict[str, Any]] = []
+
+    def get_provider(self, name: Any = None) -> Any:
+        return self._provider
+
+    def get_model_card(self, provider_name: str, model_id: str) -> Any:
+        return self._card
+
+    async def chat(
+        self,
+        message: str = "",
+        session_id: str = "",
+        enable_rag: bool = False,
+        save_session: bool = True,
+        extra_messages: Any = None,
+        **kwargs: Any,
+    ) -> str:
+        self.chat_calls.append(
+            {
+                "message": message,
+                "session_id": session_id,
+                "save_session": save_session,
+                "extra_messages": extra_messages,
+            }
+        )
+        if self._chat_error is not None:
+            raise self._chat_error
+        return "a cat sitting on a mat"
+
+
+async def _make_plugin(llmcore: Any = None, config: dict[str, Any] | None = None) -> MediaPlugin:
+    plugin = MediaPlugin(config)
+    await plugin.initialize()
+    if llmcore is not None:
+        plugin.set_llmcore(llmcore)
+    return plugin
+
+
+# ---------------------------------------------------------------------------
+# Module-level helpers
+# ---------------------------------------------------------------------------
+
+
+def test_guess_image_media_type():
+    assert guess_image_media_type("x.png") == "image/png"
+    assert guess_image_media_type("x.jpg") == "image/jpeg"
+    assert guess_image_media_type("x.unknownext") == "image/png"
+
+
+def test_load_inline_image_roundtrip(tmp_path):
+    f = tmp_path / "pic.png"
+    f.write_bytes(_TINY_PNG)
+    out = load_inline_image(f)
+    assert out["media_type"] == "image/png"
+    assert base64.b64decode(out["data"]) == _TINY_PNG
+
+
+def test_load_inline_image_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_inline_image(tmp_path / "nope.png")
+
+
+def test_load_inline_image_too_big(tmp_path):
+    f = tmp_path / "big.png"
+    f.write_bytes(_TINY_PNG)
+    with pytest.raises(ValueError):
+        load_inline_image(f, max_bytes=1)
+
+
+# ---------------------------------------------------------------------------
+# Advertisement / gating
+# ---------------------------------------------------------------------------
+
+
+class TestAdvertisement:
+    async def test_enabled_advertises_all_tools(self):
+        plugin = await _make_plugin()
+        names = {t.name for t in plugin.get_tools()}
+        assert names == {
+            "read_image",
+            "describe_image",
+            "ocr",
+            "transcribe",
+            "generate_image",
+            "generate_speech",
+        }
+
+    async def test_disabled_advertises_nothing(self):
+        plugin = await _make_plugin(config={"enabled": False})
+        assert plugin.get_tools() == []
+
+    async def test_generation_tools_are_approval_gated(self):
+        plugin = await _make_plugin()
+        gen = {t.name: t for t in plugin.get_tools() if t.name.startswith("generate_")}
+        for tool in gen.values():
+            assert tool.requires_approval is True
+            assert tool.risk_level == "medium"
+
+    async def test_readonly_tools_are_low_risk_no_approval(self):
+        plugin = await _make_plugin()
+        for name in ("read_image", "describe_image", "ocr", "transcribe"):
+            tool = next(t for t in plugin.get_tools() if t.name == name)
+            assert tool.requires_approval is False
+            assert tool.risk_level == "low"
+
+
+# ---------------------------------------------------------------------------
+# Vision (describe_image / read_image)
+# ---------------------------------------------------------------------------
+
+
+class TestVision:
+    async def test_describe_image_flows_inline_images_to_chat(self, tmp_path):
+        f = tmp_path / "pic.png"
+        f.write_bytes(_TINY_PNG)
+        llm = FakeLLMCore(FakeProvider(), card=_card(vision=True))
+        plugin = await _make_plugin(llm)
+
+        result = await plugin.describe_image(str(f), prompt="what is this?")
+
+        assert result["status"] == "success"
+        assert result["description"] == "a cat sitting on a mat"
+        assert len(llm.chat_calls) == 1
+        call = llm.chat_calls[0]
+        assert call["message"] == "what is this?"
+        assert call["save_session"] is False
+        # The image rides an extra USER message via the inline_images convention.
+        extra = call["extra_messages"]
+        assert extra is not None and len(extra) == 1
+        images = extra[0].metadata["inline_images"]
+        assert images[0]["media_type"] == "image/png"
+        assert base64.b64decode(images[0]["data"]) == _TINY_PNG
+
+    async def test_read_image_uses_default_prompt(self, tmp_path):
+        f = tmp_path / "pic.png"
+        f.write_bytes(_TINY_PNG)
+        llm = FakeLLMCore(FakeProvider(), card=_card(vision=True))
+        plugin = await _make_plugin(llm)
+
+        result = await plugin.read_image(str(f))
+
+        assert result["status"] == "success"
+        assert "describe this image" in llm.chat_calls[0]["message"].lower()
+
+    async def test_describe_image_unsupported_when_not_vision(self, tmp_path):
+        f = tmp_path / "pic.png"
+        f.write_bytes(_TINY_PNG)
+        llm = FakeLLMCore(FakeProvider(), card=_card(vision=False))
+        plugin = await _make_plugin(llm)
+
+        result = await plugin.describe_image(str(f))
+
+        assert result["status"] == "unsupported"
+        assert "vision" in result["reason"]
+        # A non-vision model must NOT be sent the image.
+        assert llm.chat_calls == []
+
+    async def test_describe_image_unknown_card_attempts_best_effort(self, tmp_path):
+        f = tmp_path / "pic.png"
+        f.write_bytes(_TINY_PNG)
+        llm = FakeLLMCore(FakeProvider(), card=None)
+        plugin = await _make_plugin(llm)
+
+        result = await plugin.describe_image(str(f))
+
+        assert result["status"] == "success"
+        assert len(llm.chat_calls) == 1
+
+    async def test_describe_image_no_llmcore(self, tmp_path):
+        f = tmp_path / "pic.png"
+        f.write_bytes(_TINY_PNG)
+        plugin = await _make_plugin()  # no set_llmcore
+        result = await plugin.describe_image(str(f))
+        assert result["status"] == "error"
+
+    async def test_describe_image_missing_file(self, tmp_path):
+        llm = FakeLLMCore(FakeProvider(), card=_card(vision=True))
+        plugin = await _make_plugin(llm)
+        result = await plugin.describe_image(str(tmp_path / "nope.png"))
+        assert result["status"] == "error"
+        assert llm.chat_calls == []
+
+    async def test_describe_image_extra_messages_unsupported(self, tmp_path):
+        f = tmp_path / "pic.png"
+        f.write_bytes(_TINY_PNG)
+        llm = FakeLLMCore(
+            FakeProvider(),
+            card=_card(vision=True),
+            chat_error=TypeError("unexpected keyword argument 'extra_messages'"),
+        )
+        plugin = await _make_plugin(llm)
+        result = await plugin.describe_image(str(f))
+        assert result["status"] == "unsupported"
+
+
+# ---------------------------------------------------------------------------
+# OCR / transcription
+# ---------------------------------------------------------------------------
+
+
+class TestOcrTranscribe:
+    async def test_ocr_unsupported_without_provider_method(self, tmp_path):
+        f = tmp_path / "doc.png"
+        f.write_bytes(_TINY_PNG)
+        llm = FakeLLMCore(FakeProvider())  # provider has no .ocr
+        plugin = await _make_plugin(llm)
+        result = await plugin.ocr(str(f))
+        assert result["status"] == "unsupported"
+        assert "fakeprov" in result["reason"]
+
+    async def test_ocr_supported_returns_text(self, tmp_path):
+        f = tmp_path / "doc.png"
+        f.write_bytes(_TINY_PNG)
+
+        captured: dict[str, Any] = {}
+
+        class OcrProvider(FakeProvider):
+            async def ocr(self, document: Any, **kwargs: Any) -> Any:
+                captured["document"] = document
+                return SimpleNamespace(pages=[{"markdown": "hello"}, {"markdown": "world"}])
+
+        llm = FakeLLMCore(OcrProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.ocr(str(f))
+        assert result["status"] == "success"
+        assert result["text"] == "hello\n\nworld"
+        assert result["pages"] == 2
+        assert captured["document"] == _TINY_PNG
+
+    async def test_ocr_missing_file(self, tmp_path):
+        class OcrProvider(FakeProvider):
+            async def ocr(self, document: Any, **kwargs: Any) -> Any:  # pragma: no cover
+                raise AssertionError("should not be called")
+
+        llm = FakeLLMCore(OcrProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.ocr(str(tmp_path / "nope.png"))
+        assert result["status"] == "error"
+
+    async def test_transcribe_unsupported_without_provider_method(self, tmp_path):
+        f = tmp_path / "a.wav"
+        f.write_bytes(b"RIFF....")
+        llm = FakeLLMCore(FakeProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.transcribe(str(f))
+        assert result["status"] == "unsupported"
+        assert "fakeprov" in result["reason"]
+
+    async def test_transcribe_supported_returns_text(self, tmp_path):
+        f = tmp_path / "a.wav"
+        f.write_bytes(b"RIFF....")
+
+        captured: dict[str, Any] = {}
+
+        class SttProvider(FakeProvider):
+            async def transcribe_audio(self, audio_data: Any, **kwargs: Any) -> Any:
+                captured["audio"] = audio_data
+                return SimpleNamespace(text="the transcript", language="en")
+
+        llm = FakeLLMCore(SttProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.transcribe(str(f))
+        assert result["status"] == "success"
+        assert result["text"] == "the transcript"
+        assert result["language"] == "en"
+        # A file *path* (str), not bytes, is handed to the provider.
+        assert captured["audio"] == str(f)
+
+
+# ---------------------------------------------------------------------------
+# Generation (write, approval-gated)
+# ---------------------------------------------------------------------------
+
+
+class TestGeneration:
+    async def test_generate_image_unsupported(self, tmp_path):
+        llm = FakeLLMCore(FakeProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.generate_image("a fox", str(tmp_path / "out.png"))
+        assert result["status"] == "unsupported"
+
+    async def test_generate_image_writes_file(self, tmp_path):
+        payload = b"generated-image-bytes"
+
+        class ImgProvider(FakeProvider):
+            async def generate_image(self, prompt: str, **kwargs: Any) -> Any:
+                b64 = base64.b64encode(payload).decode("ascii")
+                return SimpleNamespace(
+                    images=[SimpleNamespace(data=b64, url=None)],
+                    model="img-model",
+                )
+
+        out = tmp_path / "sub" / "out.png"
+        llm = FakeLLMCore(ImgProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.generate_image("a fox", str(out))
+        assert result["status"] == "success"
+        assert result["written"] is True
+        assert out.read_bytes() == payload
+
+    async def test_generate_image_url_only_not_written(self, tmp_path):
+        class ImgProvider(FakeProvider):
+            async def generate_image(self, prompt: str, **kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    images=[SimpleNamespace(data=None, url="https://x/y.png")],
+                    model="img-model",
+                )
+
+        out = tmp_path / "out.png"
+        llm = FakeLLMCore(ImgProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.generate_image("a fox", str(out))
+        assert result["status"] == "success"
+        assert result["written"] is False
+        assert result["url"] == "https://x/y.png"
+        assert not out.exists()
+
+    async def test_generate_speech_unsupported(self, tmp_path):
+        llm = FakeLLMCore(FakeProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.generate_speech("hello", str(tmp_path / "out.mp3"))
+        assert result["status"] == "unsupported"
+
+    async def test_generate_speech_writes_file(self, tmp_path):
+        payload = b"fake-mp3-bytes"
+
+        class TtsProvider(FakeProvider):
+            async def generate_speech(self, text: str, **kwargs: Any) -> Any:
+                return SimpleNamespace(audio_data=payload, format="mp3")
+
+        out = tmp_path / "out.mp3"
+        llm = FakeLLMCore(TtsProvider())
+        plugin = await _make_plugin(llm)
+        result = await plugin.generate_speech("hello world", str(out))
+        assert result["status"] == "success"
+        assert result["written"] is True
+        assert out.read_bytes() == payload
+        assert result["format"] == "mp3"

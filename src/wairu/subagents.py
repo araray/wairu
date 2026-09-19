@@ -1,0 +1,596 @@
+# src/wairu/subagents.py
+"""
+Subagents & fan-out (F10) — wairu-level orchestration of scoped workers.
+
+A *subagent* is ONE short-lived, budget-bounded worker that runs its own
+llmcore chat session and its own :class:`~wairu.sessions.tool_dispatch.ToolDispatcher`
+with a **restricted** toolset.  The primary agent delegates a self-contained
+task to a subagent (via the ``task`` tool), the subagent drives itself to
+completion with the tools it was scoped to, and returns a structured summary
+as the tool result.
+
+Design guarantees (all enforced here, not merely advertised):
+
+* **Depth-1 only.**  The subagent's toolset never includes the ``task`` /
+  ``batch_task`` tools, so a worker can never fan out recursively.
+* **No privilege escalation.**  A subagent can only receive tools the parent
+  already had (:func:`scope_tool_entries` iterates the parent's tool entries),
+  intersected with any requested subset and the parent persona's allowlist,
+  and never an ``requires_approval`` tool (a worker runs autonomously with no
+  human in the loop, so approval-gated tools are dropped).
+* **Bounded.**  Each worker is guarded by an
+  :class:`~llmcore.agents.resilience.circuit_breaker.AgentCircuitBreaker`
+  (iteration / cost / repeated-error limits) so a failing worker trips instead
+  of looping forever.
+* **Attributed.**  Each worker runs under its own S-3 correlation child id
+  (``<parent id>-sub<N>``) so its events/cost attribute to it, and its usage is
+  folded back into the parent :class:`~wairu.sessions.usage.UsageTally`.
+
+Backend seam: today a subagent is a wairu-driven ``run_turn`` loop.  When
+llmcore Layer 3 (``agents/manager.py``) lands, :class:`SubagentRunner.run` can
+delegate to it without changing the ``task`` tool contract or
+:class:`SubagentResult`.
+
+References:
+    - IMPROVEMENT_PLAN_2026-07.md Section 4 (F10 — Subagents & parallel fan-out)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from wairu.sessions.correlation import correlation_scope, current_correlation_id
+from wairu.sessions.signals import (
+    GOAL_COMPLETE as _COMPLETE_MARKER,
+)
+from wairu.sessions.signals import (
+    NEEDS_ESCALATION as _ESCALATE_MARKER,
+)
+from wairu.sessions.signals import (
+    token_regex as _token_regex,
+)
+from wairu.sessions.tool_dispatch import ToolDispatcher
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "RESTRICTED_TOOL_NAMES",
+    "ScopedToolSource",
+    "SubagentResult",
+    "SubagentRunner",
+    "run_subagents_parallel",
+    "scope_tool_entries",
+    "subagent_continuation",
+    "subagent_system_prompt",
+]
+
+#: Tools a subagent may NEVER receive — the delegation tools themselves.
+#: Enforced so a worker cannot spawn further workers (depth-1 only).
+RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task"})
+
+#: Completion / escalation sentinels the worker is asked to emit.  Mirrors the
+#: convention already used by the dispatcher's tool-results continuation.
+
+_COMPLETE_RE = _token_regex(_COMPLETE_MARKER)
+_ESCALATE_RE = _token_regex(_ESCALATE_MARKER)
+
+#: Risk levels a subagent may run unattended by default (no requested subset).
+_DEFAULT_ALLOWED_RISK: frozenset[str] = frozenset({"low"})
+
+def subagent_system_prompt() -> str:
+    """System prompt handed to every worker (W2, from the pack).
+
+    Renders the ``wairu/subagents/worker_system`` spell with the control
+    tokens from :mod:`wairu.sessions.signals` — it forbids further
+    delegation and asks for a terminal sentinel so the runner can detect
+    completion without a real LLM in tests.  Rendered from the bundled-only
+    runtime; a caller holding a session runtime (user overlay) threads its
+    own render via :class:`SubagentRunner`'s ``system_prompt`` parameter.
+    """
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+
+    return bundled_runtime().render_system(
+        "wairu/subagents/worker_system",
+        goal_complete_token=_COMPLETE_MARKER,
+        needs_escalation_token=_ESCALATE_MARKER,
+    )
+
+
+def subagent_continuation() -> str:
+    """Per-turn nudge driving a worker toward completion (W2, from the pack)."""
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+
+    return bundled_runtime().render(
+        "wairu/subagents/continuation",
+        goal_complete_token=_COMPLETE_MARKER,
+        needs_escalation_token=_ESCALATE_MARKER,
+    )
+
+#: Callback surfacing a child's tool activity to the parent UI (F2 lines):
+#: ``(child_index, tool_name, arguments, status)``.  Sync or async.
+ChildActivityCallback = Callable[[int, str, dict[str, Any], str], Any]
+
+
+@dataclass
+class SubagentResult:
+    """Structured outcome of one subagent run (the ``task`` tool result).
+
+    Attributes:
+        ok: ``True`` when the worker reported completion (GOAL_COMPLETE) within
+            budget; ``False`` on a trip, escalation, error, or exhaustion.
+        summary: The worker's final visible text (completion sentinel stripped).
+        iterations: Number of worker turns executed.
+        tools_used: Names of tools the worker actually executed, in order.
+        error: A short failure reason when ``ok`` is ``False`` (else ``None``).
+        correlation_id: The S-3 child correlation id this worker ran under.
+        input_tokens / output_tokens / cost_usd: Best-effort usage totals.
+    """
+
+    ok: bool = False
+    summary: str = ""
+    iterations: int = 0
+    tools_used: list[str] = field(default_factory=list)
+    error: Optional[str] = None
+    correlation_id: Optional[str] = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Render as the JSON-friendly tool-result payload."""
+        payload: dict[str, Any] = {
+            "ok": self.ok,
+            "summary": self.summary,
+            "iterations": self.iterations,
+            "tools_used": list(self.tools_used),
+        }
+        if self.error:
+            payload["error"] = self.error
+        if self.correlation_id:
+            payload["correlation_id"] = self.correlation_id
+        usage: dict[str, Any] = {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        }
+        if self.cost_usd:
+            usage["cost_usd"] = round(self.cost_usd, 6)
+        payload["usage"] = usage
+        return payload
+
+
+class ScopedToolSource:
+    """A :class:`~wairu.plugins.sources.ToolSource` over a fixed entry set.
+
+    Wraps a list of ``(tool_definition, origin_source)`` pairs so a subagent's
+    dispatcher sees exactly — and only — the tools it was scoped to.  Execution
+    routes to the original source (``origin_source.execute``) for source-backed
+    tools, or calls the ``ToolDefinition.handler`` directly for registry tools
+    (``origin_source is None``), mirroring the parent dispatcher's resolution.
+
+    Args:
+        entries: ``(tool_definition, origin_source)`` pairs, already scoped.
+    """
+
+    name = "subagent-scope"
+
+    def __init__(self, entries: list[tuple[Any, Optional[Any]]]) -> None:
+        self._entries = list(entries)
+        self._by_name: dict[str, tuple[Any, Optional[Any]]] = {
+            td.name: (td, src) for td, src in self._entries
+        }
+
+    def get_tool_definitions(self) -> list[Any]:
+        """Return the scoped tool definitions."""
+        return [td for td, _src in self._entries]
+
+    async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        """Execute a scoped tool, routing to its original source or handler."""
+        pair = self._by_name.get(tool_name)
+        if pair is None:
+            raise LookupError(f"Tool {tool_name!r} not in this subagent's scope")
+        tool_def, origin = pair
+        if origin is None:
+            return await tool_def.handler(**arguments)
+        return await origin.execute(tool_name, arguments)
+
+    def __repr__(self) -> str:
+        return f"<ScopedToolSource tools={sorted(self._by_name)!r}>"
+
+
+def scope_tool_entries(
+    parent_entries: Iterable[tuple[Any, Optional[Any]]],
+    *,
+    requested: Optional[list[str]] = None,
+    allow_default: Optional[Iterable[str]] = None,
+    persona_allow: Optional[Iterable[str]] = None,
+) -> list[tuple[Any, Optional[Any]]]:
+    """Compute the tool entries a subagent may use (the security boundary, F10).
+
+    Starting from the parent's own tool entries (so a subagent can never gain a
+    tool the parent lacks), every candidate is filtered by, in order:
+
+    1. **Restricted names** — the delegation tools (``task`` / ``batch_task``)
+       are always dropped (depth-1 only, no recursion).
+    2. **Approval gate** — ``requires_approval`` tools are dropped (a worker
+       runs unattended; there is no human to approve).
+    3. **Parent persona allowlist** — when the parent runs under a persona tool
+       allowlist, tools outside it are dropped.
+    4. **Requested subset / default** — if ``requested`` names are given, only
+       those survive; else if ``allow_default`` is configured, only those; else
+       the conservative default keeps parent tools whose ``risk_level`` is low.
+
+    Args:
+        parent_entries: ``(tool_definition, origin_source)`` pairs from the
+            parent dispatcher (:meth:`ToolDispatcher.list_tool_entries`).
+        requested: Explicit tool names the caller asked for, or ``None``.
+        allow_default: Configured default allowlist (``[wairu.subagents]
+            allow_tools``), or ``None`` to use the low-risk default.
+        persona_allow: The parent persona's tool allowlist, or ``None``.
+
+    Returns:
+        The scoped ``(tool_definition, origin_source)`` pairs (order preserved).
+    """
+    requested_set = {str(n) for n in requested} if requested else None
+    default_set = {str(n) for n in allow_default} if allow_default else None
+    persona_set = {str(n) for n in persona_allow} if persona_allow is not None else None
+
+    scoped: list[tuple[Any, Optional[Any]]] = []
+    for td, src in parent_entries:
+        name = str(getattr(td, "name", ""))
+        if not name or name in RESTRICTED_TOOL_NAMES:
+            continue
+        if getattr(td, "requires_approval", False):
+            continue
+        if persona_set is not None and name not in persona_set:
+            continue
+        if requested_set is not None:
+            if name not in requested_set:
+                continue
+        elif default_set is not None:
+            if name not in default_set:
+                continue
+        elif str(getattr(td, "risk_level", "low")) not in _DEFAULT_ALLOWED_RISK:
+            continue
+        scoped.append((td, src))
+    return scoped
+
+
+def _make_circuit_breaker(max_iterations: int, max_cost: Optional[float]) -> Any:
+    """Build a started :class:`AgentCircuitBreaker`, or ``None`` if unavailable.
+
+    Soft dependency on llmcore's resilience package: a missing/renamed module
+    degrades to ``None`` and the runner falls back to a plain iteration cap.
+    """
+    try:
+        from llmcore.agents.resilience.circuit_breaker import AgentCircuitBreaker
+    except Exception as e:  # pragma: no cover - llmcore always present in-repo
+        logger.debug("AgentCircuitBreaker unavailable (iteration cap only): %s", e)
+        return None
+    # Keep progress-stall from interfering: we lack a semantic progress signal,
+    # so the authoritative guards are iteration count, cost, and repeated error.
+    stall_threshold = max(1, min(50, int(max_iterations) + 5))
+    cost_limit = float(max_cost) if (max_cost is not None and max_cost > 0) else 1e9
+    try:
+        breaker = AgentCircuitBreaker(
+            max_iterations=max(1, int(max_iterations)),
+            max_same_errors=3,
+            max_total_cost=cost_limit,
+            progress_stall_threshold=stall_threshold,
+        )
+        breaker.start()
+        return breaker
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("Circuit breaker construction failed (iteration cap only): %s", e)
+        return None
+
+
+class SubagentRunner:
+    """Runs ONE scoped, budget-bounded worker to completion (F10).
+
+    The worker gets its own llmcore chat session (a unique child session id) and
+    its own :class:`ToolDispatcher` scoped to ``tool_entries`` (already filtered
+    by :func:`scope_tool_entries`).  :meth:`run` drives the dispatcher's
+    ``run_turn`` loop until the worker reports ``GOAL_COMPLETE``, requests
+    escalation, exhausts its iteration budget, or the circuit breaker trips.
+
+    Args:
+        llmcore: The shared ``LLMCore`` instance.
+        parent_session_id: The parent dispatcher's session id (basis for the
+            unique child session id and the correlation child id fallback).
+        tool_entries: The scoped ``(tool_definition, origin_source)`` pairs the
+            worker may use.  Re-filtered defensively for the restricted /
+            approval-gated tools so a mis-scoped caller cannot smuggle them in.
+        max_iterations: Hard cap on worker turns (also the circuit breaker's
+            iteration limit).
+        max_cost: Optional USD budget for the worker (circuit breaker cost
+            limit); ``None`` means iteration-bounded only.
+        provider / model: Optional provider/model overrides for the worker.
+        child_index: 1-based ordinal used in the child session/correlation ids.
+        escalation_manager: Optional llmcore ``EscalationManager``; used to
+            escalate an unrecoverable failure.  ``None`` → the runner simply
+            returns ``ok=False``.
+        parent_usage_tally: Optional parent :class:`UsageTally`; the worker's
+            usage is folded into it on completion.
+        on_activity: Optional callback surfacing the worker's tool activity to
+            the parent UI (F2 live child progress).
+        max_tool_rounds: Inner tool-round cap per worker turn.
+        system_prompt: Optional pre-rendered worker system prompt (a caller
+            holding a session Grimoire runtime threads its own render so a
+            user overlay applies).  ``None`` renders
+            ``wairu/subagents/worker_system`` from the bundled pack (W2).
+        continuation: Optional pre-rendered per-turn nudge; ``None`` renders
+            ``wairu/subagents/continuation`` from the bundled pack.
+    """
+
+    def __init__(
+        self,
+        llmcore: Any,
+        *,
+        parent_session_id: str,
+        tool_entries: list[tuple[Any, Optional[Any]]],
+        max_iterations: int = 8,
+        max_cost: Optional[float] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        child_index: int = 1,
+        escalation_manager: Optional[Any] = None,
+        parent_usage_tally: Optional[Any] = None,
+        on_activity: Optional[ChildActivityCallback] = None,
+        max_tool_rounds: int = 6,
+        system_prompt: Optional[str] = None,
+        continuation: Optional[str] = None,
+    ) -> None:
+        self._llmcore = llmcore
+        self._parent_session_id = str(parent_session_id)
+        # Defense in depth: even if a caller passed unscoped entries, strip the
+        # delegation tools and approval-gated tools here too.
+        self._tool_entries = [
+            (td, src)
+            for td, src in tool_entries
+            if str(getattr(td, "name", "")) not in RESTRICTED_TOOL_NAMES
+            and not getattr(td, "requires_approval", False)
+        ]
+        self._max_iterations = max(1, int(max_iterations))
+        self._max_cost = max_cost
+        self._provider = provider
+        self._model = model
+        self._child_index = int(child_index)
+        self._escalation_manager = escalation_manager
+        self._parent_usage_tally = parent_usage_tally
+        self._on_activity = on_activity
+        self._max_tool_rounds = max(1, int(max_tool_rounds))
+        self._system_prompt = system_prompt if system_prompt is not None else subagent_system_prompt()
+        self._continuation = continuation if continuation is not None else subagent_continuation()
+
+    async def run(self, description: str) -> SubagentResult:
+        """Drive the worker to completion and return its structured result.
+
+        Never raises: any unrecoverable failure is captured into the returned
+        :class:`SubagentResult` (``ok=False`` plus an ``error`` reason).
+        """
+        parent_cid = current_correlation_id() or self._parent_session_id
+        child_cid = f"{parent_cid}-sub{self._child_index}"
+        result = SubagentResult(correlation_id=child_cid)
+        with correlation_scope(child_cid):
+            try:
+                await self._drive(description, result)
+            except Exception as e:  # pragma: no cover - defensive catch-all
+                logger.warning("Subagent %s crashed: %s", self._child_index, e)
+                result.ok = False
+                result.error = f"subagent crashed: {e}"
+        await self._maybe_escalate(result)
+        return result
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    async def _drive(self, description: str, result: SubagentResult) -> None:
+        """Run the worker loop, mutating ``result`` in place."""
+        if not self._tool_entries:
+            result.ok = False
+            result.error = "no tools available to the subagent after scoping"
+            return
+
+        child_session_id = f"{self._parent_session_id}-sub{self._child_index}-{uuid.uuid4().hex[:8]}"
+        await self._ensure_session(child_session_id)
+
+        source = ScopedToolSource(self._tool_entries)
+        dispatcher = ToolDispatcher(
+            self._llmcore,
+            child_session_id,
+            provider=self._provider,
+            model=self._model,
+            sources=[source],
+            # Autonomous worker: no human in the loop, so any approval-gated
+            # tool that slips through is denied (and never fed back).
+            approval_callback=None,
+            defer_pending_approvals=True,
+            on_tool_activity=self._child_activity if self._on_activity else None,
+        )
+
+        breaker = _make_circuit_breaker(self._max_iterations, self._max_cost)
+        message = self._initial_message(description)
+        hard_cap = self._max_iterations + 3
+        turns = 0
+        pending_error: Optional[str] = None
+        pending_cost = 0.0
+
+        while True:
+            if breaker is not None:
+                check = breaker.check(
+                    iteration=turns,
+                    progress=min(0.99, turns / float(self._max_iterations)),
+                    error=pending_error,
+                    cost=pending_cost,
+                )
+                pending_error = None
+                pending_cost = 0.0
+                if check.tripped:
+                    result.error = f"circuit breaker tripped: {check.message}"
+                    break
+            elif turns >= self._max_iterations:
+                result.error = f"reached max_iterations={self._max_iterations} without completion"
+                break
+            if turns >= hard_cap:  # absolute safety net
+                result.error = result.error or "subagent exceeded hard iteration cap"
+                break
+
+            try:
+                turn = await dispatcher.run_turn(
+                    message,
+                    self._system_prompt,
+                    max_tool_rounds=self._max_tool_rounds,
+                )
+            except Exception as e:
+                turns += 1
+                pending_error = str(e)
+                result.error = str(e)
+                logger.debug("Subagent %s turn error: %s", self._child_index, e)
+                continue
+
+            turns += 1
+            pending_cost = float(getattr(dispatcher.usage_tally, "turn_cost_usd", 0.0) or 0.0)
+            for executed in turn.tools_executed:
+                name = executed.get("tool_name")
+                if name:
+                    result.tools_used.append(str(name))
+
+            text = turn.response_text or ""
+            if _COMPLETE_RE.search(text):
+                result.ok = True
+                result.error = None
+                result.summary = _COMPLETE_RE.sub("", text).strip()
+                break
+            if _ESCALATE_RE.search(text):
+                result.ok = False
+                result.summary = text.strip()
+                result.error = "subagent requested escalation"
+                break
+            if text.strip():
+                result.summary = text.strip()
+            message = self._continuation
+
+        result.iterations = turns
+        self._fold_usage(dispatcher, result)
+
+    async def _ensure_session(self, child_session_id: str) -> None:
+        """Best-effort ``LLMCore.create_session`` for the child (isolation).
+
+        The dispatcher would create the session lazily on first ``chat`` anyway;
+        this makes the "each subagent = its own llmcore session" contract
+        explicit.  Feature-detected and never fatal (test doubles omit it).
+        """
+        factory = getattr(self._llmcore, "create_session", None)
+        if not callable(factory):
+            return
+        try:
+            maybe = factory(session_id=child_session_id)
+            if inspect.isawaitable(maybe):
+                await maybe
+        except Exception as e:
+            logger.debug("Child session pre-create skipped: %s", e)
+
+    def _initial_message(self, description: str) -> str:
+        """Frame the delegated task as the worker's first user message."""
+        return f"Task: {str(description).strip()}"
+
+    def _fold_usage(self, dispatcher: ToolDispatcher, result: SubagentResult) -> None:
+        """Record the worker's usage on the result and into the parent tally."""
+        tally = getattr(dispatcher, "usage_tally", None)
+        if tally is None:
+            return
+        try:
+            result.input_tokens = int(getattr(tally, "input_tokens", 0) or 0)
+            result.output_tokens = int(getattr(tally, "output_tokens", 0) or 0)
+            result.cost_usd = float(getattr(tally, "cost_usd", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return
+        if self._parent_usage_tally is not None:
+            merge = getattr(self._parent_usage_tally, "merge_session", None)
+            if callable(merge):
+                try:
+                    merge(tally)
+                except Exception as e:  # pragma: no cover - defensive
+                    logger.debug("Parent usage merge skipped: %s", e)
+
+    async def _child_activity(
+        self, tool_name: str, arguments: dict[str, Any], status: str
+    ) -> None:
+        """Forward a child tool-activity event to the parent UI sink."""
+        sink = self._on_activity
+        if sink is None:
+            return
+        try:
+            outcome = sink(self._child_index, tool_name, arguments, status)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception as e:  # pragma: no cover - UI callback must not kill worker
+            logger.debug("Child activity callback failed: %s", e)
+
+    async def _maybe_escalate(self, result: SubagentResult) -> None:
+        """Escalate an unrecoverable worker failure, if a manager is wired.
+
+        Best-effort and non-blocking (``wait_for_response=False``): a failed
+        escalation never changes the returned result.
+        """
+        if result.ok or self._escalation_manager is None:
+            return
+        try:
+            from llmcore.autonomous.escalation import EscalationLevel, EscalationReason
+
+            await self._escalation_manager.escalate(
+                level=EscalationLevel.ADVISORY,
+                reason=EscalationReason.REPEATED_FAILURE,
+                title=f"Subagent {self._child_index} failed",
+                message=result.error or "subagent did not complete",
+                details={
+                    "iterations": result.iterations,
+                    "tools_used": result.tools_used,
+                    "correlation_id": result.correlation_id,
+                },
+                wait_for_response=False,
+            )
+        except Exception as e:
+            logger.debug("Subagent escalation skipped: %s", e)
+
+
+async def run_subagents_parallel(
+    runners: list[SubagentRunner],
+    descriptions: list[str],
+    *,
+    max_parallel: int = 3,
+) -> list[SubagentResult]:
+    """Run several subagents concurrently, capped at ``max_parallel`` (F10).
+
+    Fan-out helper for ``batch_task``: schedules ``len(runners)`` workers under
+    an :class:`asyncio.Semaphore` so at most ``max_parallel`` run at once.
+    Results preserve input order.  Each runner already captures its own
+    failures into a :class:`SubagentResult`, so ``gather`` never propagates an
+    exception here.
+
+    Args:
+        runners: The per-child :class:`SubagentRunner` instances.
+        descriptions: The task descriptions, aligned 1:1 with ``runners``.
+        max_parallel: Maximum concurrent workers (>= 1).
+
+    Returns:
+        One :class:`SubagentResult` per runner, in input order.
+    """
+    if len(runners) != len(descriptions):
+        raise ValueError("runners and descriptions must be the same length")
+    semaphore = asyncio.Semaphore(max(1, int(max_parallel)))
+
+    async def _guarded(runner: SubagentRunner, description: str) -> SubagentResult:
+        async with semaphore:
+            return await runner.run(description)
+
+    return await asyncio.gather(
+        *(_guarded(runner, desc) for runner, desc in zip(runners, descriptions, strict=True))
+    )

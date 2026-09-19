@@ -20,6 +20,7 @@ import asyncio
 import logging
 import re
 import signal
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -52,6 +53,24 @@ def _strip_think_blocks(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
 
+def _tools_approved_augmentation(session: Any, approved: list[str]) -> str:
+    """Render the post-approval retry augmentation (W2, one helper).
+
+    Replaces the two duplicated inline strings: the
+    ``wairu/fly/retry_tools_approved`` spell is rendered through the
+    session's shared runtime (honoring a user overlay) with the
+    comma-joined approved tool names.
+    """
+    runtime = getattr(session, "grimoire_runtime", None)
+    if runtime is None:
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+
+        runtime = bundled_runtime()
+    return runtime.render(
+        "wairu/fly/retry_tools_approved", approved_tools=", ".join(approved)
+    )
+
+
 def fly_command(
     goal: str,
     config: Optional[Path] = None,
@@ -65,6 +84,10 @@ def fly_command(
     max_cost: float = 10.0,
     dry_run: bool = False,
     early_config: Optional[dict[str, Any]] = None,
+    final_output_path: Optional[Path] = None,
+    auto_decompose: bool = False,
+    persona: Optional[str] = None,
+    research: bool = False,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -75,6 +98,7 @@ def fly_command(
         provider: LLM provider override
         model: Model override
         engine: Autonomous execution engine override ("lite", "darwin", or "auto")
+        persona: Persona to activate (F7); overrides [wairu.persona] default
         resume: Restore previous autonomous state before running
         warm_up: Eagerly warm llmcore providers and embeddings before first use
         max_iterations: Maximum cognitive cycle iterations
@@ -82,6 +106,14 @@ def fly_command(
         max_cost: Maximum cost in USD
         dry_run: If True, plan only without executing
         early_config: Pre-loaded config dict (to avoid re-loading)
+        final_output_path: Optional path to write the final agent response to
+            (used by `wairu research --output`). When set, the last non-empty
+            response text is written to this file after the session completes.
+        auto_decompose: If True, decompose the goal into explicit sub-goals via
+            the GoalManager (one LLM call per sub-goal). Used by `wairu research`
+            for medium/deep depths.
+        research: If True, activate the F9 research preset (structured research
+            working memory + citation tools). Set by `wairu research`.
     """
     console.print("\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
@@ -106,6 +138,10 @@ def fly_command(
                 max_cost=max_cost,
                 dry_run=dry_run,
                 early_config=early_config,
+                final_output_path=final_output_path,
+                auto_decompose=auto_decompose,
+                persona=persona,
+                research=research,
             )
         )
     except KeyboardInterrupt:
@@ -114,6 +150,159 @@ def fly_command(
         display_error(f"Autonomous operation failed: {e}")
         logger.exception("Fly command failed")
         raise
+
+
+def _solver_setup_from_config(cfg: Any) -> tuple[str, dict[str, Any]]:
+    """Extract the solver strategy and solver config from a loaded config.
+
+    Only the DDS-03 ``[wairu.solver.summarize]`` policy (C-2) is passed
+    through to :func:`~wairu.solvers.create_solver`.  The other
+    ``[wairu.solver]`` keys are strategy-scoped tuning knobs — e.g.
+    ``max_consecutive_failures`` is documented for the *reactive* solver —
+    and forwarding the whole section would let the packaged default
+    (``3``) silently override the proactive/hybrid code default (``2``),
+    delaying replan/escalation by a full failed iteration on every stock
+    install.
+
+    Args:
+        cfg: The merged config dict (``{"wairu": {"solver": {...}}}``).
+
+    Returns:
+        ``(strategy, solver_config)`` — strategy defaults to ``"hybrid"``;
+        ``solver_config`` is ``{}`` or ``{"summarize": {...}}``.
+    """
+    strategy = "hybrid"
+    solver_config: dict[str, Any] = {}
+    section = cfg.get("wairu", {}).get("solver", {}) if isinstance(cfg, dict) else {}
+    if isinstance(section, dict):
+        strategy = section.get("default_strategy", "hybrid")
+        summarize = section.get("summarize")
+        if isinstance(summarize, dict):
+            solver_config = {"summarize": summarize}
+    return strategy, solver_config
+
+
+def _apply_smart_router(
+    goal: str,
+    provider: Optional[str],
+    model: Optional[str],
+    cfg: Any,
+) -> tuple[Optional[str], Optional[str], Optional[Any]]:
+    """Resolve the F5 smart-router decision for a fly run (never raises).
+
+    Classifies the goal with llmcore's heuristic GoalClassifier (no extra
+    LLM call) and maps the suggested tier to ``[wairu.model_tiers]``.
+
+    Precedence rules:
+
+    * ``--model auto`` → routing is force-enabled for this run (the ``auto``
+      sentinel is stripped so it is never used as a literal model name).
+    * Any other explicit ``--provider``/``--model`` → routing never applies.
+    * Otherwise the ``[wairu.router] enabled`` config gate decides
+      (default: disabled).
+
+    The classification is logged even when routing is not applied (debug
+    level), so ``--debug`` shows what the router would have done.
+
+    Args:
+        goal: The fly goal text.
+        provider: The CLI ``--provider`` value (or ``None``).
+        model: The CLI ``--model`` value (or ``None``).
+        cfg: The merged config dict.
+
+    Returns:
+        ``(provider, model, decision)`` — the effective provider/model to
+        run with, and the :class:`~wairu.router.RouteDecision` when routing
+        applied (``None`` otherwise).
+    """
+    try:
+        from wairu.router import build_router, is_auto_model
+
+        if is_auto_model(model):
+            model = None
+            enabled_override: Optional[bool] = True
+        elif provider is not None or model is not None:
+            # Never route over an explicitly pinned provider/model.
+            enabled_override = False
+        else:
+            enabled_override = None  # [wairu.router] enabled decides
+
+        router = build_router(cfg, enabled_override=enabled_override)
+        if not router.available:
+            logger.debug("Smart router: no [wairu.model_tiers] configured — not routing")
+            return provider, model, None
+
+        decision = router.route(goal)
+        if decision is not None:
+            logger.info(
+                "fly goal classified: complexity=%s → tier=%s (%s/%s)",
+                decision.complexity,
+                decision.tier,
+                decision.provider,
+                decision.model,
+            )
+            return decision.provider, decision.model, decision
+
+        # Not applied (disabled, or the tier is unconfigured / classification
+        # failed) — still log the classification for visibility.
+        classification = router.classify(goal)
+        if classification is not None:
+            complexity = getattr(classification, "complexity", None)
+            tier = getattr(classification, "suggested_model_tier", None)
+            logger.debug(
+                "fly goal classified: complexity=%s suggested_tier=%s (routing %s)",
+                getattr(complexity, "value", complexity),
+                getattr(tier, "value", tier),
+                "disabled" if not router.enabled else "not applied",
+            )
+    except Exception as e:
+        logger.debug("Smart router skipped (non-fatal): %s", e)
+    return provider, model, None
+
+
+def _apply_persona_tier(
+    persona: Optional[str],
+    provider: Optional[str],
+    model: Optional[str],
+    cfg: Any,
+    *,
+    explicit_pin: bool,
+) -> tuple[Optional[str], Optional[str]]:
+    """Override ``(provider, model)`` with the persona's model tier (F7).
+
+    A persona (``--persona`` or the ``[wairu.persona]`` default) that carries
+    a ``tier`` forces that tier's ``[wairu.model_tiers]`` target — unless the
+    user explicitly pinned ``--provider``/``--model`` (which always wins, the
+    same rule as F5 routing).  Never raises: a missing persona, no tier, or an
+    unconfigured tier target all leave the model unchanged.
+    """
+    try:
+        from wairu.personas import default_persona_name, resolve_persona
+        from wairu.router import load_tier_targets
+
+        name = (persona or "").strip() or default_persona_name(cfg)
+        if not name:
+            return provider, model
+        profile = resolve_persona(name, cfg)
+    except Exception as e:
+        logger.debug("Persona tier resolution skipped (non-fatal): %s", e)
+        return provider, model
+
+    if not profile.tier or explicit_pin:
+        return provider, model
+    target = load_tier_targets(cfg).get(profile.tier)
+    if target is None:
+        logger.debug(
+            "Persona %r tier %r has no [wairu.model_tiers] target — not overriding",
+            profile.name,
+            profile.tier,
+        )
+        return provider, model
+    console.print(
+        f"[dim]persona {profile.name}: tier {profile.tier} → "
+        f"{target.provider}/{target.model}[/dim]"
+    )
+    return target.provider, target.model
 
 
 async def _run_autonomous(
@@ -129,6 +318,10 @@ async def _run_autonomous(
     resume: bool = False,
     warm_up: Optional[bool] = None,
     early_config: Optional[dict[str, Any]] = None,
+    final_output_path: Optional[Path] = None,
+    auto_decompose: bool = False,
+    persona: Optional[str] = None,
+    research: bool = False,
 ) -> None:
     """
     Run autonomous operation.
@@ -143,6 +336,24 @@ async def _run_autonomous(
 
     # Display constraints
     _display_constraints(max_iterations, max_hours, max_cost, deadline)
+
+    # F5: smart-route the goal to a model tier at intake. Config-gated
+    # ([wairu.router] enabled=false by default); --model auto opts in for
+    # this run; an explicit --provider/--model always wins (never routed).
+    cfg = early_config if early_config is not None else _load_early_config(config)
+    from wairu.router import is_auto_model
+
+    explicit_pin = provider is not None or (model is not None and not is_auto_model(model))
+    provider, model, route_decision = _apply_smart_router(goal, provider, model, cfg)
+    if route_decision is not None:
+        console.print(f"[dim]{route_decision.note}[/dim]")
+
+    # F7: a persona's model tier forces the model unless the user pinned
+    # --provider/--model explicitly (same precedence as F5 routing). Applied
+    # after routing so the persona's tier wins over goal classification.
+    provider, model = _apply_persona_tier(
+        persona, provider, model, cfg, explicit_pin=explicit_pin
+    )
 
     # Initialize session manager
     session_manager = SessionManager(config_path=config)
@@ -195,6 +406,9 @@ async def _run_autonomous(
             execution_engine=execution_engine,
             session_id=resume_session_id,
             warm_up=warm_up_enabled,
+            auto_decompose=auto_decompose,
+            persona=persona,
+            research=research,
         )
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
@@ -248,16 +462,23 @@ async def _run_autonomous(
                 from wairu.solvers import SolverAction, create_solver
 
                 strategy = "hybrid"
+                solver_config: dict[str, Any] = {}
                 try:
                     cfg = early_config if early_config is not None else _load_early_config(config)
-                    strategy = cfg.get("wairu", {}).get("solver", {}).get(
-                        "default_strategy",
-                        "hybrid",
-                    )
+                    strategy, solver_config = _solver_setup_from_config(cfg)
                 except Exception:
                     pass
 
-                solver = create_solver(strategy)
+                # Only the DDS-03 [wairu.solver.summarize] policy (C-2) is
+                # forwarded — see _solver_setup_from_config for why the rest
+                # of [wairu.solver] must not be.  The session's Grimoire
+                # runtime rides along so solver correctives honor a user
+                # overlay (W2).
+                solver = create_solver(
+                    strategy,
+                    config=solver_config,
+                    grimoire_runtime=getattr(session, "grimoire_runtime", None),
+                )
                 solver_state = await solver.prepare(goal)
                 console.print(f"[dim]Solver strategy: {solver.mode.value}[/dim]")
             except Exception as e:
@@ -292,283 +513,306 @@ async def _run_autonomous(
             )
 
         try:
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                TaskProgressColumn(),
-                console=console,
-            ) as progress:
-                task = progress.add_task(
-                    f"[cyan]Working on: {goal[:50]}...",
-                    total=max_iterations,
+            if _use_darwin_streaming(session):
+                # F4: live streaming cognitive loop ([wairu.darwin]
+                # streaming=true, the default for the opt-in darwin engine).
+                console.print(
+                    "[dim]Darwin streaming: live cognitive-phase updates enabled[/dim]"
                 )
-
-                while iteration < max_iterations and not shutdown_requested:
-                    # Check deadline
-                    if datetime.now(timezone.utc) >= deadline:
-                        stop_reason = "deadline"
-                        console.print("[yellow]Deadline reached[/yellow]")
-                        break
-
-                    # Check cost
-                    if total_cost >= max_cost:
-                        stop_reason = "cost_limit"
-                        console.print("[yellow]Cost limit reached[/yellow]")
-                        break
-
-                    if state_mgr is not None:
-                        await _checkpoint_autonomous_state(
-                            state_mgr,
-                            session=session,
-                            iteration=iteration,
-                            phase="iteration_start",
-                            goal=goal,
-                            solver=solver,
-                            result=None,
-                        )
-
-                    # --- Solver pre-iteration hook ---
-                    prompt_augmentation = ""
-                    if solver is not None and solver_state is not None:
-                        try:
-                            pre_decision = await solver.before_iteration(
-                                solver_state,
-                                iteration + 1,
-                            )
-                            prompt_augmentation = pre_decision.prompt_augmentation or ""
-                            # Handle pre-iteration abort/complete signals
-                            if pre_decision.action == SolverAction.COMPLETE:
-                                stop_reason = "goal_complete"
-                                console.print(
-                                    f"\n[green]✓ Solver: goal complete — {pre_decision.reason}[/green]"
-                                )
-                                if state_mgr is not None:
-                                    try:
-                                        await state_mgr.reset()
-                                    except Exception as exc:
-                                        logger.debug(
-                                            "State reset failed (non-fatal): %s",
-                                            exc,
-                                        )
-                                break
-                            if pre_decision.action == SolverAction.ABORT:
-                                stop_reason = "solver_abort"
-                                console.print(
-                                    f"\n[red]✗ Solver abort — {pre_decision.reason}[/red]"
-                                )
-                                break
-                        except Exception as e:
-                            logger.debug(f"Solver before_iteration failed (non-fatal): {e}")
-
-                    # Prepend tool-retry augmentation if tools were just
-                    # approved — ensures the LLM knows to re-call the tool.
-                    if _tool_retry_augmentation:
-                        prompt_augmentation = (
-                            _tool_retry_augmentation + "\n\n" + prompt_augmentation
-                            if prompt_augmentation
-                            else _tool_retry_augmentation
-                        )
-                        _tool_retry_augmentation = ""
-
-                    # Run one iteration
-                    result = await session.run_iteration(
-                        prompt_augmentation=prompt_augmentation,
+                outcome = await _run_darwin_streaming_loop(
+                    session=session,
+                    goal=goal,
+                    max_iterations=max_iterations,
+                    max_cost=max_cost,
+                    deadline=deadline,
+                    state_mgr=state_mgr,
+                    solver=solver,
+                    is_shutdown_requested=lambda: shutdown_requested,
+                    original_sigint=original_sigint,
+                    original_sigterm=original_sigterm,
+                    handle_signal=handle_signal,
+                    start_iteration=iteration,
+                    start_cost=total_cost,
+                )
+                iteration = outcome["iteration"]
+                total_cost = outcome["total_cost"]
+                last_response = outcome["last_response"]
+                pricing_available = outcome["pricing_available"]
+                iteration_results = outcome["iteration_results"]
+                stop_reason = outcome["stop_reason"]
+            else:
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    TaskProgressColumn(),
+                    console=console,
+                ) as progress:
+                    task = progress.add_task(
+                        f"[cyan]Working on: {goal[:50]}...",
+                        total=max_iterations,
                     )
 
-                    iteration += 1
-                    total_cost += result.get("cost", 0.0)
-                    if not result.get("pricing_available", True):
-                        pricing_available = False
-                    iteration_results.append(result)
+                    while iteration < max_iterations and not shutdown_requested:
+                        # Check deadline
+                        if datetime.now(timezone.utc) >= deadline:
+                            stop_reason = "deadline"
+                            console.print("[yellow]Deadline reached[/yellow]")
+                            break
 
-                    # Display the LLM's response BEFORE the solver hook.
-                    # The solver may return COMPLETE/ABORT which breaks
-                    # out of the loop — if we display after the hook,
-                    # the user never sees the response from the iteration
-                    # that finished the goal.
-                    response_text = result.get("response") or ""
-                    display_text = _strip_think_blocks(response_text)
-                    if display_text:
-                        progress.print(
-                            Panel(
-                                display_text,
-                                title=f"[bold]Iteration {iteration}[/bold]",
-                                border_style="blue",
-                            )
-                        )
-                        last_response = display_text
+                        # Check cost
+                        if total_cost >= max_cost:
+                            stop_reason = "cost_limit"
+                            console.print("[yellow]Cost limit reached[/yellow]")
+                            break
 
-                    # --- Solver post-iteration hook ---
-                    if solver is not None and solver_state is not None:
-                        try:
-                            post_decision = await solver.after_iteration(
-                                solver_state,
-                                iteration,
-                                result,
-                            )
-                            solver_state.last_action = post_decision.action
-                            solver_state.iteration_count = iteration
-
-                            if post_decision.action == SolverAction.COMPLETE:
-                                progress.update(task, advance=1)
-                                result["goal_complete"] = True
-                                stop_reason = "goal_complete"
-                                console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
-                                if state_mgr is not None:
-                                    try:
-                                        await state_mgr.reset()
-                                    except Exception as exc:
-                                        logger.debug(
-                                            "State reset failed (non-fatal): %s",
-                                            exc,
-                                        )
-                                break
-
-                            # Solver did NOT accept completion — clear the
-                            # flag so the fallback check below doesn't
-                            # short-circuit the loop.
-                            result["goal_complete"] = False
-
-                            if post_decision.action == SolverAction.ABORT:
-                                progress.update(task, advance=1)
-                                stop_reason = "solver_abort"
-                                console.print(
-                                    f"\n[red]✗ Solver abort: {post_decision.reason}[/red]"
-                                )
-                                break
-                            elif post_decision.action == SolverAction.REPLAN:
-                                try:
-                                    new_steps = await solver.on_replan(
-                                        solver_state,
-                                        post_decision.reason,
-                                    )
-                                    if new_steps:
-                                        solver_state.set_plan(new_steps)
-                                        progress.print(
-                                            f"[dim]Solver replanned: {len(new_steps)} steps[/dim]"
-                                        )
-                                except Exception as e:
-                                    logger.debug(f"Solver replan failed: {e}")
-                            elif post_decision.action == SolverAction.ESCALATE:
-                                result["needs_escalation"] = True
-                                result["escalation_message"] = (
-                                    post_decision.reason or "Solver requests human input"
-                                )
-                        except Exception as e:
-                            logger.debug(f"Solver after_iteration failed (non-fatal): {e}")
-
-                    # Update progress
-                    progress.update(
-                        task,
-                        advance=1,
-                        description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
-                    )
-
-                    # Display resource warning if any
-                    resource_warning = result.get("resource_warning")
-                    if resource_warning:
-                        progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
-                        # Apply actual backoff when throttling is active.
-                        # Progressive delay: starts at 5s, scales with iteration,
-                        # capped at 30s.  Prevents burning through token/cost
-                        # budgets without meaningful progress.
-                        if "Throttling" in resource_warning:
-                            backoff_secs = min(30, 5 * (1 + iteration // 10))
-                            progress.print(
-                                f"[dim]Backing off {backoff_secs}s due to resource pressure[/dim]"
-                            )
-                            await asyncio.sleep(backoff_secs)
-
-                    # Checkpoint state for recovery
-                    if state_mgr is not None:
-                        await _checkpoint_autonomous_state(
-                            state_mgr,
-                            session=session,
-                            iteration=iteration,
-                            phase=result.get("phase", "unknown"),
-                            goal=goal,
-                            solver=solver,
-                            result=result,
-                            tokens_used=_checkpoint_tokens(result),
-                            cost_usd=result.get("cost", 0.0),
-                            error=result.get("phase") == "error",
-                        )
-
-                    # Check if goal is complete
-                    if result.get("goal_complete", False):
-                        stop_reason = "goal_complete"
-                        console.print("\n[green]✓ Goal completed![/green]")
-                        # Reset state on successful completion
                         if state_mgr is not None:
-                            try:
-                                await state_mgr.reset()
-                            except Exception as exc:
-                                logger.debug("State reset failed (non-fatal): %s", exc)
-                        break
-
-                    # Check if escalation needed
-                    if result.get("needs_escalation", False):
-                        # Stop the Progress spinner before prompting — Rich's
-                        # Live display fights with console.input() for terminal
-                        # control, causing the input to hang.
-                        progress.stop()
-                        try:
-                            await _handle_escalation(
-                                result,
-                                original_sigint,
-                                original_sigterm,
-                                handle_signal,
+                            await _checkpoint_autonomous_state(
+                                state_mgr,
                                 session=session,
+                                iteration=iteration,
+                                phase="iteration_start",
+                                goal=goal,
+                                solver=solver,
+                                result=None,
                             )
-                            # If tools were just approved, build a retry
-                            # augmentation so the LLM knows they're available.
-                            pending = result.get("pending_tool_approval")
-                            if pending and session is not None:
-                                approved = [
-                                    pa["tool_name"]
-                                    for pa in pending
-                                    if pa["tool_name"] in session._approved_tools
-                                ]
-                                if approved:
-                                    _tool_retry_augmentation = (
-                                        "IMPORTANT: The following tools have been "
-                                        "approved and are now available for use: "
-                                        + ", ".join(approved)
-                                        + ". Call the appropriate tool to proceed "
-                                        "with the goal. Do NOT merely describe "
-                                        "what you would do — invoke the tool."
-                                    )
-                            if state_mgr is not None:
-                                await _checkpoint_autonomous_state(
-                                    state_mgr,
-                                    session=session,
-                                    iteration=iteration,
-                                    phase="approval_resolved",
-                                    goal=goal,
-                                    solver=solver,
-                                    result=result,
+
+                        # --- Solver pre-iteration hook ---
+                        prompt_augmentation = ""
+                        if solver is not None and solver_state is not None:
+                            try:
+                                pre_decision = await solver.before_iteration(
+                                    solver_state,
+                                    iteration + 1,
                                 )
-                        finally:
-                            progress.start()
+                                prompt_augmentation = pre_decision.prompt_augmentation or ""
+                                # Handle pre-iteration abort/complete signals
+                                if pre_decision.action == SolverAction.COMPLETE:
+                                    stop_reason = "goal_complete"
+                                    console.print(
+                                        f"\n[green]✓ Solver: goal complete — {pre_decision.reason}[/green]"
+                                    )
+                                    if state_mgr is not None:
+                                        try:
+                                            await state_mgr.reset()
+                                        except Exception as exc:
+                                            logger.debug(
+                                                "State reset failed (non-fatal): %s",
+                                                exc,
+                                            )
+                                    break
+                                if pre_decision.action == SolverAction.ABORT:
+                                    stop_reason = "solver_abort"
+                                    console.print(
+                                        f"\n[red]✗ Solver abort — {pre_decision.reason}[/red]"
+                                    )
+                                    break
+                            except Exception as e:
+                                logger.debug(f"Solver before_iteration failed (non-fatal): {e}")
 
-                if stop_reason is None:
-                    if shutdown_requested:
-                        stop_reason = "shutdown_requested"
-                    elif iteration >= max_iterations:
-                        stop_reason = "max_iterations"
+                        # Prepend tool-retry augmentation if tools were just
+                        # approved — ensures the LLM knows to re-call the tool.
+                        if _tool_retry_augmentation:
+                            prompt_augmentation = (
+                                _tool_retry_augmentation + "\n\n" + prompt_augmentation
+                                if prompt_augmentation
+                                else _tool_retry_augmentation
+                            )
+                            _tool_retry_augmentation = ""
 
-                if state_mgr is not None and stop_reason != "goal_complete":
-                    await _checkpoint_autonomous_state(
-                        state_mgr,
-                        session=session,
-                        iteration=iteration,
-                        phase="stopped",
-                        goal=goal,
-                        solver=solver,
-                        result=iteration_results[-1] if iteration_results else None,
-                        stop_reason=stop_reason,
-                    )
+                        # Run one iteration
+                        result = await session.run_iteration(
+                            prompt_augmentation=prompt_augmentation,
+                        )
+
+                        iteration += 1
+                        total_cost += result.get("cost", 0.0)
+                        if not result.get("pricing_available", True):
+                            pricing_available = False
+                        iteration_results.append(result)
+
+                        # Display the LLM's response BEFORE the solver hook.
+                        # The solver may return COMPLETE/ABORT which breaks
+                        # out of the loop — if we display after the hook,
+                        # the user never sees the response from the iteration
+                        # that finished the goal.
+                        response_text = result.get("response") or ""
+                        display_text = _strip_think_blocks(response_text)
+                        if display_text:
+                            progress.print(
+                                Panel(
+                                    display_text,
+                                    title=f"[bold]Iteration {iteration}[/bold]",
+                                    border_style="blue",
+                                )
+                            )
+                            last_response = display_text
+
+                        # --- Solver post-iteration hook ---
+                        if solver is not None and solver_state is not None:
+                            try:
+                                post_decision = await solver.after_iteration(
+                                    solver_state,
+                                    iteration,
+                                    result,
+                                )
+                                solver_state.last_action = post_decision.action
+                                solver_state.iteration_count = iteration
+
+                                if post_decision.action == SolverAction.COMPLETE:
+                                    progress.update(task, advance=1)
+                                    result["goal_complete"] = True
+                                    stop_reason = "goal_complete"
+                                    console.print(f"\n[green]✓ Solver: {post_decision.reason}[/green]")
+                                    if state_mgr is not None:
+                                        try:
+                                            await state_mgr.reset()
+                                        except Exception as exc:
+                                            logger.debug(
+                                                "State reset failed (non-fatal): %s",
+                                                exc,
+                                            )
+                                    break
+
+                                # Solver did NOT accept completion — clear the
+                                # flag so the fallback check below doesn't
+                                # short-circuit the loop.
+                                result["goal_complete"] = False
+
+                                if post_decision.action == SolverAction.ABORT:
+                                    progress.update(task, advance=1)
+                                    stop_reason = "solver_abort"
+                                    console.print(
+                                        f"\n[red]✗ Solver abort: {post_decision.reason}[/red]"
+                                    )
+                                    break
+                                elif post_decision.action == SolverAction.REPLAN:
+                                    try:
+                                        new_steps = await solver.on_replan(
+                                            solver_state,
+                                            post_decision.reason,
+                                        )
+                                        if new_steps:
+                                            solver_state.set_plan(new_steps)
+                                            progress.print(
+                                                f"[dim]Solver replanned: {len(new_steps)} steps[/dim]"
+                                            )
+                                    except Exception as e:
+                                        logger.debug(f"Solver replan failed: {e}")
+                                elif post_decision.action == SolverAction.ESCALATE:
+                                    result["needs_escalation"] = True
+                                    result["escalation_message"] = (
+                                        post_decision.reason or "Solver requests human input"
+                                    )
+                            except Exception as e:
+                                logger.debug(f"Solver after_iteration failed (non-fatal): {e}")
+
+                        # Update progress
+                        progress.update(
+                            task,
+                            advance=1,
+                            description=f"[cyan]Iteration {iteration}: {result.get('phase', 'processing')}",
+                        )
+
+                        # Display resource warning if any
+                        resource_warning = result.get("resource_warning")
+                        if resource_warning:
+                            progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
+                            # Apply actual backoff when throttling is active.
+                            # Progressive delay: starts at 5s, scales with iteration,
+                            # capped at 30s.  Prevents burning through token/cost
+                            # budgets without meaningful progress.
+                            if "Throttling" in resource_warning:
+                                backoff_secs = min(30, 5 * (1 + iteration // 10))
+                                progress.print(
+                                    f"[dim]Backing off {backoff_secs}s due to resource pressure[/dim]"
+                                )
+                                await asyncio.sleep(backoff_secs)
+
+                        # Checkpoint state for recovery
+                        if state_mgr is not None:
+                            await _checkpoint_autonomous_state(
+                                state_mgr,
+                                session=session,
+                                iteration=iteration,
+                                phase=result.get("phase", "unknown"),
+                                goal=goal,
+                                solver=solver,
+                                result=result,
+                                tokens_used=_checkpoint_tokens(result),
+                                cost_usd=result.get("cost", 0.0),
+                                error=result.get("phase") == "error",
+                            )
+
+                        # Check if goal is complete
+                        if result.get("goal_complete", False):
+                            stop_reason = "goal_complete"
+                            console.print("\n[green]✓ Goal completed![/green]")
+                            # Reset state on successful completion
+                            if state_mgr is not None:
+                                try:
+                                    await state_mgr.reset()
+                                except Exception as exc:
+                                    logger.debug("State reset failed (non-fatal): %s", exc)
+                            break
+
+                        # Check if escalation needed
+                        if result.get("needs_escalation", False):
+                            # Stop the Progress spinner before prompting — Rich's
+                            # Live display fights with console.input() for terminal
+                            # control, causing the input to hang.
+                            progress.stop()
+                            try:
+                                await _handle_escalation(
+                                    result,
+                                    original_sigint,
+                                    original_sigterm,
+                                    handle_signal,
+                                    session=session,
+                                )
+                                # If tools were just approved, build a retry
+                                # augmentation so the LLM knows they're available.
+                                pending = result.get("pending_tool_approval")
+                                if pending and session is not None:
+                                    approved = [
+                                        pa["tool_name"]
+                                        for pa in pending
+                                        if pa["tool_name"] in session._approved_tools
+                                    ]
+                                    if approved:
+                                        _tool_retry_augmentation = (
+                                            _tools_approved_augmentation(session, approved)
+                                        )
+                                if state_mgr is not None:
+                                    await _checkpoint_autonomous_state(
+                                        state_mgr,
+                                        session=session,
+                                        iteration=iteration,
+                                        phase="approval_resolved",
+                                        goal=goal,
+                                        solver=solver,
+                                        result=result,
+                                    )
+                            finally:
+                                progress.start()
+
+                    if stop_reason is None:
+                        if shutdown_requested:
+                            stop_reason = "shutdown_requested"
+                        elif iteration >= max_iterations:
+                            stop_reason = "max_iterations"
+
+                    if state_mgr is not None and stop_reason != "goal_complete":
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase="stopped",
+                            goal=goal,
+                            solver=solver,
+                            result=iteration_results[-1] if iteration_results else None,
+                            stop_reason=stop_reason,
+                        )
         finally:
             # Restore signal handlers so Ctrl+C works normally again
             signal.signal(signal.SIGINT, original_sigint)
@@ -576,6 +820,12 @@ async def _run_autonomous(
 
         # Display final status
         goal_status = session.get_goal_status() if session else None
+        usage_tally = None
+        if session is not None:
+            try:
+                usage_tally = session.get_usage_tally()
+            except Exception:
+                usage_tally = None
         _display_completion(
             iteration,
             total_cost,
@@ -584,6 +834,11 @@ async def _run_autonomous(
             pricing_available=pricing_available,
             goal_status=goal_status,
             solver=solver,
+            usage=usage_tally,
+            # S-3: best-effort per-iteration cost attribution (empty unless
+            # llmcore's CostTracker supports summary_by_correlation AND
+            # attributed usage was recorded this run).
+            attribution_lines=_iteration_attribution_lines(iteration_results),
         )
 
         # Export transcript
@@ -593,6 +848,18 @@ async def _run_autonomous(
             solver,
             start_time,
         )
+
+        # Optionally write the final agent response to a dedicated file.
+        # Used by `wairu research --output`. Under the research preset this is a
+        # structured, cited report; otherwise the plain final response.
+        if final_output_path is not None:
+            _write_output(
+                final_output_path,
+                research=research,
+                session=session,
+                last_response=last_response,
+                iteration_results=iteration_results,
+            )
 
     finally:
         # Cleanup: stop heartbeat, close autonomous session, then session manager
@@ -810,6 +1077,19 @@ async def _handle_escalation(
             # session whitelist so the next iteration succeeds.
             for tool_info in pending:
                 tool_name = tool_info.get("tool_name", "unknown")
+                # F3: mutating file tools carry a diff preview — show the
+                # exact proposed change before asking.
+                diff = tool_info.get("diff")
+                if diff:
+                    from wairu.tui.components import create_diff_panel
+
+                    console.print(
+                        create_diff_panel(
+                            str(diff),
+                            path=str(tool_info.get("diff_path", "")),
+                            is_creation=bool(tool_info.get("diff_is_creation", False)),
+                        )
+                    )
                 prompt_text = f"[bold]Approve tool '{tool_name}'? (y/n):[/bold] "
                 response = console.input(prompt_text)
                 if response.strip().lower() in ("y", "yes"):
@@ -827,6 +1107,318 @@ async def _handle_escalation(
             signal.signal(signal.SIGINT, custom_handler)
 
 
+def _use_darwin_streaming(session: Any) -> bool:
+    """Whether this session takes the F4 streaming Darwin path.
+
+    Requires the darwin engine plus the real session gates.  The
+    ``is True`` check is deliberate: test doubles / mocks without the
+    actual ``[wairu.darwin] streaming`` gate must keep the bounded loop.
+    """
+    if getattr(session, "execution_engine", "lite") != "darwin":
+        return False
+    enabled = getattr(session, "darwin_streaming_enabled", None)
+    stream = getattr(session, "run_darwin_streaming", None)
+    if not callable(enabled) or not callable(stream):
+        return False
+    try:
+        return enabled() is True
+    except Exception:
+        return False
+
+
+def _render_darwin_stream_update(progress: Progress, result: dict[str, Any]) -> None:
+    """Print one permanent live-activity line for a streaming update (F4)."""
+    from wairu.tui.components import format_darwin_stream_line
+
+    try:
+        line = format_darwin_stream_line(result)
+    except Exception as exc:
+        logger.debug("Darwin stream line skipped: %s", exc)
+        return
+    if line:
+        progress.print(line)
+
+
+async def _run_darwin_streaming_loop(
+    *,
+    session: Any,
+    goal: str,
+    max_iterations: int,
+    max_cost: float,
+    deadline: datetime,
+    state_mgr: Any,
+    solver: Optional[Any],
+    is_shutdown_requested: Any,
+    original_sigint: Any,
+    original_sigterm: Any,
+    handle_signal: Any,
+    start_iteration: int = 0,
+    start_cost: float = 0.0,
+) -> dict[str, Any]:
+    """Drive the goal via the F4 streaming Darwin path with live rendering.
+
+    Runs the goal in stream *segments*: one ``session.run_darwin_streaming``
+    call streams Darwin iterations live until the goal completes, an
+    escalation is required (→ prompt, then a fresh segment continues the
+    same agent state), an error stops it, or the iteration budget runs out.
+    Wairu-side limits (deadline / cost / max_iterations / Ctrl+C) are
+    enforced at update boundaries — llmcore has no mid-iteration hook.
+
+    Returns:
+        Outcome dict with ``iteration``, ``total_cost``, ``last_response``,
+        ``pricing_available``, ``iteration_results``, ``stop_reason``.
+    """
+    iteration = start_iteration
+    total_cost = start_cost
+    last_response = ""
+    pricing_available = True
+    iteration_results: list[dict] = []
+    stop_reason: str | None = None
+    prompt_augmentation = ""
+
+    def approval_callback(prompt: str) -> bool:
+        """Interactive HITL prompt for llmcore's activity-fallback path."""
+        progress.stop()
+        try:
+            console.print(
+                Panel(str(prompt), title="Darwin approval", border_style="yellow")
+            )
+            answer = console.input("[bold]Approve? (y/n):[/bold] ")
+            return answer.strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        finally:
+            progress.start()
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task(
+            f"[cyan]Working on: {goal[:50]}...",
+            total=max_iterations,
+            completed=iteration,
+        )
+
+        while iteration < max_iterations and not is_shutdown_requested():
+            if datetime.now(timezone.utc) >= deadline:
+                stop_reason = "deadline"
+                console.print("[yellow]Deadline reached[/yellow]")
+                break
+            if total_cost >= max_cost:
+                stop_reason = "cost_limit"
+                console.print("[yellow]Cost limit reached[/yellow]")
+                break
+
+            if state_mgr is not None:
+                await _checkpoint_autonomous_state(
+                    state_mgr,
+                    session=session,
+                    iteration=iteration,
+                    phase="iteration_start",
+                    goal=goal,
+                    solver=solver,
+                    result=None,
+                )
+
+            segment_final: Optional[dict[str, Any]] = None
+            stream = session.run_darwin_streaming(
+                prompt_augmentation=prompt_augmentation,
+                max_iterations=max_iterations - iteration,
+                approval_callback=approval_callback,
+            )
+            # aclosing → breaking on a limit deterministically closes the
+            # stream (and llmcore's generator underneath) instead of
+            # leaving it to garbage collection.
+            async with aclosing(stream):
+                async for result in stream:
+                    prompt_augmentation = ""
+                    iteration += 1
+                    total_cost += result.get("cost", 0.0)
+                    if not result.get("pricing_available", True):
+                        pricing_available = False
+                    iteration_results.append(result)
+                    segment_final = result
+
+                    _render_darwin_stream_update(progress, result)
+                    progress.update(
+                        task,
+                        advance=1,
+                        description=(
+                            f"[cyan]Iteration {iteration}: {result.get('phase', 'darwin')}"
+                        ),
+                    )
+                    resource_warning = result.get("resource_warning")
+                    if resource_warning:
+                        progress.print(f"[yellow]⚠ {resource_warning}[/yellow]")
+
+                    if state_mgr is not None:
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase=result.get("phase", "darwin"),
+                            goal=goal,
+                            solver=solver,
+                            result=result,
+                            tokens_used=_checkpoint_tokens(result),
+                            cost_usd=result.get("cost", 0.0),
+                            error=result.get("phase") == "error",
+                        )
+
+                    # Wairu-side limits at the update boundary: breaking out
+                    # closes the stream generator (and llmcore's underneath).
+                    if datetime.now(timezone.utc) >= deadline:
+                        stop_reason = "deadline"
+                        console.print("[yellow]Deadline reached[/yellow]")
+                        break
+                    if total_cost >= max_cost:
+                        stop_reason = "cost_limit"
+                        console.print("[yellow]Cost limit reached[/yellow]")
+                        break
+                    if is_shutdown_requested():
+                        break
+
+            if stop_reason in ("deadline", "cost_limit"):
+                break
+            if segment_final is None:
+                # Stream yielded nothing — never spin on an empty segment.
+                stop_reason = "darwin_stream_empty"
+                break
+
+            response_text = _strip_think_blocks(segment_final.get("response") or "")
+            if segment_final.get("is_final") and response_text:
+                progress.print(
+                    Panel(
+                        response_text,
+                        title=f"[bold]Iteration {iteration}[/bold]",
+                        border_style="blue",
+                    )
+                )
+                last_response = response_text
+
+            if segment_final.get("goal_complete", False):
+                stop_reason = "goal_complete"
+                console.print("\n[green]✓ Goal completed![/green]")
+                if state_mgr is not None:
+                    try:
+                        await state_mgr.reset()
+                    except Exception as exc:
+                        logger.debug("State reset failed (non-fatal): %s", exc)
+                break
+
+            if segment_final.get("needs_escalation", False):
+                progress.stop()
+                try:
+                    await _handle_escalation(
+                        segment_final,
+                        original_sigint,
+                        original_sigterm,
+                        handle_signal,
+                        session=session,
+                    )
+                    pending = segment_final.get("pending_tool_approval")
+                    if pending:
+                        approved = [
+                            pa["tool_name"]
+                            for pa in pending
+                            if pa["tool_name"] in session._approved_tools
+                        ]
+                        if approved:
+                            prompt_augmentation = _tools_approved_augmentation(
+                                session, approved
+                            )
+                    if state_mgr is not None:
+                        await _checkpoint_autonomous_state(
+                            state_mgr,
+                            session=session,
+                            iteration=iteration,
+                            phase="approval_resolved",
+                            goal=goal,
+                            solver=solver,
+                            result=segment_final,
+                        )
+                finally:
+                    progress.start()
+                continue
+
+            segment_stop = segment_final.get("stop_reason")
+            if segment_stop and segment_stop != "max_iterations":
+                # llmcore stopped without escalation (circuit breaker,
+                # UPDATE said stop, …) — record it rather than spinning.
+                stop_reason = str(segment_stop)
+                console.print(f"[yellow]Darwin stopped: {stop_reason}[/yellow]")
+                break
+            # Segment budget exhausted — the while-guard decides whether
+            # a new segment starts.
+
+    if stop_reason is None:
+        if is_shutdown_requested():
+            stop_reason = "shutdown_requested"
+        elif iteration >= max_iterations:
+            stop_reason = "max_iterations"
+
+    if state_mgr is not None and stop_reason != "goal_complete":
+        await _checkpoint_autonomous_state(
+            state_mgr,
+            session=session,
+            iteration=iteration,
+            phase="stopped",
+            goal=goal,
+            solver=solver,
+            result=iteration_results[-1] if iteration_results else None,
+            stop_reason=stop_reason,
+        )
+
+    return {
+        "iteration": iteration,
+        "total_cost": total_cost,
+        "last_response": last_response,
+        "pricing_available": pricing_available,
+        "iteration_results": iteration_results,
+        "stop_reason": stop_reason,
+    }
+
+
+def _iteration_attribution_lines(iteration_results: list[dict]) -> list[str]:
+    """Best-effort per-iteration cost lines from S-3 correlation attribution.
+
+    Joins each iteration's ``correlation_id`` (stamped by
+    ``AutonomousSession.run_iteration``) against the correlation cost
+    summary.  Empty when llmcore's ``CostTracker`` lacks
+    ``summary_by_correlation`` or when no attributed usage was recorded —
+    the completion summary then renders exactly as before.
+    """
+    try:
+        from wairu.sessions.correlation import cost_summary_by_correlation
+
+        summary = cost_summary_by_correlation()
+    except Exception as exc:
+        logger.debug("Correlation attribution unavailable: %s", exc)
+        return []
+    if not summary:
+        return []
+
+    lines: list[str] = []
+    for result in iteration_results:
+        if not isinstance(result, dict):
+            continue
+        correlation_id = result.get("correlation_id")
+        stats = summary.get(correlation_id) if correlation_id else None
+        if not stats:
+            continue
+        lines.append(
+            f"Iteration {result.get('iteration', '?')}: "
+            f"{stats.get('call_count', 0)} call(s) · "
+            f"{stats.get('total_tokens') or 0:,} tokens · "
+            f"${stats.get('total_cost_usd') or 0.0:.4f}"
+        )
+    return lines
+
+
 def _display_completion(
     iterations: int,
     total_cost: float,
@@ -836,6 +1428,8 @@ def _display_completion(
     pricing_available: bool = True,
     goal_status: Optional[dict[str, Any]] = None,
     solver: Optional[Any] = None,
+    usage: Optional[Any] = None,
+    attribution_lines: Optional[list[str]] = None,
 ) -> None:
     """Display completion summary.
 
@@ -847,6 +1441,11 @@ def _display_completion(
         pricing_available: Whether the model had pricing data.
         goal_status: Optional dict from AutonomousSession.get_goal_status().
         solver: Optional SolverStrategy instance.
+        usage: Optional :class:`~wairu.sessions.usage.UsageTally` with the
+            session's accumulated token usage (F12); anything else (or no
+            metered calls) is ignored.
+        attribution_lines: Optional S-3 per-iteration cost lines (see
+            :func:`_iteration_attribution_lines`); empty/None adds nothing.
     """
     duration = datetime.now(timezone.utc) - start_time
 
@@ -872,6 +1471,15 @@ def _display_completion(
     else:
         table.add_row("Total cost", "N/A (local model)")
 
+    # F12: accumulated dispatcher usage (only when metered calls exist).
+    from wairu.sessions.usage import UsageTally
+
+    if isinstance(usage, UsageTally) and usage.calls > 0:
+        table.add_row(
+            "Tokens (in/out)",
+            f"{usage.input_tokens:,} / {usage.output_tokens:,}",
+        )
+
     # Show autonomous infrastructure status if available
     if goal_status:
         infra_parts = []
@@ -895,6 +1503,14 @@ def _display_completion(
             pass
 
     console.print(table)
+
+    # S-3: per-iteration cost attribution — shown (and logged) only when
+    # correlation-attributed usage exists for this run.
+    if attribution_lines:
+        console.print("\n[bold]Per-iteration cost (correlation attribution)[/bold]")
+        for line in attribution_lines:
+            logger.info(line)
+            console.print(f"[dim]{line}[/dim]")
 
 
 def _load_early_config(config_path: Optional[Path]) -> dict:
@@ -1034,6 +1650,118 @@ def _create_state_manager(
     except Exception as e:
         logger.debug("StateManager creation failed (non-fatal): %s", e)
         return None
+
+
+def _write_output(
+    output_path: Path,
+    *,
+    research: bool,
+    session: Any,
+    last_response: str,
+    iteration_results: list[dict],
+) -> None:
+    """Route ``--output`` to the cited research report or the plain response.
+
+    Under the research preset (``research`` and a live session) a structured,
+    cited markdown report is rendered from the accumulated research state;
+    otherwise the raw final response is written unchanged (F9 keeps the
+    non-research path identical to before).
+    """
+    if research and session is not None:
+        _write_research_report(output_path, session, last_response, iteration_results)
+    else:
+        _write_final_output(output_path, last_response, iteration_results)
+
+
+def _research_topic_from_goal(goal: str) -> str:
+    """Extract the user's topic from a research goal template (best-effort).
+
+    The research preset frames the goal as ``… Topic: <topic>\\n\\n …``; recover
+    just the topic for a clean report title. Returns ``""`` when no ``Topic:``
+    marker is present (a non-research goal), so the caller can fall back.
+    """
+    marker = "Topic:"
+    idx = goal.find(marker)
+    if idx == -1:
+        return ""
+    tail = goal[idx + len(marker) :]
+    return tail.split("\n\n", 1)[0].strip()
+
+
+def _write_research_report(
+    output_path: Path,
+    session: Any,
+    last_response: str,
+    iteration_results: list[dict],
+) -> None:
+    """Write a structured, cited research report to ``output_path`` (F9 Full).
+
+    Renders the accumulated research working memory — executive summary,
+    findings, claim-verification table, numbered bibliography — via
+    :func:`~wairu.sessions.research_state.render_research_report`. Falls back to
+    the final response for the summary when the model kept no separate
+    ``synthesis_draft``. Non-fatal.
+    """
+    from wairu.sessions.research_state import render_research_report
+
+    try:
+        state = dict(session.get_research_state() or {})
+    except Exception as exc:
+        logger.debug("Research-state snapshot unavailable: %s", exc)
+        state = {}
+
+    # Summary falls back to the final response / last iteration text.
+    if not str(state.get("synthesis_draft") or "").strip():
+        summary = last_response
+        if not summary and iteration_results:
+            summary = iteration_results[-1].get("response") or ""
+        state["synthesis_draft"] = summary or ""
+
+    topic = _research_topic_from_goal(str(state.get("goal") or ""))
+    if topic:
+        state["title"] = topic
+
+    accessed = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        report = render_research_report(state, accessed=accessed)
+    except Exception as exc:
+        logger.warning("Failed to render research report: %s", exc)
+        _write_final_output(output_path, last_response, iteration_results)
+        return
+
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(report, encoding="utf-8")
+        console.print(f"[green]Cited research report written to: {output_path}[/green]")
+    except Exception as exc:
+        logger.warning("Failed to write research report to %s: %s", output_path, exc)
+        console.print(f"[yellow]Could not write research report to {output_path}: {exc}[/yellow]")
+
+
+def _write_final_output(
+    output_path: Path,
+    last_response: str,
+    iteration_results: list[dict],
+) -> None:
+    """Write the final agent response to a dedicated output file.
+
+    Used by ``wairu research --output``. Falls back to the last iteration's
+    response text when ``last_response`` is empty (e.g. when the loop ended
+    via escalation before a final answer). Non-fatal.
+    """
+    content = last_response
+    if not content and iteration_results:
+        content = iteration_results[-1].get("response") or ""
+    if not content:
+        content = "(No final response was produced.)"
+
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(content, encoding="utf-8")
+        console.print(f"[green]Report written to: {output_path}[/green]")
+    except Exception as exc:
+        logger.warning("Failed to write final output to %s: %s", output_path, exc)
+        console.print(f"[yellow]Could not write report to {output_path}: {exc}[/yellow]")
 
 
 async def _export_transcript(

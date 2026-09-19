@@ -13,8 +13,6 @@ Verifies:
 """
 
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -28,10 +26,7 @@ from wairu.sessions.export import (
 )
 from wairu.solvers.base import (
     SolverAction,
-    SolverDecision,
     SolverMode,
-    SolverState,
-    SolverStrategy,
 )
 
 # ---------------------------------------------------------------------------
@@ -427,3 +422,64 @@ class TestBackwardCompatibility:
 
         with pytest.raises(ValueError, match="Unknown solver mode"):
             create_solver("nonexistent_strategy")
+
+
+# ---------------------------------------------------------------------------
+# Solver config scoping (fly.py -> create_solver)
+# ---------------------------------------------------------------------------
+
+
+class TestSolverSetupFromConfig:
+    """fly.py must not forward strategy-scoped [wairu.solver] knobs.
+
+    Forwarding the whole section would let the packaged default
+    ``max_consecutive_failures = 3`` (documented for the reactive solver)
+    silently override the proactive/hybrid code default of 2, delaying
+    replan/escalation by one failed iteration on every stock install.
+    Only the DDS-03 [wairu.solver.summarize] policy is passed through.
+    """
+
+    def test_only_summarize_policy_is_forwarded(self):
+        from wairu.cli.commands.fly import _solver_setup_from_config
+
+        cfg = {
+            "wairu": {
+                "solver": {
+                    "default_strategy": "proactive",
+                    "max_consecutive_failures": 3,
+                    "max_replans": 5,
+                    "summarize": {"max_chars": 1234},
+                }
+            }
+        }
+        strategy, solver_config = _solver_setup_from_config(cfg)
+        assert strategy == "proactive"
+        assert solver_config == {"summarize": {"max_chars": 1234}}
+
+    def test_no_summarize_section_yields_empty_config(self):
+        from wairu.cli.commands.fly import _solver_setup_from_config
+
+        cfg = {"wairu": {"solver": {"max_consecutive_failures": 3}}}
+        strategy, solver_config = _solver_setup_from_config(cfg)
+        assert strategy == "hybrid"
+        assert solver_config == {}
+
+    def test_malformed_config_defaults(self):
+        from wairu.cli.commands.fly import _solver_setup_from_config
+
+        assert _solver_setup_from_config(None) == ("hybrid", {})
+        assert _solver_setup_from_config({"wairu": {"solver": "oops"}}) == ("hybrid", {})
+
+    def test_packaged_defaults_keep_proactive_failure_threshold(self):
+        """Stock install: proactive still replans after 2 failures."""
+        from wairu.cli.commands.fly import _solver_setup_from_config
+        from wairu.config import load_default_config
+        from wairu.solvers import create_solver
+        from wairu.solvers.proactive import ProactiveSolver
+
+        _strategy, solver_config = _solver_setup_from_config(load_default_config())
+        assert "max_consecutive_failures" not in solver_config
+        solver = create_solver("proactive", config=solver_config)
+        assert isinstance(solver, ProactiveSolver)
+        # The code default (2) must be in effect, not the packaged 3.
+        assert solver._config.get("max_consecutive_failures", 2) == 2

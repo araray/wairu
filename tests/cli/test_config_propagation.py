@@ -10,7 +10,6 @@ These tests import wairu modules and are skipped when wairu is not
 installed (e.g. when running from llmcore's test environment alone).
 """
 
-import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch

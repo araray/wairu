@@ -1,0 +1,386 @@
+# tests/unit/test_hooks.py
+"""
+Unit tests for F3 [wairu.hooks] lifecycle hooks.
+
+Covers:
+- build_hook_runner: disabled by default (empty/missing/invalid config)
+- pre_tool: env (WAIRU_TOOL_NAME / WAIRU_TOOL_RISK) + JSON args on stdin;
+  non-zero exit blocks; spawn failures and timeouts are non-fatal (allow)
+- post_tool: result summary on stdin; non-zero exit ignored (non-fatal)
+- session_start: fired exactly once per session init
+- ToolDispatcher wiring: a blocking pre_tool prevents handler execution and
+  records the documented error payload; post_tool failures don't break the
+  turn
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from unittest.mock import AsyncMock
+
+import pytest
+
+from wairu.sessions.hooks import (
+    DEFAULT_HOOK_TIMEOUT,
+    PRE_TOOL_BLOCKED_ERROR,
+    HookRunner,
+    HookSettings,
+    build_hook_runner,
+    build_post_tool_summary,
+)
+from wairu.sessions.tool_dispatch import ToolDispatcher
+
+# =========================================================================
+# build_hook_runner
+# =========================================================================
+
+
+class TestBuildHookRunner:
+    """Hooks are disabled unless explicitly configured."""
+
+    def test_empty_or_missing_section_disables(self):
+        assert build_hook_runner({}) is None
+        assert build_hook_runner(None) is None
+        assert build_hook_runner("not a dict") is None
+
+    def test_blank_commands_disable(self):
+        assert build_hook_runner({"pre_tool": "   "}) is None
+        assert build_hook_runner({"pre_tool": 42}) is None
+        assert build_hook_runner({"pre_tool": ["ok", 42]}) is None
+
+    def test_string_and_list_commands_accepted(self):
+        runner = build_hook_runner({"pre_tool": "true", "post_tool": ["echo", "hi"]})
+        assert runner is not None
+        assert runner.has_pre_tool
+        assert runner.has_post_tool
+        assert runner.settings.session_start is None
+
+    def test_default_config_leaves_hooks_disabled(self):
+        """The shipped default config documents hooks but enables none."""
+        from wairu.config import load_default_config
+
+        section = load_default_config().get("wairu", {}).get("hooks", {})
+        assert build_hook_runner(section) is None
+
+    def test_timeout_parsing(self):
+        runner = build_hook_runner({"pre_tool": "true", "timeout": 3})
+        assert runner is not None
+        assert runner.settings.timeout == 3.0
+        bad = build_hook_runner({"pre_tool": "true", "timeout": "soon"})
+        assert bad is not None
+        assert bad.settings.timeout == DEFAULT_HOOK_TIMEOUT
+        negative = build_hook_runner({"pre_tool": "true", "timeout": -1})
+        assert negative is not None
+        assert negative.settings.timeout == DEFAULT_HOOK_TIMEOUT
+
+
+# =========================================================================
+# HookRunner behaviour (real subprocesses)
+# =========================================================================
+
+
+class TestPreToolHook:
+    """pre_tool env/stdin payload and blocking semantics."""
+
+    def test_zero_exit_allows(self):
+        runner = HookRunner(HookSettings(pre_tool="exit 0"))
+        assert runner.run_pre_tool("write_file", "medium", {"path": "x"}) is True
+
+    def test_non_zero_exit_blocks(self):
+        runner = HookRunner(HookSettings(pre_tool="exit 3"))
+        assert runner.run_pre_tool("write_file", "medium", {"path": "x"}) is False
+
+    def test_env_and_stdin_payload(self, tmp_path):
+        capture = tmp_path / "capture.txt"
+        runner = HookRunner(
+            HookSettings(
+                pre_tool=(
+                    f'cat > "{capture}"; echo >> "{capture}"; '
+                    f'echo "$WAIRU_TOOL_NAME $WAIRU_TOOL_RISK" >> "{capture}"'
+                )
+            )
+        )
+        arguments = {"path": "/tmp/f.txt", "content": "hello"}
+        assert runner.run_pre_tool("write_file", "medium", arguments) is True
+        lines = capture.read_text().splitlines()
+        assert json.loads(lines[0]) == arguments
+        assert lines[1] == "write_file medium"
+
+    def test_list_command_receives_stdin(self, tmp_path):
+        capture = tmp_path / "capture.json"
+        runner = HookRunner(
+            HookSettings(pre_tool=["/bin/sh", "-c", f'cat > "{capture}"'])
+        )
+        assert runner.run_pre_tool("grep", "low", {"pattern": "x"}) is True
+        assert json.loads(capture.read_text()) == {"pattern": "x"}
+
+    def test_spawn_failure_is_non_fatal_and_allows(self):
+        runner = HookRunner(
+            HookSettings(pre_tool=["/nonexistent/hook-binary-xyz"])
+        )
+        assert runner.run_pre_tool("write_file", "medium", {}) is True
+
+    def test_timeout_is_non_fatal_and_allows(self):
+        runner = HookRunner(HookSettings(pre_tool="sleep 5", timeout=0.2))
+        assert runner.run_pre_tool("write_file", "medium", {}) is True
+
+    def test_unserializable_arguments_degrade_to_empty_payload(self, tmp_path):
+        capture = tmp_path / "capture.json"
+        runner = HookRunner(HookSettings(pre_tool=f'cat > "{capture}"'))
+        assert runner.run_pre_tool("t", "low", {"obj": object()}) is True
+        # default=str stringifies the object, so it still serializes.
+        assert "obj" in json.loads(capture.read_text())
+
+
+class TestPostAndSessionStartHooks:
+    """post_tool exit is ignored; session_start fires with session id."""
+
+    def test_post_tool_failure_is_non_fatal(self):
+        runner = HookRunner(HookSettings(post_tool="exit 9"))
+        # Must simply not raise.
+        runner.run_post_tool("write_file", "medium", {"tool": "write_file", "success": True})
+
+    def test_post_tool_receives_summary(self, tmp_path):
+        capture = tmp_path / "capture.json"
+        runner = HookRunner(HookSettings(post_tool=f'cat > "{capture}"'))
+        summary = build_post_tool_summary(
+            "write_file", {"success": True, "result": {"written": True}, "error": None}
+        )
+        runner.run_post_tool("write_file", "medium", summary)
+        payload = json.loads(capture.read_text())
+        assert payload["tool"] == "write_file"
+        assert payload["success"] is True
+        assert payload["error"] is None
+        assert json.loads(payload["result"]) == {"written": True}
+
+    def test_session_start_fired_with_session_id(self, tmp_path):
+        capture = tmp_path / "sessions.log"
+        runner = HookRunner(
+            HookSettings(session_start=f'echo "$WAIRU_SESSION_ID" >> "{capture}"')
+        )
+        runner.run_session_start("abc123")
+        assert capture.read_text().splitlines() == ["abc123"]
+
+    def test_build_post_tool_summary_truncates(self):
+        summary = build_post_tool_summary("t", {"success": True, "result": "y" * 10_000})
+        assert len(summary["result"]) == 4000
+
+
+# =========================================================================
+# Dispatcher wiring
+# =========================================================================
+
+
+@dataclass
+class _ToolDef:
+    name: str
+    handler: Callable[..., Any]
+    description: str = "d"
+    parameters: dict[str, Any] = field(default_factory=dict)
+    requires_approval: bool = False
+    risk_level: str = "low"
+    idempotent: bool = False
+
+
+def _tool_call_raw(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return {"message": {"tool_calls": [{"function": {"name": name, "arguments": arguments}}]}}
+
+
+class _FakeLLMCore:
+    def __init__(self, chat_texts: list[str], raw_seq: list[Any]):
+        self._chat_texts = list(chat_texts)
+        self._raw_seq = list(raw_seq)
+        self.chat_messages: list[str] = []
+
+    async def chat(self, message, session_id, system_message=None, provider_name=None,
+                   model_name=None, enable_rag=False, save_session=True, tools=None):
+        self.chat_messages.append(message)
+        return self._chat_texts.pop(0) if self._chat_texts else "done"
+
+    def get_last_raw_response(self, session_id):
+        return self._raw_seq.pop(0) if self._raw_seq else None
+
+
+class TestDispatcherHookWiring:
+    """pre_tool gates every execution; post_tool runs after; both opt-in."""
+
+    async def test_pre_tool_block_prevents_execution(self):
+        handler = AsyncMock(return_value="never")
+        tool = _ToolDef(name="run_command", handler=handler)
+        llm = _FakeLLMCore(
+            chat_texts=["", "acknowledged"],
+            raw_seq=[_tool_call_raw("run_command", {"command": "ls"}), None],
+        )
+        hooks = HookRunner(HookSettings(pre_tool="exit 1"))
+        d = ToolDispatcher(llm, "sid", tools=[tool], hooks=hooks)
+        result = await d.run_turn("run", "SYS")
+        handler.assert_not_awaited()
+        assert result.tools_executed == []
+        # The documented error payload is fed back to the model.
+        assert PRE_TOOL_BLOCKED_ERROR in llm.chat_messages[1]
+
+    async def test_pre_tool_env_and_stdin_from_dispatcher(self, tmp_path):
+        capture = tmp_path / "capture.txt"
+        handler = AsyncMock(return_value="ok")
+        tool = _ToolDef(name="grep", handler=handler, risk_level="low")
+        llm = _FakeLLMCore(
+            chat_texts=["", "done"],
+            raw_seq=[_tool_call_raw("grep", {"pattern": "x", "path": "."}), None],
+        )
+        hooks = HookRunner(
+            HookSettings(
+                pre_tool=(
+                    f'cat > "{capture}"; echo >> "{capture}"; '
+                    f'echo "$WAIRU_TOOL_NAME $WAIRU_TOOL_RISK" >> "{capture}"'
+                )
+            )
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool], hooks=hooks)
+        await d.run_turn("search", "SYS")
+        handler.assert_awaited_once()
+        lines = capture.read_text().splitlines()
+        assert json.loads(lines[0]) == {"pattern": "x", "path": "."}
+        assert lines[1] == "grep low"
+
+    async def test_post_tool_failure_does_not_break_turn(self):
+        handler = AsyncMock(return_value="ok")
+        tool = _ToolDef(name="grep", handler=handler)
+        llm = _FakeLLMCore(
+            chat_texts=["", "final"],
+            raw_seq=[_tool_call_raw("grep", {"pattern": "x"}), None],
+        )
+        hooks = HookRunner(HookSettings(post_tool="exit 7"))
+        d = ToolDispatcher(llm, "sid", tools=[tool], hooks=hooks)
+        result = await d.run_turn("search", "SYS")
+        assert result.response_text == "final"
+        assert result.tools_executed[0]["success"] is True
+
+    async def test_post_tool_receives_execution_summary(self, tmp_path):
+        capture = tmp_path / "capture.json"
+        handler = AsyncMock(return_value={"count": 2})
+        tool = _ToolDef(name="grep", handler=handler)
+        llm = _FakeLLMCore(
+            chat_texts=["", "final"],
+            raw_seq=[_tool_call_raw("grep", {"pattern": "x"}), None],
+        )
+        hooks = HookRunner(HookSettings(post_tool=f'cat > "{capture}"'))
+        d = ToolDispatcher(llm, "sid", tools=[tool], hooks=hooks)
+        await d.run_turn("search", "SYS")
+        payload = json.loads(capture.read_text())
+        assert payload["tool"] == "grep"
+        assert payload["success"] is True
+
+    async def test_no_hooks_configured_no_behavior_change(self):
+        handler = AsyncMock(return_value="ok")
+        tool = _ToolDef(name="grep", handler=handler)
+        llm = _FakeLLMCore(
+            chat_texts=["", "final"],
+            raw_seq=[_tool_call_raw("grep", {"pattern": "x"}), None],
+        )
+        d = ToolDispatcher(llm, "sid", tools=[tool])
+        result = await d.run_turn("search", "SYS")
+        handler.assert_awaited_once()
+        assert result.tools_executed[0]["success"] is True
+
+
+# =========================================================================
+# session_start wiring (REPL)
+# =========================================================================
+
+
+class TestSessionStartWiring:
+    """The REPL fires session_start exactly once per session init."""
+
+    async def test_repl_init_hooks_fires_once(self, tmp_path):
+        from wairu.repl.session import REPLSession
+
+        capture = tmp_path / "starts.log"
+        session = REPLSession.__new__(REPLSession)
+        session.session_id = "sess42"
+        session._config = {
+            "wairu": {"hooks": {"session_start": f'echo "$WAIRU_SESSION_ID" >> "{capture}"'}}
+        }
+        session._hook_runner = None
+        session._session_start_hook_fired = False
+
+        await session._init_hooks()
+        await session._init_hooks()  # re-init must not fire again
+        assert capture.read_text().splitlines() == ["sess42"]
+        assert session._hook_runner is not None
+
+    async def test_repl_init_hooks_disabled_by_default(self):
+        from wairu.repl.session import REPLSession
+
+        session = REPLSession.__new__(REPLSession)
+        session.session_id = "sess42"
+        session._config = {"wairu": {}}
+        session._hook_runner = "sentinel"
+        session._session_start_hook_fired = False
+
+        await session._init_hooks()
+        assert session._hook_runner is None
+
+
+# =========================================================================
+# Darwin engine wiring
+# =========================================================================
+
+
+def _darwin_session(hooks: Any) -> Any:
+    """Minimal AutonomousSession carrying only what the Darwin handler needs."""
+    from wairu.sessions.manager import AutonomousSession
+
+    session = AutonomousSession.__new__(AutonomousSession)
+    session._approved_tools = set()
+    session._hook_runner = hooks
+    session._darwin_pending_tool_approval = []
+    # SF-1: the bridged handler also consults the moderation guard (None here).
+    session._moderation_guard = None
+    # F7: the bridged handler also consults the persona allowlist (None here).
+    session._persona_profile = None
+    return session
+
+
+class TestDarwinHookWiring:
+    """The Darwin ToolManager handlers honor pre/post tool hooks too (F3)."""
+
+    async def test_pre_tool_block_prevents_execution(self):
+        handler = AsyncMock(return_value="never")
+        tool = _ToolDef(name="write_file", handler=handler)
+        session = _darwin_session(HookRunner(HookSettings(pre_tool="exit 1")))
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        with pytest.raises(RuntimeError, match=PRE_TOOL_BLOCKED_ERROR):
+            await darwin_handler(path="/tmp/x", content="x")
+        handler.assert_not_awaited()
+
+    async def test_pre_tool_allow_executes_and_post_tool_gets_summary(self, tmp_path):
+        capture = tmp_path / "capture.json"
+        handler = AsyncMock(return_value={"count": 2})
+        tool = _ToolDef(name="grep", handler=handler)
+        session = _darwin_session(
+            HookRunner(HookSettings(pre_tool="true", post_tool=f'cat > "{capture}"'))
+        )
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        result = await darwin_handler(pattern="x")
+        handler.assert_awaited_once()
+        assert result == {"count": 2}
+        payload = json.loads(capture.read_text())
+        assert payload["tool"] == "grep"
+        assert payload["success"] is True
+
+    async def test_post_tool_failure_is_non_fatal(self):
+        handler = AsyncMock(return_value="ok")
+        tool = _ToolDef(name="grep", handler=handler)
+        session = _darwin_session(HookRunner(HookSettings(post_tool="exit 7")))
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        assert await darwin_handler(pattern="x") == "ok"
+
+    async def test_no_hooks_no_behavior_change(self):
+        handler = AsyncMock(return_value="ok")
+        tool = _ToolDef(name="grep", handler=handler)
+        session = _darwin_session(None)
+        darwin_handler = session._make_darwin_tool_handler(tool)
+        assert await darwin_handler(pattern="x") == "ok"
+        handler.assert_awaited_once()

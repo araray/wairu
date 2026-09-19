@@ -51,11 +51,19 @@ class ToolDefinition:
         handler: The bound method that executes the tool.
         requires_approval: Whether HITL approval is needed before execution.
         risk_level: Risk classification -- ``"low"``, ``"medium"``, or ``"high"``.
+        idempotent: Whether re-executing the tool with the same arguments is
+            safe (no duplicated side effects).  Only idempotent tools are
+            retried on transient failures (R-1); the default is ``False`` so
+            side-effecting handlers are never silently re-executed.
         owasp: Optional OWASP category tags related to the tool's risk surface.
         permissions: Semantic capability permissions such as ``"read_fs"``.
         execution_target: Optional execution locality hint such as ``"local"``
             or ``"remote"``.
         tags: Additional tool-level discovery tags.
+        rune_id: Id of the runtime Grimoire rune this tool registered as
+            (W3, stamped by the
+            :class:`~wairu.plugins.rune_catalog.RuneCatalog`); ``None``
+            until cataloged or when rune registration is disabled.
     """
 
     name: str
@@ -64,10 +72,12 @@ class ToolDefinition:
     handler: Callable[..., Any]
     requires_approval: bool = False
     risk_level: str = "low"
+    idempotent: bool = False
     owasp: list[str] = field(default_factory=list)
     permissions: list[str] = field(default_factory=list)
     execution_target: str | None = None
     tags: list[str] = field(default_factory=list)
+    rune_id: str | None = None
 
 
 @dataclass
@@ -143,6 +153,7 @@ def tool(
     description: str,
     requires_approval: bool = False,
     risk_level: str = "low",
+    idempotent: bool = False,
     owasp: list[str] | None = None,
     permissions: list[str] | None = None,
     execution_target: str | None = None,
@@ -159,6 +170,9 @@ def tool(
         description: Tool description shown to the agent.
         requires_approval: Whether HITL approval is needed.
         risk_level: Risk level -- ``"low"``, ``"medium"``, or ``"high"``.
+        idempotent: Whether the tool is safe to re-execute on transient
+            failures (read-only / no duplicated side effects).  Defaults to
+            ``False``: non-idempotent tools are never retried.
         owasp: Optional OWASP category tags related to the tool's risk surface.
         permissions: Semantic capability permissions such as ``"read_fs"``.
         execution_target: Optional execution locality hint such as ``"local"``
@@ -215,6 +229,7 @@ def tool(
             handler=func,
             requires_approval=requires_approval,
             risk_level=risk_level,
+            idempotent=idempotent,
             owasp=list(owasp or []),
             permissions=list(permissions or []),
             execution_target=execution_target,
@@ -409,10 +424,16 @@ class WairuPlugin(ABC):
     async def get_commands(self) -> dict[str, Any]:
         """Get REPL commands provided by this plugin.
 
-        Override to register custom REPL commands.
+        Override to register custom REPL commands.  Consumed at REPL init by
+        :meth:`wairu.repl.commands.REPLCommandHandler.register_plugin_commands`.
 
         Returns:
-            Dictionary mapping command names to handler callables.
+            Dictionary mapping command names (without the leading ``/``) to
+            either a handler callable (sync or async, taking ``(args)`` or
+            ``(session, args)``; returning exactly ``False`` exits the REPL)
+            or a full :class:`wairu.repl.commands.CommandSpec` for aliases
+            and help text.  Names that collide with existing commands are
+            skipped with a warning — builtins always win.
         """
         return {}
 

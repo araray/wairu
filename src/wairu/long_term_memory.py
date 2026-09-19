@@ -1,0 +1,484 @@
+# src/wairu/long_term_memory.py
+"""
+Long-term memory (F6) — opt-in cross-session memory backed by semantiscan.
+
+Wairu's long-term memory is a thin, namespace-scoped facade over semantiscan's
+four-tier :class:`~semantiscan.memory.service.MemoryService`, obtained via
+``SemantiscanAPI.from_llmcore(llmcore, auto_memory=True)`` (the canonical
+construction path — S-1).  Everything here is **opt-in and conservative**:
+
+* Disabled by default (``[wairu.memory] long_term = false``).  When disabled
+  or when semantiscan is not installed, no tools are advertised, nothing is
+  written, and no context is injected.
+* All failures degrade silently (debug/warning logs) — long-term memory must
+  never break a session.
+
+Config (``[wairu.memory]``)::
+
+    long_term = false      # master switch for cross-session memory
+    namespace = "wairu"    # memory scope; "auto" = current directory name
+    recall_top_k = 3       # memories injected per turn/iteration
+    [wairu.memory.metastore]           # passthrough to semantiscan's factory
+    # backend = "sqlite"               # or "postgres"
+    # sqlite_path = "~/.llmcore/metastore.db"
+    [wairu.memory.memory]              # optional MemoryService tuning passthrough
+
+Memories are stored with ``tenant_id="wairu"`` and ``workspace_id=<namespace>``
+so wairu's memories live in their own vector collections
+(``mem_wairu_<namespace>``) and never mix with other semantiscan users.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+#: Fixed tenant for all wairu-owned memories (isolates wairu's collections).
+MEMORY_TENANT = "wairu"
+
+#: Default number of memories recalled per turn/iteration.
+DEFAULT_RECALL_TOP_K = 3
+
+#: Cap on stored memory text (keeps episodes/prompt injection bounded).
+MAX_MEMORY_TEXT_CHARS = 4000
+
+#: Cap on each memory line rendered into the context block.
+_RECALL_LINE_CHARS = 400
+
+_NAMESPACE_SAFE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _sanitize_namespace(value: str) -> str:
+    """Normalize a namespace to a collection-safe slug (fallback: ``wairu``)."""
+    slug = _NAMESPACE_SAFE.sub("_", str(value).strip().lower()).strip("_")
+    return slug[:48] or "wairu"
+
+
+@dataclass(frozen=True)
+class LongTermMemoryConfig:
+    """Parsed ``[wairu.memory]`` section (missing section → all defaults)."""
+
+    enabled: bool = False
+    namespace: str = "wairu"
+    recall_top_k: int = DEFAULT_RECALL_TOP_K
+    metastore: dict[str, Any] = field(default_factory=dict)
+    memory: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_section(cls, section: Any) -> "LongTermMemoryConfig":
+        """Build from a raw ``[wairu.memory]`` section dict (tolerant)."""
+        if not isinstance(section, dict):
+            return cls()
+        try:
+            top_k = max(1, int(section.get("recall_top_k", DEFAULT_RECALL_TOP_K)))
+        except (TypeError, ValueError):
+            top_k = DEFAULT_RECALL_TOP_K
+        metastore = section.get("metastore")
+        memory = section.get("memory")
+        return cls(
+            enabled=bool(section.get("long_term", False)),
+            namespace=str(section.get("namespace", "wairu") or "wairu"),
+            recall_top_k=top_k,
+            metastore=dict(metastore) if isinstance(metastore, dict) else {},
+            memory=dict(memory) if isinstance(memory, dict) else {},
+        )
+
+    def resolved_namespace(self) -> str:
+        """The effective workspace namespace (``"auto"`` → cwd name)."""
+        name = self.namespace.strip()
+        if name.lower() in ("auto", "per-project", "per_project"):
+            try:
+                name = Path.cwd().name
+            except Exception:
+                name = "wairu"
+        return _sanitize_namespace(name or "wairu")
+
+    def semantiscan_config(self) -> dict[str, Any] | None:
+        """Config dict passed through to ``SemantiscanAPI.from_llmcore``."""
+        config: dict[str, Any] = {}
+        if self.metastore:
+            config["metastore"] = dict(self.metastore)
+        if self.memory:
+            config["memory"] = dict(self.memory)
+        return config or None
+
+
+def load_long_term_memory_config(config_path: Any = None) -> LongTermMemoryConfig:
+    """Load ``[wairu.memory]`` from the packaged default + user/explicit config.
+
+    Mirrors the runtime-config resolution used elsewhere (packaged default
+    config overlaid with ``config_path`` or ``~/.config/wairu/config.toml``).
+    Best-effort: any failure returns the disabled default config.
+    """
+    try:
+        try:
+            import tomllib
+        except ImportError:  # pragma: no cover - Python < 3.11
+            import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+
+        from wairu.config import get_user_config_path, load_default_config
+
+        config = load_default_config()
+        path = Path(config_path) if config_path else get_user_config_path()
+        if path.exists():
+            with path.open("rb") as file:
+                overlay = tomllib.load(file)
+            wairu_overlay = overlay.get("wairu")
+            if isinstance(wairu_overlay, dict) and isinstance(config.get("wairu"), dict):
+                merged = dict(config["wairu"])
+                merged.update(wairu_overlay)
+                config["wairu"] = merged
+            elif isinstance(wairu_overlay, dict):
+                config["wairu"] = wairu_overlay
+        wairu_section = config.get("wairu", {})
+        section = wairu_section.get("memory", {}) if isinstance(wairu_section, dict) else {}
+        return LongTermMemoryConfig.from_section(section)
+    except Exception as e:
+        logger.debug("Long-term memory config load failed (disabled): %s", e)
+        return LongTermMemoryConfig()
+
+
+class LongTermMemory:
+    """Namespace-scoped facade over a semantiscan ``MemoryService``.
+
+    Args:
+        service: A semantiscan ``MemoryService`` (or a compatible fake in
+            tests) exposing ``add`` / ``search`` / ``get`` / ``forget``.
+        namespace: Workspace scope for every read and write.
+        api: Optional owning ``SemantiscanAPI`` — closed by :meth:`close`.
+        recall_top_k: Default number of memories for pre-turn recall
+            injection (``[wairu.memory] recall_top_k``).
+    """
+
+    def __init__(
+        self,
+        service: Any,
+        *,
+        namespace: str = "wairu",
+        api: Any = None,
+        recall_top_k: int = DEFAULT_RECALL_TOP_K,
+    ) -> None:
+        self._service = service
+        self._api = api
+        self.namespace = _sanitize_namespace(namespace)
+        self.recall_top_k = max(1, int(recall_top_k))
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+
+    @classmethod
+    async def from_llmcore(
+        cls,
+        llmcore: Any,
+        config: LongTermMemoryConfig,
+    ) -> "LongTermMemory | None":
+        """Build from an initialised LLMCore instance (canonical S-1 path).
+
+        Returns ``None`` (never raises) when disabled, semantiscan is
+        missing, or the MemoryService cannot be built.
+        """
+        if llmcore is None or not config.enabled:
+            return None
+        try:
+            from semantiscan.api import SemantiscanAPI
+        except ImportError:
+            logger.debug("Long-term memory unavailable: semantiscan is not installed")
+            return None
+        try:
+            api = SemantiscanAPI.from_llmcore(
+                llmcore,
+                auto_memory=True,
+                config=config.semantiscan_config(),
+            )
+        except Exception as e:
+            logger.warning("Long-term memory disabled: SemantiscanAPI build failed: %s", e)
+            return None
+        service = getattr(api, "_memory_service", None)
+        if service is None:
+            logger.warning("Long-term memory disabled: MemoryService could not be auto-built")
+            try:
+                await api.close()
+            except Exception as e:  # pragma: no cover - defensive
+                logger.debug("SemantiscanAPI close failed: %s", e)
+            return None
+        return cls(
+            service,
+            namespace=config.resolved_namespace(),
+            api=api,
+            recall_top_k=config.recall_top_k,
+        )
+
+    # ------------------------------------------------------------------
+    # Operations
+    # ------------------------------------------------------------------
+
+    async def store(
+        self,
+        text: str,
+        *,
+        tags: list[str] | None = None,
+        importance: float | None = None,
+        tier: str = "semantic",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist one memory item; returns ``{"id", "stored"}``."""
+        from semantiscan.memory.models import MemoryItem, MemoryKind, MemorySource, MemoryTier
+
+        body = str(text or "").strip()
+        if not body:
+            return {"error": "memory text must be a non-empty string", "stored": False}
+        if importance is not None:
+            importance = min(1.0, max(0.0, float(importance)))
+        item = MemoryItem(
+            text=body[:MAX_MEMORY_TEXT_CHARS],
+            kind=MemoryKind.LONG_TERM,
+            tier=MemoryTier(tier.lower()) if isinstance(tier, str) else tier,
+            source=MemorySource.AGENT,
+            tags=list(tags or []),
+            importance=importance if importance is not None else 0.5,
+            session_id=session_id,
+            tenant_id=MEMORY_TENANT,
+            workspace_id=self.namespace,
+        )
+        stored = await self._service.add(item)
+        return {
+            "id": getattr(stored, "entity_id", None) or getattr(stored, "id", ""),
+            "stored": True,
+            "tier": str(getattr(stored, "tier", tier)),
+            "namespace": self.namespace,
+        }
+
+    async def recall(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+        """Semantic search scoped to this namespace; list of plain dicts."""
+        from semantiscan.memory.models import MemoryQuery
+
+        text = str(query or "").strip()
+        if not text:
+            return []
+        response = await self._service.search(
+            MemoryQuery(
+                text=text,
+                limit=max(1, int(top_k)),
+                tenant_id=MEMORY_TENANT,
+                workspace_id=self.namespace,
+            )
+        )
+        results = getattr(response, "results", None) or []
+        recalled: list[dict[str, Any]] = []
+        for result in results:
+            item = getattr(result, "item", None)
+            if item is None:
+                continue
+            entry = self._item_to_dict(item)
+            entry["score"] = round(float(getattr(result, "score", 0.0)), 4)
+            recalled.append(entry)
+        return recalled
+
+    async def recent(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Most recently created memories in this namespace (newest first).
+
+        Namespace scoping filters on the canonical natural-key prefix
+        (``memory_item://{tenant}/{workspace}/``) because semantiscan's
+        hydration does not restore tenant/workspace onto the item; stores
+        that return no natural key fall back to the item-level fields.
+        """
+        limit = max(1, int(limit))
+        meta = getattr(self._service, "meta_store", None)
+        if meta is None:
+            return []
+        prefix = f"memory_item://{MEMORY_TENANT}/{self.namespace}/"
+        entities = await meta.search_entities(
+            entity_type="memory_item", text=prefix, limit=limit * 5
+        )
+        items = []
+        for entity in entities or []:
+            entity_id = entity.get("entity_id") if isinstance(entity, dict) else None
+            if not entity_id:
+                continue
+            natural_key = str(entity.get("natural_key") or "")
+            if natural_key and not natural_key.startswith(prefix):
+                continue
+            item = await self._service.get(entity_id)
+            if item is None:
+                continue
+            metadata = getattr(item, "metadata", None) or {}
+            if metadata.get("tombstoned"):
+                continue
+            if not natural_key:
+                # Fallback scoping for stores without natural keys (fakes).
+                if getattr(item, "tenant_id", None) != MEMORY_TENANT:
+                    continue
+                if getattr(item, "workspace_id", None) != self.namespace:
+                    continue
+            items.append(item)
+        items.sort(key=lambda i: str(getattr(i, "created_at", "") or ""), reverse=True)
+        return [self._item_to_dict(item) for item in items[:limit]]
+
+    async def forget(self, entity_id: str, *, hard: bool = False) -> bool:
+        """Tombstone (or hard-delete) one memory item by id."""
+        return bool(await self._service.forget(str(entity_id), hard=hard))
+
+    async def close(self) -> None:
+        """Release backend resources (owning API facade or bare service)."""
+        target = self._api if self._api is not None else self._service
+        close = getattr(target, "close", None)
+        if callable(close):
+            try:
+                await close()
+            except Exception as e:
+                logger.debug("Long-term memory close failed: %s", e)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _item_to_dict(item: Any) -> dict[str, Any]:
+        """Flatten a MemoryItem to the JSON-safe dict surfaced to tools/UI."""
+        created_at = getattr(item, "created_at", None)
+        tier = getattr(item, "tier", "")
+        return {
+            "id": getattr(item, "entity_id", None) or getattr(item, "id", ""),
+            "text": str(getattr(item, "text", "") or ""),
+            "tags": list(getattr(item, "tags", None) or []),
+            "tier": str(getattr(tier, "value", tier) or ""),
+            "importance": float(getattr(item, "importance", 0.5) or 0.0),
+            "session_id": getattr(item, "session_id", None),
+            "created_at": (
+                created_at.isoformat() if hasattr(created_at, "isoformat") else created_at
+            ),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Session integration helpers
+# ---------------------------------------------------------------------------
+
+
+async def long_term_memory_from_registry(plugin_registry: Any) -> LongTermMemory | None:
+    """Fetch the session-shared :class:`LongTermMemory` from the memory plugin.
+
+    The built-in memory plugin owns the (lazily built) service for the
+    session; REPL and fly seams share it through this helper.  Returns
+    ``None`` (never raises) when the plugin is missing, long-term memory is
+    disabled, or the build failed.
+    """
+    if plugin_registry is None:
+        return None
+    try:
+        plugin = plugin_registry.get("memory")
+    except Exception:
+        return None
+    getter = getattr(plugin, "get_long_term_memory", None)
+    if not callable(getter):
+        return None
+    try:
+        return await getter()
+    except Exception as e:
+        logger.debug("Long-term memory unavailable via plugin registry: %s", e)
+        return None
+
+
+def format_recall_block(memories: list[dict[str, Any]]) -> str:
+    """Render recalled memories as a delimited system-prompt section.
+
+    Empty input → empty string (nothing is injected).
+    """
+    if not memories:
+        return ""
+    lines = [
+        "--- Long-term memory (recalled) ---",
+        "Relevant memories from previous sessions. They may be stale — verify "
+        "against the current state before relying on them.",
+    ]
+    for memory in memories:
+        text = " ".join(str(memory.get("text", "")).split())
+        if not text:
+            continue
+        if len(text) > _RECALL_LINE_CHARS:
+            text = text[: _RECALL_LINE_CHARS - 1] + "…"
+        lines.append(f"- {text}")
+    if len(lines) == 2:
+        return ""
+    lines.append("--- End long-term memory ---")
+    return "\n".join(lines)
+
+
+def build_episode_text(
+    *,
+    goal: str,
+    outcome: str,
+    tools_used: list[str] | None = None,
+    session_id: str = "",
+    turn_count: int = 0,
+) -> str:
+    """Compose the structured episodic-memory text for one finished session.
+
+    MVP: plain structured concatenation — no LLM summarization.
+    """
+    goal_line = " ".join(str(goal or "").split())[:500] or "(no goal recorded)"
+    outcome_line = " ".join(str(outcome or "").split())[:700] or "(no outcome recorded)"
+    parts = [
+        f"Session episode {session_id or 'unknown'} ({max(0, int(turn_count))} turn(s)).",
+        f"Goal: {goal_line}",
+        f"Outcome: {outcome_line}",
+    ]
+    names = sorted({str(name) for name in (tools_used or []) if str(name).strip()})
+    if names:
+        parts.append(f"Tools used: {', '.join(names)}")
+    return "\n".join(parts)
+
+
+async def capture_episode(
+    memory: LongTermMemory | None,
+    *,
+    goal: str,
+    outcome: str,
+    tools_used: list[str] | None = None,
+    session_id: str = "",
+    turn_count: int = 0,
+) -> bool:
+    """Store one episodic memory for a finished session (guarded, silent).
+
+    Guards: long-term memory available AND the session had at least one
+    real turn.  Returns ``True`` only when an episode was stored.
+    """
+    if memory is None or turn_count < 1:
+        return False
+    try:
+        text = build_episode_text(
+            goal=goal,
+            outcome=outcome,
+            tools_used=tools_used,
+            session_id=session_id,
+            turn_count=turn_count,
+        )
+        result = await memory.store(
+            text,
+            tags=["episode", "session"],
+            tier="episodic",
+            session_id=session_id or None,
+        )
+        return bool(result.get("stored"))
+    except Exception as e:
+        logger.debug("Episodic memory capture failed: %s", e)
+        return False
+
+
+__all__ = [
+    "DEFAULT_RECALL_TOP_K",
+    "MEMORY_TENANT",
+    "LongTermMemory",
+    "LongTermMemoryConfig",
+    "build_episode_text",
+    "capture_episode",
+    "format_recall_block",
+    "load_long_term_memory_config",
+    "long_term_memory_from_registry",
+]

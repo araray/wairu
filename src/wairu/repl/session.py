@@ -13,7 +13,10 @@ the Darwin cognitive cycle. It handles:
 This is the core of Wairu's interactive mode.
 """
 
+import asyncio
+import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,15 +29,109 @@ from rich.console import Console
 
 from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
+
+# W1: token detectors come from the single source of truth in
+# wairu.sessions.signals (the same constants the wairu-core spells receive
+# as conjure variables), so prompts and parsers cannot drift.
+from wairu.sessions import signals as _signals
+from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.tool_dispatch import ToolDispatcher, tool_role_mode_from_config
 from wairu.tui.components import (
-    ThinkingSpinner,
+    StreamRenderer,
+    create_diff_panel,
+    create_todo_panel,
     display_assistant_message,
     display_error,
     display_system_message,
+    format_darwin_stream_line,
+    format_tool_activity_line,
 )
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+# Display cleanup for model output shown in the REPL.  Reasoning models
+# (e.g. qwen3) emit <think>…</think> blocks, and the tool-results feedback
+# turn instructs the agent to emit control tokens (GOAL_COMPLETE /
+# NEEDS_ESCALATION) that the model then echoes.  None of that is the answer —
+# strip it from what the user sees (the dispatcher keeps the raw text for
+# fly's completion detection).
+_THINK_BLOCK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.IGNORECASE | re.DOTALL)
+_THINK_TAG_RE = re.compile(r"</?think(?:ing)?>", re.IGNORECASE)
+_GOAL_COMPLETE_RE = _signals.token_regex(_signals.GOAL_COMPLETE)
+_NEEDS_MARKER_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:{_signals.NEEDS_ESCALATION}|{_signals.NEEDS_CLARIFICATION})\s*:?\s*",
+    re.IGNORECASE,
+)
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def _as_bool(value: Any, *, default: bool) -> bool:
+    """Coerce a config value (bool / "true"/"false" / 1/0) to bool."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def clean_assistant_text(text: Optional[str]) -> str:
+    """Strip reasoning blocks and control tokens from a displayed reply.
+
+    Removes ``<think>…</think>`` reasoning, stray think tags, the
+    ``GOAL_COMPLETE`` completion token, and ``NEEDS_ESCALATION`` /
+    ``NEEDS_CLARIFICATION`` markers (keeping any trailing question text), then
+    collapses the blank lines left behind.  When cleaning empties the text
+    (the model returned ONLY reasoning and/or a bare completion token, with no
+    real answer) it returns a plain notice — never the raw ``<think>`` internals
+    or a lone ``GOAL_COMPLETE``.
+    """
+    if not text:
+        return text or ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _THINK_TAG_RE.sub("", cleaned)
+    cleaned = _GOAL_COMPLETE_RE.sub("", cleaned)
+    cleaned = _NEEDS_MARKER_RE.sub("", cleaned)
+    cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned).strip()
+    if cleaned:
+        return cleaned
+    return (
+        "(The model finished without giving an answer — it returned only "
+        "internal reasoning or a completion signal. Try rephrasing the request.)"
+    )
+
+
+#: The runtime engine choices exposed by ``--engine`` / ``/engine`` (task).
+#:
+#: * ``lite``   — every turn uses the default ToolDispatcher path (Darwin OFF).
+#: * ``darwin`` — every turn is forced through the F4 streaming Darwin engine.
+#: * ``auto``   — the F5 router decides per turn (COMPLEX → darwin, else lite);
+#:   the historical ``[wairu.darwin] repl_routing`` behaviour, now switchable.
+VALID_ENGINES: tuple[str, ...] = ("lite", "darwin", "auto")
+
+
+def normalize_engine(value: Optional[str]) -> Optional[str]:
+    """Return a validated lower-cased engine name, or ``None`` when invalid/empty.
+
+    Used by both the ``--engine`` CLI flag and the ``/engine`` command so the
+    two share one parse/validation rule.
+    """
+    if value is None:
+        return None
+    candidate = value.strip().lower()
+    return candidate if candidate in VALID_ENGINES else None
+
+
+def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge TOML config dictionaries."""
+    merged = dict(base)
+    for key, value in override.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _merge_config(existing, value)
+        else:
+            merged[key] = value
+    return merged
 
 
 class REPLSession:
@@ -50,6 +147,17 @@ class REPLSession:
         model: Model override
         session_id: Existing session ID to resume
         enable_tui: Enable rich TUI features
+        explicit_model: True when the user explicitly pinned a provider/model
+            on the CLI — the F5 smart router then never routes (the /model
+            auto command can still opt back in at runtime).
+        router_enabled: F5 router enabled-state override: ``True`` when the
+            user passed ``--model auto``; ``None`` (default) defers to the
+            ``[wairu.router] enabled`` config key.
+        engine: Runtime engine to START in — ``lite`` (default), ``darwin``,
+            or ``auto``.  ``None`` defers to the config default (``auto`` when
+            ``[wairu.darwin] repl_routing`` is on, else ``lite``); an invalid
+            value is ignored (deferred to the config default).  Switchable at
+            runtime with the ``/engine`` command.
     """
 
     def __init__(
@@ -59,27 +167,116 @@ class REPLSession:
         model: Optional[str] = None,
         session_id: Optional[str] = None,
         enable_tui: bool = True,
+        explicit_model: bool = False,
+        router_enabled: Optional[bool] = None,
+        persona: Optional[str] = None,
+        engine: Optional[str] = None,
     ):
         self.config_path = config_path
         self.provider = provider
         self.model = model
+        # F5 smart router: built in initialize() from [wairu.router] +
+        # [wairu.model_tiers]; None until then (or on any build failure).
+        self._router: Optional[Any] = None
+        self._explicit_model = explicit_model
+        self._router_enabled_override = router_enabled
+        # F7: persona requested on the CLI (--persona); falls back to
+        # [wairu.persona] default when None.  Resolved + applied in
+        # initialize(); switchable at runtime via /persona.
+        self._persona_cli = persona
+        self._active_persona: Optional[Any] = None
+        # True when an active persona's prompt overlay still needs to reach
+        # the model (set on apply; consumed on the next turn — via the system
+        # prompt on the first turn, else ridden on the user message).
+        self._persona_overlay_pending = False
         self.session_id = session_id or str(uuid.uuid4())[:8]
+        # llmcore chat session id — the source of truth for transcripts
+        # (PR-2).  Defaults to the wairu session id; on resume it is
+        # re-attached from the persisted value so both runs append to the
+        # SAME llmcore session instead of forking a parallel one.
+        self.llmcore_session_id: str = self.session_id
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
         self._llmcore: Optional[Any] = None  # LLMCore instance (handles confy config)
         self._config: Optional[Any] = None
-        self._cognitive_cycle: Optional[Any] = None
         self._agent_state: Optional[Any] = None
         self._goal_manager: Optional[Any] = None
         self._command_handler: Optional[REPLCommandHandler] = None
         self._prompt_session: Optional[PromptSession] = None
+        self._plugin_registry: Optional[Any] = None
+        self._tool_dispatcher: Optional[ToolDispatcher] = None
+        # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
+        # lazily on first dispatcher turn and closed in cleanup().
+        self._mcp_sources: list[Any] = []
+        # F8: Grimoire rune tool sources ([wairu.grimoire.skills]); loaded
+        # lazily on first dispatcher turn and closed in cleanup(). Also the
+        # optional Grimoire facade + procedural selector for /skills and the
+        # one-line skill suggestion hint (all default OFF).
+        self._grimoire_sources: list[Any] = []
+        self._grimoire: Optional[Any] = None
+        self._grimoire_procedural_selector: Optional[Any] = None
+        # W0: shared Grimoire control-plane runtime (llmcore-builtin <
+        # wairu-core < user); built fail-loud in _load_config and handed to
+        # LLMCore.create.  Owns the REPL's spell renders.
+        self._grimoire_runtime: Optional[Any] = None
+        # W3: session RuneCatalog (single tool path) — plugin tools register
+        # once as runes; both engines read its policy.
+        self._rune_catalog: Optional[Any] = None
+        # F2: live renderer for the turn currently streaming (if any); the
+        # dispatcher's on_token/on_tool_activity callbacks route to it.
+        self._stream_renderer: Optional[StreamRenderer] = None
+        # F2 "Full": optional full-screen (Textual) TUI bridge.  Default
+        # ``None`` keeps the terminal REPL byte-for-byte unchanged.  When the
+        # Textual app installs a bridge via :meth:`attach_ui`, the streaming
+        # token / tool-activity / approval / final-message / usage / todo /
+        # darwin-line paths route into its widgets instead of the rich console
+        # and the transient ``StreamRenderer`` is suppressed.
+        self._ui: Optional[Any] = None
+        # F3: project context (WAIRU.md) block, computed once at session
+        # start and appended to every system prompt.
+        self._project_context_block: str = ""
+        # F3: pre-image snapshot store backing /undo (set with the
+        # dispatcher; None when tool calling is unavailable).
+        self._undo_manager: Optional[Any] = None
+        # F3: [wairu.hooks] runner (None = hooks disabled, the default).
+        self._hook_runner: Optional[Any] = None
+        self._session_start_hook_fired = False
+        # F12: [wairu.budget] warn-once watcher (None = off, the default).
+        self._budget_watcher: Optional[Any] = None
+        # SF-1: [wairu.moderation] guard (None = disabled, the default).
+        self._moderation_guard: Optional[Any] = None
+        # F4: lazy Darwin manager for COMPLEX-turn routing ([wairu.darwin]
+        # repl_routing=false default — the manager is only built when the
+        # gate is on AND a complex turn arrives).
+        self._darwin_manager: Optional[Any] = None
+        self._darwin_unavailable = False
+        # Runtime engine toggle (task): explicit runtime override of the
+        # per-turn engine.  ``None`` = defer to the config default (see
+        # ``active_engine``); a concrete value is set by ``--engine`` at
+        # startup or the ``/engine`` command mid-session, and then wins over
+        # config.  An invalid ``--engine`` value normalises to ``None``.
+        self._engine_override: Optional[str] = normalize_engine(engine)
+        # F12: images staged by /image, attached to the NEXT turn's first
+        # chat via the inline_images convention, then cleared. Empty = none.
+        self._pending_attachments: list[dict[str, Any]] = []
 
         # Session state
         self._initialized = False
         self._running = False
         self._turn_count = 0
         self._tokens_used = 0
+        # S-3: correlation id of each turn this run (turn number → id);
+        # read back by /cost for per-turn attribution.
+        self._turn_correlation_ids: dict[int, str] = {}
+        # F6: tool names used this run (for the episodic memory) and the
+        # once-only guard for session-end capture.
+        self._tools_used: set[str] = set()
+        self._episode_captured = False
+        self._started_at = datetime.now(timezone.utc).isoformat()
+        # Conversation turns for this run; on resume, seeded from the
+        # llmcore session so /history shows restored turns.
+        self._transcript: list[dict[str, Any]] = []
 
         # Data directory
         self._data_dir = Path.home() / ".local" / "share" / "wairu"
@@ -91,8 +288,8 @@ class REPLSession:
         Initialize the REPL session.
 
         Loads configuration, initializes llmcore components, and sets up
-        the cognitive cycle. If a session_id was provided, attempts to
-        restore that session.
+        plugins and the tool dispatcher. If a session_id was provided,
+        attempts to restore that session.
         """
         if self._initialized:
             return
@@ -105,21 +302,59 @@ class REPLSession:
         # Load configuration
         await self._load_config()
 
+        # Runtime engine toggle (task): resolve the concrete startup engine now
+        # that config is loaded.  ``--engine`` (if valid) already pinned the
+        # override in __init__; otherwise fall back to the config default
+        # (``[wairu.darwin] repl_routing`` → auto, else lite) so /engine and the
+        # status line report a concrete value.  Runtime /engine still overrides.
+        if self._engine_override is None:
+            self._engine_override = self._config_default_engine()
+
+        # F3: load the project context (WAIRU.md) once for this session.
+        self._project_context_block = self._build_project_context_block()
+
+        # F5: smart router (heuristic classification → model tier).
+        self._router = self._build_router()
+
+        # F3: [wairu.hooks] — build the runner and fire session_start once.
+        await self._init_hooks()
+
+        # F12: [wairu.budget] warn thresholds (missing/zero → disabled).
+        self._budget_watcher = self._build_budget_watcher()
+
+        # Restore an existing session BEFORE wiring the dispatcher so it
+        # attaches to the recorded llmcore session id (PR-2).
+        if await self._session_exists(self.session_id):
+            await self._restore_session()
+
         # Initialize llmcore components
         await self._init_llmcore()
 
-        # Initialize command handler
+        # Initialize plugins + tool dispatcher (enables tool calling in REPL)
+        await self._init_plugins_and_dispatcher()
+
+        # Initialize command handler (builtin commands + plugin-contributed
+        # commands via the WairuPlugin.get_commands() hook, F2).
         self._command_handler = REPLCommandHandler(self)
+        if self._plugin_registry is not None:
+            try:
+                added = await self._command_handler.register_plugin_commands(
+                    self._plugin_registry
+                )
+                if added:
+                    logger.info("Registered %d plugin REPL command(s)", added)
+            except Exception as e:
+                logger.warning(f"Plugin command registration skipped: {e}")
+
+        # F7: resolve + apply the CLI --persona (or the [wairu.persona]
+        # default). Off by default; a bad name warns and leaves no persona.
+        self._apply_initial_persona()
 
         # Initialize prompt toolkit session
         self._prompt_session = PromptSession(
             history=FileHistory(str(self._history_file)),
             auto_suggest=AutoSuggestFromHistory(),
         )
-
-        # Try to restore existing session
-        if await self._session_exists(self.session_id):
-            await self._restore_session()
 
         self._initialized = True
         logger.info("REPL session initialized")
@@ -136,7 +371,14 @@ class REPLSession:
 
         self._running = True
 
-        console.print("\n[dim]Type /help for commands, or just chat![/dim]\n")
+        console.print("\n[dim]Type /help for commands, or just chat![/dim]")
+        # Subtle note when a non-default engine is active (task): lite is the
+        # default and stays silent so the standard REPL banner is unchanged.
+        if self.active_engine != "lite":
+            console.print(
+                f"[dim]Engine: {self.active_engine} — /engine to switch[/dim]"
+            )
+        console.print()
 
         while self._running:
             try:
@@ -183,6 +425,46 @@ class REPLSession:
         # Regular conversation - send to agent
         await self._chat(user_input)
 
+    def stage_image_attachment(self, path: str) -> dict[str, Any]:
+        """Stage a local image for the next turn (F12, used by ``/image``).
+
+        Loads and base64-encodes the image now (surfacing bad paths / oversize
+        files immediately) and queues it; the next chat turn attaches it via
+        the ``inline_images`` convention and then clears the queue.
+
+        Args:
+            path: Path to a local image file.
+
+        Returns:
+            ``{"path", "media_type", "count"}`` describing the staged image
+            and how many images are now queued for the next turn.
+
+        Raises:
+            FileNotFoundError / ValueError: Propagated from image loading.
+        """
+        from wairu.plugins.builtin.media import load_inline_image
+
+        image = load_inline_image(path)
+        self._pending_attachments.append(image)
+        return {
+            "path": path,
+            "media_type": image["media_type"],
+            "count": len(self._pending_attachments),
+        }
+
+    def attach_ui(self, ui: Optional[Any]) -> None:
+        """Install (or clear) a full-screen TUI bridge (F2 "Full").
+
+        The bridge receives this session's streaming events instead of the
+        rich console:  ``token(delta)``, ``tool_activity(name, args, status)``,
+        ``async approve(tool_def, args, context) -> bool``,
+        ``assistant_message(text)``, ``error(text)``, ``usage(footer)``,
+        ``todos(items)`` and ``system(markup)``.  Passing ``None`` restores the
+        default terminal behavior.  Opt-in and separate from ``enable_tui``
+        (which still controls whether streaming callbacks are wired at all).
+        """
+        self._ui = ui
+
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
         try:
@@ -198,48 +480,158 @@ class REPLSession:
         Send a message through the cognitive cycle.
 
         This is the main interaction path with the Darwin agent.
+
+        With TUI enabled, a :class:`StreamRenderer` (F2) shows a thinking
+        spinner and then renders streamed tokens incrementally; tool calls
+        print one-line activity entries as they execute.  The final message
+        is always printed permanently after the live region clears, so
+        transcript output is identical whether or not streaming happened.
         """
         self._turn_count += 1
+        self._record_turn("user", message)
 
-        # Show thinking indicator if TUI enabled
-        if self.enable_tui:
-            spinner = ThinkingSpinner()
+        # F8: one-line Grimoire skill/recipe hint matched to this turn's intent
+        # (no-op unless [wairu.grimoire.skills] is enabled). Planning hint only.
+        await self._maybe_show_skill_suggestion(message)
+
+        # F5: route this turn to a model tier (no-op unless enabled AND the
+        # decision differs from the current model). Prints a subtle note.
+        route = self._maybe_route(message)
+
+        # Live thinking/streaming indicator if TUI enabled (F2).  The Textual
+        # bridge (F2 "Full") owns its own live region, so the rich
+        # ``StreamRenderer`` is suppressed when a bridge is attached — tokens
+        # still stream, but into the bridge's widgets (see ``_on_stream_token``).
+        renderer: Optional[StreamRenderer] = None
+        if self.enable_tui and self._ui is None:
+            renderer = StreamRenderer()
+            self._stream_renderer = renderer
+            renderer.start()
 
         try:
-            if self.enable_tui:
-                spinner.start()
+            # S-3: scope this turn under ONE correlation id so events and
+            # cost records emitted anywhere inside it (llmcore, semantiscan,
+            # tool execution) can be attributed back to the turn.  No-op on
+            # environments without llmcore.shared_events.
+            correlation_id = f"repl-{self.session_id}-t{self._turn_count}"
+            self._turn_correlation_ids[self._turn_count] = correlation_id
+            with correlation_scope(correlation_id):
+                # Run cognitive cycle iteration
+                response = await self._run_cognitive_cycle(message, route=route)
 
-            # Run cognitive cycle iteration
-            response = await self._run_cognitive_cycle(message)
-
-            if self.enable_tui:
-                spinner.stop()
+            if renderer is not None:
+                renderer.stop()
 
             # Display response
             if response:
-                display_assistant_message(response)
+                if self._ui is not None:
+                    self._ui.assistant_message(response)
+                else:
+                    display_assistant_message(response)
+                self._record_turn("assistant", response)
+
+            # F12: dim per-turn usage footer + one-shot budget warnings.
+            self._show_usage_footer()
+
+            # F2: compact plan panel when the todos plugin holds items.
+            await self._maybe_show_todo_panel()
 
         except Exception as e:
-            if self.enable_tui:
-                spinner.stop()
-            display_error(f"Agent error: {e}")
+            if renderer is not None:
+                renderer.stop()
+            if self._ui is not None:
+                self._ui.error(f"Agent error: {e}")
+            else:
+                display_error(f"Agent error: {e}")
             logger.exception("Error in cognitive cycle")
+        finally:
+            self._stream_renderer = None
 
-    async def _run_cognitive_cycle(self, user_message: str) -> str:
+    async def _run_cognitive_cycle(self, user_message: str, route: Optional[Any] = None) -> str:
         """
         Run one iteration of the cognitive cycle.
 
         Uses LLMCore.chat() for actual LLM interaction when available,
         or falls back to simple pattern matching for development/testing.
+
+        Args:
+            user_message: The user's message for this turn.
+            route: Optional F5 :class:`~wairu.router.RouteDecision` — when
+                set, THIS turn runs on the routed (provider, model) instead
+                of the session defaults.
         """
-        # Try LLMCore first (provides actual LLM responses via confy-configured providers)
+        # F4: COMPLEX turns can route through the streaming Darwin engine
+        # ([wairu.darwin] repl_routing, default OFF).  ``None`` means
+        # "handle normally" — gate off, turn not complex, or Darwin
+        # unavailable/failed before producing an answer.
+        darwin_response = await self._maybe_run_darwin_turn(user_message)
+        if darwin_response is not None:
+            return clean_assistant_text(darwin_response)
+
+        # Track the last real provider/chat error so a genuine failure
+        # (bad/missing API key, unknown model, network) is surfaced to the
+        # user instead of being masked by the dev-only stub reply.
+        last_error: Optional[Exception] = None
+
+        # Preferred path: ToolDispatcher — LLMCore.chat() with native tool
+        # calling.  The dispatcher runs the chat → tool-call → execute →
+        # feed-back loop and prompts interactively for approval-required tools.
+        if self._tool_dispatcher is not None:
+            try:
+                # F6: recall long-term memories relevant to this message and
+                # inject them as a delimited context section (empty unless
+                # [wairu.memory] long_term is enabled AND results exist).
+                # The dispatcher sends the system prompt only on the FIRST
+                # chat of the llmcore session (P5) — and llmcore ignores
+                # system_message for an existing session — so from the
+                # second turn on the block must ride the user message to
+                # reach the model at all.
+                memory_block = await self._build_long_term_memory_block(user_message)
+                message = user_message
+                if memory_block and getattr(
+                    self._tool_dispatcher, "system_message_sent", False
+                ):
+                    message = f"{memory_block}\n\n{user_message}"
+                    memory_block = ""
+                # F7: deliver a freshly-applied persona overlay.  The system
+                # prompt only goes out on the first chat of a session (P5), so
+                # a mid-session /persona switch must ride the user message to
+                # reach the model.  Delivered exactly once per switch.
+                if self._active_persona is not None and self._persona_overlay_pending:
+                    if getattr(self._tool_dispatcher, "system_message_sent", False):
+                        section = self._persona_prompt_section()
+                        if section:
+                            message = f"{section}\n\n{message}"
+                    self._persona_overlay_pending = False
+                system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
+                # F12: attach any images staged by /image to THIS turn only,
+                # then clear (a failed turn does not re-send them).  The kwarg
+                # is added ONLY when images are queued, so the text-only path
+                # calls run_turn byte-identically to before.
+                attachments = self._pending_attachments or None
+                self._pending_attachments = []
+                run_kwargs: dict[str, Any] = {
+                    "provider": route.provider if route is not None else None,
+                    "model": route.model if route is not None else None,
+                }
+                if attachments is not None:
+                    run_kwargs["attachments"] = attachments
+                turn = await self._tool_dispatcher.run_turn(
+                    message, system_prompt, **run_kwargs
+                )
+                return clean_assistant_text(turn.response_text)
+            except Exception as e:
+                last_error = e
+                logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
+
+        # Fallback: plain LLMCore.chat() without tools.
         if self._llmcore is not None:
             try:
                 response = await self._llmcore.chat(
                     message=user_message,
-                    session_id=self.session_id,
-                    provider_name=self.provider,
-                    model_name=self.model,
+                    session_id=self.llmcore_session_id,
+                    provider_name=route.provider if route is not None else self.provider,
+                    model_name=route.model if route is not None else self.model,
                     enable_rag=False,  # Disable RAG for simple chat
                 )
 
@@ -249,67 +641,1173 @@ class REPLSession:
                     chunks = []
                     async for chunk in response:
                         chunks.append(chunk)
-                    return "".join(chunks)
+                    return clean_assistant_text("".join(chunks))
                 else:
-                    return str(response)
+                    return clean_assistant_text(str(response))
 
             except Exception as e:
-                logger.warning(f"LLMCore chat failed, trying cognitive cycle: {e}")
+                last_error = e
+                logger.warning(f"LLMCore chat failed: {e}")
 
-        # Try full cognitive cycle if available
-        if self._cognitive_cycle is not None:
-            try:
-                # Update agent state with user message
-                self._agent_state.add_user_message(user_message)
+        # An LLM was configured but every attempt errored — surface the real
+        # cause instead of masking it behind a canned reply (the historical
+        # bug where a 401 / unknown model looked like a normal answer).
+        if self._tool_dispatcher is not None or self._llmcore is not None:
+            return self._format_llm_error(last_error)
 
-                # Run cognitive cycle iteration
-                result = await self._cognitive_cycle.run_iteration(
-                    agent_state=self._agent_state,
-                    session_id=self.session_id,
-                )
-
-                # Extract response
-                if hasattr(result, "response"):
-                    response = result.response
-                elif isinstance(result, dict):
-                    response = result.get("response", str(result))
-                else:
-                    response = str(result)
-
-                # Track token usage
-                if hasattr(result, "tokens_used"):
-                    self._tokens_used += result.tokens_used
-
-                return response
-
-            except Exception as e:
-                logger.exception("Cognitive cycle error")
-                return f"I encountered an error: {e}"
-
-        # Fallback for when nothing is available
+        # No LLM configured at all (llmcore missing or failed to build): the
+        # dev/test stub, clearly labelled as such.
         return await self._simple_response(user_message)
+
+    async def _init_plugins_and_dispatcher(self) -> None:
+        """Load plugins and build the ToolDispatcher for interactive tool use.
+
+        Without this, ``wairu run`` chats with no tools.  With it, the REPL
+        gains the same tool surface as ``wairu fly`` — file/web/shell/etc. —
+        with interactive HITL approval for ``requires_approval`` tools.
+        Non-fatal: on any failure the REPL falls back to plain chat.
+        """
+        if self._llmcore is None:
+            return
+        # SF-1: build the [wairu.moderation] guard BEFORE the broad try below
+        # (None = disabled, the default no-op path).  Kept outside the
+        # try/except on purpose: were an enabled-but-broken moderation config
+        # swallowed here, the REPL would fall back to unmoderated plain chat —
+        # a silent fail-open.  Failing loudly is the fail-safe choice.
+        from wairu.sessions.moderation import build_moderation_guard
+
+        self._moderation_guard = build_moderation_guard(self._wairu_config_section("moderation"))
+        try:
+            from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
+
+            # F6: the memory plugin must resolve its [wairu.memory]
+            # long_term gate from THIS session's effective config (which
+            # honors --config), not from its own user-config fallback.
+            plugin_config: dict[str, dict[str, Any]] = {}
+            memory_section = self._wairu_config_section("memory")
+            if memory_section:
+                plugin_config["memory"] = dict(memory_section)
+            # F12: honor [wairu.plugins.media] (enabled + max_bytes) from this
+            # session's effective config; the plugin defaults to enabled.
+            media_section = self._wairu_config_section("plugins").get("media")
+            if isinstance(media_section, dict) and media_section:
+                plugin_config["media"] = dict(media_section)
+            # F9: the web plugin resolves native_search routing from
+            # [wairu.plugins.web] (native_search = auto|on|off, default auto).
+            web_section = self._wairu_config_section("plugins").get("web")
+            if isinstance(web_section, dict) and web_section:
+                plugin_config["web"] = dict(web_section)
+            # F10: the subagents plugin resolves [wairu.subagents] (enabled +
+            # budgets + allow_tools) from THIS session's effective config; it
+            # is disabled by default (advertises no tools).
+            subagents_section = self._wairu_config_section("subagents")
+            if isinstance(subagents_section, dict) and subagents_section:
+                plugin_config["subagents"] = dict(subagents_section)
+
+            registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
+            await registry.discover_and_load()
+            await registry.notify_session_start(self.session_id)
+            inject_llmcore_into_plugins(registry, self._llmcore)
+            self._plugin_registry = registry
+
+            # W3: register plugin tools ONCE as runtime runes through the
+            # session RuneCatalog ([wairu.grimoire.tool_policy] applied
+            # before rune creation); MCP tools join lazily via catalog.sync
+            # on the dispatcher's first aggregation.
+            self._rune_catalog = self._build_rune_catalog(registry)
+
+            # F8: optional Grimoire facade + procedural selector for /skills and
+            # the one-line skill suggestion hint (needs the plugin registry for
+            # tool-inventory filtering). Best-effort; default OFF.
+            await self._init_grimoire_procedural()
+
+            tools = registry.get_all_tools()
+            # F3: pre-image snapshots under <cwd>/.wairu/undo so /undo can
+            # revert the most recent approved file mutation.
+            try:
+                from wairu.sessions.undo import UndoManager
+
+                self._undo_manager = UndoManager()
+            except Exception as e:
+                logger.debug(f"Undo manager unavailable: {e}")
+                self._undo_manager = None
+            self._tool_dispatcher = ToolDispatcher(
+                self._llmcore,
+                self.llmcore_session_id,
+                provider=self.provider,
+                model=self.model,
+                tools=tools,
+                # F1 + F8: MCP-backed tools and Grimoire rune skills join the
+                # bus as PR-1 sources.
+                sources=(self._build_mcp_sources() + self._build_grimoire_sources())
+                or None,
+                approval_callback=self._repl_approve_tool,
+                # Interactive mode: feed a denial back so the model can respond
+                # within the same turn (no cross-iteration deferral like fly).
+                defer_pending_approvals=False,
+                # F2: stream tokens into the live renderer (TUI only) and
+                # surface one-line tool-activity entries as tools execute.
+                on_token=self._on_stream_token if self.enable_tui else None,
+                on_tool_activity=self._on_tool_activity,
+                undo_manager=self._undo_manager,
+                # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
+                hooks=self._hook_runner,
+                # R-2: [wairu.protocol] tool_role guard ("auto" default).
+                tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+                # SF-1: [wairu.moderation] guard (None = disabled, the default).
+                moderation=self._moderation_guard,
+                # Interactive chat: answer the user directly with the tool
+                # results — no GOAL_COMPLETE / NEEDS_ESCALATION scaffolding
+                # (that is for the fly loop's completion detection and leaks
+                # into a single-turn REPL reply).
+                continuation_instruction=self._require_grimoire_runtime().render(
+                    "wairu/turn/continuation_direct_answer"
+                ),
+                # W3: catalog policy stamping + lazy MCP sync.
+                rune_catalog=self._rune_catalog,
+            )
+            # F10: wire the subagents plugin to this session's live parent
+            # context (tool inventory + persona allowlist + usage tally) now
+            # that the dispatcher exists. No-op unless [wairu.subagents] is on.
+            self._configure_subagents_plugin(registry)
+            logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
+        except Exception as e:
+            logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
+            self._plugin_registry = None
+            self._tool_dispatcher = None
+
+    def _build_rune_catalog(self, registry: Any) -> Optional[Any]:
+        """Build the session RuneCatalog and register plugin tools (W3).
+
+        Best-effort: a failure leaves the REPL on pass-through policy (the
+        decorator defaults) with a warning — tool execution still works.
+        """
+        try:
+            from wairu.plugins.rune_catalog import RuneCatalog
+
+            section = self._wairu_config_section("grimoire")
+            catalog = RuneCatalog(
+                self._require_grimoire_runtime(),
+                tool_policy=section.get("tool_policy"),
+                rune_id_prefix=str(section.get("rune_id_prefix") or "wairu/plugins"),
+                tool_tags=[str(item) for item in section.get("tool_tags", []) or []],
+                overwrite=bool(section.get("overwrite_plugin_runes", True)),
+                register_runes=section.get("register_plugin_tools", True) is not False,
+            )
+            get_enabled = getattr(registry, "get_enabled", None)
+            if callable(get_enabled):
+                for plugin in list(get_enabled()):
+                    tools = plugin.get_tools()
+                    if tools:
+                        catalog.register_plugin(
+                            str(getattr(plugin, "name", "wairu")),
+                            tools,
+                            version=str(getattr(plugin, "version", "1.0.0")),
+                        )
+            else:
+                catalog.register_plugin("wairu", registry.get_all_tools())
+            return catalog
+        except Exception as e:
+            logger.warning("Rune catalog skipped (pass-through policy): %s", e)
+            return None
+
+    def _configure_subagents_plugin(self, registry: Any) -> None:
+        """Wire the F10 subagents plugin to this session's parent context.
+
+        Hands the plugin the live parent :class:`ToolDispatcher` (source of the
+        child tool inventory, persona allowlist, and usage tally) plus the
+        session provider/model and a live child-activity sink.  Best-effort:
+        any failure (plugin missing/disabled, unexpected shape) leaves the
+        session working with no delegation tools.
+        """
+        try:
+            plugin = registry.get("subagents")
+            if plugin is None or not hasattr(plugin, "configure_parent"):
+                return
+            plugin.configure_parent(
+                dispatcher=self._tool_dispatcher,
+                provider=self.provider,
+                model=self.model,
+                on_child_activity=self._on_child_activity,
+            )
+        except Exception as e:
+            logger.debug(f"Subagents plugin wiring skipped: {e}")
+
+    def _on_child_activity(
+        self, child_index: int, tool_name: str, arguments: dict, status: str
+    ) -> None:
+        """Surface a subagent's tool activity as a dim child-prefixed line (F10/F2).
+
+        Reuses the F2 activity formatter, prefixed with the child ordinal, so
+        live child progress reads like the parent's own tool lines. Best-effort
+        — a rendering failure never disturbs the running worker.
+        """
+        try:
+            if tool_name:
+                self._tools_used.add(str(tool_name))
+            line = format_tool_activity_line(tool_name, arguments, status)
+            if line is None:
+                return
+            console.print(f"[dim]  ↳ subagent {child_index}:[/dim] {line}")
+        except Exception as e:
+            logger.debug(f"Child activity line skipped: {e}")
+
+    def _build_mcp_sources(self) -> list[Any]:
+        """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).
+
+        Sources connect lazily on their first dispatcher turn, so this never
+        spawns a process; with zero MCP config it returns ``[]`` and the
+        REPL behaves exactly as before.  Never raises — a broken MCP config
+        degrades to no MCP tools with a warning.
+        """
+        try:
+            from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
+
+            self._mcp_sources = list(build_mcp_sources(load_mcp_config(self.config_path)))
+        except Exception as e:
+            logger.warning(f"MCP tool sources skipped: {e}")
+            self._mcp_sources = []
+        return list(self._mcp_sources)
+
+    def _build_grimoire_sources(self) -> list[Any]:
+        """Construct Grimoire rune tool sources from ``[wairu.grimoire.skills]`` (F8).
+
+        Sources load their repo lazily on the first dispatcher turn; with
+        skills disabled (the default) this returns ``[]`` and the REPL behaves
+        exactly as before.  Never raises — a broken grimoire config degrades to
+        no rune tools with a warning.
+        """
+        try:
+            from wairu.plugins.grimoire_runes import build_rune_sources
+
+            # W3: skills read the SHARED composed instance when available.
+            shared = (
+                self._grimoire_runtime.grimoire
+                if self._grimoire_runtime is not None
+                else None
+            )
+            self._grimoire_sources = list(
+                build_rune_sources(
+                    self._wairu_config_section("grimoire"), grimoire=shared
+                )
+            )
+        except Exception as e:
+            logger.warning(f"Grimoire rune tool sources skipped: {e}")
+            self._grimoire_sources = []
+        return list(self._grimoire_sources)
+
+    async def _init_grimoire_procedural(self) -> None:
+        """Wire the optional Grimoire facade + procedural selector (F8).
+
+        Gated by ``[wairu.grimoire.skills] enabled`` (which itself requires
+        ``[wairu.grimoire] enabled`` and a ``repo_path``) AND
+        ``procedural_selection_enabled`` (default true).  Best-effort: any
+        unavailability degrades to no facade/selector — the REPL keeps working
+        and simply shows no skill hints.
+        """
+        self._grimoire = None
+        self._grimoire_procedural_selector = None
+        section = self._wairu_config_section("grimoire")
+        try:
+            from wairu.plugins.grimoire_runes import GrimoireSkillsConfig
+
+            skills_config = GrimoireSkillsConfig.from_section(section)
+        except Exception as e:
+            logger.debug("Grimoire skills config skipped: %s", e)
+            return
+        if not skills_config.enabled:
+            return
+        if section.get("procedural_selection_enabled", True) is False:
+            return
+        try:
+            from wairu.integrations.grimoire_procedural import (
+                GrimoireProceduralSelectionConfig,
+                GrimoireProceduralSelector,
+            )
+
+            # W3: read the session's SHARED composed instance (user overlay
+            # included) instead of loading a standalone repo.
+            self._grimoire = self._require_grimoire_runtime().grimoire
+            self._grimoire_procedural_selector = GrimoireProceduralSelector(
+                self._grimoire,
+                plugin_registry=self._plugin_registry,
+                config=GrimoireProceduralSelectionConfig.from_section(section),
+            )
+            logger.info("Grimoire procedural selector ready for REPL skill hints")
+        except ImportError:
+            logger.info("Grimoire skills enabled but grimoire is not installed")
+            self._grimoire = None
+            self._grimoire_procedural_selector = None
+        except Exception as e:
+            logger.warning("Grimoire procedural selector skipped: %s", e)
+            self._grimoire = None
+            self._grimoire_procedural_selector = None
+
+    async def _maybe_show_skill_suggestion(self, message: str) -> None:
+        """Show a one-line Grimoire skill/recipe hint for this turn (F8).
+
+        Best-effort: no-op unless the procedural selector is wired (skills
+        enabled) and a spell or rune command matches the message intent.  These
+        are planning hints only — execution still goes through the normal tools
+        and approval flow.  Any failure is swallowed so chat never breaks.
+        """
+        selector = self._grimoire_procedural_selector
+        if selector is None:
+            return
+        try:
+            selection = await selector.select_for_goal(message)
+        except Exception as e:
+            logger.debug("Grimoire skill suggestion skipped: %s", e)
+            return
+        if not getattr(selection, "has_matches", False):
+            return
+
+        spells = getattr(selection, "spells", ()) or ()
+        tools = getattr(selection, "tools", ()) or ()
+        if spells:
+            top = spells[0]
+            label = f"{top.spell_id}"
+            if top.name and top.name != top.spell_id:
+                label += f" ({top.name})"
+            detail = top.description or top.highlight or ""
+        elif tools:
+            top = tools[0]
+            label = f"{top.rune_id}::{top.command_name}"
+            detail = top.description or top.highlight or ""
+        else:
+            return
+        detail = " ".join(str(detail).split())
+        if len(detail) > 90:
+            detail = detail[:87] + "..."
+        suffix = f" — {detail}" if detail else ""
+        console.print(
+            f"[dim]\U0001f4a1 skill hint: {label}{suffix}  (/skills to explore)[/dim]"
+        )
+
+    async def _maybe_show_todo_panel(self) -> None:
+        """Render the compact plan panel when the todos plugin has items (F2).
+
+        Best-effort and TUI-only: any failure (plugin missing/disabled,
+        unexpected payload) silently skips the panel.
+        """
+        if not self.enable_tui or self._plugin_registry is None:
+            return
+        try:
+            if not self._plugin_registry.is_enabled("todos"):
+                return
+            plugin = self._plugin_registry.get("todos")
+            if plugin is None:
+                return
+            data = await plugin.todo_read()
+            todos = data.get("todos") if isinstance(data, dict) else None
+            if todos:
+                if self._ui is not None:
+                    self._ui.todos(todos)
+                else:
+                    console.print(create_todo_panel(todos))
+        except Exception as e:
+            logger.debug(f"Todo panel skipped: {e}")
+
+    def _on_stream_token(self, delta: str) -> None:
+        """Dispatcher ``on_token`` callback → route to the active renderer (F2)."""
+        if self._ui is not None:
+            self._ui.token(delta)
+            return
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.on_token(delta)
+
+    def _on_tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
+        """Dispatcher ``on_tool_activity`` callback → one-line activity entry (F2)."""
+        # F6: remember which tools ran this session (episodic capture).
+        if tool_name:
+            self._tools_used.add(str(tool_name))
+        if self._ui is not None:
+            self._ui.tool_activity(tool_name, arguments, status)
+            return
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.tool_activity(tool_name, arguments, status)
+            return
+        # Non-TUI mode: plain permanent lines.
+        line = format_tool_activity_line(tool_name, arguments, status)
+        if line is not None:
+            console.print(line)
+
+    async def _repl_approve_tool(
+        self,
+        tool_def: Any,
+        arguments: dict,
+        context: Any = None,
+    ) -> bool:
+        """Interactively ask the user to approve a high-risk tool call.
+
+        The live stream region (if any) is paused while prompting so the
+        approval question is not overdrawn by the spinner/stream (F2).
+        For mutating file tools the dispatcher passes an
+        ``ApprovalContext`` whose diff preview is rendered above the
+        prompt (F3).  When a full-screen TUI bridge is attached (F2 "Full")
+        the approval is delegated to it (rendered as a modal) instead.
+        """
+        if self._ui is not None:
+            return await self._ui.approve(tool_def, arguments, context)
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.pause()
+        try:
+            risk = getattr(tool_def, "risk_level", "unknown")
+            console.print(
+                f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]\n"
+                f"  [dim]{arguments}[/dim]"
+            )
+            preview = getattr(context, "preview", None)
+            if preview is not None and getattr(preview, "diff", ""):
+                console.print(
+                    create_diff_panel(
+                        preview.diff,
+                        path=getattr(preview, "path", ""),
+                        is_creation=bool(getattr(preview, "is_creation", False)),
+                    )
+                )
+            try:
+                answer = await self._prompt_session.prompt_async(
+                    f"Approve {tool_def.name}? [y/N] "
+                )
+            except (EOFError, KeyboardInterrupt):
+                return False
+            return answer.strip().lower() in ("y", "yes")
+        finally:
+            if renderer is not None:
+                renderer.resume()
+
+    # ------------------------------------------------------------------
+    # Runtime engine toggle (task): lite | darwin | auto
+    # ------------------------------------------------------------------
+
+    def _config_default_engine(self) -> str:
+        """Startup engine implied by config: ``auto`` if repl_routing else ``lite``.
+
+        The historical ``[wairu.darwin] repl_routing`` gate (route COMPLEX turns
+        to Darwin via the F5 router) maps exactly onto ``auto`` mode; with it
+        off the default is the ``lite`` ToolDispatcher path.
+        """
+        section = self._wairu_config_section("darwin")
+        return "auto" if bool(section.get("repl_routing", False)) else "lite"
+
+    @property
+    def active_engine(self) -> str:
+        """The engine driving each turn — ``lite`` / ``darwin`` / ``auto`` (task).
+
+        Returns the explicit runtime override (``--engine`` or ``/engine``)
+        when one is set, otherwise the config-derived default.  Always a
+        concrete value after :meth:`initialize`.
+        """
+        return self._engine_override or self._config_default_engine()
+
+    @property
+    def darwin_available(self) -> bool:
+        """Whether the Darwin engine can be used this session (task).
+
+        Best-effort pre-check for the ``/engine`` command: requires a live
+        LLMCore and no prior "Darwin unavailable" marker.  A later per-turn
+        build failure still degrades gracefully (the turn falls back to lite).
+        """
+        return self._llmcore is not None and not self._darwin_unavailable
+
+    def set_engine(self, engine: str) -> tuple[bool, str]:
+        """Switch the runtime engine for subsequent turns (task, ``/engine``).
+
+        Args:
+            engine: One of ``lite`` / ``darwin`` / ``auto`` (case-insensitive).
+
+        Returns:
+            ``(changed, message)`` — ``changed`` is ``True`` when the active
+            engine was updated.  A ``darwin``/``auto`` request while Darwin is
+            unavailable leaves the current engine in place (``changed`` False)
+            with an explanatory message; an invalid name is likewise rejected.
+        """
+        normalized = normalize_engine(engine)
+        if normalized is None:
+            return False, (
+                f"Unknown engine '{engine}'. Choose one of: "
+                f"{', '.join(VALID_ENGINES)}."
+            )
+        # darwin/auto both need a working Darwin manager; lite never does.
+        if normalized in ("darwin", "auto") and not self.darwin_available:
+            reason = (
+                "no LLM is configured"
+                if self._llmcore is None
+                else "the Darwin engine was marked unavailable this session"
+            )
+            return False, (
+                f"Cannot switch to '{normalized}' — {reason}. "
+                f"Staying on '{self.active_engine}'."
+            )
+        if normalized == self.active_engine:
+            return False, f"Engine already '{normalized}'."
+        self._engine_override = normalized
+        return True, f"Engine switched to '{normalized}'."
+
+    # ------------------------------------------------------------------
+    # F4: COMPLEX-turn routing to the streaming Darwin engine
+    # ------------------------------------------------------------------
+
+    async def _maybe_run_darwin_turn(self, message: str) -> Optional[str]:
+        """Route a turn through the streaming Darwin engine per the active engine.
+
+        Consults :attr:`active_engine` (task):
+
+        * ``lite``   — never routes; returns ``None`` so the turn takes the
+          default ToolDispatcher path.
+        * ``darwin`` — forces EVERY turn through Darwin (no F5 gate).
+        * ``auto``   — the F5 heuristic classifier decides; only turns
+          classified ``complex`` route (the historical ``repl_routing``
+          behaviour).
+
+        Best-effort: any unavailability or failure returns ``None`` so the turn
+        falls through to the normal dispatcher path.
+
+        Returns:
+            The Darwin run's final answer text, or ``None`` to handle the
+            turn normally.
+        """
+        engine = self.active_engine
+        if engine == "lite":
+            return None
+        if self._llmcore is None or self._darwin_unavailable:
+            return None
+        if engine == "auto":
+            # F5 router gate: only COMPLEX turns route in auto mode.
+            if self._router is None:
+                return None
+            try:
+                classification = self._router.classify(message)
+                complexity = getattr(classification, "complexity", None)
+                if str(getattr(complexity, "value", complexity) or "") != "complex":
+                    return None
+            except Exception as e:
+                logger.debug(f"Darwin routing classification skipped: {e}")
+                return None
+        # engine == "darwin" falls through here unconditionally (all turns).
+
+        # SF-1: the Darwin path drives llmcore's cognitive cycle directly and
+        # returns before ToolDispatcher.run_turn, so the dispatcher's pre-flight
+        # INPUT moderation never runs for a routed turn.  Moderate the input
+        # HERE — otherwise exactly the higher-risk COMPLEX turns the operator
+        # routed to Darwin would go unmoderated.  A BLOCK is surfaced to the
+        # user and the turn is NOT run (matching the dispatcher's block text);
+        # disabled ([wairu.moderation] default OFF) is a no-op.
+        blocked = await self._moderate_darwin_input(message)
+        if blocked is not None:
+            return f"Blocked by moderation: {blocked}"
+
+        manager = await self._ensure_repl_darwin_manager()
+        if manager is None:
+            return None
+        try:
+            return await self._run_darwin_turn(message, manager)
+        except Exception as e:
+            logger.warning(f"Darwin turn failed — falling back to chat: {e}")
+            return None
+
+    async def _moderate_darwin_input(self, message: str) -> Optional[str]:
+        """Pre-flight moderation of a REPL-Darwin turn input (SF-1).
+
+        The Darwin routing path bypasses the ToolDispatcher's moderation seam,
+        so this is the wairu-owned input-moderation boundary for routed turns.
+
+        Returns:
+            The block reason when moderation is enabled and the input is
+            BLOCKED; ``None`` when moderation is disabled (the default) or the
+            input is allowed/empty.  Fail-safe (gateway error while enabled ⇒
+            BLOCK) is preserved by the guard's ``moderate()`` delegate.
+        """
+        guard = self._moderation_guard
+        if guard is None or not message or not message.strip():
+            return None
+        decision = await guard.check(message, context="input")
+        return None if decision.allowed else decision.reason
+
+    async def _ensure_repl_darwin_manager(self) -> Optional[Any]:
+        """Lazily build the Darwin manager for REPL routing (once per session).
+
+        Reuses this REPL's LLMCore instance and bridges the REPL's plugin
+        tools with interactive approval (F3 diff previews) and the
+        pre/post-tool hooks.  Any failure marks Darwin unavailable for the
+        rest of the session (one warning, no retry storm).
+        """
+        if self._darwin_manager is not None:
+            return self._darwin_manager
+        try:
+            factory = getattr(self._llmcore, "create_enhanced_agent_manager", None)
+            if factory is None:
+                raise RuntimeError("LLMCore does not expose create_enhanced_agent_manager()")
+            manager = factory()
+            if asyncio.iscoroutine(manager):
+                manager = await manager
+
+            from wairu.sessions.darwin_stream import streaming_available
+
+            if not streaming_available(manager):
+                raise RuntimeError("llmcore cognitive-cycle streaming surface unavailable")
+
+            if self._plugin_registry is not None:
+                from wairu.sessions.darwin_stream import register_plugin_tools
+
+                count = register_plugin_tools(
+                    manager,
+                    self._plugin_registry.get_all_tools(),
+                    impl_key_prefix=f"wairu.repl.{self.session_id}",
+                    make_handler=self._make_repl_darwin_tool_handler,
+                    # W3: same rune-carried policy as the lite dispatcher.
+                    rune_catalog=self._rune_catalog,
+                )
+                logger.info("REPL Darwin routing: bridged %d tool(s)", count)
+
+            self._darwin_manager = manager
+            return manager
+        except Exception as e:
+            logger.warning(f"REPL Darwin routing unavailable: {e}")
+            self._darwin_unavailable = True
+            return None
+
+    async def _run_darwin_turn(self, message: str, manager: Any) -> Optional[str]:
+        """Drive one COMPLEX turn through Darwin with live phase updates.
+
+        A fresh ``EnhancedAgentState`` is used per turn (each turn is its
+        own goal); the Darwin run persists its episodic memory under a
+        dedicated llmcore session id.  Live one-line phase/action/
+        observation entries print as iterations land.
+
+        W5: the cycle itself guarantees an answer on forced paths (in-loop
+        forced finalize + synthesis fallback), so wairu's grace-synthesis
+        crutch is retired — an answerless run maps its
+        ``termination_reason`` through
+        :func:`~wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`
+        and only the ``fallback``/``error`` modes surface the
+        falling-back-to-lite notice.
+
+        Returns:
+            The final answer text, or ``None`` when the run produced no
+            final answer (caller falls back to the normal chat path).
+        """
+        from wairu.sessions.darwin_stream import (
+            stream_cognitive_updates,
+            terminal_mode_from_termination_reason,
+        )
+
+        section = self._wairu_config_section("darwin")
+        # [wairu.darwin] skip_validation (default True): bypass llmcore's
+        # redundant internal VALIDATE phase (wairu's handler already gates every
+        # tool).  Set False to re-enable llmcore's extra safety layer on top.
+        skip_validation = _as_bool(section.get("skip_validation"), default=True)
+        try:
+            max_iterations = max(1, int(section.get("repl_max_iterations", 10)))
+        except (TypeError, ValueError):
+            max_iterations = 10
+
+        try:
+            from llmcore.agents.cognitive.models import EnhancedAgentState
+
+            darwin_session_id = f"repl-darwin-{self.session_id}"
+            state = EnhancedAgentState(goal=message, session_id=darwin_session_id)
+        except Exception as e:
+            logger.warning(f"REPL Darwin state unavailable: {e}")
+            self._darwin_unavailable = True
+            return None
+
+        note = "forced" if self.active_engine == "darwin" else "complex turn"
+        if self._ui is not None:
+            self._ui.system(f"[dim]{note} → darwin engine[/dim]")
+        else:
+            console.print(f"[dim]{note} → darwin engine[/dim]")
+        final_error: Optional[str] = None
+        final_reason: Optional[str] = None
+        async for update in stream_cognitive_updates(
+            manager,
+            agent_state=state,
+            session_id=darwin_session_id,
+            goal=message,
+            max_iterations=max_iterations,
+            provider=self.provider,
+            model=self.model,
+            approval_callback=self._darwin_activity_approval,
+            skip_validation=skip_validation,
+        ):
+            line = format_darwin_stream_line(update)
+            if line:
+                if self._ui is not None:
+                    self._ui.system(line)
+                else:
+                    console.print(line)
+            if update.get("is_final"):
+                final_error = update.get("error")
+                final_reason = update.get("termination_reason") or final_reason
+
+        # The cycle's synthesized answer lives on EnhancedAgentState.final_answer
+        # — the SAME field llmcore's run() returns and the fly path reads.  The
+        # streaming update's `message` is a per-iteration status line: for a
+        # tool-executing final iteration it is a tool-activity ECHO
+        # ("Executed web_search …"), NOT the answer.  Never surface that as the
+        # reply (the historical bug: a Darwin tool turn showed the tool echo).
+        answer = (getattr(state, "final_answer", None) or "").strip()
+        if answer:
+            return answer
+
+        if final_error and not getattr(state, "is_finished", False):
+            logger.warning(f"Darwin turn ended with error: {final_error}")
+
+        # No answer: since llmcore's in-cycle forced-finalize + synthesis
+        # fallback guarantee one on every forced path, this only happens on
+        # hard errors, approval pauses, or defensive unknowns.  Map the
+        # termination reason and surface the lite-fallback notice only for
+        # the fallback/error modes (an answerless converged/forced exit is a
+        # cycle bug — log it, fall back silently).
+        reason = getattr(state, "termination_reason", None) or final_reason
+        mode = terminal_mode_from_termination_reason(reason)
+        logger.info(
+            "Darwin turn produced no final answer (termination_reason=%s, "
+            "mode=%s); falling back to lite chat",
+            reason,
+            mode,
+        )
+        if mode in ("fallback", "error"):
+            note = (
+                "[yellow]⚠ The Darwin engine did not reach a final answer for "
+                "this turn; answering with the standard engine instead.[/yellow]"
+            )
+            if self._ui is not None:
+                self._ui.system(note)
+            else:
+                console.print(note)
+        return None
+
+    def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
+        """llmcore ToolManager implementation for one bridged REPL tool.
+
+        W4: a thin wrapper over the ONE
+        :func:`~wairu.sessions.darwin_stream.build_darwin_tool_handler`
+        pipeline (persona → pre_tool → moderation → approval → execute →
+        record → post_tool).  The REPL approval strategy prompts the human
+        interactively with the F3 diff-preview ``ApprovalContext``; a "no"
+        raises ``PermissionError('... denied by user')``.
+        """
+        from wairu.sessions.darwin_stream import build_darwin_tool_handler
+
+        def _persona_allow() -> Optional[list[str]]:
+            persona = self._active_persona
+            return getattr(persona, "tool_allow", None) if persona is not None else None
+
+        return build_darwin_tool_handler(
+            tool_def,
+            persona_allow=_persona_allow,
+            hooks=lambda: self._hook_runner,
+            moderation=lambda: self._moderation_guard,
+            approval=self._repl_darwin_approval_strategy,
+        )
+
+    async def _repl_darwin_approval_strategy(
+        self, tool_def: Any, arguments: dict[str, Any]
+    ) -> None:
+        """REPL ApprovalStrategy: interactive prompt with the diff preview."""
+        approved = await self._repl_approve_tool(
+            tool_def,
+            arguments,
+            self._darwin_approval_context(tool_def, arguments),
+        )
+        if not approved:
+            raise PermissionError(f"Tool '{tool_def.name}' denied by user")
+
+    def _darwin_approval_context(self, tool_def: Any, arguments: dict) -> Optional[Any]:
+        """``ApprovalContext`` with the F3 diff preview for mutating tools."""
+        try:
+            from wairu.sessions.mutation_preview import compute_mutation_preview
+            from wairu.sessions.tool_dispatch import ApprovalContext
+
+            return ApprovalContext(
+                tool_name=str(tool_def.name),
+                risk_level=str(getattr(tool_def, "risk_level", "unknown")),
+                preview=compute_mutation_preview(str(tool_def.name), arguments),
+            )
+        except Exception as e:
+            logger.debug(f"Darwin approval context skipped: {e}")
+            return None
+
+    def _darwin_activity_approval(self, prompt: str) -> bool:
+        """Synchronous HITL prompt for llmcore's activity-fallback path.
+
+        llmcore's activity executor invokes this callback *synchronously* from
+        inside the running cognitive-cycle coroutine — i.e. on the event-loop
+        thread.  In the plain REPL that thread is free to block on
+        ``console.input()``.  Under the full-screen Textual TUI, however, stdin
+        is owned by Textual's input driver and this callback runs on the app's
+        event loop, so a blocking ``input()`` here would freeze the whole UI
+        (deadlock) with no way for the user to answer.  A modal cannot be
+        awaited from a synchronous on-loop callback either, so when a UI bridge
+        is attached we degrade fail-closed: surface the request as a system
+        message and deny the activity (consistent with the EOF/interrupt branch
+        below and :meth:`_repl_approve_tool`).
+        """
+        if self._ui is not None:
+            self._ui.system(
+                "[yellow]⚠ Darwin activity approval required but interactive "
+                "prompting is unavailable in the TUI — auto-denied:[/yellow]\n"
+                f"{prompt}"
+            )
+            return False
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.pause()
+        try:
+            console.print(f"\n[yellow]⚠ Darwin approval required:[/yellow]\n{prompt}")
+            answer = console.input("Approve? [y/N] ")
+            return answer.strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        finally:
+            if renderer is not None:
+                renderer.resume()
+
+    def _usage_tally(self) -> Optional[Any]:
+        """The dispatcher's session :class:`UsageTally`, or ``None`` (F12)."""
+        from wairu.sessions.usage import UsageTally
+
+        tally = getattr(self._tool_dispatcher, "usage_tally", None)
+        return tally if isinstance(tally, UsageTally) else None
+
+    def _show_usage_footer(self) -> None:
+        """Print the dim one-line token/cost footer for this turn (F12).
+
+        Suppressed entirely when no metered usage exists (plain-chat
+        fallback, or an llmcore without usage introspection) — the footer
+        must never be zero-value noise.  Also folds this turn's metered
+        tokens into the persisted ``tokens_used`` counter and emits any
+        newly crossed ``[wairu.budget]`` warning (once per threshold).
+        """
+        try:
+            from wairu.sessions.usage import format_usage_footer
+
+            tally = self._usage_tally()
+            if tally is None:
+                return
+            self._tokens_used += tally.turn_total_tokens
+            footer = format_usage_footer(tally, self._turn_count)
+            if self._ui is not None:
+                if footer:
+                    self._ui.usage(footer)
+                if self._budget_watcher is not None:
+                    for message in self._budget_watcher.check(tally):
+                        self._ui.system(f"[yellow]⚠ {message}[/yellow]")
+                return
+            if footer:
+                console.print(f"[dim]{footer}[/dim]")
+            if self._budget_watcher is not None:
+                for message in self._budget_watcher.check(tally):
+                    console.print(f"[yellow]⚠ {message}[/yellow]")
+        except Exception as e:
+            logger.debug(f"Usage footer skipped: {e}")
+
+    def _wairu_config_section(self, name: str) -> dict[str, Any]:
+        """Return a nested ``[wairu.<name>]`` config section (missing → ``{}``)."""
+        if not isinstance(self._config, dict):
+            return {}
+        wairu_section = self._config.get("wairu", {})
+        if not isinstance(wairu_section, dict):
+            return {}
+        section = wairu_section.get(name, {})
+        return section if isinstance(section, dict) else {}
+
+    def _build_budget_watcher(self) -> Optional[Any]:
+        """Build the ``[wairu.budget]`` watcher (F12); ``None`` = disabled.
+
+        Both thresholds default to 0 = off, so sessions without explicit
+        budget config never warn.  Best-effort — any failure degrades to
+        no watcher.
+        """
+        try:
+            from wairu.sessions.usage import build_budget_watcher
+
+            section: Any = {}
+            if isinstance(self._config, dict):
+                wairu_section = self._config.get("wairu", {})
+                if isinstance(wairu_section, dict):
+                    section = wairu_section.get("budget", {})
+            return build_budget_watcher(section)
+        except Exception as e:
+            logger.debug(f"Budget config skipped: {e}")
+            return None
+
+    async def _init_hooks(self) -> None:
+        """Build the ``[wairu.hooks]`` runner and fire ``session_start`` (F3).
+
+        Hooks are disabled by default (missing/empty section → no runner).
+        ``session_start`` fires at most once per session; hook failures are
+        logged, never fatal.
+        """
+        try:
+            from wairu.sessions.hooks import build_hook_runner
+
+            section: Any = {}
+            if isinstance(self._config, dict):
+                wairu_section = self._config.get("wairu", {})
+                if isinstance(wairu_section, dict):
+                    section = wairu_section.get("hooks", {})
+            self._hook_runner = build_hook_runner(section)
+        except Exception as e:
+            logger.warning(f"Hook config skipped: {e}")
+            self._hook_runner = None
+        if self._hook_runner is not None and not self._session_start_hook_fired:
+            self._session_start_hook_fired = True
+            await asyncio.to_thread(self._hook_runner.run_session_start, self.session_id)
+
+    def _build_router(self) -> Optional[Any]:
+        """Build the F5 smart router from ``[wairu.router]``/``[wairu.model_tiers]``.
+
+        Disabled by default (config gate).  An explicitly pinned CLI
+        provider or model always wins: the router starts disabled regardless
+        of config, unless the user opted in with ``--model auto``
+        (``router_enabled=True``).  Best-effort — any failure degrades to no
+        router.
+        """
+        try:
+            from wairu.router import build_router
+
+            enabled_override = self._router_enabled_override
+            if self._explicit_model and enabled_override is None:
+                # Never route over an explicit --provider/--model (config
+                # can't re-enable; the /model auto command still can, as an
+                # explicit user act).
+                enabled_override = False
+                logger.debug("Smart router disabled: explicit --provider/--model was passed")
+            return build_router(self._config, enabled_override=enabled_override)
+        except Exception as e:
+            logger.debug(f"Smart router unavailable: {e}")
+            return None
+
+    def _apply_initial_persona(self) -> None:
+        """Resolve + apply the CLI ``--persona`` or ``[wairu.persona]`` default (F7).
+
+        Off by default (both empty).  An explicit ``--persona`` that fails to
+        resolve prints a visible warning; a bad config default degrades
+        quietly.  Never fatal — the session continues with no persona.
+        """
+        try:
+            from wairu.personas import default_persona_name
+
+            name = (self._persona_cli or "").strip() or default_persona_name(self._config)
+        except Exception as e:
+            logger.debug(f"Persona default resolution skipped: {e}")
+            return
+        if not name:
+            return
+        explicit = bool((self._persona_cli or "").strip())
+        try:
+            self.use_persona(name)
+        except Exception as e:
+            if explicit:
+                console.print(f"[yellow]Persona '{name}' unavailable: {e}[/yellow]")
+            else:
+                logger.debug(f"Default persona '{name}' unavailable: {e}")
+
+    def use_persona(self, name: str) -> Any:
+        """Resolve ``name`` and apply it as the active persona (F7).
+
+        Applies immediately: the prompt overlay is queued for the next turn,
+        the dispatcher tool allowlist is set, and the router tier override is
+        installed.  Returns the resolved :class:`~wairu.personas.PersonaProfile`.
+
+        Raises:
+            PersonaError: When ``name`` cannot be resolved (caller renders it).
+        """
+        from wairu.personas import resolve_persona
+
+        profile = resolve_persona(name, self._config)
+        self._active_persona = profile
+        self._persona_overlay_pending = True
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.set_tool_allowlist(profile.tool_allow)
+        if self._router is not None:
+            self._router.set_tier_override(profile.tier)
+        return profile
+
+    def clear_persona(self) -> None:
+        """Deactivate the current persona, restoring default behavior (F7)."""
+        self._active_persona = None
+        self._persona_overlay_pending = False
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.set_tool_allowlist(None)
+        if self._router is not None:
+            self._router.set_tier_override(None)
+
+    @property
+    def active_persona(self) -> Any:
+        """The active :class:`~wairu.personas.PersonaProfile`, or ``None`` (F7)."""
+        return self._active_persona
+
+    def _persona_prompt_section(self) -> str:
+        """Render the active persona's prompt overlay (F7); ``""`` when none."""
+        if self._active_persona is None:
+            return ""
+        try:
+            from wairu.personas import render_persona_prompt_section
+
+            return render_persona_prompt_section(self._active_persona)
+        except Exception as e:
+            logger.debug(f"Persona overlay render skipped: {e}")
+            return ""
+
+    def _maybe_route(self, message: str) -> Optional[Any]:
+        """Route one turn via the F5 smart router (``None`` = default model).
+
+        Returns a :class:`~wairu.router.RouteDecision` only when the router
+        is enabled, classification succeeded, the suggested tier is
+        configured, AND the target differs from the current provider/model.
+        Prints the subtle one-line routing note when a decision applies.
+        """
+        if self._router is None:
+            return None
+        try:
+            decision = self._router.route(message)
+        except Exception as e:
+            logger.debug(f"Routing failed — using default model: {e}")
+            return None
+        if decision is None:
+            return None
+        if (decision.provider, decision.model) == (self.provider, self.model):
+            return None  # already on the tier's model — nothing to do
+        console.print(f"[dim]{decision.note}[/dim]")
+        return decision
+
+    def _build_project_context_block(self) -> str:
+        """Load the F3 project context block (WAIRU.md + git state) once.
+
+        Reads the ``[wairu.project]`` config section (missing → defaults)
+        and walks up from the working directory for the context file.
+        Best-effort: any failure degrades to no project context.
+        """
+        try:
+            from wairu.project_context import build_project_context_block
+
+            section: dict[str, Any] = {}
+            if isinstance(self._config, dict):
+                wairu_section = self._config.get("wairu", {})
+                if isinstance(wairu_section, dict):
+                    section = wairu_section.get("project", {})
+            return build_project_context_block(config=section)
+        except Exception as e:
+            logger.debug(f"Project context skipped: {e}")
+            return ""
+
+    async def _build_long_term_memory_block(self, user_message: str) -> str:
+        """Recall long-term memories relevant to this turn (F6).
+
+        Empty string (nothing injected) unless ``[wairu.memory] long_term``
+        is enabled, the memory plugin built its service, AND the search
+        returned results.  Failures degrade silently — recall must never
+        break a turn.
+        """
+        try:
+            from wairu.long_term_memory import (
+                format_recall_block,
+                long_term_memory_from_registry,
+            )
+
+            memory = await long_term_memory_from_registry(self._plugin_registry)
+            if memory is None:
+                return ""
+            results = await memory.recall(user_message, top_k=memory.recall_top_k)
+            return format_recall_block(results)
+        except Exception as e:
+            logger.debug(f"Long-term memory recall skipped: {e}")
+            return ""
+
+    def _require_grimoire_runtime(self) -> Any:
+        """The session's Grimoire runtime, lazily bundled-only if unset.
+
+        ``_load_config`` builds the configured runtime (fail-loud, may
+        include the user overlay); components exercised without a full
+        ``initialize()`` (direct-call tests) fall back to the process-wide
+        bundled-only runtime so prompts still come from the pack.
+        """
+        if self._grimoire_runtime is None:
+            from wairu.integrations.grimoire_runtime import bundled_runtime
+
+            self._grimoire_runtime = bundled_runtime()
+        return self._grimoire_runtime
+
+    def _build_repl_system_prompt(self, memory_block: str = "") -> str:
+        """Build the interactive system prompt, including the tool list.
+
+        The base text is the ``wairu/repl/system`` spell (W2 — a user
+        overlay can override it); the dynamic blocks below (persona overlay,
+        project context, memory, tools) stay code-composed so an overlay can
+        never silently drop the tools block.
+
+        Args:
+            memory_block: Optional pre-rendered "Long-term memory" section
+                for this turn (F6); empty string injects nothing.
+        """
+        prompt = self._require_grimoire_runtime().render_system("wairu/repl/system")
+        # F7: active persona overlay (system_prompt / grimoire spell).  The
+        # REPL renders text personas only — grimoire spells degrade to
+        # system_prompt/none (grimoire is a fly-manager feature).
+        persona_section = self._persona_prompt_section()
+        if persona_section:
+            prompt = f"{prompt}\n\n{persona_section}"
+        # F3: project context (WAIRU.md), loaded once at session start.
+        if self._project_context_block:
+            prompt = f"{prompt}\n\n{self._project_context_block}"
+        # F6: long-term memories recalled for this turn.
+        if memory_block:
+            prompt = f"{prompt}\n\n{memory_block}"
+        if self._plugin_registry is not None:
+            try:
+                from wairu.plugins.registry import format_tools_for_prompt
+
+                block = format_tools_for_prompt(self._plugin_registry.get_all_tools())
+                if block:
+                    prompt = f"{prompt}\n\n{block}"
+            except Exception as e:
+                logger.debug(f"REPL tool-prompt build failed: {e}")
+        return prompt
+
+    def _format_llm_error(self, err: Optional[Exception]) -> str:
+        """User-facing message when a *configured* model call failed.
+
+        Surfaces the real cause instead of the dev stub — a missing/invalid
+        API key, an unknown model id, or a network error must never look like
+        a normal reply.
+        """
+        if err is None:
+            return (
+                "⚠  The model returned no response and no error was captured. "
+                "Re-run with `--debug` for the full trace."
+            )
+        detail = str(err).strip() or err.__class__.__name__
+        return (
+            f"⚠  The request to the model failed: {detail}\n\n"
+            "No answer was produced. Common causes: a missing or invalid API "
+            "key for the selected provider, an unknown model id, or a network "
+            "or permission error. Re-run with `--debug` to see the full trace."
+        )
 
     async def _simple_response(self, message: str) -> str:
         """
-        Generate a simple response when full cognitive cycle isn't available.
+        Stub reply used only when *no* language model is configured.
 
-        This is a fallback for testing and development.
+        Reached exclusively when neither a ToolDispatcher nor an LLMCore
+        instance is available (llmcore missing or it failed to initialise) —
+        a real provider/chat error is surfaced by :meth:`_format_llm_error`
+        instead, never by this method.
         """
-        # Check for common patterns
-        if any(word in message.lower() for word in ["hello", "hi", "hey"]):
-            return "Hello! I'm Wairu, your AI assistant. How can I help you today?"
-
-        if "help" in message.lower():
-            return (
-                "I'm here to assist you with various tasks:\n\n"
-                "- **Coding**: I can help write, review, and debug code\n"
-                "- **Analysis**: I can analyze data and provide insights\n"
-                "- **Research**: I can help research topics and summarize information\n"
-                "- **Planning**: I can help break down tasks and create plans\n\n"
-                "Just tell me what you'd like to work on!"
-            )
-
-        return f"I received your message: '{message}'. How can I assist you further?"
+        return (
+            "⚠  No language model is configured, so Wairu can't answer.\n\n"
+            f"(You said: '{message}'.)\n\n"
+            "Start a session with a provider and model whose API key is "
+            "exported — e.g. `wairu run --provider anthropic --model <id>` — "
+            "then try again. Re-run with `--debug` to see why llmcore did not "
+            "initialise."
+        )
 
     async def cleanup(self) -> None:
         """
@@ -321,6 +1819,32 @@ class REPLSession:
 
         # Save session state
         await self._save_session()
+
+        # F6: store one episodic long-term memory for this session (no-op
+        # unless [wairu.memory] long_term is enabled and >= 1 real turn ran).
+        # Must run before plugin shutdown — the memory plugin owns the service.
+        await self._capture_episode()
+
+        # Disconnect MCP servers (F1) and release Grimoire rune sources (F8)
+        for source in (*self._mcp_sources, *getattr(self, "_grimoire_sources", [])):
+            try:
+                await source.close()
+            except Exception as e:
+                logger.debug(f"Error closing tool source {source!r}: {e}")
+        self._mcp_sources = []
+        self._grimoire_sources = []
+        self._grimoire = None
+        self._grimoire_procedural_selector = None
+
+        # Shut down plugins (notify + release resources)
+        self._tool_dispatcher = None
+        if self._plugin_registry is not None:
+            try:
+                await self._plugin_registry.notify_session_end(self.session_id)
+                await self._plugin_registry.shutdown()
+            except Exception as e:
+                logger.debug(f"Error shutting down REPL PluginRegistry: {e}")
+            self._plugin_registry = None
 
         # Close LLMCore (releases provider connections, storage handles)
         if self._llmcore is not None:
@@ -338,9 +1862,71 @@ class REPLSession:
         self._running = False
         self._initialized = False
 
+    async def _capture_episode(self) -> None:
+        """Store ONE episodic memory summarizing this session (F6).
+
+        Structured concatenation only (no LLM summarization in the MVP):
+        first user message as the goal, last assistant response as the
+        outcome snippet, plus tools used and turn count.  Fires at most
+        once; every failure degrades silently (long-term memory must never
+        break session teardown).
+        """
+        if self._episode_captured:
+            return
+        self._episode_captured = True
+        try:
+            from wairu.long_term_memory import capture_episode, long_term_memory_from_registry
+
+            memory = await long_term_memory_from_registry(self._plugin_registry)
+            if memory is None:
+                return
+            goal = next(
+                (t["content"] for t in self._transcript if t.get("role") == "user"),
+                "",
+            )
+            outcome = next(
+                (
+                    t["content"]
+                    for t in reversed(self._transcript)
+                    if t.get("role") == "assistant"
+                ),
+                "",
+            )
+            stored = await capture_episode(
+                memory,
+                goal=goal,
+                outcome=outcome,
+                tools_used=sorted(self._tools_used),
+                session_id=self.session_id,
+                turn_count=self._turn_count,
+            )
+            if stored:
+                logger.info("Stored episodic memory for session %s", self.session_id)
+        except Exception as e:
+            logger.debug(f"Episodic memory capture skipped: {e}")
+
     def get_history_path(self) -> Path:
         """Get the path to the history file."""
         return self._history_file
+
+    def get_transcript(self) -> list[dict[str, Any]]:
+        """Get the conversation transcript as ``{role, content, timestamp}`` dicts.
+
+        On a resumed session this includes the turns restored from the
+        llmcore session (the source of truth for transcripts) followed by
+        any turns from the current run.
+        """
+        return list(self._transcript)
+
+    def _record_turn(self, role: str, content: str) -> None:
+        """Append a conversation turn to the in-memory transcript."""
+        self._transcript.append(
+            {
+                "role": role,
+                "content": content,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
 
     def get_session_info(self) -> dict:
         """Get session information for status display."""
@@ -367,10 +1953,12 @@ class REPLSession:
 
         return {
             "session_id": self.session_id,
+            "llmcore_session_id": self.llmcore_session_id,
             "turn_count": self._turn_count,
             "tokens_used": self._tokens_used,
             "provider": effective_provider or "default",
             "model": effective_model or "default",
+            "engine": self.active_engine,
         }
 
     # Private helper methods
@@ -382,23 +1970,24 @@ class REPLSession:
         LLMCore handles all configuration loading internally via confy,
         supporting multiple sources (defaults, files, environment variables).
         """
-        # First, load raw config for session info and logging
-        self._config = {}
-        if self.config_path and self.config_path.exists():
-            try:
-                import tomllib
-            except ImportError:
-                try:
-                    import tomli as tomllib
-                except ImportError:
-                    tomllib = None
+        # First, load the effective wairu config for session info and the
+        # [wairu.hooks]/[wairu.router]/[wairu.budget]/... feature seams.
+        # Mirrors AutonomousSession._load_runtime_config: packaged defaults
+        # overlaid with the explicit --config file, or with the user config
+        # (~/.config/wairu/config.toml — created by `wairu init`) when no
+        # --config was given, so the REPL honors the same settings as fly.
+        self._config = await asyncio.to_thread(self._read_effective_config)
 
-            if tomllib:
-                try:
-                    with open(self.config_path, "rb") as f:
-                        self._config = tomllib.load(f)
-                except Exception as e:
-                    logger.debug(f"Failed to load raw config: {e}")
+        # W0: build the shared Grimoire control plane BEFORE llmcore so the
+        # composed instance can be handed to LLMCore.create.  Deliberately
+        # outside the try below (fail-loud): a broken [wairu.grimoire] user
+        # overlay must abort REPL startup with an error naming the spell and
+        # layer, never degrade to hardcoded prompts (there are none left).
+        from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+        self._grimoire_runtime = await asyncio.to_thread(
+            build_grimoire_runtime, self._wairu_config_section("grimoire")
+        )
 
         try:
             from llmcore.api import LLMCore
@@ -410,10 +1999,12 @@ class REPLSession:
             if self.model:
                 config_overrides["llmcore.default_model"] = self.model
 
-            # Initialize LLMCore - this loads config via confy internally
+            # Initialize LLMCore - this loads config via confy internally,
+            # sharing the W0 grimoire instance for its prompt registry.
             self._llmcore = await LLMCore.create(
                 config_file_path=str(self.config_path) if self.config_path else None,
                 config_overrides=config_overrides if config_overrides else None,
+                grimoire_instance=self._grimoire_runtime.grimoire,
             )
 
             logger.info("LLMCore initialized with configuration")
@@ -427,19 +2018,36 @@ class REPLSession:
             self._llmcore = None
             self._config = {}
 
+    def _read_effective_config(self) -> dict[str, Any]:
+        """Resolve the effective wairu config dict (never raises).
+
+        Packaged defaults overlaid with the explicit ``--config`` file when
+        one was given, otherwise with the user config file — the same
+        resolution chain as ``AutonomousSession._load_runtime_config``.
+        """
+        config: dict[str, Any] = {}
+        try:
+            import tomllib
+
+            from wairu.config import get_user_config_path, load_default_config
+
+            config = load_default_config()
+            config_path = self.config_path or get_user_config_path()
+            if config_path and Path(config_path).exists():
+                with Path(config_path).open("rb") as file:
+                    config = _merge_config(config, tomllib.load(file))
+        except Exception as e:
+            logger.debug(f"Failed to load raw config: {e}")
+        return config
+
     async def _init_llmcore(self) -> None:
         """
         Initialize llmcore cognitive components.
 
-        Sets up the GoalManager with proper storage, AgentState, and
-        prepares the cognitive cycle. Uses the LLMCore instance from
-        _load_config() for provider access.
+        Sets up the GoalManager with proper storage and the AgentState.
+        Uses the LLMCore instance from _load_config() for provider access.
         """
         try:
-            from llmcore.agents.cognitive.phases import (
-                CognitiveCycle,
-                create_default_synthesizer,
-            )
             from llmcore.autonomous.goals import GoalManager, GoalStore
             from llmcore.models import AgentState
 
@@ -451,24 +2059,10 @@ class REPLSession:
             # Must call initialize() to load existing goals
             await self._goal_manager.initialize()
 
-            # Create context synthesizer
-            synthesizer = create_default_synthesizer(
-                goal_manager=self._goal_manager,
-            )
-
             # Create agent state with a default goal for interactive mode
             self._agent_state = AgentState(
                 goal="Assist the user in interactive conversation",
             )
-
-            # Initialize CognitiveCycle if we have a working LLMCore instance
-            if self._llmcore is not None:
-                # CognitiveCycle can now use llmcore for completions
-                # Full integration requires provider_manager and storage_manager
-                # which are available from self._llmcore
-                self._cognitive_cycle = None  # TODO: Wire up when CognitiveCycle API is finalized
-            else:
-                self._cognitive_cycle = None
 
             logger.info("llmcore cognitive components initialized")
 
@@ -476,7 +2070,6 @@ class REPLSession:
             logger.warning(f"llmcore cognitive modules not available: {e}")
             self._goal_manager = None
             self._agent_state = None
-            self._cognitive_cycle = None
         except Exception as e:
             logger.warning(f"Failed to initialize llmcore: {e}")
 
@@ -486,42 +2079,142 @@ class REPLSession:
         return session_file.exists()
 
     async def _restore_session(self) -> None:
-        """Restore an existing session."""
-        import json
+        """Restore an existing session.
+
+        Reads the wairu session file, re-attaches to the recorded llmcore
+        session id (the source of truth for transcripts, PR-2), and rebuilds
+        the conversation transcript from ``LLMCore.get_session`` so the agent
+        resumes with real prior context.  Old-format files (without
+        ``llmcore_session_id``) restore counters only, exactly as before.
+        """
 
         session_file = self._session_dir / f"{self.session_id}.json"
 
+        def _read_json(path: Path) -> Any:
+            with open(path) as f:
+                return json.load(f)
+
         try:
-            with open(session_file) as f:
-                data = json.load(f)
-
-            self._turn_count = data.get("turn_count", 0)
-            self._tokens_used = data.get("tokens_used", 0)
-
-            display_system_message(f"Resumed session: {self.session_id}")
-            logger.info(f"Restored session: {self.session_id}")
-
+            data = await asyncio.to_thread(_read_json, session_file)
         except Exception as e:
             logger.warning(f"Failed to restore session: {e}")
+            return
+
+        # A corrupt/truncated save can parse to a non-dict (e.g. [] or "x");
+        # start fresh instead of crashing REPL startup.
+        if not isinstance(data, dict):
+            logger.warning(
+                "Failed to restore session: %s does not contain a JSON object", session_file
+            )
+            return
+
+        self._turn_count = data.get("turn_count", 0)
+        self._tokens_used = data.get("tokens_used", 0)
+        if data.get("started_at"):
+            self._started_at = data["started_at"]
+        # Resume with the persisted provider/model unless overridden via CLI.
+        if not self.provider and data.get("provider"):
+            self.provider = data["provider"]
+        if not self.model and data.get("model"):
+            self.model = data["model"]
+
+        # New-format files record the llmcore session id; attach to it.
+        # Old-format files fall back to the wairu id (identical to before).
+        recorded = data.get("llmcore_session_id")
+        if recorded:
+            self.llmcore_session_id = recorded
+
+        await self._rebuild_transcript_from_llmcore()
+
+        display_system_message(f"Resumed session: {self.session_id}")
+        logger.info(f"Restored session: {self.session_id}")
+
+    async def resume_llmcore_session(self, llmcore_session_id: str) -> None:
+        """Re-attach the running REPL to another llmcore session (F2 /resume).
+
+        Reuses the PR-2 restore path in place: swaps the active llmcore
+        session id, rebuilds the visible transcript from llmcore's stored
+        messages, re-attaches the tool dispatcher, and persists the new id
+        so the next ``wairu run --session`` resumes it too.
+
+        Args:
+            llmcore_session_id: The llmcore session id to attach to.
+        """
+        self.llmcore_session_id = llmcore_session_id
+        await self._rebuild_transcript_from_llmcore()
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.attach_session(llmcore_session_id)
+        await self._save_session()
+
+    async def _rebuild_transcript_from_llmcore(self) -> None:
+        """Rebuild the conversation transcript from llmcore's stored session.
+
+        Best-effort: any failure (llmcore unavailable, session id not found,
+        old-format file whose id has no stored transcript) leaves the
+        transcript empty and the REPL behaves exactly as it did before PR-2.
+        """
+        self._transcript = []
+        if self._llmcore is None:
+            return
+
+        try:
+            chat_session = await self._llmcore.get_session(self.llmcore_session_id)
+        except Exception as e:
+            logger.debug(f"No llmcore transcript for {self.llmcore_session_id}: {e}")
+            return
+
+        for message in getattr(chat_session, "messages", None) or []:
+            role = getattr(message, "role", None)
+            role = str(getattr(role, "value", role) or "")
+            if role not in ("user", "assistant"):
+                continue  # keep system/tool plumbing out of the visible transcript
+            timestamp = getattr(message, "timestamp", None)
+            self._transcript.append(
+                {
+                    "role": role,
+                    "content": str(getattr(message, "content", "") or ""),
+                    "timestamp": (
+                        timestamp.isoformat() if hasattr(timestamp, "isoformat") else timestamp
+                    ),
+                }
+            )
+
+        if self._transcript:
+            user_turns = sum(1 for turn in self._transcript if turn["role"] == "user")
+            self._turn_count = max(self._turn_count, user_turns)
+            logger.info(
+                "Restored %d transcript message(s) from llmcore session %s",
+                len(self._transcript),
+                self.llmcore_session_id,
+            )
 
     async def _save_session(self) -> None:
-        """Save session state."""
-        import json
+        """Save session state.
+
+        The transcript itself lives in llmcore's session storage; this file
+        only records which llmcore session to re-attach to plus lightweight
+        display metadata.
+        """
 
         session_file = self._session_dir / f"{self.session_id}.json"
 
         data = {
             "session_id": self.session_id,
+            "llmcore_session_id": self.llmcore_session_id,
             "turn_count": self._turn_count,
             "tokens_used": self._tokens_used,
             "provider": self.provider,
             "model": self.model,
+            "started_at": self._started_at,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        try:
-            with open(session_file, "w") as f:
+        def _write_json(path: Path) -> None:
+            with open(path, "w") as f:
                 json.dump(data, f, indent=2)
+
+        try:
+            await asyncio.to_thread(_write_json, session_file)
 
             logger.info(f"Saved session: {self.session_id}")
 
@@ -529,4 +2222,4 @@ class REPLSession:
             logger.warning(f"Failed to save session: {e}")
 
 
-__all__ = ["REPLSession"]
+__all__ = ["VALID_ENGINES", "REPLSession", "normalize_engine"]

@@ -1,0 +1,749 @@
+# src/wairu/sessions/darwin_stream.py
+"""
+Streaming Darwin adapter (F4): drive llmcore's cognitive-cycle streaming
+surface and normalize its per-iteration updates for Wairu consumers.
+
+llmcore exposes two streaming entry points:
+
+* ``EnhancedSingleAgent.run_streaming()`` — the documented surface, but it
+  always builds a **fresh** ``EnhancedAgentState`` internally, which breaks
+  Wairu's resume and approve-and-retry flows (both continue an existing
+  state across stream segments).
+* ``CognitiveCycle.run_streaming()`` — the layer ``run_streaming()`` wraps;
+  it accepts a caller-owned ``agent_state``.
+
+This module drives the cycle directly, replicating the thin setup that
+``EnhancedSingleAgent.run()``/``run_streaming()`` perform (tool preload,
+default persona, goal/session/context stamping) via
+:func:`prepare_streaming_state`, and converts each yielded update object
+(``IterationUpdate`` or ``StreamingIterationResult`` — both attribute
+spellings are handled) into one plain dict via
+:func:`normalize_streaming_update`.
+
+Consumers:
+
+* :meth:`wairu.sessions.manager.AutonomousSession.run_darwin_streaming`
+  wraps :func:`stream_cognitive_updates` with Wairu bookkeeping (iteration
+  counters, correlation ids, ResourceMonitor accounting, pending-approval
+  escalation).
+* The REPL's complex-turn routing (``[wairu.darwin] repl_routing``) drives
+  it directly with a per-turn state.
+
+Everything degrades gracefully: a manager without the streaming surface
+reports :func:`streaming_available` ``False`` and callers keep the bounded
+``run(max_iterations=1)`` path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from contextlib import aclosing
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+#: W4 — the approval strategy contract of :func:`build_darwin_tool_handler`.
+#: Invoked ONLY for ``requires_approval`` tools, with the exact call about
+#: to execute; it RETURNS to approve and RAISES ``PermissionError`` (with the
+#: path's own message) to deny — the three hosts preserve their historical
+#: behaviors through it:
+#:
+#: * fly: pre-approved names pass; otherwise queue the pending approval for
+#:   the escalation UI and raise ("requires Wairu approval before execution").
+#: * REPL: interactive prompt (with the F3 diff-preview ApprovalContext);
+#:   a "no" raises ("denied by user").
+#: * headless: the declarative approval policy decides; a denial raises
+#:   ("denied by approval policy").
+ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable[None]]
+
+
+# ---------------------------------------------------------------------------
+# Surface discovery
+# ---------------------------------------------------------------------------
+
+
+def cognitive_cycle_of(manager: Any) -> Optional[Any]:
+    """Return the manager's ``single_agent.cognitive_cycle``, or ``None``."""
+    single_agent = getattr(manager, "single_agent", None)
+    if single_agent is None:
+        return None
+    return getattr(single_agent, "cognitive_cycle", None)
+
+
+def streaming_available(manager: Any) -> bool:
+    """Whether ``manager`` exposes the cognitive-cycle streaming surface."""
+    cycle = cognitive_cycle_of(manager)
+    return cycle is not None and callable(getattr(cycle, "run_streaming", None))
+
+
+# ---------------------------------------------------------------------------
+# Update normalization
+# ---------------------------------------------------------------------------
+
+
+def _first_attr(update: Any, *names: str) -> Any:
+    """First non-``None`` attribute of ``update`` among ``names``."""
+    for name in names:
+        value = getattr(update, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def normalize_streaming_update(update: Any) -> dict[str, Any]:
+    """Convert one llmcore streaming update object into a plain dict.
+
+    Handles both attribute spellings — ``IterationUpdate`` (``phase``,
+    ``action``, ``action_args``, ``observation``) and
+    ``StreamingIterationResult`` (``current_phase``, ``action_name``,
+    ``action_summary``, ``observation_summary``).
+
+    Returns:
+        Dict with keys ``darwin_iteration``, ``max_iterations``,
+        ``progress``, ``status``, ``is_final``, ``message``, ``phase``,
+        ``action``, ``action_args``, ``observation``, ``plan_step``,
+        ``step_completed``, ``error``, ``tokens_used``, ``duration_ms``,
+        ``stop_reason``, ``termination_reason``.
+    """
+    action = _first_attr(update, "action", "action_name")
+    action_args = _first_attr(update, "action_args", "action_summary")
+    observation = _first_attr(update, "observation", "observation_summary")
+    phase = _first_attr(update, "phase", "current_phase")
+    error = getattr(update, "error", None)
+    stop_reason = getattr(update, "stop_reason", None)
+    # W5: llmcore ≥0.52 stamps WHY the run stopped on the final update
+    # (finish_tool / forced_finalize / …); stop_reason mirrors it on final
+    # updates, so fall back to it for older shapes.
+    termination_reason = getattr(update, "termination_reason", None)
+    plan_step = getattr(update, "plan_step", None)
+
+    def _int(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _float(value: Any) -> float:
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "darwin_iteration": _int(getattr(update, "iteration", 0)),
+        "max_iterations": _int(getattr(update, "max_iterations", 0)),
+        "progress": _float(getattr(update, "progress", 0.0)),
+        "status": str(getattr(update, "status", "") or ""),
+        "is_final": bool(getattr(update, "is_final", False)),
+        "message": str(getattr(update, "message", "") or ""),
+        "phase": str(phase or "darwin"),
+        "action": str(action) if action else None,
+        "action_args": str(action_args) if action_args else None,
+        "observation": str(observation) if observation else None,
+        "plan_step": str(plan_step) if plan_step else None,
+        "step_completed": bool(getattr(update, "step_completed", False)),
+        "error": str(error) if error else None,
+        "tokens_used": _int(getattr(update, "tokens_used", 0)),
+        "duration_ms": _float(getattr(update, "duration_ms", 0.0)),
+        "stop_reason": str(stop_reason) if stop_reason else None,
+        "termination_reason": str(termination_reason) if termination_reason else None,
+    }
+
+
+#: W5 — termination_reason → wairu terminal mode (the "grace" mode is
+#: retired: llmcore's in-cycle forced finalize + synthesis fallback
+#: guarantee an answer on every forced path, so wairu no longer synthesizes
+#: one itself).
+_TERMINAL_MODE_BY_REASON: dict[str, str] = {
+    # Native / healthy convergence.
+    "finish_tool": "converged",
+    "final_answer_text": "converged",
+    "plan_complete": "converged",
+    # The cycle forced an answer at the budget edge — an answer EXISTS.
+    "forced_finalize": "forced",
+    "synthesis_fallback": "forced",
+    "max_iterations": "forced",
+    # Hard error aborted the run.
+    "error": "error",
+}
+
+
+def terminal_mode_from_termination_reason(reason: Any) -> str:
+    """Map an llmcore ``termination_reason`` to wairu's terminal mode (W5).
+
+    ``converged`` (finish_tool / final_answer_text / plan_complete),
+    ``forced`` (forced_finalize / synthesis_fallback / max_iterations —
+    the cycle guarantees an answer on these paths), ``error``, and the
+    defensive ``fallback`` for unknown/missing reasons (including
+    ``human_approval_required`` / ``update_stopped`` / ``circuit_breaker``
+    pauses, where the caller decides what to do next).  The historical
+    ``grace`` mode is retired.
+
+    Args:
+        reason: The ``termination_reason`` string (or enum; ``None`` ok).
+
+    Returns:
+        One of ``"converged"`` | ``"forced"`` | ``"error"`` | ``"fallback"``.
+    """
+    text = str(getattr(reason, "value", reason) or "").strip().lower()
+    return _TERMINAL_MODE_BY_REASON.get(text, "fallback")
+
+
+# ---------------------------------------------------------------------------
+# Usage accounting (llmcore 2.7 — PhaseUsage → session interaction records)
+# ---------------------------------------------------------------------------
+
+#: CycleIteration phase outputs that carry a ``PhaseUsage`` (the LLM phases).
+_USAGE_PHASE_OUTPUTS: tuple[str, ...] = (
+    "plan_output",
+    "think_output",
+    "validate_output",
+    "reflect_output",
+)
+
+
+def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
+    """Build ``record_agent_usage`` records from cycle iterations.
+
+    llmcore's enhanced cognitive cycle stamps per-phase token/cost usage
+    (``PhaseUsage``, plan 2.7) onto the PLAN/THINK/VALIDATE/REFLECT outputs
+    of each ``CycleIteration``.  Agent runs bypass the chat path that
+    normally records ``session.metadata["interactions"]``, so wairu flushes
+    these records through ``LLMCore.record_agent_usage`` at run/segment end
+    — which makes ``get_session_token_stats`` (and headless ``tokens_used``)
+    non-zero for Darwin turns.
+
+    Args:
+        iterations: ``EnhancedAgentState.iterations`` (or a slice of it).
+
+    Returns:
+        One record per phase usage with any non-zero token count:
+        ``{provider, model, prompt_tokens, completion_tokens, total_tokens,
+        cost}``.
+    """
+    records: list[dict[str, Any]] = []
+    for iteration in iterations or []:
+        for attr in _USAGE_PHASE_OUTPUTS:
+            usage = getattr(getattr(iteration, attr, None), "usage", None)
+            if usage is None:
+                continue
+
+            def _tokens(value: Any) -> int:
+                try:
+                    return max(0, int(value or 0))
+                except (TypeError, ValueError):
+                    return 0
+
+            prompt = _tokens(getattr(usage, "prompt_tokens", 0))
+            completion = _tokens(getattr(usage, "completion_tokens", 0))
+            total = _tokens(getattr(usage, "total_tokens", 0))
+            if not (prompt or completion or total):
+                continue
+            records.append(
+                {
+                    "provider": getattr(usage, "provider", None) or "unknown",
+                    "model": getattr(usage, "model", None) or "unknown",
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                    "total_tokens": total,
+                    "cost": getattr(usage, "cost", None),
+                }
+            )
+    return records
+
+
+async def record_darwin_usage(
+    llmcore: Any, session_id: str, iterations: Any
+) -> int:
+    """Best-effort flush of Darwin iteration usage into the llmcore session.
+
+    Never raises — usage telemetry must not break a turn.  Older llmcore
+    builds without ``record_agent_usage`` are silently skipped.
+
+    Args:
+        llmcore: The ``LLMCore`` instance (or anything exposing an async
+            ``record_agent_usage(session_id, records)``).
+        session_id: llmcore session id the run wrote its episodes under.
+        iterations: ``EnhancedAgentState.iterations`` (or a new-since-cursor
+            slice for segmented streams).
+
+    Returns:
+        Number of records flushed (0 on no usage, missing API, or failure).
+    """
+    try:
+        recorder = getattr(llmcore, "record_agent_usage", None)
+        if recorder is None:
+            return 0
+        records = usage_records_from_iterations(iterations)
+        if not records:
+            return 0
+        await recorder(session_id, records)
+        return len(records)
+    except Exception as e:  # best-effort: log-on-failure only
+        logger.warning("record_agent_usage failed (non-fatal): %s", e)
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# State preparation + streaming drive
+# ---------------------------------------------------------------------------
+
+
+def prepare_streaming_state(
+    single_agent: Any,
+    agent_state: Any,
+    *,
+    goal: str,
+    session_id: str,
+    context: str = "",
+    persona: Optional[str] = None,
+) -> None:
+    """Best-effort replication of ``EnhancedSingleAgent.run()`` state setup.
+
+    Stamps goal/session/context onto the caller-owned state, clears a stale
+    ``awaiting_human_approval`` flag (a new stream segment means the human
+    already decided to continue), preloads default tools when the manager's
+    ToolManager is empty, and applies a persona.  Every step is best-effort —
+    a partial setup must never block the stream.
+
+    Args:
+        persona: An llmcore persona id (F7) to apply, or ``None`` for the
+            default persona.  ``CognitiveCycle.run_streaming`` takes no
+            ``persona=`` argument, so wairu applies the requested persona to
+            the caller-owned agent_state here (the same effect ``run()`` gets
+            from its ``persona=`` param).
+    """
+    try:
+        if goal:
+            agent_state.goal = goal
+        if session_id:
+            agent_state.session_id = session_id
+        if context:
+            agent_state.context = context
+        if getattr(agent_state, "awaiting_human_approval", False):
+            agent_state.awaiting_human_approval = False
+            agent_state.pending_approval_prompt = None
+    except Exception as e:
+        logger.debug("Darwin streaming state prepare skipped: %s", e)
+
+    # Parity with run()/run_streaming(): load default tools when none exist.
+    try:
+        tool_manager = getattr(single_agent, "tool_manager", None)
+        if tool_manager is not None and not tool_manager.get_tool_definitions():
+            tool_manager.load_default_tools()
+    except Exception as e:
+        logger.debug("Darwin streaming tool preload skipped: %s", e)
+
+    # Parity with run(persona=...): resolve + apply the requested persona
+    # (None = default). F7 passes an llmcore builtin id here.
+    try:
+        resolve = getattr(single_agent, "_resolve_persona", None)
+        apply_config = getattr(single_agent, "_apply_persona_config", None)
+        resolved = resolve(persona) if callable(resolve) else None
+        if resolved is not None and callable(apply_config):
+            apply_config(agent_state, resolved)
+    except Exception as e:
+        logger.debug("Darwin streaming persona setup skipped: %s", e)
+
+
+async def stream_cognitive_updates(
+    manager: Any,
+    *,
+    agent_state: Any,
+    session_id: str,
+    goal: str,
+    max_iterations: int = 10,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    context: str = "",
+    approval_callback: Optional[Callable[[str], bool]] = None,
+    persona: Optional[str] = None,
+    skip_validation: bool = True,
+) -> AsyncIterator[dict[str, Any]]:
+    """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
+
+    Args:
+        manager: An llmcore ``EnhancedAgentManager`` (or compatible fake).
+        agent_state: Caller-owned ``EnhancedAgentState`` continued across
+            stream segments (resume / approve-and-retry).
+        session_id: llmcore session id for episodic memory.
+        goal: The goal driving this stream segment.
+        max_iterations: Darwin iteration budget for this segment.
+        provider: Optional provider override.
+        model: Optional model override.
+        context: Optional prompt augmentation stamped onto the state.
+        approval_callback: Optional ``(prompt) -> bool`` HITL callback —
+            llmcore consults it on its activity-fallback execution path.
+        persona: Optional llmcore persona id (F7) applied to the agent_state
+            (``None`` = default persona).
+        skip_validation: Bypass llmcore's internal VALIDATE safety phase
+            (default True).  wairu already governs every tool call at its
+            bridged handler — HITL approval, SF-1 moderation, the F7 persona
+            allowlist, and F3 pre/post-tool hooks — so llmcore's separate
+            LLM safety-validator is redundant and, worse, non-deterministically
+            REJECTS legitimate tool calls (registry + safety judge), which
+            starves the cycle of observations so it never converges.  wairu's
+            handler remains the real gate.
+
+    Yields:
+        One :func:`normalize_streaming_update` dict per Darwin iteration.
+
+    Raises:
+        RuntimeError: When the streaming surface is unavailable.
+    """
+    cycle = cognitive_cycle_of(manager)
+    if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
+        raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
+
+    single_agent = getattr(manager, "single_agent", None)
+    prepare_streaming_state(
+        single_agent,
+        agent_state,
+        goal=goal,
+        session_id=session_id,
+        context=context,
+        persona=persona,
+    )
+
+    kwargs: dict[str, Any] = {
+        "agent_state": agent_state,
+        "session_id": session_id,
+        "max_iterations": max_iterations,
+        "provider_name": provider,
+        "model_name": model,
+        "approval_callback": approval_callback,
+        "skip_validation": skip_validation,
+    }
+    agents_config = getattr(single_agent, "_agents_config", None)
+    if agents_config is not None:
+        kwargs["agents_config"] = agents_config
+
+    async with aclosing(cycle.run_streaming(**kwargs)) as updates:
+        async for update in updates:
+            yield normalize_streaming_update(update)
+
+
+# ---------------------------------------------------------------------------
+# W4 — THE darwin tool-handler builder (one enforcement pipeline)
+# ---------------------------------------------------------------------------
+
+
+def _emit_outcome(
+    on_outcome: Optional[Callable[[str, bool, bool], None]],
+    name: str,
+    approved: bool,
+    ok: bool,
+) -> None:
+    """Best-effort per-call outcome telemetry (headless diagnostics)."""
+    if on_outcome is None:
+        return
+    try:
+        on_outcome(name, approved, ok)
+    except Exception as exc:  # pragma: no cover - telemetry must not kill tools
+        logger.debug("Darwin tool outcome callback failed: %s", exc)
+
+
+def build_darwin_tool_handler(
+    tool_def: Any,
+    *,
+    persona_allow: Optional[Callable[[], Optional[Iterable[str]]]] = None,
+    hooks: Optional[Callable[[], Any]] = None,
+    moderation: Optional[Callable[[], Any]] = None,
+    approval: Optional[ApprovalStrategy] = None,
+    recorder: Optional[Callable[[str, Any], None]] = None,
+    on_outcome: Optional[Callable[[str, bool, bool], None]] = None,
+) -> Callable[..., Awaitable[Any]]:
+    """Build THE llmcore implementation for one bridged Wairu tool (W4).
+
+    Replaces the three divergent per-surface closures (fly manager, REPL,
+    headless) with one pipeline in a FIXED enforcement order:
+
+        persona → pre_tool → moderation → approval → execute →
+        record-result → post_tool
+
+    Rationale (plan §3.4): the persona allowlist is the cheapest security
+    boundary, so it runs first; the operator's deterministic ``pre_tool``
+    veto runs before paying for remote moderation; approval is never asked
+    for a call moderation would block, and gates the EXACT call as the final
+    check before execution; the F9 raw-result recorder runs before the
+    purely observational ``post_tool`` hook.
+
+    NOTE (behavior change, release-noted): on the fly path approval used to
+    run FIRST — it now runs after ``pre_tool``/moderation, so a hook-vetoed
+    or moderation-blocked call no longer queues a pending approval.
+
+    Args:
+        tool_def: The wairu :class:`~wairu.plugins.base.ToolDefinition`.
+        persona_allow: Zero-arg supplier of the ACTIVE persona's tool
+            allowlist, evaluated per call (personas can change mid-session);
+            ``None``/returning ``None`` = no restriction.  A forbidden tool
+            raises ``PermissionError`` before anything else runs.
+        hooks: Zero-arg supplier of the F3
+            :class:`~wairu.sessions.hooks.HookRunner` (suppliers because the
+            fly manager builds handlers before its hook runner exists);
+            ``None``/returning ``None`` disables hooks.  Only a deliberate
+            non-zero ``pre_tool`` exit blocks; hook infrastructure failures
+            allow the tool.
+        moderation: Zero-arg supplier of the SF-1 moderation guard; a BLOCK
+            on the rendered call (``name(json-args)``) raises
+            ``RuntimeError('blocked by moderation: ...')``.
+        approval: The per-surface :data:`ApprovalStrategy`; consulted only
+            when ``tool_def.requires_approval`` and expected to RAISE
+            ``PermissionError`` to deny.  ``None`` skips the gate (caller
+            guarantees the surface has no approval concept).
+        recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
+            called on success BEFORE ``post_tool`` so records carry the dict
+            shape source-extraction needs (fly passes
+            ``_record_darwin_tool_result``; REPL/headless may pass ``None``).
+        on_outcome: Optional per-call telemetry ``(tool_name, approved, ok)``
+            — the headless runner keeps its ``tool_calls`` JSON diagnostics
+            through it.
+
+    Returns:
+        The async handler registered into llmcore's ToolManager.
+    """
+
+    async def handler(**arguments: Any) -> Any:
+        name = str(getattr(tool_def, "name", ""))
+        risk = str(getattr(tool_def, "risk_level", "unknown"))
+
+        # 1. Persona allowlist — the cheapest security boundary, first.
+        allow = persona_allow() if persona_allow is not None else None
+        if allow is not None and name not in allow:
+            logger.warning(
+                "Blocked disallowed Darwin tool call %r (not in active persona allowlist)",
+                name,
+            )
+            _emit_outcome(on_outcome, name, False, False)
+            from wairu.sessions.tool_dispatch import TOOL_NOT_ALLOWED_ERROR
+
+            raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=name))
+
+        # 2. pre_tool — the operator's deterministic veto, before paying for
+        # remote moderation.  Only a deliberate block (falsy return) stops
+        # the tool; hook infrastructure failures allow it.
+        runner = hooks() if hooks is not None else None
+        if runner is not None and getattr(runner, "has_pre_tool", False):
+            try:
+                allowed = await asyncio.to_thread(
+                    runner.run_pre_tool, name, risk, arguments
+                )
+            except Exception as exc:
+                logger.warning("pre_tool hook invocation failed: %s — tool allowed", exc)
+                allowed = True
+            if not allowed:
+                from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
+
+                _emit_outcome(on_outcome, name, False, False)
+                raise RuntimeError(f"Tool '{name}' {PRE_TOOL_BLOCKED_ERROR}")
+
+        # 3. Moderation — never ask a human/policy to approve a call
+        # moderation would block anyway.  Fail-safe (enabled + gateway error
+        # ⇒ BLOCK) is preserved by the guard's moderate() delegate.
+        guard = moderation() if moderation is not None else None
+        if guard is not None:
+            text = f"{name}({json.dumps(arguments, default=str, sort_keys=True)})"
+            decision = await guard.check(text, context="output")
+            if not decision.allowed:
+                _emit_outcome(on_outcome, name, True, False)
+                raise RuntimeError(f"blocked by moderation: {decision.reason}")
+
+        # 4. Approval — the final gate on the EXACT call about to execute.
+        if getattr(tool_def, "requires_approval", False) and approval is not None:
+            try:
+                await approval(tool_def, arguments)
+            except PermissionError:
+                _emit_outcome(on_outcome, name, False, False)
+                raise
+
+        # 5. Execute.
+        from wairu.sessions.tool_dispatch import execute_tool
+
+        result = await execute_tool(tool_def, arguments)
+        ok = bool(result.get("success"))
+        structured = result.get("result")
+
+        # 6. Record the raw structured result (F9) BEFORE the observational
+        # post_tool hook — llmcore stringifies/truncates the return value,
+        # so this is the one place the dict shape still exists.
+        if ok and recorder is not None:
+            try:
+                recorder(name, structured)
+            except Exception as exc:  # pragma: no cover - telemetry only
+                logger.debug("Darwin tool result recorder failed: %s", exc)
+
+        # 7. post_tool — observational; exit code and failures ignored.
+        if runner is not None and getattr(runner, "has_post_tool", False):
+            try:
+                from wairu.sessions.hooks import build_post_tool_summary
+
+                await asyncio.to_thread(
+                    runner.run_post_tool,
+                    name,
+                    risk,
+                    build_post_tool_summary(name, result),
+                )
+            except Exception as exc:
+                logger.warning("post_tool hook invocation failed: %s — ignored", exc)
+
+        _emit_outcome(on_outcome, name, True, ok)
+        if ok:
+            return structured
+        raise RuntimeError(result.get("error") or f"Tool {name} failed")
+
+    return handler
+
+
+# ---------------------------------------------------------------------------
+# Tool bridging (shared metadata/upsert helpers + REPL-side registration)
+# ---------------------------------------------------------------------------
+
+
+def darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
+    """Build host metadata for llmcore tool inventories from a Wairu tool."""
+    metadata: dict[str, Any] = {
+        "source": "wairu.plugin",
+        "requires_approval": bool(getattr(tool_def, "requires_approval", False)),
+        "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
+    }
+    # W3: the runtime rune this tool registered as (RuneCatalog stamp).
+    rune_id = getattr(tool_def, "rune_id", None)
+    if rune_id:
+        metadata["rune_id"] = str(rune_id)
+    owasp = getattr(tool_def, "owasp", None)
+    if owasp:
+        metadata["owasp"] = [str(item) for item in owasp]
+    permissions = getattr(tool_def, "permissions", None)
+    if permissions:
+        metadata["permissions"] = [str(item) for item in permissions]
+    execution_target = getattr(tool_def, "execution_target", None)
+    if execution_target:
+        metadata["execution_target"] = str(execution_target)
+    tags = getattr(tool_def, "tags", None)
+    if tags:
+        metadata["tags"] = [str(item) for item in tags]
+    return metadata
+
+
+def upsert_darwin_tool(
+    tool_manager: Any,
+    tool: Any,
+    implementation_key: str,
+    implementation: Any,
+    metadata: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Insert or replace a tool definition in llmcore's ToolManager."""
+    register_runtime_tool = getattr(tool_manager, "register_runtime_tool", None)
+    if callable(register_runtime_tool):
+        try:
+            register_runtime_tool(
+                tool,
+                implementation_key,
+                implementation,
+                metadata=metadata,
+            )
+        except TypeError:
+            register_runtime_tool(tool, implementation_key, implementation)
+        return True
+
+    definitions = getattr(tool_manager, "_tool_definitions", None)
+    implementation_map = getattr(tool_manager, "_implementation_map", None)
+    if not isinstance(definitions, list) or not isinstance(implementation_map, dict):
+        return False
+
+    for index, existing in enumerate(definitions):
+        if getattr(existing, "name", None) == tool.name:
+            definitions[index] = tool
+            break
+    else:
+        definitions.append(tool)
+
+    implementation_map[tool.name] = implementation_key
+    metadata_map = getattr(tool_manager, "_tool_metadata", None)
+    if isinstance(metadata_map, dict):
+        if metadata:
+            metadata_map[tool.name] = dict(metadata)
+        else:
+            metadata_map.pop(tool.name, None)
+    return True
+
+
+def register_plugin_tools(
+    manager: Any,
+    wairu_tools: Sequence[Any],
+    *,
+    impl_key_prefix: str,
+    make_handler: Callable[[Any], Any],
+    rune_catalog: Optional[Any] = None,
+) -> int:
+    """Bridge Wairu plugin tools into a Darwin manager's ToolManager.
+
+    Mirrors ``AutonomousSession._register_darwin_plugin_tools`` for callers
+    that own their approval/hook policy (e.g. the REPL): ``make_handler``
+    receives each Wairu tool definition and returns the async llmcore
+    implementation (which is expected to enforce approval and F3 hooks).
+
+    W3 seam: when a :class:`~wairu.plugins.rune_catalog.RuneCatalog` is
+    given, catalog policy (rune_id + requires_approval/risk_level/owasp) is
+    stamped onto the definitions BEFORE handlers/metadata are built, so the
+    Darwin engine enforces the same rune-carried policy as the dispatcher.
+
+    Returns:
+        Number of tools registered (0 on any unavailability).
+    """
+    tool_manager = getattr(manager, "_tool_manager", None)
+    if tool_manager is None or not wairu_tools:
+        return 0
+
+    if rune_catalog is not None:
+        try:
+            wairu_tools = rune_catalog.apply_catalog_policy(list(wairu_tools))
+        except Exception as e:
+            logger.warning("Rune catalog policy stamp failed (darwin bridge): %s", e)
+
+    try:
+        from llmcore.agents.tools import register_implementations
+
+        from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
+
+        llmcore_tools = convert_tools_to_llmcore(list(wairu_tools))
+        implementations: dict[str, Any] = {}
+        registrations = []
+        for wairu_tool, llmcore_tool in zip(wairu_tools, llmcore_tools, strict=False):
+            impl_key = f"{impl_key_prefix}.{wairu_tool.name}.{id(wairu_tool.handler)}"
+            implementation = make_handler(wairu_tool)
+            implementations[impl_key] = implementation
+            registrations.append(
+                (llmcore_tool, impl_key, implementation, darwin_tool_metadata(wairu_tool))
+            )
+
+        register_implementations(implementations)
+
+        registered = 0
+        for llmcore_tool, impl_key, implementation, metadata in registrations:
+            if upsert_darwin_tool(tool_manager, llmcore_tool, impl_key, implementation, metadata):
+                registered += 1
+        return registered
+    except Exception as e:
+        logger.warning("Darwin plugin tool bridge skipped: %s", e)
+        return 0
+
+
+__all__ = [
+    "ApprovalStrategy",
+    "build_darwin_tool_handler",
+    "cognitive_cycle_of",
+    "darwin_tool_metadata",
+    "normalize_streaming_update",
+    "prepare_streaming_state",
+    "record_darwin_usage",
+    "register_plugin_tools",
+    "stream_cognitive_updates",
+    "streaming_available",
+    "terminal_mode_from_termination_reason",
+    "upsert_darwin_tool",
+    "usage_records_from_iterations",
+]

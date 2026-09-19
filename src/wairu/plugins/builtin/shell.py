@@ -150,6 +150,7 @@ class ShellPlugin(WairuPlugin):
         description="Read the contents of a file",
         requires_approval=False,
         risk_level="low",
+        idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
     )
     async def read_file(self, path: str) -> dict[str, Any]:

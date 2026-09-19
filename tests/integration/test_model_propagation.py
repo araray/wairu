@@ -13,7 +13,7 @@ Covers:
 """
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -82,7 +82,7 @@ class TestCognitiveCycleModelPropagation:
         """LLMCore.chat() is called with model_name from session."""
         session = session_with_llmcore
 
-        response = await session._run_cognitive_cycle("Hello")
+        await session._run_cognitive_cycle("Hello")
 
         session._llmcore.chat.assert_called_once()
         call_kwargs = session._llmcore.chat.call_args
@@ -92,7 +92,7 @@ class TestCognitiveCycleModelPropagation:
         """LLMCore.chat() is called with provider_name from session."""
         session = session_with_llmcore
 
-        response = await session._run_cognitive_cycle("Hello")
+        await session._run_cognitive_cycle("Hello")
 
         call_kwargs = session._llmcore.chat.call_args
         assert call_kwargs.kwargs["provider_name"] == "ollama"

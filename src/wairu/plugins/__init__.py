@@ -9,6 +9,7 @@ Public API::
 
     from wairu.plugins import WairuPlugin, tool, ToolDefinition
     from wairu.plugins import PluginRegistry
+    from wairu.plugins import ToolSource, RegistryToolSource
 """
 
 from wairu.plugins.base import (
@@ -19,12 +20,15 @@ from wairu.plugins.base import (
     tool,
 )
 from wairu.plugins.registry import PluginRegistry
+from wairu.plugins.sources import RegistryToolSource, ToolSource
 
 __all__ = [
     "PluginBase",
     "PluginMetadata",
     "PluginRegistry",
+    "RegistryToolSource",
     "ToolDefinition",
+    "ToolSource",
     "WairuPlugin",
     "tool",
 ]

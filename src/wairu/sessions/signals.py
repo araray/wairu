@@ -1,16 +1,41 @@
-"""Typed parsing for autonomous control signals."""
+"""Typed parsing for autonomous control signals.
+
+THE single source of truth for wairu's control tokens (W1, control-token
+coherence): the token CONSTANTS below are passed into the wairu-core spells
+as conjure variables (``goal_complete_token=GOAL_COMPLETE`` …) and the
+:func:`token_regex` factory builds every detector — so the prompts that
+*instruct* the tokens and the regexes that *parse* them cannot drift apart.
+All four parser sites consume this module: :func:`parse_control_signal`
+(fly), ``repl.session.clean_assistant_text``, ``subagents`` worker
+completion, and the proactive solvers.
+"""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 
+#: The control tokens wairu's autonomous prompts instruct models to emit.
+GOAL_COMPLETE = "GOAL_COMPLETE"
+NEEDS_ESCALATION = "NEEDS_ESCALATION"
+NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"
+
+#: Boundary class for token detection — the STRICTER historical variant
+#: (letters, digits, underscore): "xGOAL_COMPLETE"/"goal_completeness" never
+#: match. (This module previously used [A-Z0-9_]; the REPL used [A-Za-z0-9_].)
+_BOUNDARY = "A-Za-z0-9_"
+
+
+def token_regex(token: str) -> re.Pattern[str]:
+    """Compile the canonical boundary-guarded, case-insensitive token detector."""
+    return re.compile(
+        rf"(?<![{_BOUNDARY}]){re.escape(token)}(?![{_BOUNDARY}])", re.IGNORECASE
+    )
+
+
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
-_GOAL_COMPLETE_RE = re.compile(r"(?<![A-Z0-9_])GOAL_COMPLETE(?![A-Z0-9_])", re.IGNORECASE)
-_NEEDS_ESCALATION_RE = re.compile(
-    r"(?<![A-Z0-9_])NEEDS_ESCALATION(?![A-Z0-9_])",
-    re.IGNORECASE,
-)
+_GOAL_COMPLETE_RE = token_regex(GOAL_COMPLETE)
+_NEEDS_ESCALATION_RE = token_regex(NEEDS_ESCALATION)
 
 
 @dataclass(frozen=True)

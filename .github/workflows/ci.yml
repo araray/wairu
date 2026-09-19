@@ -1,0 +1,133 @@
+# Per-PR CI pipeline for wairu.
+# Pattern follows semantiscan's ci.yml, simplified: no service containers,
+# no bandit. Lint plus a python-version test matrix.
+#
+# There is deliberately NO "full deps" leg: the [rag] extra resolves to
+# semantiscan, which is not published on PyPI (the "semantiscan" project
+# there is unrelated) and whose GitHub repository is not publicly
+# accessible at the time of writing. A leg that pip-installs ".[test,rag]"
+# fails resolution on every run. Re-add a full leg (and move the three
+# semantiscan/grimoire cross-repo smoke tests plus an importability guard
+# into it) once semantiscan is installable — published, or its repo made
+# public and installed from git like llmcore below.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # Pinned so a new ruff release adding rules to the selected families
+      # (E,W,F,I,C,B,A,RUF,ASYNC) cannot redden the gate out of the blue.
+      # Bump deliberately, together with any new cleanup it requires.
+      - name: Install ruff
+        run: pip install "ruff==0.15.12"
+
+      - name: ruff check
+        run: ruff check src/ tests/
+
+  test:
+    name: Test (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # wairu's hard dependency llmcore (and llmcore's own dependency confy)
+      # is NOT published on PyPI — the "llmcore" and "confy" projects there
+      # are unrelated third-party packages. Install both from their public
+      # GitHub repositories before resolving wairu itself.
+      - name: Install ecosystem dependencies from GitHub
+        run: |
+          pip install \
+            "confy @ git+https://github.com/araray/confy.git" \
+            "llmcore @ git+https://github.com/araray/llmcore.git"
+
+      # No optional extras: see the header comment for why [rag] cannot be
+      # installed here. grimoire is intentionally NOT installed either: it
+      # is not a declared dependency of wairu, and PyPI's "grimoire" is an
+      # unrelated third-party project.
+      - name: Install wairu
+        run: pip install -e ".[test]"
+
+      # Hard deps must actually be importable — fail fast here rather than
+      # letting tests skip politely on a broken install.
+      - name: Guard hard dependencies importable
+        run: python -c "import typer, llmcore, wairu; print('typer/llmcore/wairu importable')"
+
+      - name: Version drift check (__version__ vs distribution metadata)
+        run: |
+          python - <<'EOF'
+          import importlib.metadata
+
+          import wairu
+
+          meta = importlib.metadata.version("wairu")
+          assert wairu.__version__ == meta, (
+              f"version drift: wairu.__version__={wairu.__version__!r} "
+              f"!= importlib.metadata {meta!r}"
+          )
+          print(f"wairu {meta}: __version__ matches distribution metadata")
+          EOF
+
+      # Deselects: the three Darwin cross-repo smoke tests that import
+      # semantiscan/grimoire directly (not installable here, see header).
+      # Everything else (unit, cli, daemon, integration) runs against mocks
+      # and stays green without the [rag] extra — verified by blocking
+      # semantiscan/grimoire imports and running the suite locally.
+      #
+      # Coverage ratchet: this exact invocation measured 76.404% total
+      # coverage on 2026-07-05 with semantiscan/grimoire imports blocked,
+      # so the floor is that rounded down to a whole percent. Raise the
+      # floor when coverage rises; never lower it to make CI pass. Bare
+      # --cov picks up [tool.coverage.run] source from pyproject.toml.
+      #
+      # -rs + tee: the skip report is captured for the skip-visibility guard
+      # below. shell: bash gives pipefail, so pytest failures still fail the
+      # step despite the pipe.
+      - name: Run tests
+        shell: bash
+        run: |
+          pytest tests/ -q -rs \
+            --cov --cov-fail-under=76 \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_semantiscan_memory_backend_cross_repo_smoke" \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_memory_editable_smoke" \
+            --deselect "tests/integration/test_autonomous_session.py::TestDarwinExecutionEngine::test_wairu_darwin_semantiscan_grimoire_combined_smoke" \
+            | tee pytest-output.txt
+
+      # Skips must be visible, and a skip caused by a missing hard dependency
+      # is a broken environment, not an acceptable outcome: typer and llmcore
+      # are hard deps of wairu, so "typer not available" / "llmcore not
+      # available" skips mean the install above is silently broken. Keyed
+      # e2e skips (missing API keys, RUN_E2E_TESTS unset) remain allowed.
+      - name: Skip visibility guard
+        shell: bash
+        run: |
+          echo "=== pytest skip report ==="
+          grep '^SKIPPED' pytest-output.txt || echo "(no skipped tests)"
+          if grep '^SKIPPED' pytest-output.txt | grep -Ei 'typer not available|llmcore not available'; then
+            echo "::error::Tests skipped due to missing hard dependency (typer/llmcore) — the environment is broken."
+            exit 1
+          fi

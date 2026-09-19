@@ -12,9 +12,7 @@ Tests:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -156,7 +154,6 @@ class TestPluginImports:
     def test_import_from_plugins_package(self):
         from wairu.plugins import (
             PluginBase,
-            PluginMetadata,
             PluginRegistry,
             ToolDefinition,
             WairuPlugin,

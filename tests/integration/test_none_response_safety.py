@@ -12,8 +12,6 @@ in error/stub paths.
 
 import re
 
-import pytest
-
 
 class TestStripThinkBlocksNullSafety:
     """Test that _strip_think_blocks handles None/empty gracefully."""

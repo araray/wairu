@@ -21,26 +21,43 @@ Configuration keys:
     - ``completion_keywords`` (list[str]): Response keywords signalling
       goal completion.
     - ``min_plan_progress_for_complete`` (float, default 0.25): Minimum
-      plan progress fraction (0.0–1.0) before the solver trusts a
+      plan progress fraction (0.0-1.0) before the solver trusts a
       ``goal_complete`` signal from the model.  Below this threshold,
       the solver overrides the signal, marks the step done, and
       continues with corrective prompt augmentation.
     - ``max_think_stalls`` (int, default 3): Maximum consecutive
       think-only (no tool execution) iterations on the same step
       before injecting corrective prompts and replanning.
+    - ``summarize`` (dict): DDS-03 summarize-step policy
+      (``[wairu.solver.summarize]``): ``enabled``, ``threshold_tokens``,
+      ``summary_max_tokens``, ``strategy``.  Disabled by default.  When
+      an iteration's observation crosses the token budget, an
+      objective-aware summarize step is inserted before the next work
+      step and executed inline by the solver (see
+      :mod:`wairu.solvers.summarizer` for the DDS-03 standing decision).
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from wairu.solvers.base import (
+    PlanStep,
     SolverAction,
     SolverDecision,
     SolverMode,
     SolverState,
     SolverStrategy,
+    SummarizePolicy,
+)
+from wairu.solvers.summarizer import (
+    DefaultObjectiveAwareSummarizer,
+    ObjectiveAwareSummarizer,
+    derive_objective_from_goal,
+    estimate_tokens,
+    observation_text_from_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,9 +95,37 @@ class ProactiveSolver(SolverStrategy):
         if the model persists.
     """
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        summarizer: ObjectiveAwareSummarizer | None = None,
+        grimoire_runtime: Any | None = None,
+    ) -> None:
         super().__init__(config)
         self._replan_count = 0
+        self._summarize_policy = SummarizePolicy.from_config(self._config.get("summarize"))
+        self._summarizer = summarizer
+        # W2: corrective augmentations render from the wairu-core pack.  The
+        # fly command injects the session runtime (so a user overlay
+        # applies); direct construction falls back to the bundled-only
+        # runtime lazily in _render_spell.
+        self._grimoire_runtime = grimoire_runtime
+
+    def _render_spell(self, spell_id: str, **variables: Any) -> str:
+        """Render a solver spell via the injected runtime (bundled fallback)."""
+        runtime = self._grimoire_runtime
+        if runtime is None:
+            from wairu.integrations.grimoire_runtime import bundled_runtime
+
+            runtime = self._grimoire_runtime = bundled_runtime()
+        from wairu.sessions import signals
+
+        return runtime.render(
+            spell_id,
+            goal_complete_token=signals.GOAL_COMPLETE,
+            needs_escalation_token=signals.NEEDS_ESCALATION,
+            **variables,
+        )
 
     @property
     def mode(self) -> SolverMode:
@@ -145,6 +190,15 @@ class ProactiveSolver(SolverStrategy):
             SolverDecision with plan-aware prompt augmentation.
         """
         parts: list[str] = []
+
+        # DDS-03: execute an active summarize step inline (no LLM
+        # iteration is consumed).  The summary is fed into this
+        # iteration's prompt and the next work step becomes active.
+        active = state.active_step
+        if active is not None and active.kind == "summarize":
+            summary_augmentation = await self._execute_summarize_step(state, active)
+            if summary_augmentation:
+                parts.append(summary_augmentation)
 
         # Show overall plan progress
         if state.plan:
@@ -244,17 +298,19 @@ class ProactiveSolver(SolverStrategy):
                 summary = response_text[:200] if response_text else "completed"
                 next_step = state.advance_step(result_summary=summary)
 
-                corrective = (
-                    "IMPORTANT: Your previous response indicated GOAL_COMPLETE, "
-                    "but the plan is only {progress:.0f}% done. "
-                    "Do NOT declare GOAL_COMPLETE until all plan steps are "
-                    "finished and verified.\n".format(progress=progress * 100)
-                )
                 if next_step:
-                    corrective += (
+                    # W2: the corrective comes from the pack; the next-step
+                    # focus block is computed exactly as the historical
+                    # conditional appended it.
+                    next_step_block = (
                         f"Next step ({next_step.index + 1}/{len(state.plan)}): "
                         f"{next_step.description}\n"
                         "Focus on completing this step now."
+                    )
+                    corrective = self._render_spell(
+                        "wairu/solvers/premature_complete",
+                        progress_pct=f"{progress * 100:.0f}",
+                        next_step_block=next_step_block,
                     )
                 else:
                     # Plan was very short and we just advanced past it.
@@ -458,6 +514,24 @@ class ProactiveSolver(SolverStrategy):
             summary = response_text[:200] if response_text else "completed"
             next_step = state.advance_step(result_summary=summary)
 
+            # DDS-03: when this iteration's observation crosses the
+            # summarize budget, insert an objective-aware summarize step
+            # before the next work step.  It executes inline on the next
+            # before_iteration() call.
+            if next_step is not None and self._maybe_queue_summarize(state, result):
+                decision = SolverDecision(
+                    action=SolverAction.CONTINUE,
+                    reason=(
+                        "Step completed — observation exceeds summarize "
+                        f"budget; summarize step queued before: {next_step.description[:60]}"
+                    ),
+                    confidence=0.75,
+                    metadata={"summarize_step_inserted": True},
+                )
+                state.last_action = decision.action
+                state.history.append((iteration, decision))
+                return decision
+
         if next_step is None:
             # Plan exhausted — but the model hasn't said GOAL_COMPLETE.
             # Give it a verification iteration to produce a real answer
@@ -486,15 +560,9 @@ class ProactiveSolver(SolverStrategy):
                         f"{verification_round + 1}/{max_verification}"
                     ),
                     confidence=0.7,
-                    prompt_augmentation=(
-                        "IMPORTANT: All plan steps have been executed, but the "
-                        "goal has NOT been verified as complete.\n"
-                        "You MUST now provide a concrete answer or result for "
-                        "the original goal. If you have the answer, present it "
-                        "clearly and say GOAL_COMPLETE. If you cannot fulfill "
-                        "the goal with available tools, explain what you tried, "
-                        "why it failed, and say GOAL_COMPLETE with your best "
-                        "available answer."
+                    # W2: verification push from the pack (token-bearing).
+                    prompt_augmentation=self._render_spell(
+                        "wairu/solvers/plan_exhausted"
                     ),
                 )
                 state.last_action = decision.action
@@ -534,6 +602,142 @@ class ProactiveSolver(SolverStrategy):
         state.last_action = decision.action
         state.history.append((iteration, decision))
         return decision
+
+    # ------------------------------------------------------------------
+    # DDS-03 summarize-step insertion + execution (C-2)
+    # ------------------------------------------------------------------
+
+    def _get_summarizer(self) -> ObjectiveAwareSummarizer:
+        """Return the configured summarizer, creating the default lazily."""
+        if self._summarizer is None:
+            self._summarizer = DefaultObjectiveAwareSummarizer()
+        return self._summarizer
+
+    def _maybe_queue_summarize(self, state: SolverState, result: dict[str, Any]) -> bool:
+        """Insert a summarize step when the observation crosses the budget.
+
+        Stores the observation text in ``state.extra["last_observation"]``
+        (the ``@last_observation`` source the summarize step references)
+        only when a step is actually inserted.
+        """
+        if not self._summarize_policy.enabled:
+            return False
+
+        text = observation_text_from_result(result)
+        if not text:
+            return False
+
+        tokens = estimate_tokens(text)
+        inserted = state.maybe_insert_summarize_step(
+            observation_tokens=tokens,
+            policy=self._summarize_policy,
+            derive_objective=lambda st, next_step: derive_objective_from_goal(
+                st, next_step, self._summarize_policy
+            ),
+        )
+        if inserted:
+            state.extra["last_observation"] = text
+            state.extra["last_observation_tokens"] = tokens
+            logger.info(
+                "DDS-03: summarize step inserted at index %d "
+                "(observation ~%d tokens > %d threshold)",
+                state.current_step_index,
+                tokens,
+                self._summarize_policy.threshold_tokens,
+            )
+        return inserted
+
+    async def _execute_summarize_step(self, state: SolverState, step: PlanStep) -> str:
+        """Execute an active summarize plan step via the summarizer.
+
+        The summary replaces the raw observation in ``state.extra`` and is
+        recorded on the step's trace fields.  Failure or a missing source
+        marks the step ``skipped`` — the loop never deadlocks on DDS-03.
+
+        Returns:
+            Prompt augmentation carrying the summary ("" when skipped).
+        """
+        planned = step.planned_input or {}
+        source_ref = str(planned.get("source_ref", "@last_observation"))
+        text = ""
+        if source_ref == "@last_observation":
+            text = state.extra.get("last_observation") or ""
+
+        objective = planned.get("summary_objective")
+        if not isinstance(objective, dict):
+            objective = None
+        strategy = str(planned.get("summarizer_strategy", self._summarize_policy.strategy))
+        max_tokens = self._summarize_policy.summary_max_tokens
+        if objective:
+            try:
+                max_tokens = int(objective.get("max_tokens") or max_tokens)
+            except (TypeError, ValueError):
+                pass
+
+        if not text:
+            logger.warning(
+                "Summarize step %d has no source observation (%s) — skipping",
+                step.index,
+                source_ref,
+            )
+            step.output = {"status": "skipped", "reason": "no source observation"}
+            self._finish_summarize_step(state, step, status="skipped")
+            return ""
+
+        try:
+            summary = await self._get_summarizer().summarize(
+                text,
+                objective=objective,
+                strategy=strategy,
+                max_tokens=max_tokens,
+            )
+        except Exception as exc:
+            logger.warning("Summarize step %d failed: %s — skipping", step.index, exc)
+            step.output = {"status": "error", "error": str(exc)[:200]}
+            self._finish_summarize_step(state, step, status="skipped")
+            state.extra.pop("last_observation", None)
+            return ""
+
+        summary_tokens = estimate_tokens(summary)
+        step.output = {
+            "status": "ok",
+            "strategy": strategy,
+            "original_tokens": state.extra.get("last_observation_tokens"),
+            "summary_tokens": summary_tokens,
+        }
+        step.result_summary = summary[:200]
+
+        # Feed the summary back into solver state: the compact form
+        # replaces the raw observation (so later threshold checks see the
+        # reduced size) and stays inspectable for export/status views.
+        state.extra["last_observation"] = summary
+        state.extra["last_observation_tokens"] = summary_tokens
+        state.extra["last_observation_summary"] = summary
+        self._finish_summarize_step(state, step, status="done")
+
+        return (
+            "Objective-aware summary of the previous observation "
+            "(prepared for the next plan step):\n" + summary
+        )
+
+    def _finish_summarize_step(
+        self,
+        state: SolverState,
+        step: PlanStep,
+        *,
+        status: str,
+    ) -> None:
+        """Close out a summarize step and activate the next pending step."""
+        now = datetime.now(timezone.utc)
+        step.status = status
+        step.completed_at = now
+        for candidate in state.plan:
+            if candidate.status == "pending":
+                candidate.status = "active"
+                candidate.started_at = now
+                state.current_step_index = candidate.index
+                return
+        state.current_step_index = -1
 
     async def on_replan(
         self,

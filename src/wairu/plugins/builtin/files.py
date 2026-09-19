@@ -1,0 +1,566 @@
+# src/wairu/plugins/builtin/files.py
+"""Files Plugin — precise filesystem tools separate from the shell.
+
+Provides the agent with read-only exploration and low-risk edit tools that
+match what other coding agents (Claude Code, Codex, Hermes, OpenCode) offer:
+
+* ``list_dir``   — list directory entries with type / size / mtime.
+* ``glob``       — find files matching a glob pattern (recursive by default).
+* ``grep``       — search file *contents* with regex, return matching lines.
+* ``read_file_lines`` — paginated file read (offset/limit) for large files.
+* ``patch_file`` — targeted find-and-replace edit with uniqueness guard.
+
+Why a dedicated plugin (vs. just ``run_command``)?
+--------------------------------------------------
+``run_command`` is ``requires_approval=True`` / ``risk_level="high"`` because it
+grants arbitrary shell execution.  Forcing the agent to shell out for basic
+navigation means either (a) the agent is constantly blocked on approval
+prompts, or (b) the user pre-approves ``run_command`` and loses all
+granularity.  These read/edit tools are individually scoped and individually
+approvable, which is the model every mature coding agent uses.
+
+Security
+--------
+* ``read_file_lines`` / ``list_dir`` / ``glob`` / ``grep`` are read-only and
+  default to ``risk_level="low"``.
+* ``patch_file`` mutates a file; it is ``risk_level="medium"`` and requires
+  approval.  It refuses to overwrite if ``old_string`` is not unique, so the
+  agent can't accidentally clobber a sibling occurrence.
+* All tools honour ``allowed_dirs`` for sandboxing when configured.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+from typing import Any, ClassVar
+
+from wairu.plugins.base import WairuPlugin, tool
+
+logger = logging.getLogger(__name__)
+
+# Safety defaults
+_DEFAULT_MAX_READ: int = 1_000_000  # characters per read_file_lines call
+_DEFAULT_MAX_GREP: int = 200  # max matching lines returned by grep
+_DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in grep
+_DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
+
+
+class FilesPlugin(WairuPlugin):
+    """Built-in plugin for precise filesystem navigation and editing.
+
+    Configuration (via ``[wairu.plugins.files]``)::
+
+        allowed_dirs = []             # restrict to these dirs (empty = no restriction)
+        max_read_size = 1000000       # max characters per read_file_lines
+        max_grep_results = 200        # max matching lines from grep
+        max_glob_results = 1000       # max paths from glob
+    """
+
+    name = "files"
+    version = "1.0.0"
+    description = "Precise filesystem navigation and editing tools"
+    author = "Wairu Team"
+    tags: ClassVar[list[str]] = ["filesystem", "files", "builtin"]
+
+    async def initialize(self) -> None:
+        """Read configuration."""
+        self.allowed_dirs: list[str] = self.config.get("allowed_dirs", [])
+        self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
+        self.max_grep_results: int = int(self.config.get("max_grep_results", _DEFAULT_MAX_GREP))
+        self.max_glob_results: int = int(self.config.get("max_glob_results", _DEFAULT_MAX_GLOB))
+        self._initialized = True
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _resolve(self, path: str) -> Path:
+        """Resolve and validate a path against allowed_dirs."""
+        file_path = Path(path).expanduser().resolve()
+        if self.allowed_dirs and not self._is_allowed(file_path):
+            raise PermissionError(f"Path {path} is outside allowed directories")
+        return file_path
+
+    def _is_allowed(self, resolved: Path) -> bool:
+        for allowed in self.allowed_dirs:
+            allowed_resolved = Path(allowed).expanduser().resolve()
+            try:
+                resolved.relative_to(allowed_resolved)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    @staticmethod
+    def _entry_info(entry: Path) -> dict[str, Any]:
+        """Build a compact stat dict for a directory entry."""
+        try:
+            stat = entry.stat()
+            return {
+                "name": entry.name,
+                "type": "dir" if entry.is_dir() else ("link" if entry.is_symlink() else "file"),
+                "size": stat.st_size if entry.is_file() else 0,
+                "modified": int(stat.st_mtime),
+            }
+        except OSError:
+            return {"name": entry.name, "type": "unknown", "size": 0, "modified": 0}
+
+    # ------------------------------------------------------------------
+    # Read-only tools
+    # ------------------------------------------------------------------
+
+    @tool(
+        description=(
+            "List entries in a directory. Returns name, type (file/dir/link), "
+            "size (bytes) and modified time for each entry. Use this to explore "
+            "the project structure instead of shelling out to ls."
+        ),
+        risk_level="low",
+        idempotent=True,
+        owasp=["A01:2021-Broken Access Control"],
+    )
+    async def list_dir(
+        self,
+        path: str = ".",
+        include_hidden: bool = False,
+    ) -> dict[str, Any]:
+        """List directory contents.
+
+        Args:
+            path: Directory to list (default: current working directory).
+            include_hidden: Include dotfile entries when True.
+
+        Returns:
+            Dict with ``path`` and ``entries`` (list of {name, type, size, modified}).
+        """
+        try:
+            resolved = self._resolve(path)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+
+        if not resolved.exists():
+            return {"error": f"Path not found: {path}"}
+        if not resolved.is_dir():
+            return {"error": f"Not a directory: {path}"}
+
+        entries: list[dict[str, Any]] = []
+        for child in sorted(resolved.iterdir(), key=lambda p: p.name):
+            if not include_hidden and child.name.startswith("."):
+                continue
+            entries.append(self._entry_info(child))
+
+        return {
+            "path": str(resolved),
+            "count": len(entries),
+            "entries": entries,
+        }
+
+    @tool(
+        description=(
+            "Find files whose name matches a glob pattern (e.g. '**/*.py', "
+            "'src/**/*.toml'). Recursive by default. Returns matching file paths."
+        ),
+        risk_level="low",
+        idempotent=True,
+        owasp=["A01:2021-Broken Access Control"],
+    )
+    async def glob(
+        self,
+        pattern: str,
+        path: str = ".",
+    ) -> dict[str, Any]:
+        """Find files matching a glob pattern.
+
+        Args:
+            pattern: Glob pattern (supports ``**`` for recursion).
+            path: Root directory to search from.
+
+        Returns:
+            Dict with ``pattern``, ``path``, ``count`` and ``matches`` (list of paths).
+        """
+        try:
+            resolved = self._resolve(path)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+
+        if not resolved.exists():
+            return {"error": f"Path not found: {path}"}
+
+        matches: list[str] = []
+        seen: set[str] = set()
+        for found in resolved.glob(pattern):
+            try:
+                rel = str(found.relative_to(resolved)) if found != resolved else found.name
+            except ValueError:
+                rel = str(found)
+            if rel in seen:
+                continue
+            seen.add(rel)
+            matches.append(str(found))
+            if len(matches) >= self.max_glob_results:
+                truncated = True
+                break
+        else:
+            truncated = False
+
+        return {
+            "pattern": pattern,
+            "path": str(resolved),
+            "count": len(matches),
+            "matches": sorted(matches),
+            "truncated": truncated if "truncated" in locals() else False,
+        }
+
+    @tool(
+        description=(
+            "Search file contents for a regex pattern and return matching lines "
+            "with file paths and line numbers. Use this instead of shelling out "
+            "to grep/rg. Searches text files recursively."
+        ),
+        risk_level="low",
+        idempotent=True,
+        owasp=["A01:2021-Broken Access Control"],
+    )
+    async def grep(
+        self,
+        pattern: str,
+        path: str = ".",
+        include: str = "*",
+        max_results: int = 0,
+    ) -> dict[str, Any]:
+        """Search file contents with a regex.
+
+        Args:
+            pattern: Regular expression to search for.
+            path: File or directory to search.
+            include: Glob pattern to filter files (default: all files).
+            max_results: Cap on number of matches (0 = use configured default).
+
+        Returns:
+            Dict with ``pattern``, ``count`` and ``matches``. Each match is
+            ``{file, line, content}``.
+        """
+        try:
+            resolved = self._resolve(path)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+
+        if not resolved.exists():
+            return {"error": f"Path not found: {path}"}
+
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            return {"error": f"Invalid regex: {exc}"}
+
+        cap = max_results if max_results > 0 else self.max_grep_results
+
+        # Build the list of files to scan
+        if resolved.is_file():
+            files = [resolved]
+        else:
+            files = [
+                p
+                for p in resolved.rglob(include)
+                if p.is_file()
+                and not p.is_symlink()
+                and ".git" not in p.parts
+            ]
+
+        matches: list[dict[str, Any]] = []
+        files_searched = 0
+        for file_path in files:
+            try:
+                if file_path.stat().st_size > _DEFAULT_MAX_GREP_FILE_BYTES:
+                    continue
+                files_searched += 1
+                text = file_path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, UnicodeDecodeError):
+                continue
+
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if regex.search(line):
+                    matches.append(
+                        {
+                            "file": str(file_path),
+                            "line": lineno,
+                            "content": line[:500],
+                        }
+                    )
+                    if len(matches) >= cap:
+                        return {
+                            "pattern": pattern,
+                            "path": str(resolved),
+                            "count": len(matches),
+                            "files_searched": files_searched,
+                            "matches": matches,
+                            "truncated": True,
+                        }
+
+        return {
+            "pattern": pattern,
+            "path": str(resolved),
+            "count": len(matches),
+            "files_searched": files_searched,
+            "matches": matches,
+            "truncated": False,
+        }
+
+    @tool(
+        description=(
+            "Read a text file with optional line offset and limit. Returns lines "
+            "numbered from 1. Use offset/limit to paginate large files instead of "
+            "reading the whole file at once."
+        ),
+        risk_level="low",
+        idempotent=True,
+        owasp=["A01:2021-Broken Access Control"],
+    )
+    async def read_file_lines(
+        self,
+        path: str,
+        offset: int = 1,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Read a range of lines from a text file.
+
+        Args:
+            path: File to read.
+            offset: 1-based line number to start from (default 1).
+            limit: Maximum number of lines to return (default 500).
+
+        Returns:
+            Dict with ``path``, ``offset``, ``limit``, ``total_lines`` and
+            ``lines`` (list of ``"N|content"`` strings).
+        """
+        try:
+            resolved = self._resolve(path)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+
+        if not resolved.exists():
+            return {"error": f"File not found: {path}"}
+        if not resolved.is_file():
+            return {"error": f"Not a file: {path}"}
+
+        try:
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"error": f"Could not read file: {exc}"}
+
+        all_lines = content.splitlines()
+        total = len(all_lines)
+
+        if offset < 1:
+            offset = 1
+        start = offset - 1
+        end = start + max(1, limit)
+        selected = all_lines[start:end]
+
+        rendered = [f"{i}|{line}" for i, line in enumerate(selected, start=offset)]
+
+        total_chars = sum(len(line) for line in rendered)
+        truncated = False
+        if total_chars > self.max_read_size:
+            # Hard cap on returned characters; trim lines until within budget
+            kept: list[str] = []
+            used = 0
+            for line in rendered:
+                if used + len(line) > self.max_read_size:
+                    truncated = True
+                    break
+                kept.append(line)
+                used += len(line)
+            rendered = kept
+
+        return {
+            "path": str(resolved),
+            "offset": offset,
+            "limit": limit,
+            "total_lines": total,
+            "lines": rendered,
+            "truncated": truncated,
+        }
+
+    # ------------------------------------------------------------------
+    # Edit tools
+    # ------------------------------------------------------------------
+
+    @tool(
+        description=(
+            "Apply a targeted find-and-replace edit to a file. The old_string "
+            "must appear exactly once in the file (uniqueness guard). Creates "
+            "the file if it does not exist when old_string is empty. Use this "
+            "for precise edits instead of rewriting whole files."
+        ),
+        requires_approval=True,
+        risk_level="medium",
+        owasp=[
+            "A01:2021-Broken Access Control",
+            "A04:2021-Insecure Design",
+        ],
+    )
+    async def patch_file(
+        self,
+        path: str,
+        old_string: str,
+        new_string: str,
+    ) -> dict[str, Any]:
+        """Apply a targeted find-and-replace edit to a file.
+
+        Args:
+            path: File to edit.
+            old_string: Exact text to find. Must be unique in the file unless
+                empty (in which case the file is created/overwritten with
+                new_string).
+            new_string: Text to replace it with.
+
+        Returns:
+            Dict describing the result, including ``path`` and ``replaced`` count.
+        """
+        try:
+            resolved = self._resolve(path)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+
+        # Create-new path
+        if not old_string:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            resolved.write_text(new_string, encoding="utf-8")
+            return {
+                "path": str(resolved),
+                "created": True,
+                "replaced": 0,
+                "size": len(new_string.encode("utf-8")),
+            }
+
+        if not resolved.exists():
+            return {"error": f"File not found: {path}"}
+        if not resolved.is_file():
+            return {"error": f"Not a file: {path}"}
+
+        try:
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"error": f"Could not read file: {exc}"}
+
+        occurrences = content.count(old_string)
+        if occurrences == 0:
+            return {
+                "error": (
+                    "old_string not found in file. Re-read the file to get the "
+                    "exact current text before retrying."
+                ),
+                "path": str(resolved),
+                "replaced": 0,
+            }
+        if occurrences > 1:
+            return {
+                "error": (
+                    f"old_string appears {occurrences} times in the file — it must "
+                    "be unique. Include more surrounding context to make it unique."
+                ),
+                "path": str(resolved),
+                "occurrences": occurrences,
+                "replaced": 0,
+            }
+
+        new_content = content.replace(old_string, new_string, 1)
+        resolved.write_text(new_content, encoding="utf-8")
+        return {
+            "path": str(resolved),
+            "created": False,
+            "replaced": 1,
+            "size": len(new_content.encode("utf-8")),
+        }
+
+    @tool(
+        description=(
+            "Apply multiple find-and-replace edits to a single file in one "
+            "call. Each edit must have 'old' (unique text to find) and 'new' "
+            "(replacement). Edits apply in order. Use this for several "
+            "non-overlapping changes to one file instead of many patch_file "
+            "calls with approval round-trips."
+        ),
+        requires_approval=True,
+        risk_level="medium",
+        owasp=[
+            "A01:2021-Broken Access Control",
+            "A04:2021-Insecure Design",
+        ],
+    )
+    async def edit_file(
+        self,
+        path: str,
+        edits: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Apply multiple find-and-replace edits to one file.
+
+        Args:
+            path: File to edit.
+            edits: Ordered list of ``{old, new}`` mappings. Each ``old`` must
+                be unique in the file at the point it is applied.
+
+        Returns:
+            Dict with ``path``, ``applied`` (count), ``failed`` (count),
+            and optional ``errors``.
+        """
+        if not isinstance(edits, list) or not edits:
+            return {"error": "edits must be a non-empty list of {old, new} objects"}
+
+        try:
+            resolved = self._resolve(path)
+        except PermissionError as exc:
+            return {"error": str(exc)}
+        if not resolved.exists() or not resolved.is_file():
+            return {"error": f"File not found or not a file: {path}"}
+
+        try:
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"error": f"Could not read file: {exc}"}
+
+        applied = 0
+        errors: list[str] = []
+        for i, edit in enumerate(edits):
+            if not isinstance(edit, dict):
+                errors.append(f"edit {i}: not an object")
+                continue
+            old = edit.get("old")
+            new = edit.get("new", "")
+            if not isinstance(old, str) or not old:
+                errors.append(f"edit {i}: missing or empty 'old'")
+                continue
+            occurrences = content.count(old)
+            if occurrences == 0:
+                errors.append(f"edit {i}: old text not found")
+                continue
+            if occurrences > 1:
+                errors.append(f"edit {i}: old text appears {occurrences} times (not unique)")
+                continue
+            content = content.replace(old, new, 1)
+            applied += 1
+
+        if applied == 0:
+            return {
+                "path": str(resolved),
+                "applied": 0,
+                "failed": len(errors),
+                "errors": errors,
+            }
+
+        resolved.write_text(content, encoding="utf-8")
+        result: dict[str, Any] = {
+            "path": str(resolved),
+            "applied": applied,
+            "failed": len(errors),
+            "size": len(content.encode("utf-8")),
+        }
+        if errors:
+            result["errors"] = errors
+        return result
+
+
+__all__ = ["FilesPlugin"]

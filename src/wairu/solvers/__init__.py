@@ -37,6 +37,10 @@ from wairu.solvers.base import (
 from wairu.solvers.hybrid import HybridSolver
 from wairu.solvers.proactive import ProactiveSolver
 from wairu.solvers.reactive import ReactiveSolver
+from wairu.solvers.summarizer import (
+    DefaultObjectiveAwareSummarizer,
+    ObjectiveAwareSummarizer,
+)
 
 _REGISTRY: dict[SolverMode, type[SolverStrategy]] = {
     SolverMode.REACTIVE: ReactiveSolver,
@@ -48,12 +52,17 @@ _REGISTRY: dict[SolverMode, type[SolverStrategy]] = {
 def create_solver(
     mode: SolverMode | str = SolverMode.HYBRID,
     config: dict[str, Any] | None = None,
+    grimoire_runtime: Any | None = None,
 ) -> SolverStrategy:
     """Factory function to create a solver by mode.
 
     Args:
         mode: Solver mode (string or enum).  Default: ``hybrid``.
         config: Optional configuration dict passed to the solver.
+        grimoire_runtime: Optional shared Grimoire runtime (W2) — the
+            proactive/hybrid solvers render their corrective augmentations
+            from the wairu-core pack through it (a session runtime carries
+            the user overlay; ``None`` falls back to the bundled pack).
 
     Returns:
         Configured SolverStrategy instance.
@@ -72,20 +81,24 @@ def create_solver(
     if cls is None:
         raise ValueError(f"No solver registered for mode '{mode.value}'")
 
+    if mode in (SolverMode.PROACTIVE, SolverMode.HYBRID):
+        return cls(config=config, grimoire_runtime=grimoire_runtime)
     return cls(config=config)
 
 
 __all__ = [
+    "DefaultObjectiveAwareSummarizer",
+    "HybridSolver",
+    "ObjectiveAwareSummarizer",
     "PlanStep",
+    "ProactiveSolver",
+    "ReactiveSolver",
     "SolverAction",
     "SolverDecision",
     "SolverMode",
     "SolverState",
     "SolverStrategy",
     "SummarizePolicy",
-    "ReactiveSolver",
-    "ProactiveSolver",
-    "HybridSolver",
     "create_solver",
     "make_summarize_step",
 ]

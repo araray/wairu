@@ -328,4 +328,187 @@ class PluginRegistry:
         return f"<PluginRegistry loaded={len(self._plugins)} enabled={len(self._enabled)}>"
 
 
-__all__ = ["PluginRegistry"]
+def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int:
+    """Hand the shared LLMCore instance to every plugin that accepts it.
+
+    Some plugins (e.g. ``semantiscan``, ``web``) need the LLMCore instance to
+    perform retrieval / generation or to reach the search-provider manager.
+    Every enabled plugin exposing a ``set_llmcore`` method receives it.
+    Non-fatal: a plugin without that hook simply keeps operating standalone.
+
+    Shared by :class:`~wairu.sessions.manager.AutonomousSession` (fly) and
+    :class:`~wairu.repl.session.REPLSession` (interactive).
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the instance.
+        llmcore: The shared ``LLMCore`` instance (may be ``None`` → no-op).
+
+    Returns:
+        The number of plugins that accepted the instance.
+    """
+    if llmcore is None or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_llmcore", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(llmcore)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_llmcore() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    if injected:
+        logger.debug("Injected LLMCore into %d plugin(s)", injected)
+    return injected
+
+
+def inject_research_state_into_plugins(
+    registry: "PluginRegistry",
+    sources_getter: Any,
+) -> int:
+    """Hand a live research-sources accessor to plugins that accept it (F9).
+
+    The research citation plugin reads the session's accumulated, deduped
+    sources through ``sources_getter`` (a zero-arg callable). Only invoked by
+    the session when the research preset is active, so plain fly / REPL never
+    wire it. Non-fatal: a plugin without ``set_research_state`` is skipped.
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the accessor.
+        sources_getter: Zero-arg callable returning the current sources list.
+
+    Returns:
+        The number of plugins that accepted the accessor.
+    """
+    if sources_getter is None or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_research_state", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(sources_getter)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_research_state() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    return injected
+
+
+def inject_research_run_into_plugins(registry: "PluginRegistry", run_id: str) -> int:
+    """Hand the run identifier to research-aware plugins (F9 part B).
+
+    The research plugin scopes its ephemeral per-run corpus collection to this
+    id (``wairu-research-<run-id>``). Only invoked by the session under the
+    research preset. Non-fatal: a plugin without ``set_run_id`` is skipped.
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the run id.
+        run_id: The session / run identifier.
+
+    Returns:
+        The number of plugins that accepted the run id.
+    """
+    if not run_id or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_run_id", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(run_id)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_run_id() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    return injected
+
+
+def inject_research_memory_into_plugins(
+    registry: "PluginRegistry",
+    memory_getter: Any,
+) -> int:
+    """Hand a live research working-memory accessor to plugins that accept it (F9).
+
+    The research plugin's ``research_verify`` tool reads the current
+    ``synthesis_draft`` / ``findings`` through ``memory_getter`` to auto-extract
+    claims. Only invoked by the session under the research preset. Non-fatal: a
+    plugin without ``set_research_memory`` is skipped.
+
+    Args:
+        registry: The plugin registry whose enabled plugins get the accessor.
+        memory_getter: Zero-arg callable returning the research working memory.
+
+    Returns:
+        The number of plugins that accepted the accessor.
+    """
+    if memory_getter is None or registry is None:
+        return 0
+    injected = 0
+    for plugin in registry.get_enabled():
+        setter = getattr(plugin, "set_research_memory", None)
+        if not callable(setter):
+            continue
+        try:
+            setter(memory_getter)
+            injected += 1
+        except Exception as exc:  # plugin is isolated
+            logger.debug(
+                "Plugin %s set_research_memory() failed (non-fatal): %s",
+                getattr(plugin, "name", "?"),
+                exc,
+            )
+    return injected
+
+
+def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
+    """Render an ``--- Available Tools ---`` block for a system prompt.
+
+    Shared by fly and REPL so both describe the same tool surface to the model.
+
+    Args:
+        tools: Tool definitions to describe (typically ``registry.get_all_tools()``).
+
+    Returns:
+        The formatted block, or an empty string when there are no tools.
+    """
+    if not tools:
+        return ""
+    tool_lines: list[str] = []
+    for t in tools:
+        params = ", ".join(
+            f"{k}: {v.get('type', 'string') if isinstance(v, dict) else 'string'}"
+            for k, v in t.parameters.items()
+        )
+        risk = f" [risk: {t.risk_level}]" if t.risk_level != "low" else ""
+        tool_lines.append(f"  - {t.name}({params}){risk}: {t.description}")
+    return (
+        "--- Available Tools ---\n"
+        + "\n".join(tool_lines)
+        + "\n\nYou MUST call these tools to perform actions. "
+        "Do NOT merely describe what you would do — invoke the "
+        "appropriate tool function to execute the action."
+    )
+
+
+__all__ = [
+    "PluginRegistry",
+    "format_tools_for_prompt",
+    "inject_llmcore_into_plugins",
+    "inject_research_memory_into_plugins",
+    "inject_research_run_into_plugins",
+    "inject_research_state_into_plugins",
+]

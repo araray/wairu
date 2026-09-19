@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wairu"
-version = "0.2.0"
+version = "0.3.0"
 description = "Agentic CLI for AI-assisted development with Darwin cognitive cycle"
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,13 +28,13 @@ authors = [
 ]
 
 dependencies = [
-    "llmcore>=0.49.14",
+    "llmcore>=0.52.0",
+    "grimoire>=0.4.0,<0.5",
     "typer>=0.12.0",
-    "rich>=13.0.0",
+    "rich>=14.3.0",
     "prompt_toolkit>=3.0.0",
     "pydantic>=2.0.0",
     "aiofiles>=24.0.0",
-    "rich>=14.3.0"
 ]
 
 [project.optional-dependencies]
@@ -46,6 +46,12 @@ rpi = [
 ]
 binary = [
     #"binfiddle>=0.1.0",
+]
+mcp = [
+    "mcp>=1.0",
+]
+tui = [
+    "textual>=0.60",
 ]
 dev = [
     "pytest>=7.0.0",
@@ -62,14 +68,11 @@ test = [
     "pytest-mock>=3.10.0",
 ]
 all = [
-    "wairu[rag,rpi,binary,dev]",
+    "wairu[rag,rpi,binary,mcp,tui,dev]",
 ]
 
 [project.scripts]
 wairu = "wairu.cli.main:main"
-
-[project.entry-points."wairu.plugins"]
-moltbook = "wairu_plugin_moltbook:MoltbookPlugin"
 
 [project.urls]
 Homepage = "https://github.com/araray/wairu"
@@ -80,14 +83,14 @@ Documentation = "https://github.com/araray/wairu/blob/main/README.md"
 where = ["src"]
 
 [tool.setuptools.package-data]
-wairu = ["py.typed", "config/*.toml"]
+wairu = ["py.typed", "config/*.toml", "prompts/**/*"]
 
 [tool.ruff]
 exclude = [
     ".bzr", ".direnv", ".eggs", ".git", ".hg", ".mypy_cache", ".nox",
     ".pants.d", ".pytype", ".ruff_cache", ".svn", ".tox", ".venv",
     "__pypackages__", "_build", "buck-out", "build", "dist",
-    "node_modules", "venv", "*.egg-info",
+    "node_modules", "venv", "*.egg-info", "examples",
 ]
 line-length = 100
 indent-width = 4
@@ -101,6 +104,10 @@ minversion = "7.0"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "--tb=short"
+markers = [
+    "sandbox_e2e: end-to-end sandbox test needing a live Docker backend + image (nightly only; auto-skips when unavailable)",
+    "live_llm: end-to-end smoke against a REAL remote LLM provider (nightly only; auto-skips when no provider API key is set — NEVER uses Ollama)",
+]
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::PendingDeprecationWarning",

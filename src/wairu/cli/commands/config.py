@@ -15,12 +15,10 @@ Usage:
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from rich.console import Console
-from rich.panel import Panel
 from rich.table import Table
 from rich.tree import Tree
 
@@ -407,14 +405,16 @@ def _load_toml(path: Optional[Path]) -> dict[str, Any]:
     except ImportError:
         try:
             import tomli as tomllib  # type: ignore[import-not-found]
-        except ImportError:
-            raise ConfigurationError("No TOML parser available (need Python 3.11+ or tomli)")
+        except ImportError as e:
+            raise ConfigurationError(
+                "No TOML parser available (need Python 3.11+ or tomli)"
+            ) from e
 
     try:
         with open(path, "rb") as f:
             return tomllib.load(f)
     except Exception as e:
-        raise ConfigurationError(f"Failed to parse {path}: {e}")
+        raise ConfigurationError(f"Failed to parse {path}: {e}") from e
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

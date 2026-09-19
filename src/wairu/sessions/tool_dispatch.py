@@ -9,6 +9,12 @@ tool-call responses from the LLM, executes tool handlers (with
 HITL approval for ``requires_approval=True`` tools), and feeds results
 back to the LLM for continued reasoning.
 
+Tools reach the dispatcher over the unified tool bus (PR-1): a direct
+``tools`` list of ``ToolDefinition`` objects (legacy path, unchanged)
+and/or any number of :class:`~wairu.plugins.sources.ToolSource` objects
+(plugin registry, MCP servers, grimoire runes, subagents, ...), all with
+identical ``risk_level`` / ``requires_approval`` semantics.
+
 Architecture::
 
     ┌──────────────┐   tools=  ┌──────────┐
@@ -30,11 +36,189 @@ encapsulating all tool-related logic here.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
-from typing import Any, Optional
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+
+if TYPE_CHECKING:
+    from wairu.plugins.sources import ToolSource
+    from wairu.sessions.hooks import HookRunner
+    from wairu.sessions.moderation import ModerationGuard
+    from wairu.sessions.undo import UndoManager
+
+from wairu.sessions import correlation
+from wairu.sessions.context_window import (
+    ContextWindowPolicy,
+    HistoryTurn,
+    build_history_window,
+    count_text_tokens,
+    elision_marker,
+)
+from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
+from wairu.sessions.mutation_preview import (
+    MutationPreview,
+    compute_mutation_preview,
+    mutation_target_path,
+)
+from wairu.sessions.resilience import RetryPolicy, retry_call
+from wairu.sessions.usage import UsageTally
 
 logger = logging.getLogger(__name__)
+
+# Tool handlers are NOT retried unless the caller explicitly opts in with a
+# policy (R-1 hardening): a handler that raised after producing a side effect
+# (e.g. a POST whose response timed out) must not be silently re-executed.
+_NO_RETRY_POLICY = RetryPolicy(max_attempts=1)
+
+# Async callback that decides whether a ``requires_approval`` tool may run.
+# Returns True to execute now, False to defer/deny.  Callbacks may declare a
+# third positional parameter to additionally receive an
+# :class:`ApprovalContext` (F3 diff previews); two-parameter callbacks keep
+# working unchanged — the dispatcher inspects the signature and only passes
+# the context when the callback can accept it.
+ApprovalCallback = Callable[..., Awaitable[bool]]
+
+# Called with each text delta of a streamed response (F2).  May be sync or
+# async; return values are ignored (awaited when awaitable).
+TokenCallback = Callable[[str], Any]
+
+# Called as tool calls move through the dispatcher (F2 activity lines):
+# ``(tool_name, arguments, status)`` with status one of ``"start"``,
+# ``"success"``, ``"error"``, ``"denied"``.  Sync or async.
+ToolActivityCallback = Callable[[str, dict[str, Any], str], Any]
+
+def default_tool_results_continuation() -> str:
+    """The default (autonomous/fly) tool-results continuation instruction.
+
+    Rendered from the ``wairu/fly/continuation_tool_results`` spell of the
+    bundled pack with the control tokens from :mod:`wairu.sessions.signals`
+    (W2 — the old ``TOOL_RESULTS_CONTINUATION`` constant is retired).  Used
+    when a dispatcher is constructed without an explicit
+    ``continuation_instruction``; session surfaces pass their own render
+    (which honors a user overlay).
+    """
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions import signals
+
+    return bundled_runtime().render(
+        "wairu/fly/continuation_tool_results",
+        goal_complete_token=signals.GOAL_COMPLETE,
+        needs_escalation_token=signals.NEEDS_ESCALATION,
+    )
+
+#: F7: error returned when a tool call is blocked by the active persona's
+#: tool allowlist.  Enforced at EXECUTION (not just advertisement): the tool
+#: is hidden from the advertised list, but a model that calls it anyway
+#: (hallucination, replayed history) is stopped here with this typed error.
+TOOL_NOT_ALLOWED_ERROR = "Tool {name!r} is not permitted by the active persona"
+
+
+def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
+    """Whether a mutating tool execution actually changed its target file.
+
+    ``execute_tool`` reports ``success=True`` whenever the handler returned
+    without raising — but the file tools signal their own failures by
+    RETURNING an ``{"error": ...}`` payload (e.g. ``old_string`` not found)
+    or, for ``edit_file``, ``applied == 0`` — in which case nothing was
+    written.
+    """
+    if not exec_result.get("success"):
+        return False
+    result = exec_result.get("result")
+    if not isinstance(result, dict):
+        return True
+    if "error" in result:
+        return False
+    return result.get("applied") != 0
+
+
+def _render_model_output(response_text: str, tool_calls: list[dict[str, Any]]) -> str:
+    """Render the model's output of one round for moderation (SF-1).
+
+    Combines the assistant's visible text with a compact rendering of the
+    tool calls it wants to make (``name(json-args)``), so post-flight
+    moderation still has content to classify even when the assistant message
+    is empty (a pure tool-call response) — the tool call and its arguments
+    ARE the actionable output being gated.
+    """
+    parts: list[str] = []
+    if response_text and response_text.strip():
+        parts.append(response_text)
+    for call in tool_calls:
+        name = str(call.get("name", ""))
+        try:
+            args = json.dumps(call.get("arguments", {}), default=str, sort_keys=True)
+        except (TypeError, ValueError):
+            args = str(call.get("arguments", {}))
+        parts.append(f"{name}({args})")
+    return "\n".join(parts)
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` explicitly declares a parameter called ``name``.
+
+    ``**kwargs`` catch-alls do NOT count — a pre-R-2 llmcore ``chat`` accepts
+    arbitrary ``**provider_kwargs`` and would silently swallow an
+    ``extra_messages`` keyword it does not understand.  Callables whose
+    signature cannot be inspected (plain mock doubles) also return ``False``
+    — the safe fallback is the legacy text path.
+    """
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters
+
+
+def tool_role_mode_from_config(section: Any) -> str:
+    """Parse the ``[wairu.protocol] tool_role`` config guard (R-2).
+
+    ``"auto"`` (default) sends tool results back as native tool-role
+    messages when the llmcore backend supports them; ``"off"`` forces the
+    legacy user-role text path.  Missing/non-dict sections and unknown
+    values fall back to ``"auto"`` (unknown values with a warning).
+
+    Args:
+        section: The ``[wairu.protocol]`` config section (or anything).
+
+    Returns:
+        ``"auto"`` or ``"off"``.
+    """
+    if not isinstance(section, dict):
+        return "auto"
+    value = str(section.get("tool_role", "auto")).strip().lower()
+    if value in ("auto", "off"):
+        return value
+    logger.warning("[wairu.protocol] tool_role=%r not recognized — using 'auto'", value)
+    return "auto"
+
+
+def _callback_accepts_context(callback: Callable[..., Any]) -> bool:
+    """Whether an approval callback can take the third ``context`` argument.
+
+    True for callables declaring at least three positional parameters or a
+    ``*args`` catch-all; false for legacy two-parameter callbacks and
+    whenever the signature cannot be inspected (safe fallback).
+    """
+    try:
+        parameters = inspect.signature(callback).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in parameters:
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 3
 
 
 def convert_tools_to_llmcore(
@@ -214,7 +398,13 @@ def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, An
             except (json.JSONDecodeError, TypeError):
                 arguments = {"raw": arguments}
 
-        call_id = tc.get("id", f"call_{i}")
+        # Providers that omit ids (Ollama) get a GENERATED id that is unique
+        # across rounds and turns: on the R-2 native tool-role path these ids
+        # are persisted in the session as tool_call_id pairs, and llmcore's
+        # sanitize_tool_message_pairs treats a repeated id as already
+        # fulfilled — a stable fallback like "call_0" would silently drop
+        # every later tool result from the model's context.
+        call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}_{i}"
 
         if name:
             calls.append(
@@ -251,6 +441,8 @@ def find_tool_handler(
 async def execute_tool(
     tool_def: Any,
     arguments: dict[str, Any],
+    *,
+    retry_policy: Optional[RetryPolicy] = None,
 ) -> dict[str, Any]:
     """Execute a tool handler and return the result.
 
@@ -258,16 +450,80 @@ async def execute_tool(
     Catches exceptions and returns them as error results rather
     than letting them propagate.
 
+    Retries are strictly opt-in: when ``retry_policy`` is given and the
+    handler RAISES an exception that classifies as transient (network
+    blip, timeout, rate limit — see :mod:`wairu.sessions.resilience`),
+    the call is retried with backoff.  Without an explicit policy the
+    handler runs exactly once — re-executing a handler that may already
+    have produced a side effect is never safe by default.  Only pass a
+    policy for tools known to be idempotent (see
+    ``ToolDefinition.idempotent``).  A handler that *returns* an
+    ``{"error": ...}`` payload is a successful call and is never retried.
+
     Args:
         tool_def: The :class:`~wairu.plugins.base.ToolDefinition`.
         arguments: Keyword arguments parsed from the LLM's tool call.
+        retry_policy: Backoff parameters for transient handler failures;
+            ``None`` (default) disables retries (single attempt).
 
     Returns:
         Dict with ``success`` (bool), ``result`` (Any), and optionally
         ``error`` (str) keys.
     """
+    return await _run_tool_invocation(
+        lambda: tool_def.handler(**arguments),
+        tool_def.name,
+        arguments,
+        retry_policy=retry_policy,
+    )
+
+
+async def execute_source_tool(
+    source: Any,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    retry_policy: Optional[RetryPolicy] = None,
+) -> dict[str, Any]:
+    """Execute a tool through a :class:`~wairu.plugins.sources.ToolSource`.
+
+    Same result-dict contract and retry/error semantics as
+    :func:`execute_tool`, but the invocation is delegated to
+    ``source.execute(tool_name, arguments)`` instead of calling a
+    ``ToolDefinition.handler`` directly.
+
+    Args:
+        source: A :class:`~wairu.plugins.sources.ToolSource`.
+        tool_name: Name of the tool to execute.
+        arguments: Keyword arguments parsed from the LLM's tool call.
+        retry_policy: Backoff parameters for transient failures;
+            ``None`` (default) disables retries (single attempt).
+
+    Returns:
+        Dict with ``success`` (bool), ``result`` (Any), and optionally
+        ``error`` (str) keys.
+    """
+    return await _run_tool_invocation(
+        lambda: source.execute(tool_name, arguments),
+        tool_name,
+        arguments,
+        retry_policy=retry_policy,
+    )
+
+
+async def _run_tool_invocation(
+    invoke: Callable[[], Awaitable[Any]],
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    retry_policy: Optional[RetryPolicy] = None,
+) -> dict[str, Any]:
+    """Shared invocation core for :func:`execute_tool` / :func:`execute_source_tool`."""
     try:
-        result = await tool_def.handler(**arguments)
+        # No explicit policy → single attempt.  Tool retries are opt-in
+        # (idempotent tools only); retry_call's own default would retry.
+        policy = retry_policy if retry_policy is not None else _NO_RETRY_POLICY
+        result = await retry_call(invoke, policy=policy)
         return {
             "success": True,
             "result": result,
@@ -276,26 +532,27 @@ async def execute_tool(
         # Argument mismatch — common with LLM-generated calls
         logger.warning(
             "Tool %s argument error: %s (args: %s)",
-            tool_def.name,
+            tool_name,
             e,
             arguments,
         )
         return {
             "success": False,
             "result": None,
-            "error": f"Invalid arguments for {tool_def.name}: {e}",
+            "error": f"Invalid arguments for {tool_name}: {e}",
         }
     except Exception as e:
-        logger.error("Tool %s execution failed: %s", tool_def.name, e)
+        logger.error("Tool %s execution failed: %s", tool_name, e)
         return {
             "success": False,
             "result": None,
-            "error": f"Tool {tool_def.name} failed: {e}",
+            "error": f"Tool {tool_name} failed: {e}",
         }
 
 
 def format_tool_results_as_message(
     tool_results: list[dict[str, Any]],
+    continuation: Optional[str] = None,
 ) -> str:
     """Format tool execution results into a user-message string.
 
@@ -308,6 +565,12 @@ def format_tool_results_as_message(
         tool_results: List of dicts, each with ``tool_name``,
             ``call_id``, ``success``, ``result``, and optionally
             ``error``.
+        continuation: The continuation instruction appended after the
+            results block.  The dispatcher ALWAYS threads its resolved
+            continuation here so the legacy text path carries the exact
+            same instruction as the native tool-role path (risk register
+            #4 — no unconditional constant append).  ``None`` appends
+            nothing (bare formatting).
 
     Returns:
         Formatted string describing all tool results.
@@ -332,14 +595,33 @@ def format_tool_results_as_message(
 
         parts.append("")  # blank line separator
 
-    parts.append(
-        "Analyze the tool output above and continue working toward the goal. "
-        "If you need to use more tools, call the appropriate tool. "
-        "If the goal is complete, say GOAL_COMPLETE. "
-        "If you need human input, say NEEDS_ESCALATION: <reason>."
-    )
+    if continuation is not None:
+        parts.append(continuation)
+    elif parts:
+        parts.pop()  # drop the trailing blank-line separator
 
     return "\n".join(parts)
+
+
+def format_tool_result_content(tool_result: dict[str, Any]) -> str:
+    """Format ONE tool result as the content of a ``role="tool"`` message (R-2).
+
+    Same rendering as the matching block of
+    :func:`format_tool_results_as_message`, minus the ``=== ... ===`` framing
+    — on the native tool-role path the pairing comes from ``tool_call_id``,
+    not from text markers.
+
+    Args:
+        tool_result: Dict with ``tool_name``, ``success``, ``result``, and
+            optionally ``error`` keys (one entry of a dispatch round).
+
+    Returns:
+        The message content string.
+    """
+    tool_name = tool_result.get("tool_name", "unknown")
+    if tool_result.get("success", False):
+        return _format_result_value(tool_name, tool_result.get("result"))
+    return f"Error: {tool_result.get('error') or 'unknown error'}"
 
 
 def _format_result_value(tool_name: str, result: Any) -> str:
@@ -399,10 +681,1559 @@ def _format_result_value(tool_name: str, result: Any) -> str:
     return str(result) if result is not None else "(no output)"
 
 
+@dataclass
+class ApprovalContext:
+    """Extra detail handed to approval callbacks that opt in to it (F3).
+
+    Passed as an optional third positional argument to
+    :data:`ApprovalCallback` implementations that declare a third parameter;
+    legacy two-parameter callbacks never see it.
+
+    Attributes:
+        tool_name: Name of the tool requesting approval.
+        risk_level: The tool's declared risk level.
+        preview: Diff preview for mutating file tools
+            (``patch_file``/``edit_file``/``write_file``), or ``None`` for
+            every other tool or when no preview could be computed.
+    """
+
+    tool_name: str
+    risk_level: str = "unknown"
+    preview: Optional[MutationPreview] = None
+
+
+@dataclass
+class ToolTurnResult:
+    """Outcome of one :meth:`ToolDispatcher.run_turn` call.
+
+    Attributes:
+        response_text: The final visible assistant text after all tool rounds.
+        tools_executed: Result dicts for tools that were actually executed
+            (``tool_name``, ``call_id``, ``success``, ``result``/``error``).
+        pending_approvals: Tool calls that required approval and were denied
+            (each ``tool_name``, ``risk_level``, ``arguments``).  Only populated
+            when the approval callback returns ``False``.
+    """
+
+    response_text: str = ""
+    tools_executed: list[dict[str, Any]] = field(default_factory=list)
+    pending_approvals: list[dict[str, Any]] = field(default_factory=list)
+    #: SF-1: the blocking ``ModerationDecision`` when the turn was stopped by
+    #: pre-flight input moderation (``response_text`` then carries the
+    #: user-visible block message and no LLM call was made); ``None`` on every
+    #: other turn.  Typed as ``Any`` to avoid importing llmcore at module load.
+    moderation: Optional[Any] = None
+
+
+class ToolDispatcher:
+    """Reusable ReAct-style tool-dispatch loop shared by fly and REPL modes.
+
+    Encapsulates the ``chat → extract tool_calls → (approve) → execute →
+    feed results back`` loop that previously lived inline in
+    :meth:`AutonomousSession._run_llmcore_iteration`.  A single dispatcher
+    instance is meant to live for the lifetime of a session so it can track
+    whether the system message has already been sent (see the ``P5`` fix).
+
+    Args:
+        llmcore: The shared ``LLMCore`` instance.
+        session_id: The chat session id passed to ``LLMCore.chat`` and
+            ``get_last_raw_response`` (e.g. ``f"fly-{sid}"`` for fly mode).
+        provider: Optional provider name override.
+        model: Optional model name override.
+        tools: List of wairu :class:`~wairu.plugins.base.ToolDefinition`.
+        sources: Optional list of :class:`~wairu.plugins.sources.ToolSource`
+            objects (PR-1 unified tool bus).  Their tool definitions are
+            aggregated with ``tools`` on every turn — ``tools`` first, then
+            each source in order.  On a name collision the first definition
+            wins and a warning is logged once per shadowed tool.  Tools
+            resolved from a source are executed via ``source.execute(...)``;
+            ``requires_approval`` / ``risk_level`` semantics come from the
+            :class:`~wairu.plugins.base.ToolDefinition` identically for
+            every source.
+        approval_callback: Async ``(tool_def, arguments) -> bool`` invoked for
+            tools whose ``requires_approval`` is set.  Returning ``True``
+            executes the tool now; ``False`` records it as pending.  If
+            ``None``, approval-required tools are always denied.
+        defer_pending_approvals: When ``True`` (fly mode), if every tool call
+            in a round is denied-pending, the loop stops WITHOUT feeding the
+            denial errors back to the model (avoids poisoning session history —
+            the fly loop surfaces the pending approvals to its UI and retries
+            next iteration).  When ``False`` (REPL mode), denial errors are fed
+            back so the model can respond within the same turn.
+        retry_policy: Backoff parameters applied to ``LLMCore.chat`` calls
+            and to transient handler failures of tools that declare
+            ``idempotent=True`` (R-1).  Non-idempotent tools always run
+            exactly once per approval/call — a handler that raised after
+            producing a side effect must not be silently re-executed.
+            ``None`` uses the
+            :class:`~wairu.sessions.resilience.RetryPolicy` defaults.
+        context_window: Optional sliding-window policy bounding what the
+            dispatcher replays per iteration (C-1).  When set, the dispatcher
+            keeps its own bounded ``(role, content)`` history and passes the
+            window explicitly to ``LLMCore.chat`` via
+            ``explicitly_staged_items`` with ``save_session=False``, under a
+            uniquely suffixed session id (see :attr:`session_id`) so llmcore
+            never finds stored history to replay — prompt tokens are then
+            provably bounded by the policy caps.  Older turns are replaced
+            with a single ``"[N older turns elided]"`` marker.  When ``None``
+            (default, REPL mode), the legacy persistent-session behaviour is
+            unchanged.
+        on_token: Optional callback receiving each text delta of a streamed
+            response (F2).  Streaming is only used for chats issued WITHOUT
+            tool schemas — llmcore's tool-call plumbing is non-streaming
+            only (``get_last_raw_response`` is populated by non-streaming
+            ``chat()`` calls and streamed chunks carry text deltas only), so
+            the tool-carrying chat of each turn stays non-streaming while
+            the tool-result feedback chat (the final visible answer of a
+            tool-using turn) streams.  When the backend rejects or ignores
+            ``stream=True``, the dispatcher falls back to non-streaming
+            transparently.  Callback errors are swallowed (logged) — a UI
+            bug must not kill the turn.
+        on_tool_activity: Optional callback receiving
+            ``(tool_name, arguments, status)`` as tool calls move through
+            the dispatcher — ``"start"`` just before execution, then
+            ``"success"``/``"error"``, or ``"denied"`` for approval-denied
+            calls.  Sync or async; errors are swallowed (logged).
+        undo_manager: Optional :class:`~wairu.sessions.undo.UndoManager`
+            (F3).  When set, the pre-image of every executed mutating file
+            tool (``patch_file``/``edit_file``/``write_file``) is
+            snapshotted before the write so the mutation can be reverted
+            (REPL ``/undo``); a failed execution's snapshot is discarded
+            only when the target is verifiably unchanged (a handler can
+            fail after partially writing).  ``None`` (default) disables
+            snapshots.
+        hooks: Optional :class:`~wairu.sessions.hooks.HookRunner` (F3).
+            When set, its ``pre_tool`` hook runs before EVERY tool
+            execution (non-zero exit blocks the tool with
+            ``{"error": "blocked by pre_tool hook"}``) and its
+            ``post_tool`` hook runs after each execution with a result
+            summary (exit ignored).  ``None`` (default) disables hooks.
+        tool_role: ``[wairu.protocol] tool_role`` guard (R-2).  ``"auto"``
+            (default) feeds tool results back as an assistant message
+            carrying the round's ``tool_calls`` plus one ``role="tool"``
+            message per result — paired by ``tool_call_id`` — whenever the
+            llmcore backend supports the tool-role protocol (feature-
+            detected once: ``Message.tool_call_id``/``.tool_calls`` fields
+            AND chat entries explicitly accepting ``extra_messages``).
+            ``"off"`` forces the legacy path: results flattened into a
+            single user-role text block
+            (:func:`format_tool_results_as_message`), which is also the
+            automatic fallback when detection fails.
+        moderation: Optional :class:`~wairu.sessions.moderation.ModerationGuard`
+            (SF-1).  When set, the dispatcher moderates the turn input BEFORE
+            the first ``chat()`` (a BLOCK returns a :class:`ToolTurnResult`
+            whose ``response_text`` is a user-visible block message and whose
+            ``moderation`` field carries the decision — no LLM call is made),
+            and moderates the model output BEFORE executing any tool of a
+            round (a BLOCK replaces every tool result of that round with
+            ``{"error": "blocked by moderation: <reason>"}`` and skips
+            execution).  One seam covers the legacy and R-2 native tool-role
+            feedback paths.  Fail-safe (enabled + gateway error ⇒ BLOCK) is
+            preserved by the llmcore ``moderate()`` helper the guard wraps.
+            ``None`` (default) disables moderation — the path is byte-
+            identical to pre-SF-1 behavior.
+    """
+
+    def __init__(
+        self,
+        llmcore: Any,
+        session_id: str,
+        *,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        tools: Optional[list[Any]] = None,
+        sources: Optional[list["ToolSource"]] = None,
+        approval_callback: Optional[ApprovalCallback] = None,
+        defer_pending_approvals: bool = True,
+        retry_policy: Optional[RetryPolicy] = None,
+        context_window: Optional[ContextWindowPolicy] = None,
+        on_token: Optional[TokenCallback] = None,
+        on_tool_activity: Optional[ToolActivityCallback] = None,
+        undo_manager: Optional["UndoManager"] = None,
+        hooks: Optional["HookRunner"] = None,
+        tool_role: str = "auto",
+        moderation: Optional["ModerationGuard"] = None,
+        tool_allow: Optional[Iterable[str]] = None,
+        continuation_instruction: Optional[str] = None,
+        rune_catalog: Optional[Any] = None,
+    ) -> None:
+        self._llmcore = llmcore
+        # W3: optional RuneCatalog — the single tool-registration path.
+        # When set, _aggregate_tools stamps catalog policy (rune_id +
+        # requires_approval/risk_level/owasp) onto the direct tool list and
+        # syncs each source's lazily-discovered definitions on first sight.
+        self._rune_catalog = rune_catalog
+        # The instruction of the tool-results feedback turn, resolved ONCE
+        # at construction and threaded to BOTH feedback paths (native
+        # tool-role follow-up message AND the legacy flattened text block).
+        # Session surfaces pass their runtime's render: fly passes
+        # "wairu/fly/continuation_tool_results" (GOAL_COMPLETE /
+        # NEEDS_ESCALATION completion scaffolding), REPL/headless pass
+        # "wairu/turn/continuation_direct_answer" (answer directly).  The
+        # default renders the fly spell from the bundled pack.
+        self._continuation = (
+            continuation_instruction
+            if continuation_instruction is not None
+            else default_tool_results_continuation()
+        )
+        # C-1: windowed mode requires an llmcore session with NO stored
+        # history — llmcore's load_or_create_session otherwise loads any
+        # session persisted under this id (e.g. by a pre-windowing run via
+        # the legacy save_session=True path), replays ALL stored turns on
+        # top of the explicitly staged window, and ignores the per-iteration
+        # system prompt.  A unique per-dispatcher suffix guarantees a fresh
+        # session id; with save_session=False nothing is ever stored under
+        # it either.
+        if context_window is not None:
+            import uuid
+
+            session_id = f"{session_id}-w{uuid.uuid4().hex[:8]}"
+        self._session_id = session_id
+        self._provider = provider
+        self._model = model
+        self._tools = list(tools or [])
+        # PR-1: additional tool sources aggregated with the direct tool list.
+        self._sources: list[Any] = list(sources or [])
+        self._approval_callback = approval_callback
+        self._defer_pending_approvals = defer_pending_approvals
+        self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
+        # P5: only send the system message on the first chat() of the session.
+        self._system_message_sent = False
+        # C-1: dispatcher-managed bounded history (windowed mode only).
+        self._context_window = context_window
+        self._history: list[HistoryTurn] = []
+        self._dropped_turns = 0
+        # PR-1: collisions already warned about (one warning per shadowed tool).
+        self._collision_warned: set[str] = set()
+        # F2: streaming + tool-activity callbacks.
+        self._on_token = on_token
+        self._on_tool_activity = on_tool_activity
+        # F3: pre-image snapshots for mutating file tools (None = disabled).
+        self._undo_manager = undo_manager
+        # F3: user-configured [wairu.hooks] pre/post-tool commands.
+        self._hooks = hooks
+        # Set when the backend rejects stream= (TypeError) — never retried.
+        self._stream_unsupported = False
+        # F12: per-session usage accounting.  Every chat call records into
+        # the tally — via llmcore's chat_with_usage when available, else
+        # best-effort from the per-session introspection cache.  The tally
+        # deliberately survives attach_session(): it meters THIS process
+        # run, not any one llmcore session.
+        self._usage_tally = UsageTally()
+        # Set when the backend rejects chat_with_usage (TypeError) — the
+        # dispatcher then permanently falls back to plain chat().
+        self._usage_unsupported = False
+        # R-2: [wairu.protocol] tool_role guard ("auto" uses native tool-role
+        # feedback when llmcore supports it; "off" forces the legacy text
+        # path).  Support detection runs once, lazily, and is cached.
+        self._tool_role_mode = "off" if str(tool_role).strip().lower() == "off" else "auto"
+        self._tool_role_support_cache: Optional[bool] = None
+        # F12: whether the llmcore backend accepts ``extra_messages`` — the
+        # channel image attachments ride on (an inline_images-carrying user
+        # message submitted ahead of the turn text).  Detected once, cached.
+        # A backend without it silently drops attachments (never crashes).
+        self._extra_messages_support_cache: Optional[bool] = None
+        # True when the most recent chat() was consumed as a stream; a
+        # streamed response never carries tool calls (tools=None) and the
+        # raw-response cache is stale after it, so run_turn must not
+        # re-inspect get_last_raw_response() (it would re-execute the
+        # previous round's tool calls).
+        self._last_response_streamed = False
+        # SF-1: optional two-stage moderation guard (None = disabled, the
+        # default byte-identical path).  When set, run_turn moderates the turn
+        # input BEFORE the first chat() and the model output BEFORE executing
+        # any tool of a round — one seam covering both the legacy and the R-2
+        # native tool-role feedback paths.  Fail-safe is delegated to the
+        # llmcore moderate() helper the guard wraps.
+        self._moderation = moderation
+        # F7: active persona tool allowlist (None = all tools allowed).  A set
+        # of tool names restricts BOTH what is advertised to the model and
+        # what may execute — the latter is the security boundary (a hidden
+        # tool called anyway is blocked at dispatch, not merely unadvertised).
+        # Mutable at runtime via set_tool_allowlist (/persona use|off).
+        self._tool_allowlist: Optional[set[str]] = (
+            None if tool_allow is None else {str(name) for name in tool_allow}
+        )
+
+    @property
+    def session_id(self) -> str:
+        """The effective llmcore session id used for ``chat()`` calls.
+
+        In windowed mode (C-1) this differs from the constructor argument:
+        a unique suffix keeps the dispatcher clear of any session history
+        persisted under the plain id by pre-windowing runs.  Callers that
+        query llmcore per-session state (e.g. cost/context info) must use
+        this id.
+        """
+        return self._session_id
+
+    @property
+    def system_message_sent(self) -> bool:
+        """True once the one-shot system message went out on this session (P5).
+
+        Non-windowed mode sends ``system_prompt`` only on the FIRST chat of
+        the dispatcher's lifetime, and llmcore ignores ``system_message``
+        for an existing session anyway — so once this flips True, callers
+        with per-turn dynamic prompt content (e.g. F6 memory recall) must
+        deliver it via the user message to reach the model at all.
+        Windowed mode (C-1) resends the system prompt every call and never
+        sets this; :meth:`attach_session` resets it.
+        """
+        return self._system_message_sent
+
+    @property
+    def usage_tally(self) -> UsageTally:
+        """Accumulated token/cost usage for this dispatcher's LLM calls (F12).
+
+        Best-effort: calls whose usage llmcore cannot report count as
+        ``unmetered_calls`` only.  UIs read this for the per-turn footer,
+        ``/cost``, and budget warnings.
+        """
+        return self._usage_tally
+
+    def set_tools(self, tools: list[Any]) -> None:
+        """Replace the direct tool set (e.g. after a plugin is enabled/disabled)."""
+        self._tools = list(tools or [])
+
+    def set_tool_allowlist(self, names: Optional[Iterable[str]]) -> None:
+        """Set (or clear) the active persona tool allowlist (F7).
+
+        Args:
+            names: Tool names the model may see and call.  ``None`` clears the
+                restriction (all tools allowed again); an empty iterable
+                denies every tool.  Takes effect on the next
+                :meth:`run_turn`.
+        """
+        self._tool_allowlist = None if names is None else {str(name) for name in names}
+
+    @property
+    def tool_allowlist(self) -> Optional[set[str]]:
+        """The active tool allowlist (``None`` = unrestricted)."""
+        return self._tool_allowlist
+
+    def _is_tool_allowed(self, tool_name: str) -> bool:
+        """Whether ``tool_name`` is permitted by the active allowlist (F7)."""
+        return self._tool_allowlist is None or tool_name in self._tool_allowlist
+
+    def attach_session(self, session_id: str) -> None:
+        """Re-attach the dispatcher to a different llmcore session (F2 /resume).
+
+        Mirrors a fresh dispatcher construction against ``session_id``: the
+        system prompt is sent again on the next chat (the newly attached
+        session may not contain one), and in windowed mode (C-1) the bounded
+        history is cleared and a fresh unique suffix is applied — exactly as
+        the constructor would.
+
+        Args:
+            session_id: The llmcore session id to attach to (un-suffixed).
+        """
+        if self._context_window is not None:
+            import uuid
+
+            session_id = f"{session_id}-w{uuid.uuid4().hex[:8]}"
+            self._history = []
+            self._dropped_turns = 0
+        self._session_id = session_id
+        self._system_message_sent = False
+        self._last_response_streamed = False
+
+    def list_tool_entries(self) -> list[tuple[Any, Optional["ToolSource"]]]:
+        """All tools currently visible to the dispatcher (F2 /tools).
+
+        Returns:
+            Ordered ``(tool_definition, source)`` pairs exactly as the
+            dispatch loop resolves them — direct ``tools`` first (``source``
+            is ``None``), then each source's tools, with name collisions
+            already dropped (first definition wins).
+        """
+        return self._aggregate_tools()
+
+    def add_source(self, source: "ToolSource") -> None:
+        """Append a :class:`~wairu.plugins.sources.ToolSource` to the bus.
+
+        The source's tools become visible on the next :meth:`run_turn`.
+        Earlier sources (and the direct ``tools`` list) keep precedence on
+        name collisions.
+        """
+        self._sources.append(source)
+
+    def _aggregate_tools(self) -> list[tuple[Any, Optional["ToolSource"]]]:
+        """Aggregate tool definitions from the direct list and all sources.
+
+        W3 seam: when a :class:`~wairu.plugins.rune_catalog.RuneCatalog` is
+        wired, the direct list gets catalog policy stamped
+        (``apply_catalog_policy``) and each source's definitions go through
+        ``catalog.sync`` — register-on-first-sight for lazily-discovered
+        (MCP) tools, idempotent afterwards.  Both engines then enforce the
+        same rune-carried policy.
+
+        Returns:
+            Ordered ``(tool_definition, source)`` pairs, where ``source`` is
+            ``None`` for tools from the direct ``tools`` list.  On a name
+            collision the first definition wins; shadowed definitions are
+            dropped with a single warning per (source, tool-name) pair.
+        """
+        if self._rune_catalog is not None:
+            try:
+                self._rune_catalog.apply_catalog_policy(self._tools)
+            except Exception as e:
+                logger.warning("Rune catalog policy stamp failed: %s", e)
+        entries: list[tuple[Any, Optional[Any]]] = [(td, None) for td in self._tools]
+        seen: set[str] = {td.name for td in self._tools}
+
+        for source in self._sources:
+            label = getattr(source, "name", None) or type(source).__name__
+            try:
+                definitions = source.get_tool_definitions()
+            except Exception as e:
+                logger.warning("Tool source %s failed to list tools: %s", label, e)
+                continue
+            if self._rune_catalog is not None and definitions:
+                try:
+                    definitions = self._rune_catalog.sync(label, definitions)
+                except Exception as e:
+                    logger.warning("Rune catalog sync failed for %s: %s", label, e)
+            for td in definitions:
+                if td.name in seen:
+                    key = f"{label}:{td.name}"
+                    if key not in self._collision_warned:
+                        self._collision_warned.add(key)
+                        logger.warning(
+                            "Tool name collision: %r from source %s is shadowed by an "
+                            "earlier definition — first one wins",
+                            td.name,
+                            label,
+                        )
+                    continue
+                seen.add(td.name)
+                entries.append((td, source))
+
+        return entries
+
+    @staticmethod
+    def _resolve_tool(
+        tool_name: str,
+        entries: list[tuple[Any, Optional["ToolSource"]]],
+    ) -> tuple[Optional[Any], Optional["ToolSource"]]:
+        """Resolve a tool name to its ``(definition, source)`` pair.
+
+        Args:
+            tool_name: Name from an LLM tool call.
+            entries: Aggregated pairs from :meth:`_aggregate_tools`.
+
+        Returns:
+            The first matching ``(tool_definition, source)`` pair
+            (``source`` is ``None`` for direct-list tools), or
+            ``(None, None)`` when unknown.
+        """
+        for td, source in entries:
+            if td.name == tool_name:
+                return td, source
+        return None, None
+
+    async def run_turn(
+        self,
+        message: str,
+        system_prompt: str,
+        *,
+        max_tool_rounds: int = 5,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
+    ) -> ToolTurnResult:
+        """Run one user/assistant turn, executing any tool calls.
+
+        Args:
+            message: The user-role message to send.
+            system_prompt: The system prompt; only actually sent on the first
+                ``chat()`` call of the dispatcher's lifetime (P5 fix).
+            max_tool_rounds: Safety cap on tool-execution rounds.
+            provider: Per-turn provider override (F5 smart router).  Applies
+                to EVERY ``chat()`` call of this turn (including tool-result
+                feedback rounds); ``None`` keeps the dispatcher default.
+            model: Per-turn model override (F5), same scope as ``provider``.
+            attachments: Optional inline media (F12) — a list of image dicts
+                (``{"data": base64, "media_type": ...}`` or ``{"url": ...}``)
+                attached to THIS turn only, via the ``inline_images``
+                convention on a user message submitted ahead of the turn text
+                (so a vision model sees the image). Rides the first ``chat()``
+                of the turn; silently dropped (with a warning) if the llmcore
+                backend cannot carry ``extra_messages``. ``None`` = text-only,
+                byte-identical to before.
+
+        Returns:
+            A :class:`ToolTurnResult`.
+        """
+        # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.
+        # A BLOCK stops the turn here with a typed, user-visible result and
+        # zero cost — no chat(), no tools.  Disabled (the default) is a no-op.
+        blocked = await self._moderate_input(message)
+        if blocked is not None:
+            return ToolTurnResult(
+                response_text=f"Blocked by moderation: {blocked.reason}",
+                moderation=blocked,
+            )
+
+        # F12: one run_turn == one usage turn (may span several LLM calls).
+        self._usage_tally.begin_turn()
+
+        # PR-1: aggregate the direct tool list with all tool sources.  Run
+        # off the event loop: a source may lazily connect on first listing
+        # (e.g. an MCP spawn + handshake, up to its connect timeout), and
+        # blocking here would freeze the REPL and every other task sharing
+        # the loop (fly/daemon heartbeats, monitors) for the whole connect.
+        tool_entries = await asyncio.to_thread(self._aggregate_tools)
+        # F7: hide tools the active persona disallows from the advertised list
+        # (the model never sees them).  The FULL entry list is still passed to
+        # the execution round so a disallowed tool called anyway resolves to a
+        # real definition and is blocked with a typed error there, not merely
+        # reported as "unknown".
+        advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name)]
+        llmcore_tools = convert_tools_to_llmcore(advertised) if advertised else None
+        if llmcore_tools:
+            logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
+
+        # F12: an image/media attachment rides the FIRST chat of the turn as an
+        # extra user message carrying inline_images metadata (None otherwise).
+        attachment_messages = self._build_attachment_messages(attachments)
+
+        response = await self._chat(
+            message,
+            system_prompt,
+            tools=llmcore_tools,
+            provider=provider,
+            model=model,
+            extra_messages=attachment_messages,
+        )
+        response_text = str(response) if response else ""
+
+        tools_executed: list[dict[str, Any]] = []
+        pending_approvals: list[dict[str, Any]] = []
+
+        for _round in range(max_tool_rounds):
+            # F2: a streamed response was produced by a tools=None chat, so
+            # it cannot contain tool calls — and get_last_raw_response()
+            # still holds the PREVIOUS (tool-call) response, which must not
+            # be re-inspected or its tools would run again.
+            if self._last_response_streamed:
+                break
+            raw = await self._get_last_raw_response()
+            tool_calls = extract_tool_calls(raw)
+            if not tool_calls:
+                break  # final text response
+
+            # SF-1: post-flight moderation on the model output, BEFORE any
+            # tool of this round runs.  A BLOCK replaces every tool result of
+            # the round with a moderation error and skips execution entirely;
+            # the errors are still fed back so the model can correct.  Covers
+            # the legacy and R-2 native tool-role paths identically.  Disabled
+            # (the default) is a no-op.
+            moderation_reason = await self._moderate_model_output(response_text, tool_calls)
+            if moderation_reason is not None:
+                round_results = await self._moderation_blocked_round(tool_calls, moderation_reason)
+            else:
+                round_results = await self._execute_tool_round(
+                    tool_calls,
+                    tool_entries,
+                    tools_executed=tools_executed,
+                    pending_approvals=pending_approvals,
+                )
+
+            # If every call this round was denied-pending and none executed,
+            # optionally break without feeding denial errors back (fly mode) to
+            # avoid poisoning the session history.
+            any_succeeded = any(r.get("success") for r in round_results)
+            if self._defer_pending_approvals and not any_succeeded and pending_approvals:
+                logger.info(
+                    "All tool calls pending approval — skipping feedback to avoid "
+                    "session-history poisoning"
+                )
+                break
+
+            # Feed results back.  IMPORTANT: do NOT pass tools= here — the model
+            # already made a native tool call this round.  With an R-2-capable
+            # llmcore the results travel as native tool-role messages (an
+            # assistant message carrying this round's tool_calls plus one
+            # role="tool" message per result, paired by tool_call_id);
+            # otherwise they are flattened into a single user-role text block
+            # exactly as before.
+            feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
+            if feedback_messages is not None:
+                response = await self._chat(
+                    self._continuation,
+                    system_prompt,
+                    tools=None,
+                    provider=provider,
+                    model=model,
+                    extra_messages=feedback_messages,
+                    # C-1: the bounded history replays the flattened text form
+                    # (never orphan tool-role messages), so tool output still
+                    # counts toward the window exactly as on the legacy path.
+                    window_record_text=format_tool_results_as_message(
+                        round_results, continuation=self._continuation
+                    ),
+                )
+            else:
+                # Legacy text path: the SAME resolved continuation as the
+                # native path above (risk register #4 — the formatter used to
+                # hard-append a fly-flavored constant here, overriding the
+                # caller's continuation whenever tool_role was "off" or
+                # unsupported).
+                results_msg = format_tool_results_as_message(
+                    round_results, continuation=self._continuation
+                )
+                response = await self._chat(
+                    results_msg, system_prompt, tools=None, provider=provider, model=model
+                )
+            response_text = str(response) if response else ""
+
+        return ToolTurnResult(
+            response_text=response_text,
+            tools_executed=tools_executed,
+            pending_approvals=pending_approvals,
+        )
+
+    async def _execute_tool_round(
+        self,
+        tool_calls: list[dict[str, Any]],
+        tool_entries: list[tuple[Any, Optional["ToolSource"]]],
+        *,
+        tools_executed: list[dict[str, Any]],
+        pending_approvals: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Resolve, approve, and execute one round of tool calls.
+
+        Appends each executed tool's result dict to ``tools_executed`` and
+        each denied-pending call to ``pending_approvals`` (both mutated in
+        place), and returns the per-call result dicts for this round in call
+        order (unknown-tool / denied / hook-blocked calls included as error
+        entries).  Extracted verbatim from :meth:`run_turn` so the SF-1
+        moderation seam can skip it wholesale on a BLOCK.
+        """
+        round_results: list[dict[str, Any]] = []
+        for call in tool_calls:
+            tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
+            if tool_def is None:
+                logger.warning("LLM called unknown tool: %s", call["name"])
+                round_results.append(
+                    {
+                        "tool_name": call["name"],
+                        "call_id": call["id"],
+                        "success": False,
+                        "result": None,
+                        "error": f"Unknown tool: {call['name']}",
+                    }
+                )
+                continue
+
+            # F7 security boundary: enforce the persona tool allowlist at
+            # EXECUTION.  The tool is hidden from advertisement, but a model
+            # that calls it anyway (hallucination, replayed history) is
+            # stopped here — before approval, hooks, or the handler run.
+            if not self._is_tool_allowed(call["name"]):
+                logger.warning(
+                    "Blocked disallowed tool call %r (not in active persona allowlist)",
+                    call["name"],
+                )
+                await self._emit_tool_activity(call["name"], call["arguments"], "denied")
+                round_results.append(
+                    {
+                        "tool_name": call["name"],
+                        "call_id": call["id"],
+                        "success": False,
+                        "result": None,
+                        "error": TOOL_NOT_ALLOWED_ERROR.format(name=call["name"]),
+                    }
+                )
+                continue
+
+            if getattr(tool_def, "requires_approval", False):
+                context = await self._build_approval_context(tool_def, call["arguments"])
+                approved = await self._request_approval(tool_def, call["arguments"], context)
+                if not approved:
+                    await self._emit_tool_activity(call["name"], call["arguments"], "denied")
+                    pending = {
+                        "tool_name": call["name"],
+                        "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
+                        "arguments": call["arguments"],
+                    }
+                    # F3: carry the diff preview so a deferred approval UI
+                    # (fly's escalation prompt) can render it later.
+                    if context.preview is not None and context.preview.diff:
+                        pending["diff"] = context.preview.diff
+                        pending["diff_path"] = context.preview.path
+                        pending["diff_is_creation"] = context.preview.is_creation
+                    pending_approvals.append(pending)
+                    round_results.append(
+                        {
+                            "tool_name": call["name"],
+                            "call_id": call["id"],
+                            "success": False,
+                            "result": None,
+                            "error": "Tool execution denied — awaiting user approval",
+                        }
+                    )
+                    continue
+
+            # F3: the pre_tool hook may veto this execution (its own
+            # failures are non-fatal; only a deliberate non-zero exit
+            # blocks — see wairu.sessions.hooks).
+            if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                round_results.append(
+                    {
+                        "tool_name": call["name"],
+                        "call_id": call["id"],
+                        "success": False,
+                        "result": None,
+                        "error": PRE_TOOL_BLOCKED_ERROR,
+                    }
+                )
+                continue
+
+            logger.info(
+                "Executing tool: %s(%s)",
+                call["name"],
+                ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
+            )
+            await self._emit_tool_activity(call["name"], call["arguments"], "start")
+            # R-1: only tools that declare themselves idempotent may be
+            # retried on transient failures.  For everything else one
+            # call (and one HITL approval) authorizes exactly one
+            # execution — a handler that raised after side-effecting
+            # (e.g. POST accepted, response timed out) must not be
+            # silently re-executed.
+            tool_retry = self._retry_policy if getattr(tool_def, "idempotent", False) else None
+            # F3: snapshot the pre-image of mutating file tools so the
+            # mutation can be reverted (/undo).  Best-effort — a failed
+            # snapshot never blocks execution.
+            undo_snapshot = await self._record_undo_snapshot(call["name"], call["arguments"])
+            if tool_source is None:
+                exec_result = await execute_tool(
+                    tool_def,
+                    call["arguments"],
+                    retry_policy=tool_retry,
+                )
+            else:
+                exec_result = await execute_source_tool(
+                    tool_source,
+                    call["name"],
+                    call["arguments"],
+                    retry_policy=tool_retry,
+                )
+            if undo_snapshot is not None and not _mutation_succeeded(exec_result):
+                # The tool failed (or reported an error): usually nothing
+                # was mutated and the snapshot would make /undo a no-op
+                # that eats a real snapshot — but a handler can fail
+                # AFTER partially writing (truncate + ENOSPC/EIO), so the
+                # snapshot is dropped only when the target is verifiably
+                # unchanged from its pre-image.
+                await asyncio.to_thread(self._undo_manager.discard_if_unchanged, undo_snapshot)
+            # F3: post_tool hook gets a result summary; exit ignored.
+            await self._run_post_tool_hook(tool_def, exec_result)
+            if exec_result.get("success"):
+                logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
+                await self._emit_tool_activity(call["name"], call["arguments"], "success")
+            else:
+                logger.warning(
+                    "Tool %s failed: %s", call["name"], exec_result.get("error", "unknown error")
+                )
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+            round_results.append(
+                {
+                    "tool_name": call["name"],
+                    "call_id": call["id"],
+                    **exec_result,
+                }
+            )
+            tools_executed.append(round_results[-1])
+        return round_results
+
+    async def _moderate_input(self, message: str) -> Optional[Any]:
+        """Pre-flight moderation of the turn input (SF-1).
+
+        Args:
+            message: The user/goal message about to be sent to the model.
+
+        Returns:
+            The blocking ``ModerationDecision`` when moderation is enabled and
+            the input is BLOCKED; ``None`` when moderation is disabled, the
+            input is empty, or the decision allows it.  Fail-safe (gateway
+            error while enabled ⇒ BLOCK) is preserved by the guard's
+            ``moderate()`` delegate and is NOT swallowed here.
+        """
+        if self._moderation is None or not message or not message.strip():
+            return None
+        decision = await self._moderation.check(message, context="input")
+        return None if decision.allowed else decision
+
+    async def _moderate_model_output(
+        self,
+        response_text: str,
+        tool_calls: list[dict[str, Any]],
+    ) -> Optional[str]:
+        """Post-flight moderation of the model output before tool execution (SF-1).
+
+        Moderates a rendering of the model's output for this round — its
+        visible text plus the tool calls it wants to make — so a harmful
+        response is caught even when the assistant content is empty (a pure
+        tool-call response).
+
+        Args:
+            response_text: The assistant's visible text for this round.
+            tool_calls: The extracted tool calls about to be executed.
+
+        Returns:
+            The block reason string when moderation is enabled and the output
+            is BLOCKED; ``None`` when disabled or allowed.  Fail-safe is
+            preserved (a gateway error ⇒ a BLOCK reason).
+        """
+        if self._moderation is None:
+            return None
+        text = _render_model_output(response_text, tool_calls)
+        if not text.strip():
+            return None
+        decision = await self._moderation.check(text, context="output")
+        return None if decision.allowed else decision.reason
+
+    async def _moderation_blocked_round(
+        self,
+        tool_calls: list[dict[str, Any]],
+        reason: str,
+    ) -> list[dict[str, Any]]:
+        """Build the all-blocked result set for a moderation-blocked round (SF-1).
+
+        Emits one ``"error"`` tool-activity per call and returns a result dict
+        per call carrying ``{"error": "blocked by moderation: <reason>"}`` —
+        no tool handler runs.  The results feed back through the normal path
+        so the model sees the block.
+        """
+        round_results: list[dict[str, Any]] = []
+        for call in tool_calls:
+            logger.warning(
+                "Tool %s blocked by moderation before execution: %s", call["name"], reason
+            )
+            await self._emit_tool_activity(call["name"], call["arguments"], "error")
+            round_results.append(
+                {
+                    "tool_name": call["name"],
+                    "call_id": call["id"],
+                    "success": False,
+                    "result": None,
+                    "error": f"blocked by moderation: {reason}",
+                }
+            )
+        return round_results
+
+    async def _run_pre_tool_hook(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
+        """Run the configured ``pre_tool`` hook off the event loop (F3).
+
+        Returns ``False`` only when the hook deliberately blocked the tool
+        (non-zero exit); any hook infrastructure failure allows the tool.
+        """
+        if self._hooks is None or not self._hooks.has_pre_tool:
+            return True
+        try:
+            return await asyncio.to_thread(
+                self._hooks.run_pre_tool,
+                str(tool_def.name),
+                str(getattr(tool_def, "risk_level", "unknown")),
+                arguments,
+            )
+        except Exception as e:
+            logger.warning("pre_tool hook invocation failed: %s — tool allowed", e)
+            return True
+
+    async def _run_post_tool_hook(self, tool_def: Any, exec_result: dict[str, Any]) -> None:
+        """Run the configured ``post_tool`` hook off the event loop (F3).
+
+        Exit code and any failure are ignored (logged by the runner).
+        """
+        if self._hooks is None or not self._hooks.has_post_tool:
+            return
+        try:
+            await asyncio.to_thread(
+                self._hooks.run_post_tool,
+                str(tool_def.name),
+                str(getattr(tool_def, "risk_level", "unknown")),
+                build_post_tool_summary(str(tool_def.name), exec_result),
+            )
+        except Exception as e:
+            logger.warning("post_tool hook invocation failed: %s — ignored", e)
+
+    async def _record_undo_snapshot(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> Optional[Any]:
+        """Snapshot the pre-image of a mutating file tool call (F3 /undo).
+
+        Runs off the event loop (file copy).  Returns the snapshot
+        directory, or ``None`` when undo is disabled, the tool does not
+        mutate a file, or snapshotting failed (never raises).
+        """
+        if self._undo_manager is None:
+            return None
+        target = mutation_target_path(tool_name, arguments)
+        if target is None:
+            return None
+        try:
+            return await asyncio.to_thread(self._undo_manager.record, tool_name, target)
+        except Exception as e:
+            logger.warning("Undo snapshot failed for %s: %s", tool_name, e)
+            return None
+
+    async def _build_approval_context(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+    ) -> ApprovalContext:
+        """Assemble the :class:`ApprovalContext` for one gated tool call (F3).
+
+        The diff preview reads the target file, so it runs off the event
+        loop.  Preview failures degrade to a preview-less context — they
+        must never block dispatch.
+        """
+        preview: Optional[MutationPreview] = None
+        try:
+            preview = await asyncio.to_thread(
+                compute_mutation_preview, str(tool_def.name), arguments
+            )
+        except Exception as e:
+            logger.debug("Approval preview failed for %s: %s", tool_def.name, e)
+        return ApprovalContext(
+            tool_name=str(tool_def.name),
+            risk_level=str(getattr(tool_def, "risk_level", "unknown")),
+            preview=preview,
+        )
+
+    async def _request_approval(
+        self,
+        tool_def: Any,
+        arguments: dict[str, Any],
+        context: ApprovalContext,
+    ) -> bool:
+        """Invoke the approval callback with signature back-compat (F3).
+
+        Callbacks declaring three or more positional parameters (or
+        ``*args``) receive ``(tool_def, arguments, context)``; legacy
+        two-parameter callbacks receive ``(tool_def, arguments)`` exactly as
+        before.  No callback → denied.
+        """
+        callback = self._approval_callback
+        if callback is None:
+            return False
+        if _callback_accepts_context(callback):
+            return await callback(tool_def, arguments, context)
+        return await callback(tool_def, arguments)
+
+    def _tool_role_supported(self) -> bool:
+        """Whether the native tool-role feedback path may be used (R-2).
+
+        ``False`` immediately when the config guard is ``"off"``.  Otherwise
+        the llmcore backend is probed once (result cached): support requires
+        BOTH the ``Message`` model advertising the ``tool_call_id`` /
+        ``tool_calls`` fields AND every chat entry the dispatcher uses
+        (``chat``, plus ``chat_with_usage`` when present) explicitly
+        declaring the additive ``extra_messages`` keyword — a bare
+        ``**provider_kwargs`` catch-all does not count.  Any probe failure
+        (old llmcore, uninspectable mock doubles) selects the legacy
+        user-role text path, which is byte-identical to pre-R-2 behavior.
+        """
+        if self._tool_role_mode == "off":
+            return False
+        if self._tool_role_support_cache is None:
+            self._tool_role_support_cache = self._detect_tool_role_support()
+            logger.debug(
+                "Tool-role protocol %s by llmcore backend",
+                "supported" if self._tool_role_support_cache else "not supported",
+            )
+        return self._tool_role_support_cache
+
+    def _detect_tool_role_support(self) -> bool:
+        """One-shot probe of the llmcore backend for R-2 support."""
+        try:
+            from llmcore.models import Message
+        except Exception:
+            return False
+        fields = getattr(Message, "model_fields", None)
+        if isinstance(fields, dict):
+            if "tool_call_id" not in fields or "tool_calls" not in fields:
+                return False
+        elif not (hasattr(Message, "tool_call_id") and hasattr(Message, "tool_calls")):
+            return False
+        chat = getattr(self._llmcore, "chat", None)
+        if chat is None or not _accepts_kwarg(chat, "extra_messages"):
+            return False
+        chat_with_usage = getattr(self._llmcore, "chat_with_usage", None)
+        if chat_with_usage is not None and not self._usage_unsupported:
+            return _accepts_kwarg(chat_with_usage, "extra_messages")
+        return True
+
+    def _extra_messages_supported(self) -> bool:
+        """Whether image attachments can be carried this run (F12, cached).
+
+        Attachments ride an ``extra_messages`` user message, so support only
+        needs the ``Message`` model plus every chat entry the dispatcher uses
+        explicitly declaring the additive ``extra_messages`` keyword (a bare
+        ``**kwargs`` catch-all does not count).  Independent of the R-2 tool
+        role guard: images work even when ``[wairu.protocol] tool_role=off``.
+        """
+        if self._extra_messages_support_cache is None:
+            self._extra_messages_support_cache = self._detect_extra_messages_support()
+        return self._extra_messages_support_cache
+
+    def _detect_extra_messages_support(self) -> bool:
+        """One-shot probe of the backend for ``extra_messages`` support."""
+        try:
+            from llmcore.models import Message  # noqa: F401
+        except Exception:
+            return False
+        chat = getattr(self._llmcore, "chat", None)
+        if chat is None or not _accepts_kwarg(chat, "extra_messages"):
+            return False
+        chat_with_usage = getattr(self._llmcore, "chat_with_usage", None)
+        if chat_with_usage is not None and not self._usage_unsupported:
+            return _accepts_kwarg(chat_with_usage, "extra_messages")
+        return True
+
+    def _build_attachment_messages(
+        self, attachments: Optional[list[dict[str, Any]]]
+    ) -> Optional[list[Any]]:
+        """Build the inline-image feed message for a turn, or ``None`` (F12).
+
+        Returns a single ``llmcore.models.Message`` (role USER, empty text)
+        whose ``metadata["inline_images"]`` carries the attached images in the
+        provider-agnostic convention, wrapped in a list for ``extra_messages``.
+        ``None`` when there are no usable attachments, the backend cannot carry
+        ``extra_messages``, or construction fails — the turn then proceeds
+        text-only, byte-identically to an unattached turn.
+        """
+        if not attachments:
+            return None
+        images = [
+            a for a in attachments if isinstance(a, dict) and ("data" in a or "url" in a)
+        ]
+        if not images:
+            return None
+        if not self._extra_messages_supported():
+            logger.warning(
+                "Image attachment(s) dropped: llmcore backend lacks extra_messages support"
+            )
+            return None
+        try:
+            from llmcore.models import Message, Role
+
+            return [Message(role=Role.USER, content="", metadata={"inline_images": images})]
+        except Exception as e:
+            logger.warning("Attachment message construction failed (%s) — proceeding text-only", e)
+            return None
+
+    def _build_tool_feedback_messages(
+        self,
+        tool_calls: list[dict[str, Any]],
+        round_results: list[dict[str, Any]],
+    ) -> Optional[list[Any]]:
+        """Build the native tool-role feedback turn, or ``None`` (R-2).
+
+        Returns ``llmcore.models.Message`` objects for ``extra_messages``:
+        one assistant message carrying this round's tool calls in the
+        OpenAI-normalized shape (``{"id", "type": "function", "function":
+        {"name", "arguments"}}`` with JSON-string arguments), followed by
+        one ``role="tool"`` message per result, paired via ``tool_call_id``.
+
+        ``None`` when the protocol is off/unsupported or construction fails
+        for any reason — the caller then falls back to the legacy
+        :func:`format_tool_results_as_message` text block.
+        """
+        if not tool_calls or not self._tool_role_supported():
+            return None
+        try:
+            from llmcore.models import Message, Role
+
+            calls_payload = [
+                {
+                    "id": str(call["id"]),
+                    "type": "function",
+                    "function": {
+                        "name": str(call["name"]),
+                        "arguments": json.dumps(call["arguments"], default=str),
+                    },
+                }
+                for call in tool_calls
+            ]
+            messages: list[Any] = [
+                Message(role=Role.ASSISTANT, content="", tool_calls=calls_payload)
+            ]
+            for tr in round_results:
+                messages.append(
+                    Message(
+                        role=Role.TOOL,
+                        content=format_tool_result_content(tr),
+                        tool_call_id=str(tr.get("call_id", "")),
+                    )
+                )
+            return messages
+        except Exception as e:
+            logger.warning(
+                "Tool-role feedback construction failed (%s) — using legacy text path", e
+            )
+            return None
+
+    async def _chat(
+        self,
+        message: str,
+        system_prompt: str,
+        *,
+        tools: Optional[list[Any]],
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        extra_messages: Optional[list[Any]] = None,
+        window_record_text: Optional[str] = None,
+    ) -> Any:
+        """Call ``LLMCore.chat``, sending the system message only once (P5).
+
+        Transient/rate-limit failures are retried with backoff per the
+        dispatcher's retry policy (R-1); fatal errors propagate.
+
+        With a ``context_window`` policy the windowed path is used instead:
+        it bounds the replayed history per iteration (C-1).
+
+        ``provider``/``model`` are per-call overrides (F5 smart router);
+        ``None`` keeps the dispatcher defaults.
+
+        ``extra_messages`` (R-2) are fully-formed ``llmcore.models.Message``
+        objects submitted ahead of ``message`` (the native tool-role
+        feedback turn); only passed to the backend when not ``None``, so
+        every other call stays byte-identical.  ``window_record_text``
+        replaces ``message`` in the bounded history of windowed mode (C-1)
+        so tool output keeps counting toward the window.
+        """
+        if self._context_window is not None:
+            return await self._windowed_chat(
+                message,
+                system_prompt,
+                tools=tools,
+                provider=provider,
+                model=model,
+                extra_messages=extra_messages,
+                window_record_text=window_record_text,
+            )
+
+        system_message = None if self._system_message_sent else system_prompt
+
+        async def _do_chat() -> Any:
+            return await self._chat_once(
+                message=message,
+                system_message=system_message,
+                tools=tools,
+                save_session=True,
+                provider=provider,
+                model=model,
+                extra_messages=extra_messages,
+            )
+
+        response = await retry_call(_do_chat, policy=self._retry_policy)
+        self._system_message_sent = True
+        return response
+
+    async def _chat_once(
+        self,
+        *,
+        message: str,
+        system_message: Optional[str],
+        tools: Optional[list[Any]],
+        save_session: bool,
+        staged: Any = None,
+        pass_staged: bool = False,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        extra_messages: Optional[list[Any]] = None,
+    ) -> str:
+        """One ``LLMCore.chat`` call, streaming when possible (F2).
+
+        Streaming is attempted only when an ``on_token`` callback is set AND
+        no tool schemas are being sent: llmcore's tool-call detection relies
+        on ``get_last_raw_response``, which is populated by non-streaming
+        ``chat()`` calls only, and streamed chunks carry text deltas only —
+        tools + streaming do not combine.  A backend that raises
+        ``TypeError`` on ``stream=`` (e.g. simple test doubles) permanently
+        disables streaming for this dispatcher; a backend that ignores
+        ``stream=True`` and returns a plain string is treated as
+        non-streamed.
+
+        Retries wrap this whole method: if a stream fails midway and is
+        retried, tokens are re-emitted from the start of the response — the
+        RETURNED text is always the final attempt's complete accumulation.
+
+        Args:
+            message: User-role message.
+            system_message: System prompt for this call (or ``None``).
+            tools: llmcore ``Tool`` list, or ``None``.
+            save_session: Forwarded to ``LLMCore.chat``.
+            staged: Value for ``explicitly_staged_items``.
+            pass_staged: Whether to forward ``staged`` at all (the windowed
+                path always passes the kwarg; the legacy path never does).
+            provider: Per-call provider override (F5); ``None`` = default.
+            model: Per-call model override (F5); ``None`` = default.
+            extra_messages: Native tool-role feedback messages (R-2); the
+                kwarg is only forwarded when not ``None`` — support was
+                feature-detected before any caller builds these.
+
+        Returns:
+            The complete response text.
+        """
+        kwargs: dict[str, Any] = {
+            "message": message,
+            "session_id": self._session_id,
+            "system_message": system_message,
+            "provider_name": provider or self._provider,
+            "model_name": model or self._model,
+            "enable_rag": False,
+            "save_session": save_session,
+            "tools": tools,
+        }
+        if pass_staged:
+            kwargs["explicitly_staged_items"] = staged
+        if extra_messages is not None:
+            kwargs["extra_messages"] = extra_messages
+
+        self._last_response_streamed = False
+        if self._on_token is not None and tools is None and not self._stream_unsupported:
+            try:
+                response = await self._llmcore.chat(stream=True, **kwargs)
+            except TypeError as e:
+                logger.debug("Streaming unsupported by llmcore backend: %s", e)
+                self._stream_unsupported = True
+            else:
+                if hasattr(response, "__aiter__"):
+                    text = await self._consume_stream(response)
+                    # F12: streamed chats bypass chat_with_usage (it is
+                    # non-streaming only); llmcore populates the per-session
+                    # introspection cache after the stream drains, so usage
+                    # is read back from there.
+                    await self._record_usage_from_context_info()
+                    return text
+                # Backend ignored stream=True → full non-streamed response.
+                await self._record_usage_from_context_info()
+                return response
+        return await self._chat_nonstreaming(kwargs)
+
+    async def _chat_nonstreaming(self, kwargs: dict[str, Any]) -> Any:
+        """Non-streaming chat, preferring llmcore's usage-returning API (F12).
+
+        ``chat_with_usage`` runs the exact same code path as ``chat()``
+        (tools, session id, staged items, ``save_session`` all compose) but
+        additionally returns the per-call :class:`llmcore.usage.ChatUsage`,
+        which is folded into :attr:`usage_tally`.  Backends without it
+        (older llmcore, simple test doubles) permanently fall back to plain
+        ``chat()`` with best-effort usage from the introspection cache.
+        """
+        if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
+            try:
+                result = await self._llmcore.chat_with_usage(**kwargs)
+            except TypeError as e:
+                # Signature mismatch — mirror the stream= fallback pattern.
+                logger.debug("chat_with_usage unsupported by llmcore backend: %s", e)
+                self._usage_unsupported = True
+            else:
+                if isinstance(result, tuple) and len(result) == 2:
+                    text, usage = result
+                    self._record_usage(usage)
+                    return text
+                # Not the (text, usage) contract — e.g. a bare AsyncMock
+                # double auto-creating the attribute.  Treat the backend as
+                # usage-incapable and serve THIS call via plain chat() too.
+                logger.debug(
+                    "chat_with_usage returned unexpected shape (%s) — falling back to chat()",
+                    type(result).__name__,
+                )
+                self._usage_unsupported = True
+        response = await self._llmcore.chat(**kwargs)
+        await self._record_usage_from_context_info()
+        return response
+
+    def _record_usage(self, usage: Any) -> None:
+        """Fold one ``ChatUsage``-shaped object into the tally (F12).
+
+        Duck-typed (``prompt_tokens`` / ``completion_tokens`` / ``provider``
+        / ``model`` attributes) so llmcore's ``ChatUsage`` and its
+        ``ContextPreparationDetails`` both work.  All-``None`` counts record
+        as an unmetered call.
+        """
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+        if prompt is None and completion is None:
+            self._usage_tally.record_unmetered()
+            return
+        try:
+            prompt_tokens = int(prompt or 0)
+            completion_tokens = int(completion or 0)
+        except (TypeError, ValueError):
+            self._usage_tally.record_unmetered()
+            return
+        cost = self._estimate_call_cost(
+            prompt_tokens,
+            completion_tokens,
+            getattr(usage, "provider", None),
+            getattr(usage, "model", None),
+        )
+        self._usage_tally.record_call(prompt_tokens, completion_tokens, cost_usd=cost)
+        # S-3: best-effort per-correlation attribution.  No-op unless a
+        # correlation scope is active (fly iteration / REPL turn) AND
+        # llmcore ships the S-3-capable CostTracker; never raises.
+        correlation.record_attribution(
+            provider=getattr(usage, "provider", None) or self._provider,
+            model=getattr(usage, "model", None) or self._model,
+            input_tokens=prompt_tokens,
+            output_tokens=completion_tokens,
+            session_id=self._session_id,
+        )
+
+    async def _record_usage_from_context_info(self) -> None:
+        """Record usage from llmcore's per-session introspection cache (F12).
+
+        Fallback for calls that bypass ``chat_with_usage`` (streamed
+        responses, or llmcore versions without it).  Missing/broken details
+        degrade to an unmetered call; never raises.
+        """
+        details: Any = None
+        getter = getattr(self._llmcore, "get_last_interaction_context_info", None)
+        if callable(getter):
+            try:
+                details = getter(self._session_id)
+                if details is not None and inspect.isawaitable(details):
+                    details = await details  # guard against mocks
+            except Exception as e:
+                logger.debug("Usage introspection failed: %s", e)
+                details = None
+        if details is None:
+            self._usage_tally.record_unmetered()
+            return
+        self._record_usage(details)
+
+    def _estimate_call_cost(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        provider: Optional[str],
+        model: Optional[str],
+    ) -> Optional[float]:
+        """Best-effort USD cost of one call via llmcore model-card pricing.
+
+        Returns ``None`` (call counts as unpriced) when llmcore does not
+        expose ``estimate_cost``, the serving provider/model is unknown, or
+        the model card has no pricing data (local models).
+        """
+        provider = provider or self._provider
+        model = model or self._model
+        estimator = getattr(self._llmcore, "estimate_cost", None)
+        if not callable(estimator) or not provider or not model:
+            return None
+        try:
+            estimate = estimator(
+                provider_name=str(provider),
+                model_name=str(model),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+        except Exception as e:
+            logger.debug("Cost estimate failed: %s", e)
+            return None
+        if getattr(estimate, "pricing_source", "unavailable") == "unavailable":
+            return None
+        try:
+            return float(getattr(estimate, "total_cost", 0.0))
+        except (TypeError, ValueError):
+            return None
+
+    async def _consume_stream(self, chunks: Any) -> str:
+        """Drain a streamed response, emitting each delta to ``on_token``."""
+        parts: list[str] = []
+        async for chunk in chunks:
+            text = str(chunk) if chunk is not None else ""
+            if not text:
+                continue
+            parts.append(text)
+            await self._emit_token(text)
+        self._last_response_streamed = True
+        return "".join(parts)
+
+    async def _emit_token(self, text: str) -> None:
+        """Invoke the ``on_token`` callback (sync or async); never raises."""
+        if self._on_token is None:
+            return
+        try:
+            result = self._on_token(text)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:
+            logger.debug("on_token callback failed: %s", e)
+
+    async def _emit_tool_activity(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        status: str,
+    ) -> None:
+        """Invoke the ``on_tool_activity`` callback (sync or async); never raises."""
+        if self._on_tool_activity is None:
+            return
+        try:
+            result = self._on_tool_activity(tool_name, arguments, status)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:
+            logger.debug("on_tool_activity callback failed: %s", e)
+
+    async def _windowed_chat(
+        self,
+        message: str,
+        system_prompt: str,
+        *,
+        tools: Optional[list[Any]],
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        extra_messages: Optional[list[Any]] = None,
+        window_record_text: Optional[str] = None,
+    ) -> Any:
+        """Bounded-context ``LLMCore.chat`` call (C-1 sliding window).
+
+        Instead of letting llmcore replay the full stored session history,
+        the dispatcher keeps its own ``(role, content)`` history, selects
+        the most recent turns within the policy caps, and sends them
+        explicitly via ``explicitly_staged_items`` with
+        ``save_session=False``.  The chat runs under the dispatcher's
+        uniquely suffixed :attr:`session_id` (never the plain constructor
+        id, which resumed sessions may have persisted history under via
+        the legacy ``save_session=True`` path), so llmcore never has stored
+        history to replay and the per-iteration system prompt is honored.
+        The prompt payload is therefore provably bounded by
+        ``max_history_turns`` / ``max_history_tokens`` /
+        ``max_context_tokens`` (plus the constant-size system prompt and
+        the current message).
+
+        The system message is sent on **every** call — the llmcore-side
+        session is stateless here, so the P5 send-once optimisation does
+        not apply.  Retry semantics match the legacy path (R-1).
+
+        Native tool-role feedback (R-2) composes with the window: the
+        ``extra_messages`` are part of THIS prompt, so their content is
+        folded into ``reserved_tokens`` (shrinking the replayed window
+        accordingly), and the turn is recorded into the bounded history as
+        ``window_record_text`` — the flattened legacy text form — so
+        later windows replay tool output as plain user text (never orphan
+        tool-role messages) with unchanged token accounting.
+        """
+        policy = self._context_window
+        assert policy is not None  # caller guards
+        effective_model = model or self._model
+        reserved_tokens = count_text_tokens(
+            system_prompt, model=effective_model
+        ) + count_text_tokens(message, model=effective_model)
+        for extra in extra_messages or []:
+            reserved_tokens += count_text_tokens(
+                str(getattr(extra, "content", "") or ""), model=effective_model
+            )
+        window, elided = build_history_window(
+            self._history,
+            policy,
+            model=effective_model,
+            reserved_tokens=reserved_tokens,
+        )
+        elided += self._dropped_turns
+        staged = self._window_to_staged_messages(window, elided)
+
+        async def _do_chat() -> Any:
+            return await self._chat_once(
+                message=message,
+                system_message=system_prompt,
+                tools=tools,
+                save_session=False,
+                staged=staged or None,
+                pass_staged=True,
+                provider=provider,
+                model=model,
+                extra_messages=extra_messages,
+            )
+
+        response = await retry_call(_do_chat, policy=self._retry_policy)
+        self._record_turn(
+            window_record_text if window_record_text is not None else message,
+            str(response) if response else "",
+        )
+        return response
+
+    def _window_to_staged_messages(
+        self,
+        window: list[HistoryTurn],
+        elided_count: int,
+    ) -> list[Any]:
+        """Convert a history window into ``llmcore.models.Message`` items.
+
+        Prepends the single elision marker line when older turns were
+        dropped, so the model knows the conversation has a truncated past.
+        """
+        from llmcore.models import Message, Role
+
+        role_map = {"user": Role.USER, "assistant": Role.ASSISTANT, "system": Role.SYSTEM}
+        staged: list[Any] = []
+        if elided_count > 0:
+            staged.append(Message(role=Role.SYSTEM, content=elision_marker(elided_count)))
+        for role, content in window:
+            staged.append(Message(role=role_map.get(role, Role.USER), content=content))
+        return staged
+
+    def _record_turn(self, user_message: str, assistant_text: str) -> None:
+        """Append a completed exchange to the bounded in-memory history.
+
+        Empty assistant turns (pure tool-call responses) are skipped — some
+        providers reject empty message content, and they add no context.
+        The stored history is eagerly trimmed to ``max_history_turns``
+        (the window can never include more), with the dropped count folded
+        into the elision marker.
+        """
+        policy = self._context_window
+        assert policy is not None  # caller guards
+        self._history.append(("user", user_message))
+        if assistant_text.strip():
+            self._history.append(("assistant", assistant_text))
+        if policy.max_history_turns > 0 and len(self._history) > policy.max_history_turns:
+            dropped = len(self._history) - policy.max_history_turns
+            del self._history[:dropped]
+            self._dropped_turns += dropped
+
+    async def _get_last_raw_response(self) -> Optional[dict[str, Any]]:
+        """Fetch and normalise the provider's last raw response for this session."""
+        if not hasattr(self._llmcore, "get_last_raw_response"):
+            return None
+        try:
+            raw = self._llmcore.get_last_raw_response(self._session_id)
+        except Exception:
+            return None
+        # Guard against mocks returning awaitables.
+        if raw is not None and inspect.isawaitable(raw):
+            try:
+                raw = await raw
+            except Exception:
+                return None
+        return raw if isinstance(raw, dict) else None
+
+
 __all__ = [
+    "ApprovalCallback",
+    "ApprovalContext",
+    "TokenCallback",
+    "ToolActivityCallback",
+    "ToolDispatcher",
+    "ToolTurnResult",
     "convert_tools_to_llmcore",
+    "default_tool_results_continuation",
+    "execute_source_tool",
     "execute_tool",
     "extract_tool_calls",
     "find_tool_handler",
+    "format_tool_result_content",
     "format_tool_results_as_message",
+    "tool_role_mode_from_config",
 ]

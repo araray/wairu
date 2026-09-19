@@ -19,6 +19,7 @@ Commands:
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -28,6 +29,44 @@ from rich.console import Console
 
 from wairu import __version__
 from wairu.exceptions import WairuError
+
+
+def _silence_third_party_progress_bars() -> None:
+    """Silence embedding-model progress bars/warnings that otherwise bleed into
+    the interactive REPL and fly output ("Loading weights"/"Batches" tqdm bars
+    from huggingface/sentence-transformers pulled in by semantic context
+    synthesis).  Read at model-load time (runtime), so setting them when this
+    module imports is early enough.  Wairu's own progress is rich-based, never
+    tqdm, so this is safe; ``setdefault`` lets a user re-enable via the env.
+    """
+    for var, val in (
+        ("HF_HUB_DISABLE_PROGRESS_BARS", "1"),
+        ("TQDM_DISABLE", "1"),
+        ("TOKENIZERS_PARALLELISM", "false"),
+        ("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1"),
+    ):
+        os.environ.setdefault(var, val)
+
+    # sentence-transformers' encode() passes show_progress_bar=True EXPLICITLY
+    # (the "Batches" bar), i.e. disable=False, which overrides both TQDM_DISABLE
+    # and a partialmethod default — so wrap tqdm.__init__ to FORCE disable=True
+    # regardless of the caller, unless the user re-enabled bars via TQDM_DISABLE=0.
+    if os.environ.get("TQDM_DISABLE") not in (None, "", "0", "false", "False"):
+        try:
+            import tqdm as _tqdm
+
+            _orig_tqdm_init = _tqdm.std.tqdm.__init__
+
+            def _forced_disable_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                kwargs["disable"] = True
+                _orig_tqdm_init(self, *args, **kwargs)
+
+            _tqdm.std.tqdm.__init__ = _forced_disable_init  # type: ignore[assignment]
+        except Exception:  # pragma: no cover - defensive; tqdm shape may vary
+            pass
+
+
+_silence_third_party_progress_bars()
 
 # Initialize Typer app with rich help formatting
 app = typer.Typer(
@@ -240,6 +279,51 @@ def main_callback(
         "--debug",
         help="Enable debug output.",
     ),
+    print_prompt: Optional[str] = typer.Option(
+        None,
+        "--print",
+        "-p",
+        help=(
+            "Headless mode: run ONE agentic turn with PROMPT and exit. "
+            "Use '-' to read the prompt from stdin; piped stdin is appended "
+            "to a literal prompt."
+        ),
+    ),
+    output_format: str = typer.Option(
+        "text",
+        "--output-format",
+        help="Headless output format: text or json.",
+    ),
+    allowed_tools: Optional[str] = typer.Option(
+        None,
+        "--allowed-tools",
+        help="Headless mode: comma-separated tool names to auto-approve.",
+    ),
+    permission_mode: str = typer.Option(
+        "default",
+        "--permission-mode",
+        help="Headless approval policy: default, allow-low, deny-all, or approve-all.",
+    ),
+    image: Optional[str] = typer.Option(
+        None,
+        "--image",
+        help="Headless mode: attach a local image to the prompt (needs a vision model).",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        help="LLM provider (headless mode).",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="Model to use (headless mode).",
+    ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Headless execution engine: lite (default), darwin, or auto.",
+    ),
 ) -> None:
     """
     Wairu - Agentic CLI for AI-assisted development.
@@ -249,6 +333,9 @@ def main_callback(
 
     [bold]Autonomous Mode[/bold]:
         wairu fly "Your goal here"
+
+    [bold]Headless Mode[/bold] (one turn, then exit):
+        wairu -p "Your prompt" --output-format json
 
     [bold]Background Daemon[/bold]:
         wairu daemon start
@@ -266,6 +353,29 @@ def main_callback(
     # Also store loaded config to avoid re-loading
     ctx.obj["early_config"] = _load_toml_config(config)
 
+    # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
+    if print_prompt is not None:
+        if ctx.invoked_subcommand is not None:
+            console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
+            raise typer.Exit(1)
+
+        from wairu.cli.commands.print_cmd import print_command
+
+        raise typer.Exit(
+            print_command(
+                prompt=print_prompt,
+                config=config,
+                provider=provider,
+                model=model,
+                output_format=output_format,
+                allowed_tools=allowed_tools,
+                permission_mode=permission_mode,
+                image=image,
+                engine=engine,
+                early_config=ctx.obj["early_config"],
+            )
+        )
+
     # If no command specified, default to 'run'
     if ctx.invoked_subcommand is None:
         # Import here to avoid circular imports
@@ -276,7 +386,7 @@ def main_callback(
             provider=None,
             model=None,
             session=None,
-            tui=True,
+            tui=None,
             early_config=ctx.obj["early_config"],
         )
 
@@ -298,7 +408,7 @@ def run(
         None,
         "--model",
         "-m",
-        help="Model to use (e.g., claude-sonnet-4-20250514)",
+        help="Model to use (e.g., claude-sonnet-4-20250514); 'auto' enables smart routing",
     ),
     session: Optional[str] = typer.Option(
         None,
@@ -306,10 +416,24 @@ def run(
         "-s",
         help="Resume existing session by ID",
     ),
-    tui: bool = typer.Option(
-        True,
+    tui: Optional[bool] = typer.Option(
+        None,
         "--tui/--no-tui",
-        help="Enable/disable rich TUI (default: enabled)",
+        help=(
+            "--tui launches the full-screen Textual interface (needs "
+            r"'wairu\[tui]'); --no-tui uses the plain REPL with rich streaming "
+            "off. Default (no flag): the standard streaming REPL."
+        ),
+    ),
+    persona: Optional[str] = typer.Option(
+        None,
+        "--persona",
+        help="Persona to activate (F7); overrides [wairu.persona] default",
+    ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Runtime engine to start in: lite (default), darwin, or auto",
     ),
 ) -> None:
     """
@@ -320,8 +444,11 @@ def run(
 
     [bold]Examples:[/bold]
         wairu run
+        wairu run --tui
         wairu run -p anthropic -m claude-sonnet-4-20250514
         wairu run -s my-session --no-tui
+        wairu run --persona reviewer
+        wairu run --engine darwin
     """
     from wairu.cli.commands.run import run_command
 
@@ -334,6 +461,8 @@ def run(
         session=session,
         tui=tui,
         early_config=early_config,
+        persona=persona,
+        engine=engine,
     )
 
 
@@ -354,7 +483,7 @@ def fly(
         None,
         "--model",
         "-m",
-        help="Model to use",
+        help="Model to use; 'auto' enables smart routing for this run",
     ),
     engine: Optional[str] = typer.Option(
         None,
@@ -392,6 +521,11 @@ def fly(
         "--dry-run",
         help="Plan only, don't execute",
     ),
+    persona: Optional[str] = typer.Option(
+        None,
+        "--persona",
+        help="Persona to activate (F7); overrides [wairu.persona] default",
+    ),
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -404,6 +538,7 @@ def fly(
         wairu fly "Fix all failing tests"
         wairu fly "Create a REST API for user management" --max-hours 4
         wairu fly "Monitor repo for issues" --max-cost 5.0
+        wairu fly "Review the auth module" --persona reviewer
     """
     from wairu.cli.commands.fly import fly_command
 
@@ -421,6 +556,91 @@ def fly(
         max_hours=max_hours,
         max_cost=max_cost,
         dry_run=dry_run,
+        early_config=early_config,
+        persona=persona,
+    )
+
+
+@app.command(name="research")
+def research(
+    ctx: typer.Context,
+    topic: str = typer.Argument(
+        ...,
+        help="The research topic or question to investigate",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        "-p",
+        help="LLM provider",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Model to use",
+    ),
+    engine: Optional[str] = typer.Option(
+        None,
+        "--engine",
+        help="Execution engine: lite, darwin, or auto",
+    ),
+    depth: str = typer.Option(
+        "medium",
+        "--depth",
+        help="Research depth preset: shallow, medium, or deep",
+    ),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Path to write the final report to",
+    ),
+    max_iterations: Optional[int] = typer.Option(
+        None,
+        "--max-iterations",
+        "-n",
+        help="Override the depth preset's iteration ceiling",
+    ),
+    max_cost: Optional[float] = typer.Option(
+        None,
+        "--max-cost",
+        help="Override the depth preset's cost ceiling (USD)",
+    ),
+    max_hours: float = typer.Option(
+        2.0,
+        "--max-hours",
+        help="Maximum runtime in hours",
+    ),
+) -> None:
+    """Run an autonomous research session on a topic.
+
+    This is a specialization of [bold]fly[/bold] tuned for open-ended
+    research: higher iteration/cost ceilings, a research-oriented goal
+    framing, and guidance to use web_search/web_fetch and cite sources.
+    The final report is included in the session transcript and exported
+    alongside other fly transcripts.
+
+    [bold]Examples:[/bold]
+        wairu research "Latest advances in RLHF"
+        wairu research "Compare DPO vs PPO" --depth shallow
+        wairu research "Survey graph RAG" --depth deep --max-cost 8
+    """
+    from wairu.cli.commands.research import research_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
+    research_command(
+        topic=topic,
+        config=config_path,
+        provider=provider,
+        model=model,
+        engine=engine,
+        depth=depth,
+        output=output,
+        max_iterations=max_iterations,
+        max_cost=max_cost,
+        max_hours=max_hours,
         early_config=early_config,
     )
 
@@ -554,6 +774,114 @@ def plugin(
     plugin_command(action=action, plugin_name=plugin_name, config=config_path)
 
 
+@app.command(name="mcp")
+def mcp(
+    ctx: typer.Context,
+    action: str = typer.Argument(
+        "list",
+        help="Action: list, add, remove, test",
+    ),
+    name: Optional[str] = typer.Argument(
+        None,
+        help="Server name (for add/remove/test)",
+    ),
+    command_args: Optional[list[str]] = typer.Argument(
+        None,
+        help="Server launch command and its arguments (for stdio add). "
+        "Prefix with -- if the arguments contain dashes.",
+    ),
+    env: Optional[list[str]] = typer.Option(
+        None,
+        "--env",
+        "-e",
+        help="KEY=VALUE environment entry for the server (repeatable, for add)",
+    ),
+    allow: Optional[list[str]] = typer.Option(
+        None,
+        "--allow",
+        help="Tool name exempt from HITL approval (repeatable, for add)",
+    ),
+    transport: str = typer.Option(
+        "stdio",
+        "--transport",
+        "-t",
+        help="Transport for add: stdio (default), sse, or http",
+    ),
+    url: Optional[str] = typer.Option(
+        None,
+        "--url",
+        help="Endpoint URL for --transport sse|http (for add)",
+    ),
+    header: Optional[list[str]] = typer.Option(
+        None,
+        "--header",
+        "-H",
+        help="KEY=VALUE HTTP header for sse|http (repeatable, for add)",
+    ),
+    read: Optional[str] = typer.Option(
+        None,
+        "--read",
+        help="Resource URI to read (for the 'resources' action)",
+    ),
+    sse: Optional[str] = typer.Option(
+        None,
+        "--sse",
+        help="Serve over SSE at HOST:PORT (for the 'serve' action)",
+    ),
+    http: Optional[str] = typer.Option(
+        None,
+        "--http",
+        help="Serve over streamable HTTP at HOST:PORT (for the 'serve' action)",
+    ),
+) -> None:
+    r"""
+    Manage MCP (Model Context Protocol) servers.
+
+    Configured servers' tools appear in the REPL and fly sessions as
+    "<name>__<tool>", requiring approval unless allowlisted. Servers may use
+    the stdio transport (a launched subprocess) or connect to a running
+    server over sse/http. Requires the mcp SDK: pip install 'wairu\[mcp]'.
+
+    [bold]Actions:[/bold]
+        list       Show configured servers and their status
+        add        Add a server to ~/.config/wairu/config.toml
+        remove     Remove a server from the user config
+        test       Connect to a server, list its tools, disconnect
+        resources  List a server's MCP resources (--read <uri> to read one)
+        prompts    List a server's MCP prompts
+        serve      Expose wairu's builtin tools over MCP (read-only by default;
+                   --allow <tool> exposes a mutating tool; --sse/--http HOST:PORT)
+
+    [bold]Examples:[/bold]
+        wairu mcp
+        wairu mcp add semantiscan semantiscan-mcp --allow search
+        wairu mcp add files uvx -- mcp-server-filesystem /data
+        wairu mcp add remote --transport sse --url https://host/sse --allow search
+        wairu mcp test semantiscan
+        wairu mcp resources semantiscan
+        wairu mcp serve
+        wairu mcp serve --http 127.0.0.1:8000 --allow write_file
+        wairu mcp remove semantiscan
+    """
+    from wairu.cli.commands.mcp import mcp_command
+
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    mcp_command(
+        action=action,
+        name=name,
+        command_args=command_args,
+        env=env,
+        allow=allow,
+        config=config_path,
+        transport=transport,
+        url=url,
+        header=header,
+        read=read,
+        sse=sse,
+        http=http,
+    )
+
+
 @app.command(name="daemon")
 def daemon(
     ctx: typer.Context,
@@ -663,10 +991,14 @@ def init(
     ),
 ) -> None:
     """
-    Initialize wairu configuration.
+    Initialize wairu configuration and project context.
 
-    Creates a configuration file at ~/.config/wairu/config.toml
-    with all available options documented.
+    Creates a configuration file at ~/.config/wairu/config.toml with all
+    available options documented. When the current directory looks like a
+    project (git repo or a build manifest such as pyproject.toml or
+    package.json), also generates a WAIRU.md project context file (F3) —
+    injected into every session started inside the project. An existing
+    WAIRU.md is never overwritten, even with --force.
 
     [bold]Examples:[/bold]
         wairu init
@@ -675,29 +1007,54 @@ def init(
     import shutil
 
     from wairu.config import get_default_config_path, get_user_config_path
+    from wairu.project_context import looks_like_project, write_wairu_md
 
     default_config = get_default_config_path()
     user_config = get_user_config_path()
+    created_any = False
 
-    # Check if user config exists
+    # --- User configuration -------------------------------------------------
     if user_config.exists() and not force:
         console.print(f"[yellow]Configuration already exists:[/yellow] {user_config}")
         console.print("[dim]Use --force to overwrite[/dim]")
+    elif not default_config.exists():
+        console.print("[red]Error:[/red] Default configuration not found in package")
         raise typer.Exit(1)
-
-    # Create config directory
-    user_config.parent.mkdir(parents=True, exist_ok=True)
-
-    # Copy default config
-    if default_config.exists():
+    else:
+        user_config.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(default_config, user_config)
+        created_any = True
         console.print(f"[green]✓ Configuration created:[/green] {user_config}")
         console.print("\n[dim]Edit this file to customize your settings.[/dim]")
         console.print("[dim]API keys should be set via environment variables:[/dim]")
         console.print("[dim]  export ANTHROPIC_API_KEY=sk-ant-...[/dim]")
         console.print("[dim]  export OPENAI_API_KEY=sk-...[/dim]")
+
+    # --- Project context (F3) ------------------------------------------------
+    project_dir = Path.cwd()
+    if looks_like_project(project_dir):
+        try:
+            created = write_wairu_md(project_dir)
+        except OSError as e:
+            console.print(f"[yellow]Could not write WAIRU.md:[/yellow] {e}")
+        else:
+            if created is not None:
+                created_any = True
+                console.print(f"[green]✓ Project context created:[/green] {created}")
+                console.print(
+                    "[dim]Edit WAIRU.md — it is injected into every wairu session "
+                    "started in this project.[/dim]"
+                )
+            else:
+                console.print(
+                    f"[dim]WAIRU.md already present in {project_dir} — left untouched.[/dim]"
+                )
     else:
-        console.print("[red]Error:[/red] Default configuration not found in package")
+        console.print(
+            "[dim]No project detected in the current directory — skipping WAIRU.md.[/dim]"
+        )
+
+    if not created_any:
         raise typer.Exit(1)
 
 

@@ -1,439 +1,726 @@
 # Wairu Usage Guide
 
-Comprehensive guide for using Wairu's interactive and autonomous modes.
+Complete reference for wairu's commands, REPL slash commands, tools, headless
+mode, execution engines, and configuration.
 
 ## Table of Contents
 
 1. [Getting Started](#getting-started)
-2. [Interactive Mode (REPL)](#interactive-mode-repl)
-3. [Autonomous Mode (Fly)](#autonomous-mode-fly)
-4. [Goal Management](#goal-management)
-5. [Configuration](#configuration)
-6. [Common Workflows](#common-workflows)
-7. [Troubleshooting](#troubleshooting)
+2. [Global Options](#global-options)
+3. [Commands](#commands)
+   - [run — interactive REPL](#run--interactive-repl)
+   - [fly — autonomous mode](#fly--autonomous-mode)
+   - [research — deep research](#research--deep-research)
+   - [goal](#goal) · [status](#status) · [config](#config) ·
+     [plugin](#plugin) · [mcp](#mcp) · [daemon](#daemon) · [init](#init)
+4. [REPL Slash Commands](#repl-slash-commands)
+5. [Headless / Scripting Mode](#headless--scripting-mode)
+6. [Execution Engines (lite vs darwin)](#execution-engines-lite-vs-darwin)
+7. [Plugin & Tool Catalog](#plugin--tool-catalog)
+8. [Personas & Skills](#personas--skills)
+9. [Long-Term Memory](#long-term-memory)
+10. [MCP: Client & Server](#mcp-client--server)
+11. [Multimodal I/O](#multimodal-io)
+12. [Content Moderation](#content-moderation)
+13. [Smart Model Router](#smart-model-router)
+14. [Project Intelligence & Hooks](#project-intelligence--hooks)
+15. [Configuration Reference](#configuration-reference)
+16. [Troubleshooting](#troubleshooting)
+
+Capabilities marked **opt-in** are disabled or conservative by default; you
+enable them per run, per session, or in `~/.config/wairu/config.toml`.
 
 ## Getting Started
 
 ### Prerequisites
 
-1. Python 3.11 or later
-2. llmcore >= 0.30.0 installed
-3. At least one LLM provider configured (API key set)
+1. Python 3.11 or later.
+2. `llmcore >= 0.49.14` (installed with wairu).
+3. At least one LLM provider configured via its API-key environment variable.
 
-### First Run
+### Provider configuration
 
-```bash
-# Check system status
-wairu status
-
-# Start interactive mode
-wairu run
-```
-
-### Provider Configuration
-
-Set up your preferred LLM provider:
+API keys are always read from the environment — wairu never stores them.
 
 ```bash
-# Anthropic (Claude)
 export ANTHROPIC_API_KEY=sk-ant-...
-
-# OpenAI
 export OPENAI_API_KEY=sk-...
-
-# Google AI
 export GOOGLE_API_KEY=...
-
-# Local Ollama (no key needed)
-ollama serve  # Run in separate terminal
+export DEEPSEEK_API_KEY=sk-...
+export OPENROUTER_API_KEY=sk-or-...
+# Ollama (local) needs no key; point at it with [llmcore.providers.ollama].
 ```
 
-## Interactive Mode (REPL)
+If you keep keys in a `.env` file, load them into the environment before running
+wairu, e.g. `set -a; . ./.env; set +a`.
 
-Interactive mode provides a conversational interface powered by the Darwin cognitive cycle.
+Pick a provider/model per invocation with `--provider` / `--model`, or set a
+default in config (`wairu init` writes a starter file). The shipped
+`default_provider` is `ollama`; change it to your preferred provider.
 
-### Starting a Session
+### First run
 
 ```bash
-# Default settings
-wairu run
-
-# Specify provider and model
-wairu run --provider anthropic --model claude-sonnet-4-20250514
-
-# Resume previous session
-wairu run --session abc123
-
-# Disable Rich TUI (plain text mode)
-wairu run --no-tui
+wairu status                                  # verify config + providers
+wairu -p "hello" --provider deepseek --model deepseek-chat   # one-shot smoke test
+wairu run --provider deepseek --model deepseek-chat          # interactive
 ```
 
-### REPL Commands
+## Global Options
 
-All commands start with `/`:
+These apply to the top-level `wairu` invocation (before any subcommand):
 
-```
-/help           - Show available commands
-/quit or /exit  - Exit the REPL
-/status         - Show session statistics
-/goal           - Show current goal
-/goal <text>    - Set a new goal
-/clear          - Clear the screen
-/history        - Show command history
-/session        - Show session details
-/save           - Save current session
-/model          - Show current model
-/model <name>   - Change model
-```
+| Option | Description |
+|--------|-------------|
+| `--version`, `-v` | Print version and exit |
+| `--config`, `-c PATH` | Config file (also `$WAIRU_CONFIG`) |
+| `--verbose`, `-V` | INFO-level console logging |
+| `--debug` | DEBUG-level console logging |
+| `--print`, `-p PROMPT` | [Headless mode](#headless--scripting-mode): one turn, then exit |
+| `--output-format text\|json` | Headless output format (default `text`) |
+| `--allowed-tools NAMES` | Headless: comma-separated tools to auto-approve |
+| `--permission-mode MODE` | Headless approval policy (see below) |
+| `--image PATH` | Headless: attach a local image (needs a vision model) |
+| `--provider NAME` | Headless: LLM provider |
+| `--model NAME` | Headless: model |
 
-### Example Session
+> Note the position-dependent short flags: at the top level `-p` means
+> `--print`. Inside `run` / `fly` / `research`, `-p` means `--provider` and
+> `-m` means `--model`. The global `--provider` / `--model` (used with
+> `--print`) have **no** short form.
 
-```
-wairu » Hello! I need help with my Python project.
+All logs are always written to `~/.local/share/wairu/logs/wairu.log`;
+`--verbose` / `--debug` additionally mirror them to the console.
 
-Claude: Hello! I'd be happy to help with your Python project. What are 
-you working on and what specific assistance do you need?
+## Commands
 
-wairu » /goal Help refactor the database module
-
-Goal set: Help refactor the database module
-
-wairu » Can you explain best practices for database connection pooling?
-
-Claude: [Provides detailed explanation with Darwin cognitive cycle]
-
-wairu » /status
-
-Session Status
-  Session ID: a1b2c3d4
-  Turns: 3
-  Tokens: 1,247
-  Provider: anthropic
-  Model: claude-sonnet-4-20250514
-
-wairu » /save
-
-Session saved to ~/.local/share/wairu/sessions/a1b2c3d4.json
-
-wairu » /quit
-
-Goodbye!
-```
-
-## Autonomous Mode (Fly)
-
-Autonomous mode executes goals with minimal human intervention.
-
-### Basic Usage
+### run — interactive REPL
 
 ```bash
-# Simple goal
-wairu fly "Write unit tests for the utils module"
-
-# With resource limits
-wairu fly "Research competitor products" \
-    --max-iterations 50 \
-    --max-cost 20.0 \
-    --max-hours 4.0
-
-# Dry run (show plan without executing)
-wairu fly "Refactor the entire codebase" --dry-run
+wairu run [--provider/-p NAME] [--model/-m NAME] [--session/-s ID]
+          [--tui/--no-tui] [--persona NAME]
 ```
 
-### Resource Constraints
+Starts a streaming conversational session with native tool calling and
+interactive approval. This is also the default command (`wairu` with no
+subcommand runs it).
+
+```bash
+wairu run                                        # defaults from config
+wairu run -p deepseek -m deepseek-chat
+wairu run -s headless-1a2b3c4d                   # resume a session by id
+wairu run --no-tui                               # plain-text mode
+wairu run --persona reviewer                     # start under a persona (F7)
+```
+
+`--model auto` enables the [smart router](#smart-model-router) for the session.
+
+### fly — autonomous mode
+
+```bash
+wairu fly "<goal>" [--provider/-p NAME] [--model/-m NAME] [--engine ENGINE]
+                   [--resume] [--warm-up/--no-warm-up]
+                   [--max-iterations/-n N] [--max-hours H] [--max-cost USD]
+                   [--dry-run] [--persona NAME]
+```
+
+Pursues a goal autonomously, taking tool actions until it completes or hits a
+constraint.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--max-iterations` / `-n` | 10 | Maximum cognitive cycle iterations |
-| `--max-cost` | $10.00 | Maximum spending in USD |
-| `--max-hours` | 24.0 | Maximum runtime in hours |
-| `--dry-run` | false | Plan only, no execution |
-
-### Escalation Handling
-
-When the agent encounters situations requiring human input:
-
-```
-[ESCALATION REQUIRED]
-The agent needs your decision:
-
-I found two potential approaches to solve this problem:
-1. Rewrite the module from scratch (faster but loses history)
-2. Incremental refactoring (safer but takes longer)
-
-Which approach would you prefer? [1/2/skip/abort]: 
-```
-
-Options:
-- `1` or `2`: Choose the specified option
-- `skip`: Skip this decision, let agent choose
-- `abort`: Stop autonomous execution
-
-### Example Fly Session
+| `--max-iterations` / `-n` | 10 | Max cognitive-cycle iterations |
+| `--max-cost` | 10.0 | Max spend in USD (best-effort estimate) |
+| `--max-hours` | 24.0 | Max wall-clock runtime |
+| `--engine` | config | `lite`, `darwin`, or `auto` (see [engines](#execution-engines-lite-vs-darwin)) |
+| `--resume` | false | Resume from the previous autonomous checkpoint |
+| `--warm-up` | config | Eagerly warm providers/embeddings before first use |
+| `--dry-run` | false | Plan only, do not execute |
+| `--persona` | config | Activate a persona for the run (F7) |
 
 ```bash
-$ wairu fly "Analyze the test coverage and add missing tests" --max-iterations 5
-
-Wairu Autonomous Mode
-
-Goal: Analyze the test coverage and add missing tests
-Max iterations: 5
-Max cost: $10.00
-Deadline: 24 hours
-
-Starting autonomous execution...
-
-[Iteration 1/5] ━━━━━━━━━━━━━━━━━━━━ PERCEIVE
-  Analyzing current test coverage...
-
-[Iteration 2/5] ━━━━━━━━━━━━━━━━━━━━ PLAN
-  Identified 12 functions without tests
-
-[Iteration 3/5] ━━━━━━━━━━━━━━━━━━━━ ACT
-  Creating tests for utils.py...
-
-[Iteration 4/5] ━━━━━━━━━━━━━━━━━━━━ OBSERVE
-  Running new tests...
-
-[Iteration 5/5] ━━━━━━━━━━━━━━━━━━━━ REFLECT
-  All new tests passing
-
-Autonomous execution complete!
-  Iterations: 5
-  Duration: 2m 34s
-  Cost: $0.42
-  
-Summary:
-  - Added 12 new test functions
-  - Coverage increased from 67% to 89%
-  - All tests passing
+wairu fly "Write unit tests for src/wairu/config.py" -n 15 --max-cost 2.0
+wairu fly "Refactor the CLI help text" --dry-run
+wairu fly "Continue the migration" --resume
 ```
 
-## Goal Management
+Transcripts are exported after the run per `[wairu.transcript]`. When the agent
+needs a human decision it escalates (`[wairu.autonomous] escalation_mode`);
+under the interactive prompt you answer, `skip`, or `abort`.
 
-Goals persist across sessions and guide autonomous behavior.
-
-### Commands
+### research — deep research
 
 ```bash
-# List all active goals
+wairu research "<topic>" [--provider/-p NAME] [--model/-m NAME] [--engine E]
+                         [--depth shallow|medium|deep] [--output/-o PATH]
+                         [--max-iterations/-n N] [--max-cost USD] [--max-hours H]
+```
+
+A specialization of `fly` tuned for open-ended research: a research goal
+framing, a deduped citation ledger, and guidance to use `web_search` /
+`web_fetch` and cite sources. Depth presets set the iteration/cost ceilings
+(override with `-n` / `--max-cost`):
+
+| `--depth` | iterations | max cost |
+|-----------|-----------|----------|
+| `shallow` | 8 | $2 |
+| `medium` (default) | 20 | $6 |
+| `deep` | 40 | $15 |
+
+```bash
+wairu research "Latest advances in RLHF"
+wairu research "Compare DPO vs PPO" --depth shallow
+wairu research "Survey graph RAG" --depth deep --max-cost 8 --output rag.md
+```
+
+`--output PATH` writes a structured, cited Markdown report (title, synthesis,
+and a numbered sources section built from the citation ledger). Opt-in per-run
+document ingestion and grounded retrieval are controlled by `[wairu.research]`
+(see [config](#configuration-reference)). See
+[deep research below](#deep-research-details) for the research tools.
+
+### goal
+
+```bash
+wairu goal [list|set|progress|clear] [GOAL_TEXT]
+```
+
+```bash
 wairu goal list
-
-# Set a primary goal
 wairu goal set "Complete the API documentation"
-
-# Show detailed progress
 wairu goal progress
-
-# Clear all goals
 wairu goal clear
 ```
 
-### Goal List Output
+### status
 
-```
-Active Goals
-
-#  Goal                                   Progress  Status
-1  Complete the API documentation         45%       active
-2  Add integration tests                  0%        pending
-3  Review PR #123                         100%      completed
+```bash
+wairu status [--verbose/-V]
 ```
 
-### Goal Progress Output
+Shows configuration status, provider availability, storage backends, and
+sessions. `--verbose` adds detail.
 
-```
-Goal Progress
+### config
 
-Complete the API documentation
-Progress ━━━━━━━━━━━━━━━━━━━━ 45%
-
-Sub-goals:
-  ✓ Document core module
-  ✓ Document utilities
-  ○ Document plugins
-  ○ Add examples
+```bash
+wairu config [show|edit|validate|path]
 ```
 
-## Configuration
+| Action | Description |
+|--------|-------------|
+| `show` | Effective configuration with source annotations |
+| `edit` | Open the user config in `$EDITOR` |
+| `validate` | Check config syntax and values |
+| `path` | Print the config-file locations wairu reads |
 
-### Config File Locations
+### plugin
 
-1. `$WAIRU_CONFIG` (environment variable)
-2. `./wairu.toml` (current directory)
-3. `~/.config/wairu/config.toml` (user config)
+```bash
+wairu plugin [list|info|enable|disable] [PLUGIN_NAME]
+```
 
-### Full Configuration Example
+```bash
+wairu plugin list
+wairu plugin info shell
+wairu plugin disable shell
+```
+
+### mcp
+
+```bash
+wairu mcp [list|add|remove|test|resources|prompts|serve] [NAME] [ARGS...]
+```
+
+Manage Model Context Protocol servers (client) and expose wairu's own tools
+(server). See [MCP: Client & Server](#mcp-client--server). Requires the mcp SDK
+(`pip install "wairu[mcp]"`).
+
+### daemon
+
+```bash
+wairu daemon [start|stop|status|logs|systemd]
+             [--goal/-g TEXT] [--provider/-p N] [--model/-m N] [--engine E]
+             [--warm-up/--no-warm-up] [--max-iterations N] [--max-cost USD]
+             [--lines/-n N] [--output/-o PATH]
+```
+
+Runs an autonomous session in the background, communicating over a Unix-domain
+socket (`[wairu.daemon]`).
+
+```bash
+wairu daemon start --goal "Monitor and fix failing tests"
+wairu daemon status
+wairu daemon logs --lines 100
+wairu daemon stop
+wairu daemon systemd --goal "Monitor codebase" --output wairu.service
+```
+
+### init
+
+```bash
+wairu init [--force/-f]
+```
+
+Writes `~/.config/wairu/config.toml` (fully commented) and, when the current
+directory looks like a project (git repo or a build manifest), also generates a
+`WAIRU.md` project-context file (see [Project Intelligence](#project-intelligence--hooks)).
+An existing `WAIRU.md` is never overwritten, even with `--force`.
+
+## REPL Slash Commands
+
+Inside `wairu run`, lines beginning with `/` are commands. Everything else is a
+message to the agent.
+
+| Command | Aliases | Description |
+|---------|---------|-------------|
+| `/help` | `/h`, `/?` | List available commands |
+| `/quit` | `/exit`, `/q` | Exit wairu |
+| `/goal [set <text>]` | `/g` | Show or set the current goal |
+| `/status` | `/s` | Session status (turns, tokens, provider/model) |
+| `/clear` | `/cls` | Clear the screen |
+| `/history` | | Show conversation history |
+| `/session` | | Show session info |
+| `/save` | | Save the current session |
+| `/model [name\|auto]` | | Show / change model; `auto` toggles the [router](#smart-model-router) |
+| `/image <path> [msg]` | `/img` | Attach a local image to your next turn (vision models) |
+| `/persona [...]` | | Manage the active [persona](#personas--skills) |
+| `/resume [n\|id]` | | List recent llmcore sessions or re-attach to one |
+| `/tools` | | List the tools visible to the dispatcher |
+| `/undo` | | Revert the most recent file mutation |
+| `/cost` | | Token usage and estimated cost for the session |
+| `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
+| `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
+
+Sub-forms:
+
+```
+/goal                     Show current goal
+/goal set <text>          Set a new goal
+
+/model                    Show current model
+/model <name>             Switch model
+/model auto               Toggle smart routing (needs [wairu.model_tiers])
+
+/persona                  Show the active persona (or 'none')
+/persona list             List available personas
+/persona show <name>      Show a persona's details
+/persona use <name>       Apply a persona (prompt / tier / toolset)
+/persona off              Deactivate the current persona
+
+/resume                   List recent sessions
+/resume <n|id>            Re-attach to a session by index or id
+
+/memory search <query>    Search stored memories
+/memory recent            Show the most recent memories
+/memory forget <id>       Forget a memory by id
+
+/skills                   List available skills (runes) and recipes (rituals)
+/skills show <rune>       Show a skill's command contracts
+/skills run <ritual>      Run a recipe step-by-step, with confirmation
+```
+
+> MCP servers are managed with the `wairu mcp` **CLI** command, not a slash
+> command; their tools appear automatically in the REPL as `<server>__<tool>`.
+
+## Headless / Scripting Mode
+
+Headless mode (`-p` / `--print`) runs ONE agentic turn — chat, tool calls, tool
+results, final answer — with no interactive UI, then exits. Built for CI and
+shell pipelines.
+
+```bash
+# One-shot prompt, plain-text answer on stdout
+wairu -p "summarize the failing tests"
+
+# Read the whole prompt from stdin
+wairu -p - < prompt.txt
+
+# Piped stdin is appended to the literal prompt as context
+git diff | wairu -p "review this diff"
+
+# Machine-readable output
+wairu -p "list the TODOs in src/" --output-format json
+
+# Attach an image (vision model required)
+wairu -p "describe this screenshot" --image ./shot.png --provider openai --model gpt-4o
+```
+
+JSON output is a single object:
+
+```json
+{
+  "response": "…final assistant text…",
+  "session_id": "headless-1a2b3c4d",
+  "turns": 1,
+  "tokens_used": 1234,
+  "tool_calls": [{"name": "run_command", "approved": true, "ok": true}]
+}
+```
+
+### Tool approval policy
+
+There is no human to approve tools, so approval-gated tools
+(`requires_approval=True`) are decided by `--permission-mode`:
+
+| Mode | Behavior |
+|------|----------|
+| `default` | Approve tools that are low-risk **or** named in `--allowed-tools` |
+| `allow-low` | Approve only low-risk tools |
+| `deny-all` | Gated tools never run |
+| `approve-all` | Approve everything (trust the sandbox — CI use) |
+
+```bash
+wairu -p "fix the lint errors" --allowed-tools run_command,write_file
+wairu -p "audit this repo" --permission-mode deny-all
+wairu -p "run the build" --permission-mode approve-all
+```
+
+A denied tool does not crash the run — the model receives the standard "not
+approved" tool result and still produces a final answer.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success |
+| 1 | Fatal error (bad flags, empty prompt, turn failure) |
+| 3 | Provider / llmcore unavailable |
+| 130 | Interrupted (Ctrl-C) |
+
+```bash
+# CI: fail the job only on real errors
+wairu -p "review this diff for bugs" --output-format json > review.json || exit 1
+```
+
+## Execution Engines (lite vs darwin)
+
+Wairu ships two execution engines for `fly` (and routed REPL turns). Select with
+`--engine` or `[wairu.autonomous] execution_engine`:
+
+- **`lite`** (default): llmcore's `chat()` loop driven by wairu's own outer
+  iteration loop and solver strategies (`[wairu.solver]`). Bounded per-iteration
+  context via `[wairu.context]`. This is the default and is not changed by any
+  opt-in feature.
+- **`darwin`**: llmcore's enhanced agent manager running the 8-phase Darwin
+  cognitive cycle (PERCEIVE→PLAN→THINK→VALIDATE→ACT→OBSERVE→REFLECT→UPDATE).
+  When selected it streams live phase updates per iteration by default
+  (`[wairu.darwin] streaming = true`).
+- **`auto`**: try Darwin, fall back to lite when the enhanced manager is
+  unavailable.
+
+```bash
+wairu fly "Investigate the flaky test" --engine darwin
+wairu fly "Quick doc fix" --engine lite
+```
+
+Routing COMPLEX-classified REPL turns through the streaming Darwin engine is
+opt-in via `[wairu.darwin] repl_routing = true`.
+
+## Plugin & Tool Catalog
+
+Built-in plugins are loaded automatically; toggle them with `wairu plugin` and
+tune per-plugin config under `[wairu.plugins.<name>]`. Tools whose risk is
+elevated require approval (interactive prompt in the REPL/fly, policy-driven in
+headless mode). Use `/tools` to see exactly what is live in a session.
+
+| Plugin | Tools | Notes |
+|--------|-------|-------|
+| **shell** | `run_command`, `read_file`, `write_file` | `run_command` is approval-gated (high risk) |
+| **files** | `list_dir`, `glob`, `grep`, `read_file_lines`, `patch_file`, `edit_file` | Reads are safe; `patch_file`/`edit_file` mutate (snapshotted for `/undo`) |
+| **web** | `web_search`, `web_fetch` | Search routing via `[wairu.plugins.web] native_search` (`auto`/`on`/`off`) |
+| **semantiscan** | `index_code`, `search_code`, `get_context` | Requires the `[rag]` extra / semantiscan installed |
+| **todos** | `todo_write`, `todo_read` | Session-scoped task list |
+| **memory** | `note_save`, `note_load`, `note_delete`, `memory_store`, `memory_recall` | `memory_store`/`memory_recall` appear only when [long-term memory](#long-term-memory) is enabled |
+| **media** | `read_image`, `describe_image`, `ocr`, `transcribe`, `generate_image`, `generate_speech` | Read tools reported "unsupported" if the model lacks the capability; generation tools write files and stay approval-gated |
+| **subagents** | `task`, `batch_task` | Delegate a scoped subtask / fan a list out in parallel (F10) |
+| **research** | `get_sources`, `format_citations`, `research_verify`, `research_ingest`, `research_search` | Active under the research preset; `research_ingest`/`research_search` require `[wairu.research] ingest = true` |
+| **llmcore_sandbox** | `sandbox_shell`, `sandbox_python` | **Opt-in**: advertises no tools unless `[wairu.plugins.llmcore_sandbox] enabled = true` and a Docker/VM backend is up |
+
+MCP servers add their tools as `<server>__<tool>` (see [MCP](#mcp-client--server)).
+
+<a name="deep-research-details"></a>
+### Deep research tools
+
+Under `wairu research` (or `[wairu.research] enabled = true`) the agent keeps a
+deduped citation ledger and can:
+
+- `get_sources` — list the URLs gathered so far;
+- `format_citations` — render the ledger as numbered citations;
+- `research_verify` — run a claim-verification pass over drafted claims;
+- `research_ingest` / `research_search` — (opt-in, `ingest = true`) extract,
+  chunk, and index fetched documents (PDF/EPUB/HTML) into a private, ephemeral
+  per-run collection `wairu-research-<run-id>` (never your main index), then
+  retrieve from it. The collection is deleted on completion unless
+  `keep_collection = true`.
+
+## Personas & Skills
+
+### Personas (F7)
+
+A persona is a named bundle of a prompt overlay, an optional model tier, and an
+optional tool allowlist. Define custom ones as `[wairu.personas.<name>]`; the
+name also resolves to an llmcore builtin (`assistant` / `analyst` / `developer`
+/ `researcher` / `creative`).
 
 ```toml
-[wairu]
-# Default LLM provider
-provider = "anthropic"
+[wairu.persona]
+default = ""                 # no persona unless set
 
-# Default model (provider-specific)
-model = "claude-sonnet-4-20250514"
-
-# Enable Rich TUI
-tui_enabled = true
-
-# Log level (debug, info, warning, error)
-log_level = "info"
-
-[wairu.autonomous]
-# Default resource limits for fly mode
-max_iterations = 10
-max_cost_usd = 10.0
-max_hours = 24.0
-
-# Require confirmation for destructive actions
-confirm_destructive = true
-
-# Auto-save progress
-checkpoint_interval = 5  # iterations
-
-[wairu.session]
-# Data directory for sessions and state
-data_dir = "~/.local/share/wairu"
-
-# Auto-save sessions on exit
-auto_save = true
-
-# History file
-history_file = "~/.local/share/wairu/history"
-
-# Maximum history entries
-max_history = 1000
-
-[wairu.providers]
-# Provider-specific settings
-
-[wairu.providers.anthropic]
-# Custom API URL (for proxies)
-# api_url = "https://api.anthropic.com"
-
-# Default model for this provider
-default_model = "claude-sonnet-4-20250514"
-
-[wairu.providers.openai]
-default_model = "gpt-4-turbo"
-
-[wairu.providers.ollama]
-# Local Ollama server
-api_url = "http://localhost:11434"
-default_model = "llama3.2"
+[wairu.personas.reviewer]
+description = "Careful code reviewer; read-only tools"
+system_prompt = "You are a meticulous code reviewer. Do not modify files."
+tier = "capable"             # needs a matching [wairu.model_tiers] entry
+tool_allow = ["read_file_lines", "glob", "grep", "list_dir"]
 ```
 
-### Environment Variables
+Apply with `--persona reviewer` (`run`/`fly`) or `/persona use reviewer` in the
+REPL. A `tool_allow` list is a real security boundary — non-allowed tools are
+hidden **and** blocked if called anyway.
+
+### Skills & recipes (F8, opt-in)
+
+With `[wairu.grimoire]` and `[wairu.grimoire.skills]` enabled and a Grimoire
+`repo_path`, wairu reads that repo's typed contracts: **runes** become read-only
+skill descriptions (surfaced via the `skill_describe` tool and `/skills`), and
+**rituals** become recipes you can run step-by-step (`/skills run <ritual>`).
+Runes are contract-only — they are never executed as blind per-command tools.
+
+## Long-Term Memory
+
+Opt-in cross-session memory backed by semantiscan (`[wairu.memory] long_term =
+true`; requires semantiscan installed). When enabled:
+
+- the agent gains `memory_store` / `memory_recall` tools;
+- one episodic memory is written when a session ends;
+- the top `recall_top_k` relevant memories are injected as context before each
+  turn / iteration;
+- `/memory search|recent|forget` manages the store.
+
+```toml
+[wairu.memory]
+long_term = true
+namespace = "wairu"     # "auto" scopes memories per project directory
+recall_top_k = 3
+```
+
+> Enabling this writes to a real metastore (SQLite by default at
+> `~/.llmcore/metastore.db`).
+
+## MCP: Client & Server
+
+Wairu is both an MCP **client** (it consumes other servers' tools) and an MCP
+**server** (it exposes its own tools). Install the SDK first:
+`pip install "wairu[mcp]"`.
+
+### Client — consume MCP servers
+
+Configured servers' tools appear on the agent tool bus (REPL and fly) as
+`<name>__<tool>`. Every MCP tool defaults to `requires_approval = true` / high
+risk; list tools in `allow` to auto-approve them. Servers connect lazily; a
+server that fails to start is skipped with a warning.
+
+```bash
+wairu mcp list                                   # configured servers + status
+wairu mcp add semantiscan semantiscan-mcp --allow search    # stdio subprocess
+wairu mcp add files uvx -- mcp-server-filesystem /data      # stdio, dashed args
+wairu mcp add remote --transport sse --url https://host/sse --allow search
+wairu mcp test semantiscan                        # connect, list tools, disconnect
+wairu mcp resources semantiscan                   # list resources (--read <uri> to read)
+wairu mcp prompts semantiscan                     # list MCP prompts
+wairu mcp remove semantiscan
+```
+
+Add flags: `--transport stdio|sse|http`, `--url`, `--env/-e KEY=VALUE`,
+`--header/-H KEY=VALUE`, `--allow TOOL`. Servers can also be written directly as
+`[wairu.mcp.servers.<name>]` blocks (see [config](#configuration-reference)).
+
+### Server — expose wairu's tools
+
+```bash
+wairu mcp serve                                  # stdio; read-only tools only
+wairu mcp serve --http 127.0.0.1:8000 --allow write_file
+wairu mcp serve --sse 127.0.0.1:8000
+```
+
+There is **no** interactive approval in server mode, so only read-only (low
+risk) tools are exposed by default. Mutating/higher-risk tools must be named
+explicitly via `--allow` (or `[wairu.mcp.serve] allow`) and then run without
+HITL — prefer stdio or a trusted, bound host:port.
+
+## Multimodal I/O
+
+The **media** plugin (`[wairu.plugins.media] enabled = true`, on by default)
+bridges vision and media tools onto the tool bus. Read-only tools
+(`read_image`, `describe_image`, `ocr`, `transcribe`) return a typed
+"unsupported" result if the active model/provider lacks the capability — they
+never crash. Generation tools (`generate_image`, `generate_speech`) write files
+and always stay behind approval.
+
+Attach an image to a turn:
+
+```bash
+# REPL
+/image ./diagram.png What does this architecture diagram show?
+
+# Headless
+wairu -p "transcribe the text in this image" --image ./scan.png \
+  --provider openai --model gpt-4o
+```
+
+## Content Moderation
+
+An opt-in two-stage gateway on the tool dispatcher (`[wairu.moderation] enabled
+= true`). When enabled it moderates the **turn input** before calling the model
+(a block makes no LLM call) and the **model output** before executing any tool
+of a round (a block replaces every tool result with a moderation error and runs
+no tool). It covers both the lite loop and the native tool-role feedback path.
+
+```toml
+[wairu.moderation]
+enabled = true
+provider = "openai"        # "openai" endpoint, or "noop" (wiring/dry-run only)
+fail_safe = true           # block (not allow) if the gateway itself errors
+default_action = "block"   # or "warn"
+```
+
+> With `provider = "openai"`, every moderated input and model output is sent to
+> OpenAI's moderation endpoint and `OPENAI_API_KEY` is required. An
+> enabled-but-unbuildable gateway fails loudly at session start rather than
+> silently running unmoderated.
+
+## Smart Model Router
+
+Opt-in per-turn model tiering (`[wairu.router] enabled = true` +
+`[wairu.model_tiers]`). Each REPL turn / fly goal is classified by llmcore's
+heuristic `GoalClassifier` (pure regex/length matching — no extra LLM call) and
+run on the model configured for the suggested tier: trivial→`fast`,
+simple/moderate→`balanced`, complex→`capable`.
+
+```toml
+[wairu.router]
+enabled = false
+
+[wairu.model_tiers]
+fast     = { provider = "deepseek", model = "deepseek-chat" }
+balanced = { provider = "deepseek", model = "deepseek-chat" }
+capable  = { provider = "anthropic", model = "claude-sonnet-4-20250514" }
+```
+
+Runtime controls: `/model auto` (REPL, per session) and `--model auto` (`run` /
+`fly`, per run). An explicit `--provider` / `--model NAME` always wins — routing
+is never applied over a pin.
+
+## Project Intelligence & Hooks
+
+**Project context (F3)** — with `[wairu.project] enabled = true` (default),
+wairu looks for a `WAIRU.md` file (nearest one from the working directory up to
+the git root) and injects it into the system prompt. It can also inject a short
+"Repository state" block (branch, dirty-file count, last 5 commit subjects) when
+`git = true`. `wairu init` scaffolds a `WAIRU.md` in a detected project.
+
+**Undo** — file-mutating tools snapshot a pre-image under `.wairu/undo`; `/undo`
+in the REPL reverts the most recent mutation (or deletes a newly created file).
+
+**Lifecycle hooks (F3, opt-in)** — user shell commands under `[wairu.hooks]`,
+all optional and non-fatal (bounded by `timeout`):
+
+- `session_start` — once at session init (`WAIRU_SESSION_ID` in env);
+- `pre_tool` — before every tool; a non-zero exit **blocks** the tool;
+- `post_tool` — after every tool with a JSON result summary on stdin.
+
+```toml
+[wairu.hooks]
+session_start = "notify-send 'wairu session started'"
+pre_tool = ["/usr/local/bin/wairu-tool-guard"]
+post_tool = "logger -t wairu-tool"
+timeout = 10
+```
+
+## Configuration Reference
+
+Config is layered TOML; later sources win: package defaults →
+`~/.config/wairu/config.toml` → `--config` / `$WAIRU_CONFIG`. Run `wairu init`
+for a fully-commented starter, `wairu config show` for the effective merged
+config. API keys are always environment variables, never config values.
+
+### `[wairu.*]` sections
+
+| Section | Key highlights (one line each) |
+|---------|--------------------------------|
+| `[wairu]` | `default_provider`, `default_model`, `tui_enabled`, `log_level`, `data_dir` |
+| `[wairu.interactive]` | `show_banner`, `auto_save`, `max_history`, `prompt_style` (`simple`/`full`) |
+| `[wairu.autonomous]` | `execution_engine` (`lite`/`darwin`/`auto`), `warm_up`, `max_iterations`, `max_cost_usd`, `max_hours`, `confirm_destructive`, `checkpoint_interval`, `escalation_mode`, `resource_throttle_wait_seconds` |
+| `[wairu.darwin]` | `streaming`, `repl_routing`, `repl_max_iterations` (Darwin engine only) |
+| `[wairu.context]` | `enabled`, `max_context_tokens`, `max_history_turns`, `max_history_tokens` (lite-loop prompt bounding) |
+| `[wairu.resilience]` | `max_attempts`, `base_delay`, `max_delay` (retry/backoff for LLM calls) |
+| `[wairu.protocol]` | `tool_role` (`auto` native tool-role feedback / `off` legacy text) |
+| `[wairu.moderation]` | `enabled`, `provider`, `fail_safe`, `default_action`, `default_threshold`, `[wairu.moderation.thresholds]` |
+| `[wairu.budget]` | `warn_tokens`, `warn_usd` (one-shot usage alerts; 0 disables) |
+| `[wairu.project]` | `enabled`, `context_file`, `max_chars`, `git` (WAIRU.md injection + git awareness) |
+| `[wairu.hooks]` | `session_start`, `pre_tool`, `post_tool`, `timeout` (opt-in shell hooks) |
+| `[wairu.router]` | `enabled` (heuristic goal→tier routing) |
+| `[wairu.model_tiers]` | `fast` / `balanced` / `capable` = `{ provider, model }` |
+| `[wairu.grimoire]` | `enabled`, `repo_path`, `register_plugin_tools`, `register_prompt_registry`, procedural-selection knobs |
+| `[wairu.grimoire.skills]` | `enabled`, `tags` (consume runes/rituals as skills — F8) |
+| `[wairu.persona]` | `default`; custom personas as `[wairu.personas.<name>]` |
+| `[wairu.memory]` | `long_term`, `namespace`, `recall_top_k`, `[wairu.memory.metastore]` (F6) |
+| `[wairu.semantiscan]` | `enabled`, `collection`, `strategy`, `top_k`, rerank/retrieval knobs (Darwin external memory) |
+| `[wairu.mcp.servers.<name>]` | `transport`, `command`/`args`/`env` (stdio) or `url`/`headers` (sse/http), `enabled`, `allow`, `expose_resources` |
+| `[wairu.mcp.serve]` | `allow` (mutating tools exposed by `wairu mcp serve`) |
+| `[wairu.plugins.media]` | `enabled`, `max_bytes` (multimodal tools — F12) |
+| `[wairu.plugins.web]` | `native_search` (`auto`/`on`/`off` search routing) |
+| `[wairu.research]` | `enabled`, `ingest`, `keep_collection`, `max_ingest_bytes` (deep-research preset — F9) |
+| `[wairu.daemon]` | `socket_path`, `pid_file`, `log_file`, `shutdown_timeout`, `health_check_interval`, `checkpoint_interval` |
+| `[wairu.solver]` | `default_strategy` (`reactive`/`proactive`/`hybrid`) and replan/failure limits (lite engine) |
+| `[wairu.transcript]` | `auto_export`, `default_format` (`markdown`/`json`/`text`), `directory` |
+
+### `[llmcore.*]` passthrough
+
+`[llmcore]`, `[llmcore.providers.<name>]`, `[llmcore.storage.*]`,
+`[llmcore.embedding]`, `[llmcore.rag]`, and `[llmcore.agents.*]` are passed
+through to llmcore's own configuration (provider defaults, session/vector
+storage, embeddings, RAG, and Darwin agent settings). See the llmcore
+documentation for those keys.
+
+### Environment variables
 
 | Variable | Description |
 |----------|-------------|
-| `WAIRU_CONFIG` | Path to config file |
-| `ANTHROPIC_API_KEY` | Anthropic API key |
-| `OPENAI_API_KEY` | OpenAI API key |
-| `GOOGLE_API_KEY` | Google AI API key |
-| `OLLAMA_HOST` | Ollama server URL |
-
-## Common Workflows
-
-### Research and Summarize
-
-```bash
-# Start research goal
-wairu fly "Research recent developments in quantum computing and summarize key findings" \
-    --max-iterations 20 \
-    --max-cost 5.0
-```
-
-### Code Review Assistant
-
-```bash
-# Interactive code review
-wairu run --provider anthropic
-
-wairu » /goal Review the PR at github.com/org/repo/pull/123
-wairu » What are the main changes in this PR?
-wairu » Are there any potential issues or improvements?
-```
-
-### Documentation Generation
-
-```bash
-# Autonomous documentation
-wairu fly "Generate API documentation for the src/api/ module" \
-    --dry-run  # Preview plan first
-
-# If plan looks good, run without --dry-run
-wairu fly "Generate API documentation for the src/api/ module"
-```
-
-### Test Generation
-
-```bash
-# Set goal in interactive mode
-wairu run
-wairu » /goal Generate comprehensive tests for the database module
-wairu » Let's start by analyzing the current test coverage
-wairu » Generate tests for the missing functions
-wairu » /save
-
-# Or autonomously
-wairu fly "Achieve 90% test coverage for src/database.py" --max-iterations 30
-```
+| `WAIRU_CONFIG` | Path to the config file |
+| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_API_KEY` / `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` / … | Provider API keys |
 
 ## Troubleshooting
 
-### Common Issues
+**No LLM providers configured** — set at least one provider API key in the
+environment and confirm with `wairu status`.
 
-**"No LLM providers configured"**
-```bash
-# Set at least one API key
-export ANTHROPIC_API_KEY=sk-ant-...
-wairu status  # Verify provider is detected
-```
+**Provider / llmcore unavailable (headless exit code 3)** — the selected
+provider could not be reached (missing key, network, or bad `--provider`/
+`--model`). Check `wairu status` and your key env vars.
 
-**"Connection refused to Ollama"**
-```bash
-# Start Ollama server
-ollama serve
+**MCP commands do nothing / "mcp SDK not installed"** — install the extra:
+`pip install "wairu[mcp]"`.
 
-# Verify it's running
-curl http://localhost:11434/api/tags
-```
+**Memory / retrieval tools missing** — long-term memory and the semantiscan
+tools require semantiscan: `pip install "wairu[rag]"` and enable
+`[wairu.memory] long_term` / the `semantiscan` plugin.
 
-**"Session not found"**
-```bash
-# List available sessions
-ls ~/.local/share/wairu/sessions/
+**Session not found** — list stored sessions with `/resume` inside the REPL, or
+start fresh with `wairu run`.
 
-# Start fresh
-wairu run  # Creates new session
-```
-
-**"GoalManager not available"**
-```bash
-# Install llmcore with full dependencies
-pip install "llmcore[full]>=0.30.0"
-```
-
-### Debug Mode
+### Debug logging
 
 ```bash
-# Enable debug logging
 wairu --debug run
-
-# Or via environment
-export WAIRU_LOG_LEVEL=debug
-wairu run
+# All runs also log to ~/.local/share/wairu/logs/wairu.log
 ```
 
-### Getting Help
+### Getting help
 
 ```bash
-# General help
 wairu --help
-
-# Command-specific help
 wairu run --help
 wairu fly --help
-wairu goal --help
+wairu mcp --help
 ```

@@ -17,17 +17,20 @@ import json
 import logging
 import tomllib
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.sessions import signals
+from wairu.sessions.context_window import ContextWindowPolicy
+from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
+    ToolDispatcher,
     convert_tools_to_llmcore,
-    execute_tool,
-    extract_tool_calls,
-    find_tool_handler,
-    format_tool_results_as_message,
+    tool_role_mode_from_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +88,9 @@ class SessionManager:
         execution_engine: str = "lite",
         session_id: Optional[str] = None,
         warm_up: bool = False,
+        auto_decompose: bool = False,
+        persona: Optional[str] = None,
+        research: bool = False,
     ) -> "AutonomousSession":
         """
         Create a new autonomous session.
@@ -116,6 +122,9 @@ class SessionManager:
             manager=self,
             execution_engine=execution_engine,
             warm_up=warm_up,
+            auto_decompose=auto_decompose,
+            persona=persona,
+            research=research,
         )
 
         await session.initialize()
@@ -330,6 +339,9 @@ class AutonomousSession:
         manager: "SessionManager",
         execution_engine: str = "lite",
         warm_up: bool = False,
+        auto_decompose: bool = False,
+        persona: Optional[str] = None,
+        research: bool = False,
     ):
         self.session_id = session_id
         self.goal = goal
@@ -342,6 +354,18 @@ class AutonomousSession:
         self._requested_execution_engine = self._normalize_execution_engine(execution_engine)
         self._execution_engine = self._requested_execution_engine
         self.warm_up = bool(warm_up)
+        self.auto_decompose = bool(auto_decompose)
+        # F7: requested persona name (CLI --persona / [wairu.persona] default);
+        # resolved to a PersonaProfile in initialize() (best-effort, off by
+        # default).
+        self._persona_name: Optional[str] = (persona or "").strip() or None
+        self._persona_profile: Optional[Any] = None
+        # F9: research preset flag (from `wairu research`). Combined with the
+        # [wairu.research] enabled config in initialize() into _research_mode,
+        # which gates structured research working memory + citation tools.
+        # Default OFF so plain fly/REPL are unchanged.
+        self._research_flag: bool = bool(research)
+        self._research_mode: bool = False
 
         # Runtime state
         self._iteration = 0
@@ -351,20 +375,40 @@ class AutonomousSession:
         self._darwin_unavailable_reason: Optional[str] = None
         self._darwin_pending_tool_approval: list[dict[str, Any]] = []
         self._darwin_registered_tool_count = 0
+        # F9: raw structured tool results captured at the bridged-handler
+        # boundary, keyed by tool name (FIFO), before llmcore stringifies and
+        # truncates them into the iteration summaries.  Reattached to the
+        # tool-execution records so source extraction works on the Darwin
+        # engine (see _record_darwin_tool_result).
+        self._darwin_tool_results: dict[str, list[Any]] = {}
         self._darwin_observability: Optional[Any] = None
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
+        # 2.7 usage accounting: iterations already flushed to llmcore's
+        # session interactions via record_agent_usage (cursor keyed to the
+        # agent-state object so a fresh state restarts the count).
+        self._darwin_usage_state_key: Optional[int] = None
+        self._darwin_usage_recorded = 0
+        # W0: shared Grimoire control plane — the runtime owns the layered
+        # instance; _grimoire aliases runtime.grimoire (the facade handed to
+        # LLMCore.create and every grimoire consumer in this session).
+        self._grimoire_runtime: Optional[Any] = None
         self._grimoire: Optional[Any] = None
         self._grimoire_prompt_registry: Optional[Any] = None
         self._grimoire_registered_rune_count = 0
+        # W3: the session RuneCatalog (single tool-registration path) built
+        # in _register_grimoire_plugin_tools; both engines read its policy.
+        self._rune_catalog: Optional[Any] = None
         self._grimoire_procedural_selector: Optional[Any] = None
         self._grimoire_procedural_selection: Optional[Any] = None
         self._semantiscan_api: Optional[Any] = None
         self._memory_backend: Optional[Any] = None
-        self._cognitive_cycle: Optional[Any] = None
         self._agent_state: Optional[Any] = None
         self._plan: list[str] = []
         self._runtime_config: Optional[dict[str, Any]] = None
+        # F3: project context (WAIRU.md) block, computed once at
+        # initialization and appended to every system prompt.
+        self._project_context_block: str = ""
 
         # Autonomous infrastructure (all optional, initialised in initialize())
         self._goal_manager: Optional[Any] = None
@@ -374,10 +418,36 @@ class AutonomousSession:
         self._recent_source: Optional[Any] = None
         self._current_subgoal: Optional[Any] = None
         self._plugin_registry: Optional[Any] = None
+        self._tool_dispatcher: Optional[ToolDispatcher] = None
+        # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
+        # lazily on first dispatcher turn and closed in close().
+        self._mcp_sources: list[Any] = []
+        # F8: Grimoire rune tool sources built from [wairu.grimoire.skills];
+        # loaded lazily on first dispatcher turn and closed in close().
+        self._grimoire_sources: list[Any] = []
 
         # Tool approval whitelist — populated by ``approve_tool()`` when
         # the user grants permission through the escalation UI.
         self._approved_tools: set[str] = set()
+
+        # F3: [wairu.hooks] runner (None = hooks disabled, the default).
+        self._hook_runner: Optional[Any] = None
+        self._session_start_hook_fired = False
+
+        # F12: [wairu.budget] warn-once watcher (None = off, the default).
+        self._budget_watcher: Optional[Any] = None
+
+        # SF-1: [wairu.moderation] guard (None = disabled, the default).
+        # Built once (see _init_tool_dispatcher); an enabled-but-broken config
+        # raises loudly rather than silently dropping a requested safety net.
+        self._moderation_guard: Optional[Any] = None
+        self._moderation_built = False
+
+        # F6: episodic-capture inputs (last response + tools used) and the
+        # once-only guard for session-end capture.
+        self._last_response: str = ""
+        self._tools_used: set[str] = set()
+        self._episode_captured = False
 
     @staticmethod
     def _normalize_execution_engine(engine: Optional[str]) -> str:
@@ -407,19 +477,47 @@ class AutonomousSession:
         gracefully to a simple LLMCore.chat() loop.
         """
         try:
-            from llmcore.models import AgentState
+            # Prefer EnhancedAgentState (has working_memory for cross-iteration
+            # accumulation of findings/sources); fall back to the base
+            # AgentState when the cognitive models are unavailable.
+            try:
+                from llmcore.agents.cognitive.models import EnhancedAgentState
 
-            self._agent_state = AgentState(goal=self.goal)
+                self._agent_state = EnhancedAgentState(
+                    goal=self.goal,
+                    session_id=f"fly-{self.session_id}",
+                )
+            except ImportError:
+                from llmcore.models import AgentState
+
+                self._agent_state = AgentState(goal=self.goal)
             logger.info(f"Initialized autonomous session with goal: {self.goal[:50]}...")
         except ImportError as e:
             logger.warning(f"llmcore not fully available: {e}")
 
-        # 1. Initialize LLMCore for actual LLM calls
+        # F9: resolve research mode (preset flag OR [wairu.research] enabled).
+        # Must be settled before the plugin registry is built so the research
+        # citation plugin is enabled only in research sessions.
+        self._research_mode = self._resolve_research_mode()
+
+        # 1. Build the shared Grimoire control plane BEFORE llmcore (W0):
+        # the composed instance is passed into LLMCore.create so llmcore's
+        # prompt registry and wairu's own spell renders read one view.
+        # FAIL-LOUD by design: a broken user overlay aborts initialization
+        # with an error naming the spell/layer — never a silent fallback.
+        await self._init_grimoire()
+
+        # 2. Initialize LLMCore for actual LLM calls (shares the grimoire).
         await self._init_llmcore()
 
-        # 2. Initialize optional Grimoire live-bind facade. This happens before
-        # Darwin manager construction so Grimoire can provide the prompt registry.
-        await self._init_grimoire()
+        # 2b. Load the F3 project context (WAIRU.md) once; it is appended
+        # to every system prompt built for this session.
+        self._project_context_block = self._build_project_context_block()
+
+        # 2b. Resolve the F7 persona (CLI --persona / [wairu.persona] default)
+        # after grimoire so a persona's grimoire_spell overlay can render.
+        # Off by default; a bad name warns and leaves no persona.
+        self._resolve_persona()
 
         # 3. Initialize optional Semantiscan memory backend before Darwin
         # construction so PERCEIVE can retrieve external RAG context.
@@ -445,20 +543,216 @@ class AutonomousSession:
         # 9. Initialize PluginRegistry for tool discovery
         await self._init_plugin_registry()
 
-        # 10. Bridge Wairu plugin tools into Darwin's ToolManager when both
-        # systems are available.
-        await self._register_darwin_plugin_tools()
+        # 9b. Inject the LLMCore instance into any plugin that exposes
+        # set_llmcore().  Without this, plugins like semantiscan that rely
+        # on the shared LLMCore instance for retrieval/generation silently
+        # fail their tools (e.g. get_context returns "LLMCore not configured").
+        self._inject_llmcore_into_plugins()
 
-        # 11. Optionally register Wairu plugin tools as in-memory Grimoire runes.
+        # 9c. F9: give the research citation plugin a live accessor to the
+        # accumulated deduped sources. No-op outside the research preset.
+        self._inject_research_state_into_plugins()
+
+        # 10. W3: register Wairu plugin tools ONCE as runtime Grimoire runes
+        # through the RuneCatalog — the single tool path.  Runs BEFORE the
+        # Darwin bridge so the [wairu.grimoire.tool_policy] overrides are
+        # already stamped on the definitions both engines consume.
         await self._register_grimoire_plugin_tools()
+
+        # 11. Bridge Wairu plugin tools into Darwin's ToolManager when both
+        # systems are available (policy-stamped by step 10).
+        await self._register_darwin_plugin_tools()
 
         # 12. Ask Grimoire for procedural spell/rune hints after runtime runes
         # have been registered. Recommendations are prompt context only; Wairu
         # plugin execution and approval remain the runtime boundary.
         await self._refresh_grimoire_procedural_selection()
 
+        # 12b. Build the [wairu.hooks] runner and fire session_start once
+        # (F3).  Hooks are disabled by default (empty section → no runner);
+        # failures are logged, never fatal.
+        await self._init_hooks()
+
+        # 13. Build the shared ToolDispatcher for the lite (llmcore.chat) loop.
+        # It owns the chat → tool-call → execute → feed-back loop and tracks
+        # whether the system message has been sent (P5 fix).  Approval is
+        # deferred in fly mode: the callback returns False for unapproved
+        # tools so the fly UI can prompt and pre-approve via approve_tool().
+        self._init_tool_dispatcher()
+
+    async def _init_hooks(self) -> None:
+        """Build the ``[wairu.hooks]`` runner and fire ``session_start`` (F3)."""
+        try:
+            from wairu.sessions.hooks import build_hook_runner
+
+            self._hook_runner = build_hook_runner(self._wairu_config_section("hooks"))
+        except Exception as e:
+            logger.warning("Hook config skipped: %s", e)
+            self._hook_runner = None
+        if self._hook_runner is not None and not self._session_start_hook_fired:
+            self._session_start_hook_fired = True
+            await asyncio.to_thread(self._hook_runner.run_session_start, self.session_id)
+
+    def _init_tool_dispatcher(self) -> None:
+        """Create the session-scoped ToolDispatcher for lite-engine iterations."""
+        # F12: [wairu.budget] thresholds (missing/zero → disabled).  Built
+        # once — re-entry (dispatcher rebuild) must not reset the
+        # warn-once state.
+        if self._budget_watcher is None:
+            try:
+                from wairu.sessions.usage import build_budget_watcher
+
+                self._budget_watcher = build_budget_watcher(self._wairu_config_section("budget"))
+            except Exception as e:
+                logger.debug("Budget config skipped: %s", e)
+                self._budget_watcher = None
+        if self._llmcore is None:
+            self._tool_dispatcher = None
+            return
+        tools: list[Any] = []
+        if self._plugin_registry is not None:
+            try:
+                tools = self._plugin_registry.get_all_tools()
+            except Exception as e:
+                logger.debug("Tool collection for dispatcher failed: %s", e)
+        # SF-1: build the [wairu.moderation] guard once (None = disabled, the
+        # default no-op path).  Deliberately NOT wrapped in try/except: an
+        # enabled-but-unbuildable gateway must fail loudly, never degrade to a
+        # silently unmoderated session.
+        if not self._moderation_built:
+            from wairu.sessions.moderation import build_moderation_guard
+
+            self._moderation_built = True
+            self._moderation_guard = build_moderation_guard(
+                self._wairu_config_section("moderation")
+            )
+        self._tool_dispatcher = ToolDispatcher(
+            self._llmcore,
+            f"fly-{self.session_id}",
+            provider=self.provider,
+            model=self.model,
+            tools=tools,
+            # F1 + F8: MCP-backed tools and Grimoire rune skills join the bus
+            # as PR-1 sources.
+            sources=(self._build_mcp_sources() + self._build_grimoire_sources()) or None,
+            approval_callback=self._request_tool_approval,
+            defer_pending_approvals=True,
+            retry_policy=self._resilience_policy(),
+            # C-1: bound what the lite loop replays per iteration.
+            context_window=self._context_window_policy(),
+            # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
+            hooks=self._hook_runner,
+            # R-2: [wairu.protocol] tool_role guard ("auto" default).
+            tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+            # SF-1: [wairu.moderation] guard (None = disabled, the default).
+            moderation=self._moderation_guard,
+            # F7: active persona tool allowlist (None = all tools allowed).
+            tool_allow=self._persona_tool_allow(),
+            # W2: the autonomous tool-results continuation, rendered from the
+            # pack with the signal tokens; resolved once per dispatcher and
+            # threaded to BOTH feedback paths (native tool-role + legacy).
+            continuation_instruction=self._require_grimoire_runtime().render(
+                "wairu/fly/continuation_tool_results",
+                goal_complete_token=signals.GOAL_COMPLETE,
+                needs_escalation_token=signals.NEEDS_ESCALATION,
+            ),
+            # W3: the RuneCatalog stamps rune policy on the direct list and
+            # syncs lazily-discovered (MCP) tools on first aggregation.
+            rune_catalog=self._rune_catalog,
+        )
+
+    def get_usage_tally(self) -> Optional[Any]:
+        """Accumulated LLM token/cost usage for this session (F12).
+
+        Returns:
+            The dispatcher's :class:`~wairu.sessions.usage.UsageTally`, or
+            ``None`` when no dispatcher is wired (llmcore unavailable).
+        """
+        from wairu.sessions.usage import UsageTally
+
+        tally = getattr(self._tool_dispatcher, "usage_tally", None)
+        return tally if isinstance(tally, UsageTally) else None
+
+    def get_research_state(self) -> dict[str, Any]:
+        """Snapshot the F9 research working memory (goal + typed keys).
+
+        Returns a plain dict of the accumulated research state — ``goal`` plus
+        whichever of ``sources``/``findings``/``open_questions``/``sub_queries``/
+        ``synthesis_draft``/``verifications`` are present. Empty ``{}`` outside
+        the research preset or before the agent state exists. Used to auto-extract
+        verification claims and to render the exported cited report. Never raises.
+        """
+        if not getattr(self, "_research_mode", False):
+            return {}
+        state = self._agent_state
+        if state is None or not hasattr(state, "get_working_memory"):
+            return {}
+        out: dict[str, Any] = {"goal": self.goal}
+        try:
+            from wairu.sessions.research_state import RESEARCH_STATE_DEFAULTS
+
+            for key in RESEARCH_STATE_DEFAULTS:
+                value = state.get_working_memory(key, None)
+                if value is not None:
+                    out[key] = value
+        except Exception as exc:
+            logger.debug("Research-state snapshot failed: %s", exc)
+        return out
+
+    def _log_budget_warnings(self) -> None:
+        """Log each newly crossed ``[wairu.budget]`` threshold once (F12)."""
+        if self._budget_watcher is None:
+            return
+        tally = self.get_usage_tally()
+        if tally is None:
+            return
+        try:
+            for message in self._budget_watcher.check(tally):
+                logger.warning(message)
+        except Exception as e:
+            logger.debug("Budget check skipped: %s", e)
+
+    def _build_mcp_sources(self) -> list[Any]:
+        """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).
+
+        Sources connect lazily on their first dispatcher turn, so this never
+        spawns a process; with zero MCP config it returns ``[]`` and the
+        session behaves exactly as before.  Never raises — a broken MCP
+        config degrades to no MCP tools with a warning.
+        """
+        try:
+            from wairu.plugins.mcp_bridge import build_mcp_sources
+
+            self._mcp_sources = list(build_mcp_sources(self._wairu_config_section("mcp")))
+        except Exception as e:
+            logger.warning("MCP tool sources skipped: %s", e)
+            self._mcp_sources = []
+        return list(self._mcp_sources)
+
+    def _build_grimoire_sources(self) -> list[Any]:
+        """Construct Grimoire rune tool sources from ``[wairu.grimoire.skills]`` (F8).
+
+        W3: the source reads the session's SHARED composed instance (user
+        overlay included), filtered to contract-only runes.  With skills
+        disabled (the default) it returns ``[]`` and the session behaves
+        exactly as before.  Never raises — a broken grimoire config degrades
+        to no rune tools with a warning.
+        """
+        try:
+            from wairu.plugins.grimoire_runes import build_rune_sources
+
+            self._grimoire_sources = list(
+                build_rune_sources(
+                    self._wairu_config_section("grimoire"), grimoire=self._grimoire
+                )
+            )
+        except Exception as e:
+            logger.warning("Grimoire rune tool sources skipped: %s", e)
+            self._grimoire_sources = []
+        return list(self._grimoire_sources)
+
     async def _init_llmcore(self) -> None:
-        """Initialize LLMCore for LLM calls."""
+        """Initialize LLMCore for LLM calls (sharing the grimoire instance)."""
         try:
             from llmcore.api import LLMCore
 
@@ -470,12 +764,37 @@ class AutonomousSession:
             if self.warm_up:
                 config_overrides["llmcore.provider_warm_up_enabled"] = True
                 config_overrides["llmcore.embedding_warm_up_enabled"] = True
+            # C-1: wairu's [wairu.context].max_context_tokens cap is enforced
+            # where wairu assembles prompt payloads itself — the dispatcher's
+            # sliding window (ContextWindowPolicy) and the ContextSynthesizer
+            # budget in _init_context_synthesizer().  It is deliberately NOT
+            # written into llmcore config: llmcore has no runtime knob for it
+            # ([autonomous.context] is never read by the Darwin engine), so
+            # Darwin-internal context synthesis is not capped by this setting.
 
             config_path = str(self._manager.config_path) if self._manager.config_path else None
-            self._llmcore = await LLMCore.create(
-                config_file_path=config_path,
-                config_overrides=config_overrides if config_overrides else None,
-            )
+            create_kwargs: dict[str, Any] = {
+                "config_file_path": config_path,
+                "config_overrides": config_overrides if config_overrides else None,
+            }
+            # W0: hand llmcore the SHARED layered grimoire so its prompt
+            # registry and wairu's renders (and runtime rune registrations)
+            # read the same composed control plane.
+            if self._grimoire is not None:
+                create_kwargs["grimoire_instance"] = self._grimoire
+            try:
+                self._llmcore = await LLMCore.create(**create_kwargs)
+            except TypeError as exc:
+                if "grimoire_instance" not in create_kwargs or not self._factory_rejected_keyword(
+                    exc, "grimoire_instance"
+                ):
+                    raise
+                logger.debug(
+                    "LLMCore.create rejected grimoire_instance; retrying without it: %s", exc
+                )
+                create_kwargs.pop("grimoire_instance")
+                self._llmcore = await LLMCore.create(**create_kwargs)
+            self._init_grimoire_prompt_registry()
             logger.info("LLMCore initialized for autonomous session")
         except ImportError as e:
             logger.warning(f"llmcore not available for autonomous mode: {e}")
@@ -598,14 +917,18 @@ class AutonomousSession:
             )
             await self._goal_manager.initialize()
 
-            # Set the primary goal — don't auto-decompose by default
-            # (decomposition requires an LLM call per sub-goal)
+            # Set the primary goal.  Auto-decomposition (an LLM call per
+            # sub-goal) is off by default for fly, and enabled by `wairu
+            # research` for medium/deep depths via self.auto_decompose.
             try:
                 await self._goal_manager.set_primary_goal(
                     self.goal,
-                    auto_decompose=False,
+                    auto_decompose=self.auto_decompose,
                 )
-                logger.info("GoalManager: primary goal set")
+                logger.info(
+                    "GoalManager: primary goal set (auto_decompose=%s)",
+                    self.auto_decompose,
+                )
             except TypeError:
                 # Older GoalManager.set_primary_goal() may not accept
                 # auto_decompose kwarg — fall back to basic set
@@ -620,17 +943,22 @@ class AutonomousSession:
             logger.info(f"GoalManager init skipped: {e}")
 
     async def _init_context_synthesizer(self) -> None:
-        """Initialize ContextSynthesizer with goal and recent sources.
+        """Initialize ContextSynthesizer with goal, recent and semantic sources.
 
         Registers:
-          - GoalContextSource  (priority 100) — if GoalManager is available
-          - RecentContextSource (priority 80) — always, for conversation history
+          - GoalContextSource    (priority 100) — if GoalManager is available
+          - SemanticContextSource(priority 90)  — if semantiscan is available
+          - RecentContextSource  (priority 80)  — always, for conversation history
         """
         try:
             from llmcore.context.sources.recent import RecentContextSource
             from llmcore.context.synthesis import ContextSynthesizer
 
-            self._context_synthesizer = ContextSynthesizer(max_tokens=100_000)
+            # C-1 layer 1: cap synthesized context by the configured absolute
+            # budget so the per-iteration prompt augmentation stays bounded.
+            max_context_tokens = self._max_context_tokens()
+            synth_budget = max_context_tokens if max_context_tokens > 0 else 100_000
+            self._context_synthesizer = ContextSynthesizer(max_tokens=synth_budget)
 
             # Always add a recent-context source
             self._recent_source = RecentContextSource(max_turns=20)
@@ -649,10 +977,214 @@ class AutonomousSession:
             else:
                 logger.info("ContextSynthesizer: recent source registered (no goal source)")
 
+            # Add a semantic (RAG) source when the semantiscan API is available.
+            # This is gated on the [wairu.semantiscan] memory integration being
+            # enabled (which sets ``self._semantiscan_api`` in step 3 of
+            # initialize()).  It lets the agent retrieve relevant indexed code
+            # context every iteration.
+            self._register_semantic_context_source()
+
+            # Feed EnhancedAgentState.working_memory (accumulated findings /
+            # sources / tool activity) back into each iteration's context.
+            self._register_working_memory_source()
+
+            # F6: recall relevant long-term memories for the goal each
+            # iteration (no-op unless [wairu.memory] long_term is enabled).
+            self._register_long_term_memory_source()
+
         except ImportError:
             logger.debug("ContextSynthesizer not available (llmcore.context not installed)")
         except Exception as e:
             logger.info(f"ContextSynthesizer init skipped: {e}")
+
+    def _register_semantic_context_source(self) -> None:
+        """Register a SemanticContextSource backed by semantiscan retrieval.
+
+        No-op unless the semantiscan API was initialised (memory integration
+        enabled).  Wraps ``SemantiscanAPI.retrieve`` in a ``(query, top_k)``
+        adapter so the source's calling convention can't mismatch.
+        """
+        if self._context_synthesizer is None or self._semantiscan_api is None:
+            return
+        try:
+            from llmcore.context.sources.semantic import SemanticContextSource
+        except ImportError:
+            logger.debug("SemanticContextSource not available in this llmcore")
+            return
+
+        section = self._wairu_config_section("semantiscan")
+        collection = str(section.get("collection") or "default").strip() or "default"
+        strategy = str(section.get("strategy") or "hybrid").strip() or "hybrid"
+        defaults = self._semantiscan_default_kwargs(section)
+        api = self._semantiscan_api
+
+        async def _retrieval_fn(query: str, top_k: int = 10) -> list[dict[str, Any]]:
+            kwargs = {**defaults, "collection": collection, "strategy": strategy, "top_k": top_k}
+            try:
+                results = await api.retrieve(query, **kwargs)
+            except TypeError:
+                # Older/stricter retrieve() signature — fall back to the basics.
+                results = await api.retrieve(query, top_k=top_k)
+            if results is None:
+                return []
+            return list(results)
+
+        try:
+            source = SemanticContextSource(retrieval_fn=_retrieval_fn)
+            self._context_synthesizer.add_source("semantic", source, priority=90)
+            logger.info(
+                "ContextSynthesizer: semantic (semantiscan) source registered "
+                "(collection=%s, strategy=%s)",
+                collection,
+                strategy,
+            )
+        except Exception as e:
+            logger.debug(f"SemanticContextSource registration skipped: {e}")
+
+    def _register_working_memory_source(self) -> None:
+        """Register a WorkingMemoryContextSource backed by the agent state.
+
+        No-op unless the agent state exposes ``working_memory`` (i.e. an
+        ``EnhancedAgentState``).  The source reads the dict live each iteration
+        so accumulated findings/sources are re-surfaced in the system prompt.
+        """
+        if self._context_synthesizer is None:
+            return
+        if not hasattr(self._agent_state, "working_memory"):
+            return
+        try:
+            from wairu.sessions.working_memory_source import WorkingMemoryContextSource
+
+            def _get_working_memory() -> dict[str, Any] | None:
+                state = self._agent_state
+                return getattr(state, "working_memory", None) if state is not None else None
+
+            source = WorkingMemoryContextSource(_get_working_memory, priority=85)
+            self._context_synthesizer.add_source("working_memory", source, priority=85)
+            logger.info("ContextSynthesizer: working-memory source registered")
+        except Exception as e:
+            logger.debug(f"WorkingMemoryContextSource registration skipped: {e}")
+
+    def _register_long_term_memory_source(self) -> None:
+        """Register a LongTermMemoryContextSource for pre-iteration recall (F6).
+
+        No-op unless ``[wairu.memory] long_term`` is enabled.  The source
+        resolves the session-shared memory live through the plugin registry
+        (built lazily by the memory plugin), so registration order relative
+        to plugin init does not matter.  Best-effort — any failure degrades
+        to no long-term recall.
+        """
+        if self._context_synthesizer is None:
+            return
+        try:
+            from wairu.long_term_memory import (
+                LongTermMemoryConfig,
+                long_term_memory_from_registry,
+            )
+            from wairu.sessions.long_term_memory_source import LongTermMemoryContextSource
+
+            config = LongTermMemoryConfig.from_section(self._wairu_config_section("memory"))
+            if not config.enabled:
+                return
+
+            async def _get_memory() -> Any:
+                return await long_term_memory_from_registry(self._plugin_registry)
+
+            source = LongTermMemoryContextSource(_get_memory, lambda: self.goal, priority=80)
+            self._context_synthesizer.add_source("long_term_memory", source, priority=80)
+            logger.info("ContextSynthesizer: long-term memory source registered")
+        except Exception as e:
+            logger.debug(f"LongTermMemoryContextSource registration skipped: {e}")
+
+    def _resolve_research_mode(self) -> bool:
+        """Resolve whether structured research state is active for this session.
+
+        On when the ``wairu research`` preset flag was passed OR when
+        ``[wairu.research] enabled`` is set. Default OFF (best-effort; a config
+        read failure degrades to the preset flag alone).
+        """
+        if getattr(self, "_research_flag", False):
+            return True
+        try:
+            return bool(self._wairu_config_section("research").get("enabled", False))
+        except Exception:
+            return False
+
+    def _accumulate_working_memory(self, result: dict) -> None:
+        """Accumulate findings / tool activity into the agent's working memory.
+
+        No-op unless the agent state supports ``set_working_memory`` (an
+        ``EnhancedAgentState``).  Lists are capped to keep memory bounded.
+        """
+        state = self._agent_state
+        if state is None or not hasattr(state, "set_working_memory"):
+            return
+        try:
+            response = (result.get("response") or "").strip()
+            if response:
+                findings = list(state.get_working_memory("findings", []) or [])
+                findings.append(f"[iter {self._iteration}] {response[:500]}")
+                state.set_working_memory("findings", findings[-20:])
+
+            tools = result.get("tools_executed") or []
+            names = [t.get("tool_name") for t in tools if isinstance(t, dict) and t.get("tool_name")]
+            if names:
+                used = list(state.get_working_memory("tools_used", []) or [])
+                used.extend(names)
+                state.set_working_memory("tools_used", used[-50:])
+
+            state.set_working_memory("iterations_completed", self._iteration)
+
+            # F9: structured research state (typed keys + deduped sources).
+            # Only under the research preset so plain fly/REPL are unchanged.
+            if getattr(self, "_research_mode", False):
+                self._accumulate_research_state(state, tools)
+        except Exception as e:
+            logger.debug(f"Working-memory accumulation failed: {e}")
+
+    def _accumulate_research_state(self, state: Any, tools: list) -> None:
+        """Populate the F9 research schema from this iteration's tool results.
+
+        Ensures the typed research keys exist, then extracts sources from
+        ``web_search`` / ``web_fetch`` results and dedups them (by normalized
+        URL) into the ``sources`` list — a source seen twice is never re-added.
+        """
+        try:
+            from wairu.sessions.research_state import (
+                RESEARCH_STATE_DEFAULTS,
+                merge_sources,
+                sources_from_tool_result,
+                verifications_from_tool_result,
+            )
+
+            for key, default in RESEARCH_STATE_DEFAULTS.items():
+                if state.get_working_memory(key, None) is None:
+                    state.set_working_memory(
+                        key, list(default) if isinstance(default, list) else default
+                    )
+
+            incoming: list[dict[str, Any]] = []
+            for entry in tools:
+                if not isinstance(entry, dict):
+                    continue
+                incoming.extend(
+                    sources_from_tool_result(entry.get("tool_name"), entry.get("result"))
+                )
+                # F9 Full: capture the latest research_verify verdicts so the
+                # exported report can render the claim-verification table.
+                verified = verifications_from_tool_result(
+                    entry.get("tool_name"), entry.get("result")
+                )
+                if verified is not None:
+                    state.set_working_memory("verifications", verified)
+
+            if incoming:
+                existing = list(state.get_working_memory("sources", []) or [])
+                merged, added = merge_sources(existing, incoming)
+                if added or merged != existing:
+                    state.set_working_memory("sources", merged)
+        except Exception as e:
+            logger.debug(f"Research-state accumulation failed: {e}")
 
     async def _init_resource_monitor(self) -> None:
         """Initialize ResourceMonitor for constraint enforcement."""
@@ -708,7 +1240,45 @@ class AutonomousSession:
         try:
             from wairu.plugins.registry import PluginRegistry
 
-            registry = PluginRegistry(auto_enable_builtin=True)
+            # F6: the memory plugin must resolve its [wairu.memory]
+            # long_term gate from THIS session's effective config (which
+            # honors --config), not from its own user-config fallback.
+            plugin_config: dict[str, dict[str, Any]] = {}
+            memory_section = self._wairu_config_section("memory")
+            if memory_section:
+                plugin_config["memory"] = dict(memory_section)
+            # F12: honor [wairu.plugins.media] (enabled + max_bytes); the
+            # media plugin defaults to enabled.
+            media_section = self._wairu_config_section("plugins").get("media")
+            if isinstance(media_section, dict) and media_section:
+                plugin_config["media"] = dict(media_section)
+            # F9: the web plugin resolves native_search routing from
+            # [wairu.plugins.web] (native_search = auto|on|off, default auto).
+            web_section = self._wairu_config_section("plugins").get("web")
+            if isinstance(web_section, dict) and web_section:
+                plugin_config["web"] = dict(web_section)
+            # F9: enable the research citation plugin only under the research
+            # preset ([wairu.research] or `wairu research`); it advertises no
+            # tools otherwise, so plain fly is unchanged.
+            if getattr(self, "_research_mode", False):
+                research_section = self._wairu_config_section("plugins").get("research")
+                research_cfg = dict(research_section) if isinstance(research_section, dict) else {}
+                research_cfg["enabled"] = True
+                # F9 part B: per-run ingestion gating lives under [wairu.research]
+                # (ingest/keep_collection/max_ingest_bytes, all default OFF).
+                research_top = self._wairu_config_section("research")
+                for key in ("ingest", "keep_collection", "max_ingest_bytes"):
+                    if key in research_top:
+                        research_cfg[key] = research_top[key]
+                # The user's default index — the run collection must stay distinct.
+                default_index = self._wairu_config_section("semantiscan").get("collection")
+                if default_index:
+                    research_cfg.setdefault("default_collection", default_index)
+                # Scope the ephemeral per-run collection to this session.
+                research_cfg.setdefault("run_id", self.session_id)
+                plugin_config["research"] = research_cfg
+
+            registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
             await registry.discover_and_load()
 
             # Notify plugins about the session
@@ -727,6 +1297,52 @@ class AutonomousSession:
         except Exception as e:
             logger.info(f"PluginRegistry init skipped: {e}")
             self._plugin_registry = None
+
+    def _inject_llmcore_into_plugins(self) -> None:
+        """Inject the shared LLMCore instance into plugins that accept it.
+
+        Delegates to :func:`wairu.plugins.registry.inject_llmcore_into_plugins`
+        (shared with REPL mode).  Non-fatal: a plugin without a ``set_llmcore``
+        hook simply keeps operating standalone.
+        """
+        from wairu.plugins.registry import inject_llmcore_into_plugins
+
+        inject_llmcore_into_plugins(self._plugin_registry, self._llmcore)
+
+    def _inject_research_state_into_plugins(self) -> None:
+        """Give research-aware plugins a live accessor to the deduped sources (F9).
+
+        No-op outside the research preset. The accessor reads
+        ``EnhancedAgentState.working_memory["sources"]`` live, so the citation
+        tools always see the current accumulation regardless of call order.
+        """
+        if not getattr(self, "_research_mode", False) or self._plugin_registry is None:
+            return
+        try:
+            from wairu.plugins.registry import (
+                inject_research_memory_into_plugins,
+                inject_research_run_into_plugins,
+                inject_research_state_into_plugins,
+            )
+
+            # F9 part B: scope the ephemeral per-run corpus collection.
+            inject_research_run_into_plugins(self._plugin_registry, self.session_id)
+
+            def _get_sources() -> list[dict[str, Any]]:
+                state = self._agent_state
+                if state is None or not hasattr(state, "get_working_memory"):
+                    return []
+                try:
+                    return list(state.get_working_memory("sources", []) or [])
+                except Exception:
+                    return []
+
+            inject_research_state_into_plugins(self._plugin_registry, _get_sources)
+            # F9 Full: give research_verify the live draft/findings for claim
+            # auto-extraction.
+            inject_research_memory_into_plugins(self._plugin_registry, self.get_research_state)
+        except Exception as e:
+            logger.debug(f"Research-state injection skipped: {e}")
 
     def _load_runtime_config(self) -> dict[str, Any]:
         """Load Wairu config from defaults plus the active user/config path."""
@@ -756,54 +1372,145 @@ class AutonomousSession:
         section = wairu_config.get(name, {})
         return section if isinstance(section, dict) else {}
 
-    async def _init_grimoire(self) -> None:
-        """Initialize optional Grimoire live-bind integration."""
-        self._grimoire = None
-        self._grimoire_prompt_registry = None
-        section = self._wairu_config_section("grimoire")
-        if not bool(section.get("enabled", False)):
-            return
+    def _resolve_persona(self) -> None:
+        """Resolve the F7 persona for this session (best-effort, off by default).
 
-        repo_path = str(section.get("repo_path") or "").strip()
-        if not repo_path:
-            logger.info("Grimoire integration enabled but wairu.grimoire.repo_path is empty")
-            return
-
+        Uses the requested ``--persona`` name, else the ``[wairu.persona]``
+        default.  Any resolution failure warns and leaves ``_persona_profile``
+        ``None`` — the session runs with no persona.
+        """
         try:
-            from grimoire import Grimoire
+            from wairu.personas import default_persona_name, resolve_persona
 
-            self._grimoire = Grimoire(Path(repo_path).expanduser())  # noqa: ASYNC240
-            self._init_grimoire_prompt_registry(section)
-            logger.info("Grimoire live-bind integration initialized: %s", repo_path)
-        except ImportError:
-            logger.info("Grimoire integration enabled but grimoire is not installed")
+            config = self._load_runtime_config()
+            name = self._persona_name or default_persona_name(config)
+            if not name:
+                return
+            self._persona_profile = resolve_persona(name, config)
+            self._persona_name = self._persona_profile.name
+            logger.info("Persona active: %s", self._persona_profile.name)
         except Exception as e:
-            logger.warning("Grimoire integration initialization failed: %s", e)
+            logger.warning("Persona %r unavailable: %s", self._persona_name, e)
+            self._persona_profile = None
 
-    def _init_grimoire_prompt_registry(self, section: dict[str, Any]) -> None:
-        """Create llmcore's optional Grimoire prompt registry adapter."""
-        if self._grimoire is None or section.get("register_prompt_registry", True) is False:
-            return
+    def _persona_prompt_section(self) -> str:
+        """Render the active persona's prompt overlay (F7); ``""`` when none.
 
+        Grimoire spells render through the live ``[wairu.grimoire]`` facade
+        when available, degrading to ``system_prompt``/none with a warning.
+        """
+        if self._persona_profile is None:
+            return ""
         try:
-            from llmcore.agents.prompts import GrimoirePromptRegistryAdapter
-        except ImportError:
-            logger.info("llmcore Grimoire prompt adapter unavailable")
-            return
+            from wairu.personas import render_persona_prompt_section
 
-        prompt_map = section.get("prompt_map", {})
-        if not isinstance(prompt_map, dict):
-            prompt_map = {}
-
-        try:
-            self._grimoire_prompt_registry = GrimoirePromptRegistryAdapter(
-                self._grimoire,
-                template_map={str(key): str(value) for key, value in prompt_map.items()},
-                strict=bool(section.get("strict_prompts", True)),
+            return render_persona_prompt_section(
+                self._persona_profile, grimoire=self._grimoire
             )
-            logger.info("Grimoire prompt registry adapter initialized")
         except Exception as e:
-            logger.warning("Grimoire prompt registry initialization failed: %s", e)
+            logger.debug("Persona overlay render skipped: %s", e)
+            return ""
+
+    def _persona_tool_allow(self) -> Optional[list[str]]:
+        """The active persona's tool allowlist (F7), or ``None`` (all allowed)."""
+        if self._persona_profile is None:
+            return None
+        return self._persona_profile.tool_allow
+
+    def _persona_llmcore_id(self) -> Optional[str]:
+        """The active persona's llmcore builtin id for the Darwin cycle (F7)."""
+        if self._persona_profile is None:
+            return None
+        return self._persona_profile.llmcore_persona
+
+    def _build_project_context_block(self) -> str:
+        """Load the F3 project context block (WAIRU.md + git state) once.
+
+        Reads ``[wairu.project]`` (missing → defaults) and walks up from
+        the working directory for the context file.  Best-effort: any
+        failure degrades to no project context.
+        """
+        try:
+            from wairu.project_context import build_project_context_block
+
+            return build_project_context_block(config=self._wairu_config_section("project"))
+        except Exception as e:
+            logger.debug("Project context skipped: %s", e)
+            return ""
+
+    def _resilience_policy(self) -> RetryPolicy:
+        """Build the retry policy from ``[wairu.resilience]`` (R-1).
+
+        Missing section or keys fall back to the
+        :class:`~wairu.sessions.resilience.RetryPolicy` defaults.
+        """
+        return RetryPolicy.from_config(self._wairu_config_section("resilience"))
+
+    def _context_window_policy(self) -> Optional[ContextWindowPolicy]:
+        """Build the lite-loop context window policy from ``[wairu.context]`` (C-1).
+
+        Returns ``None`` (legacy unbounded replay) when the section disables
+        windowing; missing keys fall back to the policy defaults.
+        """
+        return ContextWindowPolicy.from_config(self._wairu_config_section("context"))
+
+    def _max_context_tokens(self) -> int:
+        """Absolute ``[wairu.context].max_context_tokens`` cap (0 = disabled)."""
+        policy = self._context_window_policy()
+        if policy is None:
+            return 0
+        return max(0, policy.max_context_tokens)
+
+    async def _init_grimoire(self) -> None:
+        """Build the shared Grimoire control-plane runtime (W0, fail-loud).
+
+        Composes the layered instance (``llmcore-builtin`` < ``wairu-core``
+        < optional user overlay from ``[wairu.grimoire] user_repo_path``)
+        and validates that every wairu-required spell renders.  Deliberately
+        NOT wrapped in try/except: grimoire is infrastructure — a broken
+        overlay must abort startup with an error naming the spell and layer,
+        never degrade to hardcoded prompts (there are none left).
+        """
+        from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+        section = self._wairu_config_section("grimoire")
+        self._grimoire_runtime = await asyncio.to_thread(build_grimoire_runtime, section)
+        self._grimoire = self._grimoire_runtime.grimoire
+        logger.info(
+            "Grimoire control plane initialized (layers: %s)",
+            self._grimoire_runtime.grimoire.layers,
+        )
+
+    def _init_grimoire_prompt_registry(self) -> None:
+        """Adopt llmcore's grimoire-backed prompt registry (thin wrapper).
+
+        Since llmcore 0.52 the ``GrimoirePromptRegistryAdapter`` is built BY
+        llmcore over the shared instance (``LLMCore.prompt_registry``); wairu
+        just keeps a reference to hand to ``create_enhanced_agent_manager``.
+        """
+        self._grimoire_prompt_registry = getattr(self._llmcore, "prompt_registry", None)
+
+    def _require_grimoire_runtime(self) -> Any:
+        """The session's Grimoire runtime, lazily bundled-only if unset.
+
+        ``initialize()`` builds the configured runtime (fail-loud, may
+        include the user overlay); components exercised without a full
+        ``initialize()`` (direct-call tests) fall back to the process-wide
+        bundled-only runtime so prompts still come from the pack.
+        """
+        if self._grimoire_runtime is None:
+            from wairu.integrations.grimoire_runtime import bundled_runtime
+
+            # Prompt-rendering fallback only: self._grimoire (the tool/rune
+            # side) stays None until a real initialize() builds the session
+            # runtime.
+            self._grimoire_runtime = bundled_runtime()
+        return self._grimoire_runtime
+
+    @property
+    def grimoire_runtime(self) -> Optional[Any]:
+        """The shared Grimoire control-plane runtime (W0), or ``None``."""
+        return self._grimoire_runtime
 
     async def _init_semantiscan_memory_backend(self) -> None:
         """Initialize optional Semantiscan memory backend for Darwin PERCEIVE."""
@@ -936,25 +1643,80 @@ class AutonomousSession:
             logger.warning("Darwin plugin tool bridge skipped: %s", e)
 
     def _make_darwin_tool_handler(self, tool_def: Any) -> Any:
-        """Create a llmcore ToolManager implementation for a Wairu tool."""
+        """llmcore ToolManager implementation for a Wairu tool (fly surface).
 
-        async def handler(**arguments: Any) -> Any:
-            requires_approval = (
-                getattr(tool_def, "requires_approval", False)
-                and tool_def.name not in self._approved_tools
-            )
-            if requires_approval:
-                self._add_darwin_pending_tool_approval(tool_def, arguments)
-                raise PermissionError(
-                    f"Tool '{tool_def.name}' requires Wairu approval before execution"
-                )
+        W4: a thin wrapper over the ONE
+        :func:`~wairu.sessions.darwin_stream.build_darwin_tool_handler`
+        pipeline (persona → pre_tool → moderation → approval → execute →
+        record → post_tool).  The fly approval strategy queues the pending
+        approval for the escalation UI and raises; pre-approved tool names
+        (:meth:`approve_tool`) pass.  NOTE (behavior change, release-noted):
+        approval now runs AFTER pre_tool/moderation — a vetoed or
+        moderation-blocked call no longer queues a pending approval.
+        """
+        from wairu.sessions.darwin_stream import build_darwin_tool_handler
 
-            result = await execute_tool(tool_def, arguments)
-            if result.get("success"):
-                return result.get("result")
-            raise RuntimeError(result.get("error") or f"Tool {tool_def.name} failed")
+        return build_darwin_tool_handler(
+            tool_def,
+            persona_allow=self._persona_tool_allow,
+            hooks=lambda: self._hook_runner,
+            moderation=lambda: self._moderation_guard,
+            approval=self._darwin_approval_strategy,
+            # F9: stash the raw structured result — the one place it is
+            # still a dict (llmcore stringifies + truncates the return
+            # value) — so tool-exec records keep the shape source
+            # extraction needs.
+            recorder=self._record_darwin_tool_result,
+        )
 
-        return handler
+    async def _darwin_approval_strategy(self, tool_def: Any, arguments: dict[str, Any]) -> None:
+        """Fly ApprovalStrategy: queue for the escalation UI, then raise.
+
+        Pre-approved names (granted via :meth:`approve_tool` after a prior
+        escalation) pass silently; anything else records the pending
+        approval and raises so the cycle pauses for the human.
+        """
+        if tool_def.name in self._approved_tools:
+            return
+        self._add_darwin_pending_tool_approval(tool_def, arguments)
+        raise PermissionError(
+            f"Tool '{tool_def.name}' requires Wairu approval before execution"
+        )
+
+    def _reset_darwin_tool_results(self) -> None:
+        """Drop any buffered raw tool results before a fresh Darwin run/stream."""
+        self._darwin_tool_results = {}
+
+    def _record_darwin_tool_result(self, tool_name: str, result: Any) -> None:
+        """Buffer a Darwin tool's raw structured result for later reattachment.
+
+        Appended FIFO per tool name and consumed by
+        :meth:`_take_darwin_tool_result` when building tool-execution records,
+        so the records carry the dict shape (matching the lite engine) that F9
+        source extraction needs.  Bounded so a long run can't grow it without
+        limit.
+        """
+        name = str(tool_name or "").strip()
+        if not name:
+            return
+        buffer = getattr(self, "_darwin_tool_results", None)
+        if buffer is None:
+            buffer = {}
+            self._darwin_tool_results = buffer
+        bucket = buffer.setdefault(name, [])
+        bucket.append(result)
+        if len(bucket) > 50:
+            del bucket[:-50]
+
+    def _take_darwin_tool_result(self, tool_name: str) -> Any:
+        """Pop the oldest buffered raw result for *tool_name* (FIFO), else ``None``."""
+        buffer = getattr(self, "_darwin_tool_results", None)
+        if not buffer:
+            return None
+        bucket = buffer.get(str(tool_name or "").strip())
+        if not bucket:
+            return None
+        return bucket.pop(0)
 
     def _add_darwin_pending_tool_approval(
         self,
@@ -968,6 +1730,17 @@ class AutonomousSession:
             "risk_level": getattr(tool_def, "risk_level", "unknown"),
             "description": getattr(tool_def, "description", ""),
         }
+        # F3: mutating file tools carry a diff preview for the approval UI.
+        try:
+            from wairu.sessions.mutation_preview import compute_mutation_preview
+
+            preview = compute_mutation_preview(str(tool_def.name), arguments)
+            if preview is not None and preview.diff:
+                pending["diff"] = preview.diff
+                pending["diff_path"] = preview.path
+                pending["diff_is_creation"] = preview.is_creation
+        except Exception as e:
+            logger.debug("Darwin approval preview skipped: %s", e)
 
         for existing in self._darwin_pending_tool_approval:
             if (
@@ -981,24 +1754,9 @@ class AutonomousSession:
     @staticmethod
     def _darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
         """Build host metadata for llmcore tool inventories."""
-        metadata = {
-            "source": "wairu.plugin",
-            "requires_approval": bool(getattr(tool_def, "requires_approval", False)),
-            "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
-        }
-        owasp = getattr(tool_def, "owasp", None)
-        if owasp:
-            metadata["owasp"] = [str(item) for item in owasp]
-        permissions = getattr(tool_def, "permissions", None)
-        if permissions:
-            metadata["permissions"] = [str(item) for item in permissions]
-        execution_target = getattr(tool_def, "execution_target", None)
-        if execution_target:
-            metadata["execution_target"] = str(execution_target)
-        tags = getattr(tool_def, "tags", None)
-        if tags:
-            metadata["tags"] = [str(item) for item in tags]
-        return metadata
+        from wairu.sessions.darwin_stream import darwin_tool_metadata
+
+        return darwin_tool_metadata(tool_def)
 
     @staticmethod
     def _upsert_darwin_tool(
@@ -1009,100 +1767,85 @@ class AutonomousSession:
         metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Insert or replace a tool definition in llmcore's ToolManager."""
-        register_runtime_tool = getattr(tool_manager, "register_runtime_tool", None)
-        if callable(register_runtime_tool):
-            try:
-                register_runtime_tool(
-                    tool,
-                    implementation_key,
-                    implementation,
-                    metadata=metadata,
-                )
-            except TypeError:
-                register_runtime_tool(tool, implementation_key, implementation)
-            return True
+        from wairu.sessions.darwin_stream import upsert_darwin_tool
 
-        definitions = getattr(tool_manager, "_tool_definitions", None)
-        implementation_map = getattr(tool_manager, "_implementation_map", None)
-        if not isinstance(definitions, list) or not isinstance(implementation_map, dict):
-            return False
+        return upsert_darwin_tool(
+            tool_manager,
+            tool,
+            implementation_key,
+            implementation,
+            metadata,
+        )
 
-        for index, existing in enumerate(definitions):
-            if getattr(existing, "name", None) == tool.name:
-                definitions[index] = tool
-                break
-        else:
-            definitions.append(tool)
+    def _build_rune_catalog(self) -> Optional[Any]:
+        """Construct the session RuneCatalog over the shared instance (W3)."""
+        if self._grimoire_runtime is None and self._grimoire is None:
+            return None
+        section = self._wairu_config_section("grimoire")
+        try:
+            from wairu.plugins.rune_catalog import RuneCatalog
 
-        implementation_map[tool.name] = implementation_key
-        metadata_map = getattr(tool_manager, "_tool_metadata", None)
-        if isinstance(metadata_map, dict):
-            if metadata:
-                metadata_map[tool.name] = dict(metadata)
-            else:
-                metadata_map.pop(tool.name, None)
-        return True
+            runtime = self._grimoire_runtime
+            if runtime is None:
+                # Direct-call/test path: wrap the bare facade so the catalog
+                # can register runes (no reload hook available on a facade).
+                from wairu.integrations.grimoire_runtime import GrimoireRuntime
+
+                runtime = GrimoireRuntime(self._grimoire)
+            return RuneCatalog(
+                runtime,
+                tool_policy=section.get("tool_policy"),
+                rune_id_prefix=str(section.get("rune_id_prefix") or "wairu/plugins"),
+                tool_tags=[str(item) for item in section.get("tool_tags", []) or []],
+                overwrite=bool(section.get("overwrite_plugin_runes", True)),
+                register_runes=section.get("register_plugin_tools", True) is not False,
+            )
+        except Exception as e:
+            logger.warning("Rune catalog construction skipped: %s", e)
+            return None
 
     async def _register_grimoire_plugin_tools(self) -> None:
-        """Register Wairu plugin tools as runtime Grimoire rune contracts."""
+        """Register plugin tools through the RuneCatalog (W3, single path).
+
+        Builds the session :class:`~wairu.plugins.rune_catalog.RuneCatalog`
+        over the shared instance and registers every enabled plugin's tools
+        once — ``[wairu.grimoire.tool_policy]`` overrides are applied to the
+        definitions BEFORE rune creation, so the rune (and both engines)
+        carry the final policy.  MCP tools join lazily via ``catalog.sync``
+        on the dispatcher's first aggregation.
+        """
         self._grimoire_registered_rune_count = 0
-        if self._grimoire is None or self._plugin_registry is None:
+        self._rune_catalog = self._build_rune_catalog()
+        if self._rune_catalog is None or self._plugin_registry is None:
             return
-
-        section = self._wairu_config_section("grimoire")
-        if section.get("register_plugin_tools", True) is False:
-            return
-
-        try:
-            from grimoire.bind.wairu import register_wairu_plugin_tools
-        except ImportError:
-            logger.info("Grimoire Wairu adapter unavailable; plugin rune registration skipped")
-            return
-
-        rune_id_prefix = str(section.get("rune_id_prefix") or "wairu/plugins")
-        tags = [str(item) for item in section.get("tool_tags", []) or []]
-        overwrite = bool(section.get("overwrite_plugin_runes", True))
-        count = 0
 
         get_enabled = getattr(self._plugin_registry, "get_enabled", None)
         if callable(get_enabled):
-            plugins = list(get_enabled())
-            for plugin in plugins:
+            for plugin in list(get_enabled()):
                 try:
                     tools = plugin.get_tools()
                     if not tools:
                         continue
-                    runes = register_wairu_plugin_tools(
-                        self._grimoire,
+                    self._rune_catalog.register_plugin(
+                        str(getattr(plugin, "name", "wairu")),
                         tools,
-                        plugin_name=str(getattr(plugin, "name", "wairu")),
-                        rune_id_prefix=rune_id_prefix,
                         version=str(getattr(plugin, "version", "1.0.0")),
-                        tags=tags,
-                        overwrite=overwrite,
                     )
-                    count += len(runes)
                 except Exception as e:
                     logger.warning(
-                        "Grimoire rune registration failed for plugin %s: %s",
+                        "Rune registration failed for plugin %s: %s",
                         getattr(plugin, "name", "unknown"),
                         e,
                     )
         else:
             try:
-                tools = self._plugin_registry.get_all_tools()
-                runes = register_wairu_plugin_tools(
-                    self._grimoire,
-                    tools,
-                    plugin_name="wairu",
-                    rune_id_prefix=rune_id_prefix,
-                    tags=tags,
-                    overwrite=overwrite,
+                self._rune_catalog.register_plugin(
+                    "wairu", self._plugin_registry.get_all_tools()
                 )
-                count += len(runes)
             except Exception as e:
-                logger.warning("Grimoire plugin rune registration skipped: %s", e)
+                logger.warning("Rune registration skipped: %s", e)
 
+        count = self._rune_catalog.registered_rune_count
         self._grimoire_registered_rune_count = count
         if count:
             logger.info("Registered %d Wairu plugin rune(s) with Grimoire", count)
@@ -1177,31 +1920,49 @@ class AutonomousSession:
         # Resource check (non-blocking; warns but does not hard-block)
         resource_warning = await self._check_resources()
 
-        if self._execution_engine == "darwin":
-            result = await self._run_darwin_iteration(
-                prompt_augmentation=prompt_augmentation,
-            )
-        elif self._llmcore is not None:
-            result = await self._run_llmcore_iteration(
-                prompt_augmentation=prompt_augmentation,
-            )
-        else:
-            # Fallback: stub iteration (no LLM available)
-            logger.warning("LLMCore unavailable, running stub iteration")
-            result = {
-                "iteration": self._iteration,
-                "phase": "stub",
-                "response": "",
-                "goal_complete": self._iteration >= self.max_iterations,
-                "needs_escalation": False,
-                "cost": 0.0,
-                "engine": "lite",
-                "provider": self.provider,
-                "model": self.model,
-            }
+        # S-3: scope this iteration under ONE correlation id so events and
+        # cost records emitted anywhere inside it (llmcore observability,
+        # semantiscan bus, tool execution) can be attributed back to the
+        # iteration.  No-op on environments without llmcore.shared_events.
+        correlation_id = f"fly-{self.session_id}-i{self._iteration}"
+        with correlation_scope(correlation_id):
+            if self._execution_engine == "darwin":
+                result = await self._run_darwin_iteration(
+                    prompt_augmentation=prompt_augmentation,
+                )
+            elif self._llmcore is not None:
+                result = await self._run_llmcore_iteration(
+                    prompt_augmentation=prompt_augmentation,
+                )
+            else:
+                # No LLM configured at all — do not emit silent empty
+                # iterations that look like progress.  Surface it loudly and
+                # stop, rather than "completing" the goal with no work done.
+                logger.error(
+                    "No language model is configured (llmcore unavailable); "
+                    "cannot run the goal. Check the provider/model and API key."
+                )
+                result = {
+                    "iteration": self._iteration,
+                    "phase": "error",
+                    "response": (
+                        "No language model is configured, so the goal cannot "
+                        "run. Set a provider and model whose API key is "
+                        "exported, then retry."
+                    ),
+                    "goal_complete": True,
+                    "needs_escalation": True,
+                    "escalation_message": "No LLM configured; aborting run.",
+                    "cost": 0.0,
+                    "engine": "lite",
+                    "provider": self.provider,
+                    "model": self.model,
+                }
 
-        # Post-iteration bookkeeping
-        await self._post_iteration(result)
+            result.setdefault("correlation_id", correlation_id)
+
+            # Post-iteration bookkeeping
+            await self._post_iteration(result)
 
         # Attach resource warning if any
         if resource_warning:
@@ -1258,6 +2019,16 @@ class AutonomousSession:
     async def _post_iteration(self, result: dict) -> None:
         """Post-iteration bookkeeping: update goals, recent context, resources."""
         response_text = result.get("response") or ""
+
+        # F6: track episodic-capture inputs (outcome snippet + tools used).
+        if response_text:
+            self._last_response = response_text
+        for executed in result.get("tools_executed") or []:
+            if isinstance(executed, dict) and executed.get("tool_name"):
+                self._tools_used.add(str(executed["tool_name"]))
+
+        # Accumulate findings/tool activity into EnhancedAgentState.working_memory
+        self._accumulate_working_memory(result)
 
         # Feed into recent context source
         if self._recent_source is not None and response_text:
@@ -1326,6 +2097,7 @@ class AutonomousSession:
 
         try:
             self._darwin_pending_tool_approval = []
+            self._reset_darwin_tool_results()
             run_kwargs: dict[str, Any] = {
                 "goal": self.goal,
                 "context": prompt_augmentation or None,
@@ -1335,6 +2107,11 @@ class AutonomousSession:
                 "session_id": f"fly-{self.session_id}",
                 "skip_goal_classification": True,
             }
+            # F7: apply the persona on the bounded path too (the streaming
+            # escape hatch); only when the profile maps to an llmcore builtin.
+            persona_id = self._persona_llmcore_id()
+            if persona_id:
+                run_kwargs["persona"] = persona_id
             if self._agent_state is not None:
                 run_kwargs["agent_state"] = self._agent_state
 
@@ -1430,6 +2207,296 @@ class AutonomousSession:
             "model": self.model,
             "darwin_iterations": 0,
         }
+
+    # ------------------------------------------------------------------
+    # F4: streaming Darwin path
+    # ------------------------------------------------------------------
+
+    def darwin_streaming_enabled(self) -> bool:
+        """``[wairu.darwin] streaming`` gate (default ``True``).
+
+        The darwin engine itself is opt-in (``--engine darwin`` /
+        ``[wairu.autonomous] execution_engine``), so streaming defaults ON
+        for it.  ``streaming = false`` restores the bounded
+        ``run(max_iterations=1)`` loop unchanged.
+        """
+        section = self._wairu_config_section("darwin")
+        return bool(section.get("streaming", True))
+
+    @property
+    def darwin_streaming_available(self) -> bool:
+        """Whether llmcore exposes the cognitive-cycle streaming surface."""
+        if self._darwin_manager is None:
+            return False
+        from wairu.sessions.darwin_stream import streaming_available
+
+        return streaming_available(self._darwin_manager)
+
+    async def run_darwin_streaming(
+        self,
+        prompt_augmentation: str = "",
+        max_iterations: Optional[int] = None,
+        approval_callback: Optional[Any] = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream Darwin cognitive iterations as Wairu iteration-result dicts (F4).
+
+        Yields one dict per Darwin iteration, shaped like
+        :meth:`_run_darwin_iteration` results plus live-update fields
+        (``phase``/``action``/``observation``/``progress``/``is_final``/
+        ``streaming``).  The last yielded dict has ``is_final=True`` — goal
+        complete, escalation required (pending tool approval or llmcore
+        HITL stop), error, or the iteration budget exhausted.
+
+        Bookkeeping parity with :meth:`run_iteration`: each update
+        increments the Wairu iteration counter, runs under its own S-3
+        correlation id, and goes through :meth:`_post_iteration`
+        (ResourceMonitor tokens, goal progress, working memory, recent
+        context).  Resource constraints are checked **at update
+        boundaries** — llmcore exposes no mid-iteration hook, so a limit
+        crossed inside an iteration is enforced when that iteration's
+        update arrives.
+
+        When the streaming surface is unavailable (older llmcore, Darwin
+        manager missing) this degrades to ONE bounded
+        :meth:`run_iteration` call so callers need no fallback of their own.
+
+        Args:
+            prompt_augmentation: Optional context for this stream segment
+                (e.g. the approved-tool retry note).
+            max_iterations: Darwin iteration budget for this segment
+                (default: the session's ``max_iterations``).
+            approval_callback: Optional ``(prompt) -> bool`` HITL callback
+                forwarded to llmcore's activity-fallback execution path.
+                Plugin-tool approval continues to flow through the bridged
+                handlers (``pending_tool_approval`` + :meth:`approve_tool`),
+                unchanged from the bounded path.
+        """
+        if self._darwin_manager is None or not self.darwin_streaming_available:
+            result = await self.run_iteration(prompt_augmentation=prompt_augmentation)
+            result.setdefault("streaming", False)
+            result["is_final"] = True
+            yield result
+            return
+
+        budget = self.max_iterations if max_iterations is None else int(max_iterations)
+        if budget <= 0:
+            return
+
+        from wairu.sessions.darwin_stream import stream_cognitive_updates
+
+        if self._agent_state is None:
+            try:
+                from llmcore.agents.cognitive.models import EnhancedAgentState
+
+                self._agent_state = EnhancedAgentState(
+                    goal=self.goal,
+                    session_id=f"fly-{self.session_id}",
+                )
+            except Exception as e:
+                logger.debug("Darwin streaming state creation failed: %s", e)
+
+        self._darwin_pending_tool_approval = []
+        self._reset_darwin_tool_results()
+        # [wairu.darwin] skip_validation (default True): wairu governs every
+        # tool at its bridged handler, so llmcore's internal VALIDATE phase is
+        # redundant; set False to re-enable it as an extra safety layer.
+        sv = self._wairu_config_section("darwin").get("skip_validation")
+        if sv is None:
+            skip_validation = True
+        elif isinstance(sv, bool):
+            skip_validation = sv
+        else:
+            skip_validation = str(sv).strip().lower() in ("1", "true", "yes", "on")
+        stream = stream_cognitive_updates(
+            self._darwin_manager,
+            agent_state=self._agent_state,
+            session_id=f"fly-{self.session_id}",
+            goal=self.goal,
+            max_iterations=budget,
+            provider=self.provider,
+            model=self.model,
+            context=prompt_augmentation,
+            approval_callback=approval_callback,
+            # F7: apply the persona to the Darwin cognitive cycle when the
+            # profile maps to an llmcore builtin (None = default persona).
+            persona=self._persona_llmcore_id(),
+            skip_validation=skip_validation,
+        )
+        try:
+            while True:
+                # Resource check at the update boundary (may throttle/sleep).
+                resource_warning = await self._check_resources()
+
+                # S-3: the upcoming Darwin iteration's LLM/tool work happens
+                # inside this anext() await — scope it under ONE correlation
+                # id so cost/events attribute back to the iteration.
+                correlation_id = f"fly-{self.session_id}-i{self._iteration + 1}"
+                try:
+                    with correlation_scope(correlation_id):
+                        update = await stream.__anext__()
+                except StopAsyncIteration:
+                    return
+                except Exception as e:
+                    logger.exception("Darwin streaming iteration failed")
+                    self._iteration += 1
+                    result = self._darwin_unavailable_result()
+                    result["escalation_message"] = f"Darwin streaming failed: {e}"
+                    result["correlation_id"] = correlation_id
+                    result["streaming"] = True
+                    result["is_final"] = True
+                    with correlation_scope(correlation_id):
+                        await self._post_iteration(result)
+                    yield result
+                    return
+
+                self._iteration += 1
+                result = self._darwin_streaming_result(update)
+                result["correlation_id"] = correlation_id
+                if resource_warning:
+                    result["resource_warning"] = resource_warning
+                with correlation_scope(correlation_id):
+                    await self._post_iteration(result)
+                yield result
+                if result.get("is_final"):
+                    return
+        finally:
+            await stream.aclose()
+            # 2.7: flush THIS segment's per-phase token/cost usage into the
+            # llmcore session (best-effort) so token stats cover Darwin runs.
+            await self._flush_darwin_usage()
+
+    async def _flush_darwin_usage(self) -> None:
+        """Flush new Darwin iteration usage into the llmcore session (2.7).
+
+        Called at every streaming-segment end.  The enhanced agent state
+        accumulates ``CycleIteration`` records across segments, so a cursor
+        (reset when the state object changes) ensures each iteration's
+        per-phase ``PhaseUsage`` is recorded exactly once via
+        ``LLMCore.record_agent_usage`` — best-effort, log-on-failure.
+        """
+        state = self._agent_state
+        if state is None or self._llmcore is None:
+            return
+        state_key = id(state)
+        if self._darwin_usage_state_key != state_key:
+            self._darwin_usage_state_key = state_key
+            self._darwin_usage_recorded = 0
+        iterations = list(getattr(state, "iterations", None) or [])
+        new_iterations = iterations[self._darwin_usage_recorded :]
+        if not new_iterations:
+            return
+        self._darwin_usage_recorded = len(iterations)
+
+        from wairu.sessions.darwin_stream import record_darwin_usage
+
+        flushed = await record_darwin_usage(
+            self._llmcore, f"fly-{self.session_id}", new_iterations
+        )
+        if flushed:
+            logger.debug(
+                "Recorded %d Darwin usage record(s) for session fly-%s",
+                flushed,
+                self.session_id,
+            )
+
+    def _darwin_streaming_result(self, update: dict[str, Any]) -> dict[str, Any]:
+        """Map one normalized streaming update onto the iteration-result shape.
+
+        Consumes any pending tool approvals queued by the bridged handlers
+        during this iteration — a non-empty queue turns the update into an
+        escalation (``is_final=True``) so the caller can prompt and start a
+        fresh stream segment after :meth:`approve_tool`.
+        """
+        status = str(update.get("status") or "")
+        is_final = bool(update.get("is_final"))
+        error = update.get("error")
+        stop_reason = update.get("stop_reason")
+        message = str(update.get("message") or "")
+        action = update.get("action")
+        observation = update.get("observation")
+
+        pending_approval = list(self._darwin_pending_tool_approval)
+        self._darwin_pending_tool_approval = []
+
+        failed_with_error = bool(error) and status in ("error", "circuit_breaker_tripped")
+        needs_escalation = bool(pending_approval) or (failed_with_error and is_final)
+        escalation_message = ""
+        if failed_with_error and is_final:
+            escalation_message = str(error)
+        if stop_reason == "human_approval_required":
+            needs_escalation = True
+            prompt = getattr(self._agent_state, "pending_approval_prompt", None)
+            escalation_message = str(prompt or message or "Darwin requests human approval")
+        if pending_approval and not escalation_message:
+            first = pending_approval[0]
+            escalation_message = (
+                f"Tool '{first['tool_name']}' (risk={first['risk_level']}) "
+                f"requests approval.\nArguments: {first['arguments']}"
+            )
+
+        tokens = int(update.get("tokens_used") or 0)
+        tools_executed: list[dict[str, Any]] = []
+        if action:
+            record: dict[str, Any] = {
+                "tool_name": str(action),
+                "arguments": {},
+                "success": not bool(error),
+            }
+            if error:
+                if observation:
+                    record["error"] = str(observation)
+            else:
+                # F9: reattach the raw structured result captured at the bridged
+                # handler so source extraction works on the streaming Darwin
+                # path too; the summarized observation is only a string.
+                structured = self._take_darwin_tool_result(str(action))
+                if structured is not None:
+                    record["result"] = structured
+                elif observation:
+                    record["result"] = str(observation)
+            tools_executed.append(record)
+
+        result: dict[str, Any] = {
+            "iteration": self._iteration,
+            "phase": "error" if failed_with_error else str(update.get("phase") or "darwin"),
+            "response": message,
+            "goal_complete": status == "complete" and not pending_approval,
+            "needs_escalation": needs_escalation,
+            "escalation_message": escalation_message,
+            "cost": 0.0,
+            "tokens": tokens,
+            "tokens_used": tokens,
+            "pricing_available": False,
+            "tools_executed": tools_executed,
+            "engine": "darwin",
+            "provider": self.provider,
+            "model": self.model,
+            "darwin_iterations": int(update.get("darwin_iteration") or 0),
+            "streaming": True,
+            "is_final": is_final or needs_escalation,
+            "progress": float(update.get("progress") or 0.0),
+            "action": action,
+            "action_args": update.get("action_args"),
+            "observation": observation,
+            "plan_step": update.get("plan_step"),
+            "status": status,
+        }
+        if stop_reason:
+            result["stop_reason"] = stop_reason
+        if error:
+            result["error"] = str(error)
+        if pending_approval:
+            result["pending_tool_approval"] = pending_approval
+        if result["is_final"]:
+            darwin_state = self._darwin_agent_state_snapshot(
+                {"agent_state": self._agent_state}
+            )
+            if darwin_state:
+                result["darwin_state"] = darwin_state
+        observability_events = self._darwin_observability_events()
+        if observability_events:
+            result["darwin_observability_events"] = observability_events
+        return result
 
     @staticmethod
     def _result_value(result: Any, key: str, default: Any = None) -> Any:
@@ -1593,7 +2660,12 @@ class AutonomousSession:
             if is_error:
                 record["error"] = content
             else:
-                record["result"] = content
+                # F9: prefer the raw structured result captured at the bridged
+                # handler (a dict source extraction understands) over llmcore's
+                # truncated str(result) content; fall back to content when no
+                # structured result was buffered for this tool.
+                structured = self._take_darwin_tool_result(tool_name)
+                record["result"] = structured if structured is not None else content
 
             if "truncated" in tool_result:
                 record["truncated"] = bool(tool_result["truncated"])
@@ -1716,197 +2788,57 @@ class AutonomousSession:
         # Build system prompt — use synthesizer if available
         system_prompt = await self._build_system_prompt()
 
-        iteration_prompt = (
-            f"Goal: {self.goal}\n\nIteration: {self._iteration} of {self.max_iterations}\n"
-        )
-
-        # Prepend solver augmentation if provided
-        if prompt_augmentation:
-            iteration_prompt = f"{prompt_augmentation}\n\n{iteration_prompt}"
-
+        # W2: per-iteration prompt from the "wairu/fly/iteration" spell.
+        # The conditional sections are computed EXACTLY as the historical
+        # f-string composition (grimoire has no conditionals): the solver
+        # augmentation block and the plan block carry their own trailing
+        # blank lines when present and are empty strings otherwise.
+        augmentation_section = f"{prompt_augmentation}\n\n" if prompt_augmentation else ""
         if self._plan:
             plan_text = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(self._plan))
-            iteration_prompt += f"Current plan:\n{plan_text}\n\n"
-
-        iteration_prompt += (
-            "Analyze the goal and decide what action to take next. "
-            "If tools are available, call the appropriate tool. "
-            "Be specific and actionable."
+            plan_block = f"Current plan:\n{plan_text}\n\n"
+        else:
+            plan_block = ""
+        iteration_prompt = self._require_grimoire_runtime().render(
+            "wairu/fly/iteration",
+            augmentation_section=augmentation_section,
+            goal=self.goal,
+            iteration=str(self._iteration),
+            max_iterations=str(self.max_iterations),
+            plan_block=plan_block,
         )
 
-        # ── Gather native tools ──────────────────────────────────────
-        wairu_tools: list[Any] = []
-        llmcore_tools: list[Any] | None = None
-        if self._plugin_registry is not None:
-            try:
-                wairu_tools = self._plugin_registry.get_all_tools()
-                if wairu_tools:
-                    llmcore_tools = convert_tools_to_llmcore(wairu_tools)
-                    logger.debug(
-                        "Passing %d native tools to LLMCore",
-                        len(llmcore_tools),
-                    )
-            except Exception as e:
-                logger.debug("Tool conversion failed (non-fatal): %s", e)
+        # ── Run the chat + tool-dispatch loop via the shared dispatcher ──
+        # The dispatcher owns the chat → tool_calls → execute → feed-back loop
+        # (shared with REPL mode) and only sends the system message on the
+        # first chat() of the session (P5 fix).
+        if self._tool_dispatcher is None:
+            self._init_tool_dispatcher()
 
         try:
-            response = await self._llmcore.chat(
-                message=iteration_prompt,
-                session_id=f"fly-{self.session_id}",
-                system_message=system_prompt,
-                provider_name=self.provider,
-                model_name=self.model,
-                enable_rag=False,
-                save_session=True,
-                tools=llmcore_tools,
-            )
+            # Keep the dispatcher's tool set current with the registry.
+            if self._plugin_registry is not None:
+                try:
+                    self._tool_dispatcher.set_tools(self._plugin_registry.get_all_tools())
+                except Exception as e:
+                    logger.debug("Tool refresh failed (non-fatal): %s", e)
 
-            response_text = str(response) if response else ""
-
-            # ── Tool dispatch loop ───────────────────────────────────
-            # Inspect raw response for tool_calls.  If present, execute
-            # them and feed results back for a follow-up LLM turn.
-            # Limit rounds to prevent runaway tool loops.
-            max_tool_rounds = 5
-            tools_executed: list[dict[str, Any]] = []
-            pending_approvals: list[dict[str, Any]] = []
-
-            for _round in range(max_tool_rounds):
-                raw: dict[str, Any] | None = None
-                if hasattr(self._llmcore, "get_last_raw_response"):
-                    try:
-                        raw = self._llmcore.get_last_raw_response(f"fly-{self.session_id}")
-                    except Exception:
-                        raw = None
-                    # Guard against mock objects returning awaitables.
-                    if raw is not None and inspect.isawaitable(raw):
-                        try:
-                            raw = await raw
-                        except Exception:
-                            raw = None
-                    if raw is not None and not isinstance(raw, dict):
-                        raw = None
-                tool_calls = extract_tool_calls(raw)
-
-                if not tool_calls:
-                    break  # LLM produced a final text response
-
-                round_results: list[dict[str, Any]] = []
-                for call in tool_calls:
-                    tool_def = find_tool_handler(call["name"], wairu_tools)
-                    if tool_def is None:
-                        logger.warning("LLM called unknown tool: %s", call["name"])
-                        round_results.append(
-                            {
-                                "tool_name": call["name"],
-                                "call_id": call["id"],
-                                "success": False,
-                                "result": None,
-                                "error": f"Unknown tool: {call['name']}",
-                            }
-                        )
-                        continue
-
-                    # HITL approval for high-risk tools
-                    if tool_def.requires_approval:
-                        approved = await self._request_tool_approval(
-                            tool_def,
-                            call["arguments"],
-                        )
-                        if not approved:
-                            pending_approvals.append(
-                                {
-                                    "tool_name": call["name"],
-                                    "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
-                                    "arguments": call["arguments"],
-                                }
-                            )
-                            round_results.append(
-                                {
-                                    "tool_name": call["name"],
-                                    "call_id": call["id"],
-                                    "success": False,
-                                    "result": None,
-                                    "error": "Tool execution denied — awaiting user approval",
-                                }
-                            )
-                            continue
-
-                    logger.info(
-                        "Executing tool: %s(%s)",
-                        call["name"],
-                        ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
-                    )
-                    exec_result = await execute_tool(tool_def, call["arguments"])
-                    if exec_result.get("success"):
-                        logger.info(
-                            "Tool %s result:\n%s",
-                            call["name"],
-                            exec_result.get("result", ""),
-                        )
-                    else:
-                        logger.warning(
-                            "Tool %s failed: %s",
-                            call["name"],
-                            exec_result.get("error", "unknown error"),
-                        )
-                    round_results.append(
-                        {
-                            "tool_name": call["name"],
-                            "call_id": call["id"],
-                            **exec_result,
-                        }
-                    )
-                    tools_executed.append(round_results[-1])
-
-                # If ALL tool calls in this round were denied pending
-                # approval (and none actually executed), break out of the
-                # tool loop WITHOUT feeding the denial errors back to the
-                # LLM.  Feeding denial errors poisons the session history
-                # — the model learns "tools get denied" and stops trying,
-                # repeating NEEDS_ESCALATION in plain text forever.
-                #
-                # The pending_approvals list is surfaced to the fly-loop
-                # UI, which prompts the user and calls approve_tool().
-                # On the next iteration the tool is whitelisted and the
-                # LLM (seeing no denial in history) will call it again.
-                any_succeeded = any(r.get("success") for r in round_results)
-                if not any_succeeded and pending_approvals:
-                    logger.info(
-                        "All tool calls pending approval — skipping "
-                        "feedback to avoid session-history poisoning"
-                    )
-                    break
-
-                # Feed results back to the LLM.
-                # IMPORTANT: Do NOT pass tools= here.  The model already
-                # made a native tool call in this round; we're feeding
-                # the execution result back as a user-role message.  If
-                # we pass tools= again, the model stays in "tool-calling
-                # mode" and may ignore the result text (protocol expects
-                # tool-role messages that llmcore doesn't yet support).
-                # Omitting tools= forces the model to process the result
-                # as regular text and produce a text response.  If the
-                # model needs more tools, it says so in text, and the
-                # next outer iteration handles it.
-                results_msg = format_tool_results_as_message(round_results)
-                response = await self._llmcore.chat(
-                    message=results_msg,
-                    session_id=f"fly-{self.session_id}",
-                    system_message=system_prompt,
-                    provider_name=self.provider,
-                    model_name=self.model,
-                    enable_rag=False,
-                    save_session=True,
-                )
-                response_text = str(response) if response else ""
+            turn = await self._tool_dispatcher.run_turn(iteration_prompt, system_prompt)
+            response_text = turn.response_text
+            tools_executed = turn.tools_executed
+            pending_approvals = turn.pending_approvals
 
             # ── Cost tracking ────────────────────────────────────────
             cost = 0.0
             total_tokens = 0
             pricing_available = True
             try:
-                info = self._llmcore.get_last_interaction_context_info(f"fly-{self.session_id}")
+                # Use the dispatcher's effective session id: in windowed mode
+                # (C-1) it carries a unique suffix and differs from
+                # f"fly-{self.session_id}".
+                info = self._llmcore.get_last_interaction_context_info(
+                    self._tool_dispatcher.session_id
+                )
                 if info and hasattr(info, "prompt_tokens") and hasattr(info, "completion_tokens"):
                     total_tokens = (info.prompt_tokens or 0) + (info.completion_tokens or 0)
                     estimate = self._llmcore.estimate_cost(
@@ -1925,6 +2857,9 @@ class AutonomousSession:
                 pass
 
             self._total_cost += cost
+
+            # F12: [wairu.budget] — log each crossed threshold once.
+            self._log_budget_warnings()
 
             # Check for completion/escalation signals in visible response
             # text. The parser strips reasoning-model <think> blocks before
@@ -2061,34 +2996,17 @@ class AutonomousSession:
     async def _build_system_prompt(self) -> str:
         """Build the system prompt, using ContextSynthesizer if available.
 
-        Falls back to the static prompt when the synthesizer is not
-        initialised or fails.  Plugin tools are appended when available.
+        The static base text is the ``wairu/fly/system`` spell rendered
+        through the shared runtime with the control tokens from
+        :mod:`wairu.sessions.signals` (W2 — a user overlay can override it).
+        Dynamic blocks (context synthesis, persona overlay, project context,
+        tools, procedural hints) stay code-composed so an overlay can never
+        silently drop them.
         """
-        static_prompt = (
-            "You are an autonomous AI agent executing a goal. "
-            "Analyze the goal, reason about the next step, and take action.\n\n"
-            "RULES:\n"
-            "- Work through each plan step before moving on.\n"
-            "- Only say 'GOAL_COMPLETE' when ALL plan steps have been executed "
-            "and verified AND you have provided a concrete answer or result. "
-            "Do NOT declare completion prematurely.\n"
-            "- If you need human input, say 'NEEDS_ESCALATION: <reason>'.\n"
-            "- If tools are available, invoke them — do not just describe "
-            "what you would do.\n\n"
-            "RESOURCEFULNESS:\n"
-            "- The 'run_command' tool gives you full shell access. Use it "
-            "creatively: curl/wget for HTTP requests, python3 for scripts, "
-            "pip install for packages, etc.\n"
-            "- If the task requires information from the internet, use "
-            "curl to query public APIs or fetch web pages.\n"
-            "- If no specialized tool exists for a task, write and run a "
-            "script via run_command.\n\n"
-            "COMPLETION:\n"
-            "- When you have the answer, present it clearly and concisely "
-            "to the user, then say GOAL_COMPLETE.\n"
-            "- If you genuinely cannot accomplish the goal after exhausting "
-            "available approaches, explain what you tried, why it failed, "
-            "and say GOAL_COMPLETE with your best available answer."
+        static_prompt = self._require_grimoire_runtime().render_system(
+            "wairu/fly/system",
+            goal_complete_token=signals.GOAL_COMPLETE,
+            needs_escalation_token=signals.NEEDS_ESCALATION,
         )
 
         prompt = static_prompt
@@ -2110,24 +3028,23 @@ class AutonomousSession:
             except Exception as e:
                 logger.warning(f"ContextSynthesizer failed, using static prompt: {e}")
 
-        # Append plugin tools summary
+        # F7: active persona overlay (system_prompt / grimoire spell).
+        persona_section = self._persona_prompt_section()
+        if persona_section:
+            prompt += f"\n\n{persona_section}"
+
+        # F3: project context (WAIRU.md), loaded once at initialization.
+        if self._project_context_block:
+            prompt += f"\n\n{self._project_context_block}"
+
+        # Append plugin tools summary (shared formatter with REPL mode)
         if self._plugin_registry is not None:
             try:
-                tools = self._plugin_registry.get_all_tools()
-                if tools:
-                    tool_lines = []
-                    for t in tools:
-                        params = ", ".join(
-                            f"{k}: {v.get('type', 'string')}" for k, v in t.parameters.items()
-                        )
-                        tool_lines.append(f"  - {t.name}({params}): {t.description}")
-                    prompt += (
-                        "\n\n--- Available Tools ---\n"
-                        + "\n".join(tool_lines)
-                        + "\n\nYou MUST call these tools to perform actions. "
-                        "Do NOT merely describe what you would do — invoke the "
-                        "appropriate tool function to execute the action."
-                    )
+                from wairu.plugins.registry import format_tools_for_prompt
+
+                tools_block = format_tools_for_prompt(self._plugin_registry.get_all_tools())
+                if tools_block:
+                    prompt += f"\n\n{tools_block}"
             except Exception as e:
                 logger.debug(f"Failed to append plugin tools to prompt: {e}")
 
@@ -2171,26 +3088,33 @@ class AutonomousSession:
         """
         if self._llmcore is not None:
             try:
-                response = await self._llmcore.chat(
-                    message=(
-                        f"Create a concise 3-7 step action plan for this goal:\n\n"
-                        f"Goal: {self.goal}\n\n"
-                        f"You have these capabilities:\n"
-                        f"- run_command: execute shell commands (curl, wget, python3, etc.)\n"
-                        f"- read_file / write_file: file system access\n"
-                        f"- analyze_code: code analysis\n\n"
-                        f"Each step must be a specific, actionable task — not a generic "
-                        f"placeholder like 'analyze goal' or 'verify results'.\n"
-                        f"For information retrieval tasks, include steps for fetching data "
-                        f"(e.g., 'Use curl to query weather API for Porto Alegre').\n\n"
-                        f"Respond with numbered steps only, one per line."
-                    ),
-                    session_id=f"plan-{self.session_id}",
-                    provider_name=self.provider,
-                    model_name=self.model,
-                    enable_rag=False,
-                    save_session=False,
+                plan_prompt = (
+                    f"Create a concise 3-7 step action plan for this goal:\n\n"
+                    f"Goal: {self.goal}\n\n"
+                    f"You have these capabilities:\n"
+                    f"- list_dir / glob / grep: explore files and search contents\n"
+                    f"- read_file_lines / patch_file: read and edit files\n"
+                    f"- run_command: execute shell commands (curl, python3, git, etc.)\n"
+                    f"- web_search / web_fetch: search and read the web\n\n"
+                    f"Each step must be a specific, actionable task — not a generic "
+                    f"placeholder like 'analyze goal' or 'verify results'.\n"
+                    f"For information retrieval tasks, include steps for fetching data "
+                    f"(e.g., 'web_search for recent RLHF papers').\n\n"
+                    f"Respond with numbered steps only, one per line."
                 )
+
+                async def _plan_chat() -> Any:
+                    return await self._llmcore.chat(
+                        message=plan_prompt,
+                        session_id=f"plan-{self.session_id}",
+                        provider_name=self.provider,
+                        model_name=self.model,
+                        enable_rag=False,
+                        save_session=False,
+                    )
+
+                # R-1: retry transient/rate-limit failures at the network edge.
+                response = await retry_call(_plan_chat, policy=self._resilience_policy())
 
                 response_text = str(response) if response else ""
                 # Parse numbered steps
@@ -2327,8 +3251,43 @@ class AutonomousSession:
             return None
         return self._darwin_agent_state_snapshot({"agent_state": self._agent_state})
 
+    async def _capture_episode(self) -> None:
+        """Store ONE episodic memory summarizing this fly run (F6).
+
+        Structured concatenation only (no LLM summarization in the MVP):
+        the goal, the last response as the outcome snippet, plus tools used
+        and iteration count.  Fires at most once; every failure degrades
+        silently (long-term memory must never break session teardown).
+        """
+        if self._episode_captured:
+            return
+        self._episode_captured = True
+        try:
+            from wairu.long_term_memory import capture_episode, long_term_memory_from_registry
+
+            memory = await long_term_memory_from_registry(self._plugin_registry)
+            if memory is None:
+                return
+            stored = await capture_episode(
+                memory,
+                goal=self.goal,
+                outcome=self._last_response,
+                tools_used=sorted(self._tools_used),
+                session_id=f"fly-{self.session_id}",
+                turn_count=self._iteration,
+            )
+            if stored:
+                logger.info("Stored episodic memory for fly session %s", self.session_id)
+        except Exception as e:
+            logger.debug("Episodic memory capture skipped: %s", e)
+
     async def close(self) -> None:
         """Clean up all resources."""
+        # F6: store one episodic long-term memory for this run (no-op unless
+        # [wairu.memory] long_term is enabled and >= 1 iteration ran).  Must
+        # run before plugin shutdown — the memory plugin owns the service.
+        await self._capture_episode()
+
         # Stop ResourceMonitor background task
         if self._resource_monitor is not None:
             try:
@@ -2336,6 +3295,15 @@ class AutonomousSession:
             except Exception as e:
                 logger.debug(f"Error stopping ResourceMonitor: {e}")
             self._resource_monitor = None
+
+        # Disconnect MCP servers (F1) and release Grimoire rune sources (F8)
+        for source in (*self._mcp_sources, *getattr(self, "_grimoire_sources", [])):
+            try:
+                await source.close()
+            except Exception as e:
+                logger.debug(f"Error closing tool source {source!r}: {e}")
+        self._mcp_sources = []
+        self._grimoire_sources = []
 
         # Shutdown plugins
         if self._plugin_registry is not None:
@@ -2374,6 +3342,7 @@ class AutonomousSession:
             self._llmcore = None
 
         # Clear references
+        self._tool_dispatcher = None
         self._goal_manager = None
         self._context_synthesizer = None
         self._recent_source = None
