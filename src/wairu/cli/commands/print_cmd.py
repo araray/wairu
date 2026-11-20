@@ -41,8 +41,8 @@ from typing import Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
-from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, contract_digest
-from wairu.sessions.journal import default_journal
+from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,

@@ -1,0 +1,104 @@
+"""Pin completed parent messages once, then fork isolated read-only worker histories."""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+from typing import Any
+
+from wairu.sessions.journal import contract_digest
+
+
+def conversation(session: Any) -> list[Any]:
+    return sorted((m for m in session.messages if m.role != "system"), key=lambda m: m.timestamp)
+
+
+def content_digest(messages: list[Any]) -> str:
+    # A fork gets fresh message IDs. The context builder lazily caches per-message token counts.
+    return contract_digest(
+        {"messages": [m.model_dump(mode="json", exclude={"id", "session_id", "tokens"}) for m in messages]}
+    )
+
+
+@dataclass(frozen=True)
+class ParentHistory:
+    session: str
+    message_ids: tuple[str, ...]
+    digest: str
+    provider: str
+    model: str
+
+    @classmethod
+    async def capture(
+        cls, client: Any, parent: str, provider: str | None, model: str | None
+    ) -> ParentHistory:
+        from llmcore.context.messages import sanitize_tool_message_pairs
+        from llmcore.exceptions import SessionNotFoundError
+
+        if "system_message" not in inspect.signature(client.fork_session).parameters:
+            raise ValueError("This llmcore build lacks fork_session(system_message=...)")
+        try:
+            saved = await client.get_session(parent)
+        except SessionNotFoundError:
+            messages = []
+        else:
+            messages = conversation(saved)
+        if messages and (
+            messages[-1].role != "assistant"
+            or messages[-1].tool_calls
+            or not (messages[-1].content or "").strip()
+            or sanitize_tool_message_pairs(messages) != messages
+        ):
+            raise ValueError(
+                "Parent history ends with an incomplete turn or unpaired tool messages"
+            )
+        backend = client.get_provider(provider)
+        return cls(
+            parent,
+            tuple(m.id for m in messages),
+            content_digest(messages),
+            backend.get_name(),
+            model or backend.default_model,
+        )
+
+    async def freeze(self, client: Any, batch: str) -> dict[str, Any]:
+        snapshot_id = await client.fork_session(
+            self.session,
+            message_ids=list(self.message_ids),
+            new_name=f"swarm-{batch}-history",
+            include_context_items=False,
+            system_message="",
+        )
+        snapshot = await client.get_session(snapshot_id)
+        if content_digest(conversation(snapshot)) != self.digest or snapshot.context_items:
+            await client.delete_session(snapshot_id)
+            raise ValueError("The settled parent prefix changed before swarm admission")
+        return {
+            "session_id": snapshot_id,
+            "digest": self.digest,
+            "messages": len(self.message_ids),
+            "provider": self.provider,
+            "model": self.model,
+        }
+
+
+async def fork_worker(client: Any, history: dict[str, Any], name: str, instruction: str) -> str:
+    """Verify the copied bytes before a child can make its first provider request."""
+    child_id = await client.fork_session(
+        history["session_id"],
+        new_name=name,
+        system_message=instruction,
+        include_context_items=False,
+    )
+    saved = await client.get_session(child_id)
+    systems = [m.content for m in saved.messages if m.role == "system"]
+    messages = conversation(saved)
+    if (
+        systems != [instruction]
+        or saved.context_items
+        or len(messages) != history["messages"]
+        or content_digest(messages) != history["digest"]
+    ):
+        await client.delete_session(child_id)
+        raise ValueError("Forked worker history differs from the admitted snapshot")
+    return child_id

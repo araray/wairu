@@ -621,6 +621,8 @@ class REPLSession:
                 }
                 if attachments is not None:
                     run_kwargs["attachments"] = attachments
+                if self._swarm is not None and self._swarm.enabled and self._swarm.allow_fork:
+                    await self._swarm.prepare_parent_turn(run_kwargs["provider"], run_kwargs["model"])
                 turn = await self._tool_dispatcher.run_turn(
                     message, system_prompt, **run_kwargs
                 )

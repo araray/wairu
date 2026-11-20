@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
 if TYPE_CHECKING:
@@ -51,6 +52,9 @@ class LocalSwarm:
         self.plugin = plugin
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
+        self.allow_fork = False
+        self._history: ParentHistory | None = None
+        self._history_error = "No completed parent history was captured for this turn"
         self._running = False
         self._tool = ToolDefinition(
             name="agent_swarm",
@@ -84,8 +88,27 @@ class LocalSwarm:
     def enabled(self) -> bool:
         return self._enabled_for is not None and self._enabled_for == self.dispatcher.session_id
 
-    def set_enabled(self, enabled: bool) -> None:
+    def set_enabled(self, enabled: bool, *, allow_fork: bool = False) -> None:
         self._enabled_for = self.dispatcher.session_id if enabled else None
+        self.allow_fork = enabled and allow_fork
+        self._history = None
+        properties = self._tool.parameters["properties"]
+        if self.allow_fork:
+            properties["fork"] = {
+                "type": "boolean",
+                "description": "Give each worker a private copy of the completed conversation before this turn.",
+            }
+        else:
+            properties.pop("fork", None)
+
+    async def prepare_parent_turn(self, provider: str | None, model: str | None) -> None:
+        """Capture the cursor before the parent model can append the swarm request itself."""
+        self._history = None
+        if self.enabled and self.allow_fork:
+            try:
+                self._history = await self.plugin.capture_parent_history(provider, model)
+            except Exception as exc:
+                self._history_error = f"Cannot fork this parent turn: {exc}"
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
         return [self._tool] if self.enabled else []
@@ -102,13 +125,21 @@ class LocalSwarm:
             return "A swarm is already running in this session."
         return None
 
-    async def run(self, description: str, prompt_template: str, items: list[str]) -> dict[str, Any]:
+    async def run(
+        self, description: str, prompt_template: str, items: list[str], fork: bool = False
+    ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
         try:
             prompts = expand_swarm_prompts(description, prompt_template, items)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        if type(fork) is not bool:
+            return {"ok": False, "error": "fork must be a boolean"}
+        if fork and not self.allow_fork:
+            return {"ok": False, "error": "Enable parent history with /swarm on --fork"}
+        if fork and (not self._history or self._history.session != self.dispatcher.session_id):
+            return {"ok": False, "error": self._history_error}
         self._running = True
         try:
             receipt = SwarmReceipts(
@@ -116,6 +147,12 @@ class LocalSwarm:
             )
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                history = None
+                if fork:
+                    try:
+                        history = await self.plugin.freeze_parent_history(self._history, receipt.id)
+                    except Exception as exc:
+                        return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
                 await receipt.record(
                     "open",
                     "batch.opened",
@@ -126,10 +163,17 @@ class LocalSwarm:
                         "items": items,
                         "prompt_template": prompt_template,
                         "policy": policy,
+                        **({"fork": history} if history else {}),
                     },
                 )
                 return await self._launch(
-                    receipt, description, items, prompts, scoped, list(range(1, len(items) + 1))
+                    receipt,
+                    description,
+                    items,
+                    prompts,
+                    scoped,
+                    list(range(1, len(items) + 1)),
+                    history=history,
                 )
         finally:
             self._running = False
@@ -158,6 +202,8 @@ class LocalSwarm:
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
                     )
+                if manifest.get("fork") and not self.allow_fork:
+                    raise ValueError("Enable /swarm on --fork to reuse this batch's parent history")
                 eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
                 selected = [m for m in roster["members"] if m["state"] in eligible]
                 if not selected:
@@ -185,6 +231,7 @@ class LocalSwarm:
                     scoped,
                     ordinals,
                     has_unknown=has_unknown,
+                    history=manifest.get("fork"),
                 )
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -201,6 +248,7 @@ class LocalSwarm:
         ordinals: list[int],
         *,
         has_unknown: bool = False,
+        history: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         state = "failed"
 
@@ -210,7 +258,12 @@ class LocalSwarm:
         try:
             result = await asyncio.wait_for(
                 self.plugin.review_items(
-                    description, items, prompts, observe_member=member_event, scoped=scoped
+                    description,
+                    items,
+                    prompts,
+                    observe_member=member_event,
+                    scoped=scoped,
+                    **({"history": history} if history else {}),
                 ),
                 timeout=7200,
             )

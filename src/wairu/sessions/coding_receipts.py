@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,11 +18,6 @@ class UnsettledTurn(ValueError):
     def __init__(self, state: str, detail: str) -> None:
         self.state = state
         super().__init__(detail)
-
-
-def contract_digest(contract: dict[str, Any]) -> str:
-    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def local_edit(definition: Any) -> bool:

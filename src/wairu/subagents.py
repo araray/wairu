@@ -347,6 +347,7 @@ class SubagentRunner:
         on_activity: Optional[ChildActivityCallback] = None,
         max_tool_rounds: int = 6,
         coding_loop: bool = False,
+        history: dict[str, Any] | None = None,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
     ) -> None:
@@ -369,6 +370,7 @@ class SubagentRunner:
         self._parent_usage_tally = parent_usage_tally
         self._on_activity = on_activity
         self._coding_loop = coding_loop
+        self._fork_history = history
         self._max_tool_rounds = max(1, int(max_tool_rounds))
         self._system_prompt = system_prompt if system_prompt is not None else subagent_system_prompt()
         self._continuation = continuation if continuation is not None else subagent_continuation()
@@ -404,8 +406,14 @@ class SubagentRunner:
             return
 
         child_session_id = f"{self._parent_session_id}-sub{self._child_index}-{uuid.uuid4().hex[:8]}"
+        if self._fork_history is None:
+            await self._ensure_session(child_session_id)
+        else:
+            from wairu.sessions.swarm_history import fork_worker
+            child_session_id = await fork_worker(
+                self._llmcore, self._fork_history, child_session_id, self._system_prompt
+            )
         result.session_id = child_session_id
-        await self._ensure_session(child_session_id)
 
         source = ScopedToolSource(self._tool_entries)
         dispatcher = ToolDispatcher(
@@ -506,7 +514,10 @@ class SubagentRunner:
 
     def _initial_message(self, description: str) -> str:
         """Frame the delegated task as the worker's first user message."""
-        return f"Task: {str(description).strip()}"
+        task = f"Task: {str(description).strip()}"
+        if self._fork_history is not None:
+            return f"The preceding conversation is reference material from your parent. Work independently on this assignment.\n\n{task}"
+        return task
 
     def _fold_usage(self, dispatcher: ToolDispatcher, result: SubagentResult) -> None:
         """Record the worker's usage on the result and into the parent tally."""

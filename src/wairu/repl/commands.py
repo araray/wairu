@@ -829,7 +829,7 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on|off|status or /swarm resume BATCH_ID [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork]|off|status or /swarm resume BATCH_ID [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -844,13 +844,15 @@ class REPLCommandHandler:
             else:
                 result = await swarm.resume(tokens[1], retry_unknown=len(tokens) == 3)
                 console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
-        elif choice not in ("", "status", "on", "off"):
-            console.print("Usage: /swarm [on|off|status]", markup=False)
-        elif choice == "on" and self.session.active_engine != "lite":
+        elif choice not in ("", "status", "on", "on --fork", "off"):
+            console.print("Usage: /swarm on [--fork] | off | status", markup=False)
+        elif choice.startswith("on") and self.session.active_engine != "lite":
             console.print("Local review workers require /engine lite.")
         else:
-            if choice in ("on", "off"):
-                swarm.set_enabled(choice == "on")
+            if choice in ("on", "on --fork", "off"):
+                swarm.set_enabled(choice != "off", allow_fork=choice == "on --fork")
+            if swarm.enabled and swarm.allow_fork:
+                console.print("Parent-history forks are enabled for this session.")
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 

@@ -17,6 +17,11 @@ from typing import Any
 _VERSION = 1
 
 
+def contract_digest(contract: dict[str, Any]) -> str:
+    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 class JournalConflict(ValueError):
     """The command ID has a different meaning or the stream changed."""
 

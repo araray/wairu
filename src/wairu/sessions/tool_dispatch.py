@@ -56,7 +56,6 @@ from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     UnsettledTurn,
-    contract_digest,
     local_edit,
     reconcile_edit,
 )
@@ -68,6 +67,7 @@ from wairu.sessions.context_window import (
     elision_marker,
 )
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.mutation_preview import (
     MutationPreview,
     compute_mutation_preview,
@@ -1056,6 +1056,11 @@ class ToolDispatcher:
         this id.
         """
         return self._session_id
+
+    @property
+    def persists_history(self) -> bool:
+        """Whether completed turns are saved as llmcore session messages."""
+        return self._context_window is None
 
     @property
     def system_message_sent(self) -> bool:

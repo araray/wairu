@@ -282,7 +282,24 @@ class SubagentsPlugin(WairuPlugin):
 
         return self._runner_from_scope(scoped, self._resolve_iterations(max_iterations))
 
-    def _runner_from_scope(self, scoped: list, child_iters: int) -> SubagentRunner:
+    async def capture_parent_history(self, provider: str | None, model: str | None):
+        from wairu.sessions.swarm_history import ParentHistory
+
+        if not self._parent_dispatcher.persists_history:
+            raise ValueError("Parent-history forks require persisted llmcore session history")
+        return await ParentHistory.capture(
+            self._llmcore,
+            self._parent_dispatcher.session_id,
+            provider or self._provider,
+            model or self._model,
+        )
+
+    async def freeze_parent_history(self, history, batch: str) -> dict[str, Any]:
+        return await history.freeze(self._llmcore, batch)
+
+    def _runner_from_scope(
+        self, scoped: list, child_iters: int, history: dict[str, Any] | None = None
+    ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
             self._llmcore,
@@ -291,8 +308,9 @@ class SubagentsPlugin(WairuPlugin):
             coding_loop=getattr(self._parent_dispatcher, "coding_loop", False) is True,
             max_iterations=child_iters,
             max_cost=self._max_cost,
-            provider=self._provider,
-            model=self._model,
+            history=history,
+            provider=history["provider"] if history else self._provider,
+            model=history["model"] if history else self._model,
             child_index=self._child_counter,
             escalation_manager=self._escalation_manager,
             parent_usage_tally=getattr(self._parent_dispatcher, "usage_tally", None),
@@ -309,30 +327,45 @@ class SubagentsPlugin(WairuPlugin):
         readers = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
         scoped = scope_tool_entries(
             [
-                (td, source) for td, source in entries
-                if source is None and td.name in readers
+                (td, source)
+                for td, source in entries
+                if source is None
+                and td.name in readers
                 and isinstance(getattr(td.handler, "__self__", None), (FilesPlugin, ShellPlugin))
             ],
             allow_default=self._allow_tools,
             persona_allow=parent.tool_allowlist,
         )
         policy = {
-            "readers": {td.name: sorted(str(Path(root).expanduser().resolve())
-                                        for root in td.handler.__self__.allowed_dirs)
-                        for td, _ in scoped},
-            "provider": self._provider, "model": self._model, "iterations": self._max_iterations,
-            "cost_limit": self._max_cost, "parallel": self._max_parallel,
+            "readers": {
+                td.name: sorted(
+                    str(Path(root).expanduser().resolve())
+                    for root in td.handler.__self__.allowed_dirs
+                )
+                for td, _ in scoped
+            },
+            "provider": self._provider,
+            "model": self._model,
+            "iterations": self._max_iterations,
+            "cost_limit": self._max_cost,
+            "parallel": self._max_parallel,
         }
         return scoped, policy
 
     async def review_items(
-        self, description: str, items: list[str], prompts: list[str], *, scoped: list,
+        self,
+        description: str,
+        items: list[str],
+        prompts: list[str],
+        *,
+        scoped: list,
         observe_member: MemberObserver | None = None,
+        history: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
-        runners = [self._runner_from_scope(scoped, self._max_iterations) for _ in items]
+        runners = [self._runner_from_scope(scoped, self._max_iterations, history) for _ in items]
         results = await run_subagents_parallel(
             runners, prompts, max_parallel=self._max_parallel, observe_member=observe_member
         )
