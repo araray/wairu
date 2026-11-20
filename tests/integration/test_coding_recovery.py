@@ -18,12 +18,15 @@ from wairu.sessions.journal import SessionJournal
 PROMPT = "Read the file, update the value, and run the verifier."
 
 
-def invoke_host(workspace, flags, crash, reached, result):
+def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
 
     from wairu.cli.main import app
     from wairu.sessions import tool_dispatch
+
+    if legacy_feedback:
+        tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
 
     os.chdir(workspace)
     os.environ["HOME"] = str(workspace)
@@ -138,10 +141,12 @@ def workspace(tmp_path):
     return tmp_path
 
 
-def run_host(workspace, flags, *, crash=None):
+def run_host(workspace, flags, *, crash=None, legacy_feedback=False):
     context = multiprocessing.get_context("spawn")
     reached, result = context.Event(), context.Queue()
-    child = context.Process(target=invoke_host, args=(workspace, flags, crash, reached, result))
+    child = context.Process(
+        target=invoke_host, args=(workspace, flags, crash, reached, result, legacy_feedback)
+    )
     child.start()
     try:
         if crash:
@@ -166,8 +171,8 @@ def run_host(workspace, flags, *, crash=None):
         result.close()
 
 
-def interrupted(workspace, name):
-    run_host(workspace, ["--record-turn", "-p", PROMPT], crash=name)
+def interrupted(workspace, name, *, legacy_feedback=False):
+    run_host(workspace, ["--record-turn", "-p", PROMPT], crash=name, legacy_feedback=legacy_feedback)
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     (stream,) = journal.streams(str(workspace), "coding")
     turn = CodingReceipts(journal, str(workspace), stream["id"])
@@ -176,8 +181,9 @@ def interrupted(workspace, name):
     return turn
 
 
-def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace):
-    turn = interrupted(workspace, "patch_file")
+@pytest.mark.parametrize("legacy_feedback", [False, True])
+def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, legacy_feedback):
+    turn = interrupted(workspace, "patch_file", legacy_feedback=legacy_feedback)
     assert turn.status()["calls"][-1]["state"] == "started"
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert not (workspace / "checks").exists()
@@ -257,10 +263,16 @@ def test_unknown_effects_do_not_repeat(workspace, crash, state):
 
 
 def test_changed_authority_and_modified_history_stop_before_pending_verifier(workspace):
+    import inspect
+    from llmcore.api import LLMCore
+
     turn = interrupted(workspace, "patch_file")
     flags = ["--resume-turn", turn.id]
     code, payload, _ = run_host(workspace, [*flags, "--permission-mode", "deny-all"])
     assert (code, payload["state"]) == (1, "contract_changed")
+    if "retain_tool_requests" in inspect.signature(LLMCore.chat).parameters:
+        code, payload, _ = run_host(workspace, flags, legacy_feedback=True)
+        assert (code, payload["state"]) == (1, "contract_changed")
     (session_file,) = (workspace / "sessions").rglob(f"headless-{turn.id}.json")
     history = json.loads(session_file.read_text())
     history["messages"][0]["content"] = "externally replaced history"

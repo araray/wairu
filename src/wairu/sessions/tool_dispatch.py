@@ -1317,30 +1317,32 @@ class ToolDispatcher:
         if receipts:
             receipts.check_pending()
             active_provider = self._llmcore.get_provider(provider or self._provider)
-            runtime_digest = contract_digest(
-                {
-                    "provider": active_provider.get_name(),
-                    "model": model or self._model or active_provider.default_model,
-                    "native_feedback": self._tool_role_supported(),
-                    "system": system_prompt,
-                    "continuation": self._continuation,
-                    "round_limit": max_tool_rounds,
-                    "exclusive": sorted(exclusive),
-                    "tools": sorted(
-                        [
-                            (td.name, td.parameters, str(td.risk_level), td.requires_approval)
-                            for td in advertised
-                        ],
-                        key=lambda t: t[0],
-                    ),
-                }
-            )
+            runtime = {
+                "provider": active_provider.get_name(),
+                "model": model or self._model or active_provider.default_model,
+                "native_feedback": self._tool_role_supported(),
+                "system": system_prompt,
+                "continuation": self._continuation,
+                "round_limit": max_tool_rounds,
+                "exclusive": sorted(exclusive),
+                "tools": sorted(
+                    [
+                        (td.name, td.parameters, str(td.risk_level), td.requires_approval)
+                        for td in advertised
+                    ],
+                    key=lambda t: t[0],
+                ),
+            }
+            legacy_digest = contract_digest(runtime)
+            if self._retains_tool_requests():
+                runtime["retain_tool_requests"] = True
+            runtime_digest = contract_digest(runtime)
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
-                if cached["runtime"] != runtime_digest:
+                if cached["runtime"] not in (runtime_digest, legacy_digest):
                     raise UnsettledTurn(
-                        "contract_changed", "The coding tool catalog or prompt changed"
+                        "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                     )
                 if cached["calls"]:
                     if await self._history_digest() != cached["history"]:
@@ -1983,6 +1985,15 @@ class ToolDispatcher:
             )
         return self._tool_role_support_cache
 
+    def _retains_tool_requests(self) -> bool:
+        if not self._tool_role_supported():
+            return False
+        chat = self._llmcore.chat
+        with_usage = getattr(self._llmcore, "chat_with_usage", None)
+        return _accepts_kwarg(chat, "retain_tool_requests") and (
+            with_usage is None or _accepts_kwarg(with_usage, "retain_tool_requests")
+        )
+
     def _detect_tool_role_support(self) -> bool:
         """One-shot probe of the llmcore backend for R-2 support."""
         try:
@@ -2233,6 +2244,8 @@ class ToolDispatcher:
             kwargs["explicitly_staged_items"] = staged
         if extra_messages is not None:
             kwargs["extra_messages"] = extra_messages
+        if (tools or extra_messages) and self._retains_tool_requests():
+            kwargs["retain_tool_requests"] = True
 
         if self._recorder is not None:
             with self._recorder.attempt(len(tools or []), len(extra_messages or []), len(staged or [])):

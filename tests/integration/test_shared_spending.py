@@ -904,6 +904,7 @@ async def test_followup_with_reused_wire_id_receives_both_file_revisions(pinned_
             assert len(indices) == 2
             for index, revision in zip(indices, ["first_revision = 11", "second_revision = 29"]):
                 request, reply = messages[index - 1], messages[index]
+                assert messages[index - 2]["role"] == "user"
                 assert request["role"] == "assistant"
                 assert [c["id"] for c in request["tool_calls"]] == [reply["tool_call_id"]] == ["read"]
                 assert revision in reply["content"]
