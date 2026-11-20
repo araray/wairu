@@ -1075,14 +1075,20 @@ async def test_steered_call_denied_before_transport_retries_from_its_saved_file(
         await client.close()
 
 
-@pytest.mark.parametrize("sender_interrupted", [False, True], ids=["settled", "sender-interrupted"])
+@pytest.mark.parametrize(
+    ("sender_interrupted", "reuse_wire_id"), [(False, False), (True, False), (False, True)],
+    ids=["settled", "sender-interrupted", "reused-wire-id"],
+)
 async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
-    pinned_routes, monkeypatch, sender_interrupted
+    pinned_routes, monkeypatch, sender_interrupted, reuse_wire_id
 ):
     from llmcore.api import LLMCore
+    from llmcore.usage import ChatUsage
 
     if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:
         pytest.skip("requires llmcore feedback forks")
+    if reuse_wire_id and "assistant_message_id" not in ChatUsage.__dataclass_fields__:
+        pytest.skip("requires a call-local assistant message ID")
     config, calls = pinned_routes
     (config.parent / "example.py").write_text("old schema has no revision column\n")
     budget = create("0.0002")
@@ -1098,7 +1104,8 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
 
     def native(name, arguments):
         return {"role": "assistant", "content": None, "tool_calls": [{
-            "id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}
+            "id": "first" if reuse_wire_id else name, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)}
         }]}
 
     async def respond(payload, default):
@@ -1117,6 +1124,12 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
             if len(results) == 1:
                 return native("send_peer_message", {"member": 1, "generation": 1, "text": peer_text})
             assert "peer:" in results[-1]["content"], results[-1]
+            if reuse_wire_id:
+                assert [r["tool_call_id"] for r in results] == ["first", "first"]
+                native_calls = [m["tool_calls"][0] for m in messages if m.get("tool_calls")]
+                assert [(c["id"], c["function"]["name"]) for c in native_calls] == [
+                    ("first", "read_file_lines"), ("first", "send_peer_message")
+                ]
             accepted.set()
         return default
 

@@ -109,6 +109,15 @@ or a model request without a response receipt stops recovery with a nonzero exit
 Inspect `last_recovery_block` with `turn show`. Resuming a closed turn prints the
 saved answer, including the original token and tool summaries.
 
+In a new recording, `turn show` includes a zero-based `step` beside each
+provider call `id`. For example, a read at step 0 and an edit at step 1 may
+both be named `call_0` by the provider. Each has its own result, and the edit
+needs its own approval. This requires an llmcore completion receipt that
+identifies the saved assistant message. Without that evidence Wairu rejects a
+repeated ID. Two calls with the same ID in one response are always rejected
+by the coding loop before either runs. This build also reads and resumes older
+version 1 recordings under their original ID rules.
+
 The private SQLite journal lives under `~/.local/share/wairu/journal`. The llmcore
 session store must also persist the conversation across processes. Use
 `wairu turn show TURN_ID --events` to read the complete local event payloads,
