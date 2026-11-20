@@ -56,6 +56,16 @@ async def test_compare_approved_postimage_and_preserve_partial_failure(
         reconcile_edit(
             call, SimpleNamespace(name=name, handler=lambda: None, execution_target="remote"), proof
         )
+
+    class CustomPlugin(plugin):
+        pass
+
+    # An extension can inherit this method and customize how its owner resolves paths.
+    derived = CustomPlugin({"allowed_dirs": [str(root)]})
+    await derived.initialize()
+    inherited = next(t for t in derived.get_tools() if t.name == name)
+    with pytest.raises(UnsettledTurn):
+        reconcile_edit(call, inherited, proof)
     outside = tmp_path / "other"
     target.rename(outside)
     target.symlink_to(outside)

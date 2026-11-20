@@ -25,16 +25,13 @@ def local_edit(definition: Any) -> bool:
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
 
-    function = {
-        "patch_file": FilesPlugin.patch_file,
-        "edit_file": FilesPlugin.edit_file,
-        "write_file": ShellPlugin.write_file,
-    }
+    builtin = {"patch_file": FilesPlugin, "edit_file": FilesPlugin, "write_file": ShellPlugin}
+    owner = builtin.get(getattr(definition, "name", None))
     handler = getattr(definition, "handler", None)
     return (
-        definition is not None
-        and definition.name in function
-        and getattr(handler, "__func__", None) is function[definition.name]
+        owner is not None
+        and type(getattr(handler, "__self__", None)) is owner
+        and handler.__func__ is getattr(owner, definition.name)
         and getattr(definition, "execution_target", None) != "remote"
     )
 
