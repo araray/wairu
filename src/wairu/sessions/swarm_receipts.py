@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import member_stops
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -19,8 +21,17 @@ class SwarmReceipts(JournalWriter):
         self.generation = 1
 
     async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
+        claim = None
+        if kind == "batch.opened" and body.get("version") == 3:
+            sources = continuation_records(body)
+
+            claim = partial(claim_sources, destination=self.id, workspace=self.workspace, parent=self.parent, sources=sources)
+
         await super().record(
-            f"{self.generation}:{command}", kind, {**body, "generation": self.generation}
+            f"{self.generation}:{command}",
+            kind,
+            {**body, "generation": self.generation},
+            before_insert=claim,
         )
 
     async def member_event(self, ordinal: int, result: SubagentResult | None) -> None:
@@ -45,9 +56,24 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
         for i, item in enumerate(opened["items"], 1)
     ]
+    links = successors(journal, batch, workspace)
+    sources = continuation_records(opened)
+    for member in members:
+        pos = member["ordinal"]
+        member["agent_id"] = member["id"]
+        if pos in links:
+            member["continued_as"] = links[pos]
+        if pos <= len(sources):
+            source = sources[pos - 1]
+            member.update(
+                agent_id=source["agent_id"],
+                source_id=source["source_id"],
+                source_generation=source["generation"],
+            )
     if routes:
         for member, route in zip(members, routes, strict=True):
-            member["requested_route"] = route.record()
+            if route is not None:
+                member["requested_route"] = route.record()
     state = "open"
     generation = 1
     controls = opened.get("member_control")

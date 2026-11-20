@@ -51,28 +51,38 @@ class MemberRoute:
         }
 
 
-def manifest_routes(opened: dict) -> list[MemberRoute]:
+def manifest_routes(opened: dict) -> list[MemberRoute | None]:
     version = opened.get("version")
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("Unsupported swarm receipt version")
     if version == 1 and "member_routes" not in opened:
         return []
     records = opened.get("member_routes")
     if (
-        version != 2
+        version not in (2, 3)
         or not isinstance(records, list)
         or not isinstance(opened.get("items"), list)
         or len(records) != len(opened["items"])
         or not records
     ):
         raise ValueError("Invalid swarm route manifest")
-    if any(
-        not isinstance(record, dict)
-        or set(record) not in ({"grant", "provider"}, {"grant", "provider", "instance"})
-        for record in records
-    ):
-        raise ValueError("Invalid swarm member route record")
-    routes = [MemberRoute(**record) for record in records]
+    routes = []
+    from wairu.sessions.swarm_continuations import continuation_records
+
+    continuing = len(continuation_records(opened))
+    for pos, record in enumerate(records):
+        if version == 3 and pos >= continuing and record is None:
+            routes.append(None)
+        elif isinstance(record, dict) and set(record) in (
+            {"grant", "provider"},
+            {"grant", "provider", "instance"},
+        ):
+            route = MemberRoute(**record)
+            if pos < continuing and not route.instance:
+                raise ValueError("A continuing worker requires its original configured instance")
+            routes.append(route)
+        else:
+            raise ValueError("Invalid swarm member route record")
     if "fork" in opened:
         history = opened["fork"]
         first = routes[0]
@@ -90,9 +100,11 @@ def manifest_routes(opened: dict) -> list[MemberRoute]:
 class RoutedWorkerSlots:
     """Prefer the least represented waiting route whenever a worker slot opens."""
 
-    def __init__(self, routes: list[MemberRoute], limit: int):
+    def __init__(self, routes: list[MemberRoute | None], limit: int):
         self.limit = limit
-        self.pending = {i: (r.instance or r.provider, r.model) for i, r in enumerate(routes, 1)}
+        self.pending = {
+            i: (r.instance or r.provider, r.model) if r else None for i, r in enumerate(routes, 1)
+        }
         self.active = Counter()
         self.changed = asyncio.Condition()
 

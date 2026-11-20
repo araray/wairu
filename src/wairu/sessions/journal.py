@@ -8,7 +8,7 @@ import json
 import os
 import sqlite3
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +86,7 @@ class SessionJournal:
         command: str,
         kind: str,
         body: dict[str, Any],
+        before_insert: Callable[[sqlite3.Connection], None] | None = None,
     ) -> int:
         """Atomically admit, fence and persist a command or return its original sequence."""
         payload = json.dumps(
@@ -120,6 +121,8 @@ class SessionJournal:
                     return receipt["seq"]
             if tail != expected_tail:
                 raise JournalConflict("Stale journal revision")
+            if before_insert is not None:
+                before_insert(db)
             seq = tail + 1
             db.execute(
                 "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -226,7 +229,10 @@ class JournalWriter:
                 raise
             yield
 
-    async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
+    async def record(
+        self, command: str, kind: str, body: dict[str, Any], *,
+        before_insert: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> None:
         async with self._lock:
             write = asyncio.create_task(
                 asyncio.to_thread(
@@ -239,6 +245,7 @@ class JournalWriter:
                     command=command,
                     kind=kind,
                     body=body,
+                    **({"before_insert": before_insert} if before_insert else {}),
                 )
             )
             try:
