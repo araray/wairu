@@ -75,6 +75,7 @@ from wairu.sessions.mutation_preview import (
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
+from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.usage import UsageTally
 
 logger = logging.getLogger(__name__)
@@ -946,8 +947,10 @@ class ToolDispatcher:
         continuation_instruction: Optional[str] = None,
         rune_catalog: Optional[Any] = None,
         spend_guard: BudgetGuard | None = None,
+        request_schedule: MemberSchedule | None = None,
     ) -> None:
         self._spend_guard = spend_guard
+        self._request_schedule = request_schedule
         if spend_guard is not None:
             require_guarded_chat(llmcore)
         self.coding_loop = coding_loop
@@ -2162,7 +2165,10 @@ class ToolDispatcher:
                 extra_messages=extra_messages,
             )
 
-        response = await retry_call(_do_chat, policy=self._retry_policy)
+        response = await retry_call(
+            _do_chat, policy=self._retry_policy,
+            delay_managed=self._request_schedule.handles_retry_delay if self._request_schedule else None,
+        )
         self._system_message_sent = True
         return response
 
@@ -2234,8 +2240,12 @@ class ToolDispatcher:
 
     async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
         self._last_response_streamed = False
-        if self._spend_guard is not None:
-            result = await self._llmcore.chat_with_usage(**kwargs, spend_guard=self._spend_guard)
+        if self._request_schedule is not None or self._spend_guard is not None:
+            if self._request_schedule is not None:
+                kwargs["request_schedule"] = self._request_schedule
+            if self._spend_guard is not None:
+                kwargs["spend_guard"] = self._spend_guard
+            result = await self._llmcore.chat_with_usage(**kwargs)
             if not isinstance(result, tuple) or len(result) != 2:
                 from llmcore.routing.reservations import SpendUnconfirmed
                 raise SpendUnconfirmed("Guarded transport returned no usage envelope")
@@ -2502,7 +2512,10 @@ class ToolDispatcher:
                 extra_messages=extra_messages,
             )
 
-        response = await retry_call(_do_chat, policy=self._retry_policy)
+        response = await retry_call(
+            _do_chat, policy=self._retry_policy,
+            delay_managed=self._request_schedule.handles_retry_delay if self._request_schedule else None,
+        )
         self._record_turn(
             window_record_text if window_record_text is not None else message,
             str(response) if response else "",

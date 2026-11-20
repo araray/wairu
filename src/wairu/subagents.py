@@ -55,7 +55,9 @@ from wairu.sessions.signals import (
 from wairu.sessions.signals import (
     token_regex as _token_regex,
 )
+from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.spending import BudgetGuard
+from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 logger = logging.getLogger(__name__)
@@ -354,10 +356,12 @@ class SubagentRunner:
         coding_loop: bool = False,
         history: dict[str, Any] | None = None,
         spend_guard: BudgetGuard | None = None,
+        request_schedule: MemberSchedule | None = None,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
+        self._request_schedule = request_schedule
         self._spend_guard = spend_guard
         self._parent_session_id = str(parent_session_id)
         # Defense in depth: even if a caller passed unscoped entries, strip the
@@ -431,6 +435,7 @@ class SubagentRunner:
             model=self._model,
             sources=[source],
             spend_guard=self._spend_guard,
+            request_schedule=self._request_schedule,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=None,
@@ -477,6 +482,11 @@ class SubagentRunner:
                 result.error = str(e)
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
                     result.error = f"{status}: {e}"
+                    break
+                if self._request_schedule and (
+                    isinstance(e, ScheduleDeadline) or classify(e) == ErrorClass.RATE_LIMIT
+                    or getattr(e, "retryable", None) is False
+                ):
                     break
                 logger.debug("Subagent %s turn error: %s", self._child_index, e)
                 continue

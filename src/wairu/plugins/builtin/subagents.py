@@ -41,6 +41,7 @@ from typing import Any, ClassVar, Optional
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.spending import BudgetGuard
+from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.subagents import (
     MemberObserver,
     SubagentRunner,
@@ -301,6 +302,7 @@ class SubagentsPlugin(WairuPlugin):
     def _runner_from_scope(
         self, scoped: list, child_iters: int, history: dict[str, Any] | None = None,
         spend_guard: BudgetGuard | None = None,
+        request_schedule: MemberSchedule | None = None,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -312,6 +314,7 @@ class SubagentsPlugin(WairuPlugin):
             max_cost=self._max_cost,
             history=history,
             spend_guard=spend_guard,
+            request_schedule=request_schedule,
             provider=history["provider"] if history else self._provider,
             model=history["model"] if history else self._model,
             child_index=self._child_counter,
@@ -319,6 +322,14 @@ class SubagentsPlugin(WairuPlugin):
             parent_usage_tally=getattr(self._parent_dispatcher, "usage_tally", None),
             on_activity=self._on_child_activity,
         )
+
+    def supports_request_scheduling(self) -> bool:
+        import inspect
+        for name in ("chat", "chat_with_usage"):
+            call = getattr(self._llmcore, name, None)
+            if not callable(call) or "request_schedule" not in inspect.signature(call).parameters:
+                return False
+        return True
 
     def review_scope(self) -> tuple[list, dict[str, Any]]:
         """Capture the concrete readers, roots and budgets for this admission."""
@@ -365,13 +376,16 @@ class SubagentsPlugin(WairuPlugin):
         observe_member: MemberObserver | None = None,
         history: dict[str, Any] | None = None,
         spend_guards: list[BudgetGuard] | None = None,
+        request_schedules: list[MemberSchedule] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
-            self._runner_from_scope(scoped, self._max_iterations, history, guard)
-            for _, guard in zip(items, spend_guards if spend_guards is not None else [None] * len(items), strict=True)
+            self._runner_from_scope(scoped, self._max_iterations, history, guard, schedule)
+            for _, guard, schedule in zip(
+                items, spend_guards or [None] * len(items), request_schedules or [None] * len(items), strict=True
+            )
         ]
         results = await run_subagents_parallel(
             runners, prompts, max_parallel=self._max_parallel, observe_member=observe_member

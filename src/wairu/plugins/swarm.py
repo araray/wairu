@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -11,6 +13,7 @@ from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_history import ParentHistory
+from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
 if TYPE_CHECKING:
@@ -126,6 +129,13 @@ class LocalSwarm:
             counts = Counter(member["state"] for member in roster["members"])
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
+            for route in roster.get("routes", []):
+                wait = max(0, math.ceil(route["blocked_until"] - time.time()))
+                detail = f" · retry in {wait}s" if wait else ""
+                lines.append(
+                    f"{route['provider']}/{route['model']} · {route['active']} active, "
+                    f"{route['queued']} waiting · route limit {route['capacity']}{detail}"
+                )
         if budget_id:
             balance = await asyncio.to_thread(
                 BudgetLedger(self.journal, workspace).status, budget_id
@@ -186,6 +196,7 @@ class LocalSwarm:
             )
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                schedule = self._can_schedule()
                 history = None
                 if fork:
                     try:
@@ -197,6 +208,7 @@ class LocalSwarm:
                     "batch.opened",
                     {
                         "version": 1,
+                        **({"route_schedule": 1} if schedule else {}),
                         "session_id": receipt.parent,
                         "description": description,
                         "items": items,
@@ -214,6 +226,7 @@ class LocalSwarm:
                     scoped,
                     list(range(1, len(items) + 1)),
                     history=history,
+                    schedule=schedule,
                     budget_id=budget_id,
                 )
         finally:
@@ -242,6 +255,11 @@ class LocalSwarm:
                 if manifest.get("policy") != policy:
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
+                    )
+                schedule = manifest.get("route_schedule")
+                if schedule is not None and (schedule != 1 or not self._can_schedule()):
+                    raise ValueError(
+                        "This batch requires supported llmcore request scheduling to resume"
                     )
                 budget_id = manifest.get("budget_id")
                 if self.budget_id is not None and self.budget_id != budget_id:
@@ -279,12 +297,17 @@ class LocalSwarm:
                     ordinals,
                     has_unknown=has_unknown,
                     history=manifest.get("fork"),
+                    schedule=schedule == 1,
                     budget_id=budget_id,
                 )
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
         finally:
             self._running = False
+
+    def _can_schedule(self) -> bool:
+        check = getattr(self.plugin, "supports_request_scheduling", None)
+        return callable(check) and check() is True
 
     async def _launch(
         self,
@@ -296,6 +319,7 @@ class LocalSwarm:
         ordinals: list[int],
         *,
         has_unknown: bool = False,
+        schedule: bool = False,
         history: dict[str, Any] | None = None,
         budget_id: str | None = None,
     ) -> dict[str, Any]:
@@ -306,6 +330,15 @@ class LocalSwarm:
             await receipt.member_event(ordinals[position - 1], result)
 
         try:
+            schedules = None
+            if schedule:
+                scheduler = RouteScheduler(self.journal, receipt.workspace)
+                await asyncio.to_thread(scheduler.start_generation, receipt.id, receipt.generation)
+                deadline = time.time() + 7200
+                schedules = [
+                    scheduler.bind(receipt.id, receipt.generation, ordinal, deadline)
+                    for ordinal in ordinals
+                ]
             guards = None
             if budget_id:
                 ledger = BudgetLedger(self.journal, receipt.workspace)
@@ -324,6 +357,7 @@ class LocalSwarm:
                     prompts,
                     observe_member=member_event,
                     scoped=scoped,
+                    **({"request_schedules": schedules} if schedules else {}),
                     **({"spend_guards": guards} if guards else {}),
                     **({"history": history} if history else {}),
                 ),

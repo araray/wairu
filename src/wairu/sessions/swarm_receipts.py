@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.subagents import SubagentResult
 
 
@@ -74,6 +75,11 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         "description": opened["description"],
         **({"budget_id": opened["budget_id"]} if "budget_id" in opened else {}),
         **({"fork": opened["fork"]} if "fork" in opened else {}),
+        **(
+            {"routes": RouteScheduler(journal, workspace).snapshot(batch, generation)}
+            if opened.get("route_schedule") == 1
+            else {}
+        ),
         "state": state,
         "generation": generation,
         "through_seq": events[-1]["seq"],
