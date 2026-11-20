@@ -836,6 +836,11 @@ class REPLCommandHandler:
         choice = args.strip().lower()
         if swarm is None:
             console.print("Swarm unavailable. Initialize the lite session and its plugins.")
+        elif choice in ("", "status"):
+            try:
+                console.print(await swarm.status_text(), markup=False, highlight=False)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(f"Could not inspect swarm: {exc}", markup=False)
         elif choice.startswith("resume "):
             tokens = args.split()
             if len(tokens) not in (2, 3) or (len(tokens) == 3 and tokens[2] != "--retry-unknown"):
@@ -866,7 +871,7 @@ class REPLCommandHandler:
                     return True
             elif choice == "off":
                 swarm.set_enabled(False)
-            elif choice not in ("", "status"):
+            else:
                 console.print("Usage: /swarm on [--fork] [--budget ID] | off | status", markup=False)
                 return True
             if swarm.enabled and swarm.budget_id:

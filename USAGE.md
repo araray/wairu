@@ -193,7 +193,11 @@ model's full input window plus its enforced output allowance at the highest
 applicable card rates. A small prompt can therefore need a larger reservation
 than its eventual charge. Matching provider-reported counts settle the attempt
 at its pinned rates and release the unused allocation. `settled` measures
-card-priced usage; the provider's invoice can differ.
+card-priced usage. The provider's invoice can differ.
+
+While an AVUI turn is busy, enter `/swarm status` in the composer to read the
+active batch ID, generation, worker counts and available, held and settled
+amounts. A pending approval keeps its original decision ID. Each status command takes a fresh snapshot.
 
 Inspect `owner` to find the seat and round or the worker and generation.
 `started` after a process crash and `unknown` after an ambiguous reply both

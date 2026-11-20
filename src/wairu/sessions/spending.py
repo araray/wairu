@@ -31,6 +31,11 @@ def usd_limit(text: str) -> int:
         raise ValueError("Use a positive USD amount with at most nine fractional digits") from exc
 
 
+def format_usd(nanodollars: int) -> str:
+    whole, fraction = divmod(nanodollars, 10**9)
+    return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
+
+
 def require_guarded_chat(client: Any) -> None:
     for method in ("chat", "chat_with_usage"):
         call = getattr(client, method, None)

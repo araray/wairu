@@ -66,7 +66,12 @@ def _ballot(text: str, options: list[str]) -> dict[str, Any]:
 
 
 async def _consult(
-    llm: Any, seat: Seat, brief: str, system: str, options: list[str], seat_seconds: int,
+    llm: Any,
+    seat: Seat,
+    brief: str,
+    system: str,
+    options: list[str],
+    seat_seconds: int,
     guard: BudgetGuard | None = None,
 ) -> dict:
     record = {"seat": seat.name, "requested": seat.target, "resolved": None, "usage": None}
@@ -135,7 +140,9 @@ async def _round(
     if evidence is not None:
         material["review_evidence"] = evidence
     if budget_id:
-        ledger = BudgetLedger(writer.journal if writer else default_journal(), str(Path.cwd().resolve()))
+        ledger = BudgetLedger(
+            writer.journal if writer else default_journal(), str(Path.cwd().resolve())
+        )
         await asyncio.to_thread(ledger.status, budget_id)
         council_id = writer.id if writer else uuid.uuid4().hex
     if writer:
@@ -166,8 +173,12 @@ async def _round(
             async with limit:
                 guard = (
                     await asyncio.to_thread(
-                        ledger.bind, budget_id, f"council/{council_id}/round/{number}/seat/{seat.name}"
-                    ) if budget_id else None
+                        ledger.bind,
+                        budget_id,
+                        f"council/{council_id}/round/{number}/seat/{seat.name}",
+                    )
+                    if budget_id
+                    else None
                 )
                 record = await _consult(llm, seat, brief, system, options, seat_seconds, guard)
                 if writer:
@@ -297,7 +308,11 @@ def run(
     seat: list[str] = typer.Option(..., "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
     timeout: int = typer.Option(120, "--seat-timeout", min=1, help="Seconds per seat per round."),
-    budget: str | None = typer.Option(None, "--budget", help="Share an existing workspace spending limit across every seat and round."),
+    budget: str | None = typer.Option(
+        None,
+        "--budget",
+        help="Share an existing workspace spending limit across every seat and round.",
+    ),
     rounds: int = typer.Option(
         1,
         "--max-rounds",

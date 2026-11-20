@@ -49,6 +49,9 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
         await wait_for(lambda: "Earlier message" in backend.plain_text())
         await submit("parser.py")
         await wait_for(lambda: "/allow 1" in backend.plain_text())
+        await submit("/swarm status")
+        await wait_for(lambda: "Local swarm unavailable." in backend.plain_text())
+        assert not host.pending.done()
         await submit("/allow 99")
         await wait_for(lambda: not host.composer.submission_pending)
         assert not host.pending.done()
@@ -64,6 +67,67 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
         await run
     assert session.ui is None
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
+
+
+async def test_inspection_reports_durable_workers_and_funds_during_a_running_turn(
+    tmp_path, monkeypatch
+):
+    SpendQuote = pytest.importorskip("llmcore.routing.reservations").SpendQuote
+    from wairu.plugins.swarm import LocalSwarm
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.spending import BudgetLedger
+
+    monkeypatch.chdir(tmp_path)
+    admitted = asyncio.Event()
+
+    class Workers:
+        def review_scope(self):
+            return ["reader"], {}
+
+        async def review_items(self, *args, observe_member, spend_guards, **kwargs):
+            await observe_member(1, None)
+            await spend_guards[0].admit(
+                "request", SpendQuote("fixture", "review", "rev", 9, 1, 1, 1)
+            )
+            admitted.set()
+            await asyncio.Event().wait()
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            await self._swarm.run("Review", "Check {{item}}", ["alpha", "beta"])
+
+    backend = HeadlessBackend(HeadlessConfig(Size(110, 28)))
+    session = Session()
+    journal = SessionJournal(tmp_path / "journal")
+    ledger = BudgetLedger(journal, str(tmp_path))
+    budget_id = ledger.create(20, 1)
+    session._swarm = LocalSwarm(SimpleNamespace(session_id="parent"), Workers(), journal=journal)
+    session._swarm.set_enabled(True, budget_id=budget_id)
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+
+    async def submit(draft):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        await submit("Review both")
+        await asyncio.wait_for(admitted.wait(), timeout=4)
+        await submit("/swarm status")
+        await wait_for(lambda: "1 queued, 1 started" in backend.plain_text())
+        assert "$0.00000001 available" in backend.plain_text()
+        assert "$0.00000001 held" in backend.plain_text()
+        assert not host.turn.done()
+        await submit("/cancel")
+        await wait_for(lambda: host.turn.cancelled())
+        assert ledger.status(budget_id)["held"] == 10
+        [batch] = journal.streams(str(tmp_path), "swarm")
+        assert batch["id"] in backend.plain_text()
+    finally:
+        host.app.stop(reason="test complete")
+        await run
 
 
 def run_terminal_case(command, env, actions, *, cwd=None):

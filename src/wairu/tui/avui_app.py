@@ -42,6 +42,7 @@ class WairuAvui:
         self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(3)])
         self.app.set_root(self.root)
         self.turn: asyncio.Task | None = None
+        self.inspection: asyncio.Task | None = None
         self.pending: asyncio.Future[bool] | None = None
         self.decision_id = 0
         self.streaming_block: int | None = None
@@ -128,6 +129,9 @@ class WairuAvui:
                 done(False, "No matching pending decision")
                 return
             self.pending.set_result(command.startswith("/allow "))
+        elif command.split() == ["/swarm", "status"]:
+            if self.inspection is None or self.inspection.done():
+                self.inspection = asyncio.create_task(self._inspect_swarm())
         elif self.turn is not None and not self.turn.done():
             done(False, "Turn in progress")
             return
@@ -135,6 +139,18 @@ class WairuAvui:
             self._append(TranscriptRole.USER, draft)
             self.turn = asyncio.create_task(self._process(draft))
         done(True, "")
+
+    async def _inspect_swarm(self) -> None:
+        # Read receipts directly. Capturing the shared REPL console during a
+        # running turn could intercept other output or disturb a pending approval.
+        swarm = getattr(self.session, "_swarm", None)
+        try:
+            text = await swarm.status_text() if swarm else "Local swarm unavailable."
+            self._append(TranscriptRole.SYSTEM, text)
+        except Exception as exc:
+            self._append(
+                TranscriptRole.SYSTEM, f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED
+            )
 
     async def _process(self, draft: str) -> None:
         try:
@@ -172,4 +188,7 @@ class WairuAvui:
             if self.turn is not None:
                 self.turn.cancel()
                 await asyncio.gather(self.turn, return_exceptions=True)
+            if self.inspection is not None:
+                self.inspection.cancel()
+                await asyncio.gather(self.inspection, return_exceptions=True)
             self.session.attach_ui(None)

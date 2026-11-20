@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import SessionJournal, default_journal
-from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
@@ -58,6 +59,7 @@ class LocalSwarm:
         self._history: ParentHistory | None = None
         self._history_error = "No completed parent history was captured for this turn"
         self._running = False
+        self._active_batch: tuple[SwarmReceipts, str | None] | None = None
         self._tool = ToolDefinition(
             name="agent_swarm",
             description=(
@@ -90,7 +92,9 @@ class LocalSwarm:
     def enabled(self) -> bool:
         return self._enabled_for is not None and self._enabled_for == self.dispatcher.session_id
 
-    def set_enabled(self, enabled: bool, *, allow_fork: bool = False, budget_id: str | None = None) -> None:
+    def set_enabled(
+        self, enabled: bool, *, allow_fork: bool = False, budget_id: str | None = None
+    ) -> None:
         if enabled and budget_id is not None:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
         self.budget_id = budget_id if enabled else None
@@ -105,6 +109,35 @@ class LocalSwarm:
             }
         else:
             properties.pop("fork", None)
+
+    async def status_text(self) -> str:
+        """Snapshot the active batch and workspace ledger without taking the coordinator lease."""
+        if not self.enabled:
+            return "Local swarm off."
+        lines = ["Local swarm on."]
+        if self.allow_fork:
+            lines.append("Parent-history forks are enabled for this session.")
+        budget_id = self.budget_id
+        workspace = str(Path.cwd().resolve())
+        if self._active_batch is not None:
+            receipt, budget_id = self._active_batch
+            workspace = receipt.workspace
+            roster = await asyncio.to_thread(read_swarm, self.journal, workspace, receipt.id)
+            counts = Counter(member["state"] for member in roster["members"])
+            summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
+            lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
+        if budget_id:
+            balance = await asyncio.to_thread(
+                BudgetLedger(self.journal, workspace).status, budget_id
+            )
+            lines.append(f"Budget {budget_id}")
+            lines.append(
+                f"{format_usd(balance['available'])} available · "
+                f"{format_usd(balance['held'])} held · {format_usd(balance['settled'])} settled"
+            )
+            if balance["quote_breached"]:
+                lines.append("New admissions frozen after a provider overrun.")
+        return "\n".join(lines)
 
     async def prepare_parent_turn(self, provider: str | None, model: str | None) -> None:
         """Capture the cursor before the parent model can append the swarm request itself."""
@@ -267,6 +300,7 @@ class LocalSwarm:
         budget_id: str | None = None,
     ) -> dict[str, Any]:
         state = "failed"
+        self._active_batch = (receipt, budget_id)
 
         async def member_event(position, result):
             await receipt.member_event(ordinals[position - 1], result)
@@ -277,8 +311,9 @@ class LocalSwarm:
                 ledger = BudgetLedger(self.journal, receipt.workspace)
                 guards = [
                     await asyncio.to_thread(
-                        ledger.bind, budget_id,
-                        f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}"
+                        ledger.bind,
+                        budget_id,
+                        f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}",
                     )
                     for ordinal in ordinals
                 ]
@@ -317,4 +352,7 @@ class LocalSwarm:
             state = "cancelled"
             raise
         finally:
-            await receipt.record("close", "batch.closed", {"state": state})
+            try:
+                await receipt.record("close", "batch.closed", {"state": state})
+            finally:
+                self._active_batch = None
