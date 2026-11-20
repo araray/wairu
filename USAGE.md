@@ -527,6 +527,13 @@ each route’s tariff as well. A recorded memo keeps its preset after you edit o
 remove the TOML entry. The call count bounds council invocations. Transport
 attempts and charges are tracked by the spending ledger.
 
+For timings and outcomes, pass `--trace-file council.jsonl` and read it with
+`wairu trace show council.jsonl`. The trace identifies seats by roster position.
+Inspection shows each observed round and seat, facilitator outcomes, durations
+when both observations survived, and capture gaps. The trace omits the question,
+ballots, route names and worker findings. Adding `--record` saves that private
+material separately and links trace events to the matching journal sequence.
+
 To have the council consider an existing swarm, add `--swarm-evidence BATCH_ID`.
 Use `--member 1 --member 3` to send only those members' summaries and states
 to the selected routes. The memo identifies the receipt sequence and packet

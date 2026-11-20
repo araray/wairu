@@ -339,7 +339,7 @@ def _run_until_interrupted(tmp_path, reached, when):
     CliRunner().invoke(app, [
         "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
         "--seat", SEATS[0], "--seat", SEATS[1], "--max-rounds", "2",
-        "--facilitator", "p/mod", "--record",
+        "--facilitator", "p/mod", "--record", "--trace-file", "partial.jsonl",
     ])
 
 
@@ -357,6 +357,13 @@ def test_killed_council_reopens_sealed_round_without_reissuing_a_request(tmp_pat
     child.start()
     try:
         assert reached.wait(25), child.exitcode
+        # SIGKILL can interrupt the asynchronous trace writer independently of SQLite.
+        # Wait until this fixture has a visible first seal, then cut off the pending request.
+        import time
+        deadline = time.monotonic() + 5
+        while '"kind":"round.sealed"' not in (tmp_path / "partial.jsonl").read_text():
+            assert time.monotonic() < deadline
+            time.sleep(.01)
     finally:
         if child.is_alive():
             child.kill()
@@ -373,6 +380,11 @@ def test_killed_council_reopens_sealed_round_without_reissuing_a_request(tmp_pat
     assert reopened.exit_code == 0
     report = json.loads(reopened.stdout)
     assert report["status"] == "incomplete"
+    trace = cli.invoke(app, ["trace", "show", "partial.jsonl"])
+    assert trace.exit_code == 0, (trace.output, trace.exception)
+    capture = json.loads(trace.stdout)
+    assert not capture["closed"] and capture["council_id"] == row["id"]
+    assert capture["counts"]["round.sealed"] == 1 and "council.closed" not in capture["counts"]
     events = report["events"]
     assert [r["body"]["round"] for r in events if r["kind"] == "round.sealed"] == [1]
     assert [r["body"]["round"] for r in events if r["kind"] == "seat.returned"] == [1, 1]
@@ -398,3 +410,50 @@ def test_invalid_configured_preset_is_rejected_by_offline_preview(tmp_path, body
     config.write_text("[wairu.council.presets.review]\n" + body)
     result = CliRunner().invoke(app, ["--config", str(config), "council", "presets", "review"])
     assert result.exit_code == 2, (result.output, result.exception)
+
+
+@pytest.mark.parametrize("record", [False, True])
+def test_council_trace_discloses_only_host_metadata_and_optional_journal_cursors(tmp_path, monkeypatch, record):
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / "council.jsonl"
+    attendees = ["private-analyst=p/private-model", "private-skeptic=q/other-model"]
+    challenge = {**CHALLENGE, "source": "private-analyst", "target": "private-skeptic"}
+    outcomes = {
+        "p:private-model": ("A", "private-model"), "q:other-model": ("B", "other-model"),
+        "p:mod": lambda material, target: moderator_reply(material, target, [challenge]),
+    }
+    flags = ["--max-rounds", "2", "--facilitator", "p/mod", "--trace-file", str(path)]
+    run, provider = run_council(tmp_path, monkeypatch, attendees, outcomes,
+                                *flags, *(["--record"] if record else []))
+    assert run.exit_code == 0, (run.output, run.exception)
+    identifier = json.loads(run.stdout)["council_id"]
+    assert len(provider.calls) == 5 and path.stat().st_mode & 0o777 == 0o600
+    capture = path.read_text()
+    for secret in ["Which migration?", "private-analyst", "private-skeptic", "private-model",
+                   "other-model", "Cost", "Run the migration", "Which fixture", "p:mod"]:
+        assert secret not in capture
+    rows = [json.loads(line) for line in capture.splitlines()]
+    assert rows[0]["boundary"] == "model_council" and rows[0]["council"] == identifier
+    assert rows[-1]["exit_code"] == 0 and rows[-1]["dropped"] == 0
+    seats = [r for r in rows if r["kind"] == "seat.returned"]
+    assert {(r["round"], r["ordinal"]) for r in seats} == {(1, 1), (1, 2), (2, 1), (2, 2)}
+    assert all(r["completion_tokens"] is None and r["prompt_tokens"] == 10 for r in seats)
+    cli = CliRunner()
+    summary = json.loads(cli.invoke(app, ["trace", "show", str(path)]).stdout)
+    assert summary["closed"] and summary["council_id"] == identifier and summary["missing_events"] == 0
+    assert summary["outcomes"] == {"voted": 4, "published": 1, "unresolved": 1}
+    assert len(summary["participants"]) == 5
+    assert all(item["duration_ns"] >= 0 for item in summary["participants"])
+    [moderator] = [item for item in summary["participants"] if item["role"] == "facilitator"]
+    assert moderator["round"] == 2 and moderator["outcome"] == "published"
+    if record:
+        journal = list(default_journal().replay(str(tmp_path), "council", identifier))
+        assert [(r["kind"], r["journal_seq"]) for r in rows[1:-1]] == [(e["kind"], e["seq"]) for e in journal]
+    else:
+        assert not any("journal_seq" in r for r in rows)
+        assert json.loads(cli.invoke(app, ["council", "list"]).stdout) == []
+    again, other = run_council(tmp_path, monkeypatch, attendees, outcomes, *flags)
+    assert again.exit_code != 0 and not other.calls and path.read_text() == capture

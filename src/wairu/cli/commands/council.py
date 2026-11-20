@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import uuid
 from pathlib import Path
 
 import typer
@@ -15,6 +16,7 @@ from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.trace import TraceRecorder
 
 app = typer.Typer(help="Consult an operator-selected council of model routes.")
 
@@ -126,6 +128,7 @@ async def consult_options(
     session=None,
     preset=None,
     council_config=None,
+    trace_file=None,
 ):
     from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -168,8 +171,12 @@ async def consult_options(
         if llm is None:
             raise ValueError("Council requires an initialized llmcore client")
         runtime = session._require_grimoire_runtime()
+    trace = None
+    exit_code = 1
     try:
-        return await deliberate(
+        if trace_file is not None:
+            trace = TraceRecorder(trace_file, council_id=writer.id if writer else uuid.uuid4().hex)
+        report = await deliberate(
             llm,
             runtime,
             seats,
@@ -182,8 +189,16 @@ async def consult_options(
             budget,
             moderator,
             preset=selected.snapshot() if selected else None,
+            trace=trace,
         )
+        exit_code = 0 if any(r["status"] in {"voted", "abstained"} for r in report["seats"]) else 1
+        return report
+    except asyncio.CancelledError:
+        exit_code = 130
+        raise
     finally:
+        if trace:
+            await asyncio.to_thread(trace.close, exit_code)
         if session is None:
             await llm.close()
 
@@ -193,6 +208,9 @@ def run(
     ctx: typer.Context,
     question_file: Path | None = typer.Option(None, "--question-file", exists=True, dir_okay=False),
     question: str | None = typer.Option(None, "--question", help="Decision brief as text."),
+    trace_file: Path | None = typer.Option(
+        None, "--trace-file", help="Write a new metadata-only council trace."
+    ),
     facilitator: str | None = typer.Option(
         None, "--facilitator", help="Nonvoting PROVIDER/MODEL for questions between sealed rounds."
     ),
@@ -314,7 +332,7 @@ async def council_command(session, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "--swarm-evidence and --member also work. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)

@@ -15,6 +15,7 @@ from typing import Any
 
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
+from wairu.sessions.trace import TraceRecorder
 
 
 @dataclass(frozen=True)
@@ -189,7 +190,7 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
     return list(challenges.values())
 
 
-async def _facilitate(llm, facilitator, material, system, number, timeout, guard, writer) -> dict:
+async def _facilitate(llm, facilitator, material, system, number, timeout, guard, publish) -> dict:
     prior = material["previous_round"]
     brief = json.dumps({**material, "source_round": number - 1}, ensure_ascii=False)
     receipt = {
@@ -200,8 +201,7 @@ async def _facilitate(llm, facilitator, material, system, number, timeout, guard
     }
     if not any(r["status"] in {"voted", "abstained"} for r in prior):
         return {**receipt, "status": "no_source_ballots", "challenges": []}
-    if writer:
-        await writer.record(f"facilitator-start-{number}", "facilitator.started", receipt)
+    await publish(f"facilitator-start-{number}", "facilitator.started", receipt)
     reply = await _ask(llm, facilitator, brief, system, timeout, guard)
     receipt.update(reply)
     receipt["challenges"] = []
@@ -229,6 +229,7 @@ async def deliberate(
     facilitator: Seat | None = None,
     *,
     preset: dict | None = None,
+    trace: TraceRecorder | None = None,
 ) -> dict:
     system = runtime.render_system("wairu/council/independent_review")
     if facilitator and rounds < 2:
@@ -237,6 +238,7 @@ async def deliberate(
     material = {"question": question, "options": options}
     if evidence is not None:
         material["review_evidence"] = evidence
+    council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
     output_limit = None
     if budget_id:
         ledger = BudgetLedger(
@@ -244,7 +246,6 @@ async def deliberate(
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
-        council_id = writer.id if writer else uuid.uuid4().hex
     if "target" not in inspect.signature(llm.chat).parameters or not callable(
         getattr(llm, "chat_with_usage", None)
     ):
@@ -254,12 +255,30 @@ async def deliberate(
     if preset:
         seats = [seat.pin(llm, output_limit) for seat in seats]
         facilitator = facilitator.pin(llm, output_limit) if facilitator else None
-    if writer:
-        await writer.record(
+    ordinals = {seat.name: pos for pos, seat in enumerate(seats, 1)}
+
+    async def publish(command: str, kind: str, body: dict) -> None:
+        if writer:
+            await writer.record(command, kind, body)
+        if trace:
+            record = body.get("record", body)
+            usage = record.get("usage") or {}
+            trace.council_event(
+                kind,
+                number=body.get("round", body.get("for_round")),
+                ordinal=ordinals.get(record.get("seat")),
+                status=record.get("status"),
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                journal_seq=writer.tail if writer else None,
+            )
+
+    if writer or trace:
+        await publish(
             "open",
             "council.opened",
             {
-                "version": 2 if facilitator or preset else 1,
+                "version": 2 if facilitator or preset or trace else 1,
                 **({"preset": preset} if preset else {}),
                 **(
                     {
@@ -289,8 +308,8 @@ async def deliberate(
     async def consult(seat: Seat, brief: str, number: int) -> dict:
         async with limit:
             guard = await guard_for(f"round/{number}/seat/{seat.name}")
-            if writer and (facilitator or preset):
-                await writer.record(
+            if trace or (writer and (facilitator or preset)):
+                await publish(
                     f"start:{number}:{seat.name}",
                     "seat.started",
                     {
@@ -302,8 +321,8 @@ async def deliberate(
                 )
             reply = await _ask(llm, seat, brief, system, seat_seconds, guard)
             record = {"seat": seat.name, **_vote(reply, options)}
-            if writer:
-                await writer.record(
+            if writer or trace:
+                await publish(
                     f"{number}:{seat.name}",
                     "seat.returned",
                     {"round": number, "record": record},
@@ -323,10 +342,10 @@ async def deliberate(
                 number,
                 seat_seconds,
                 await guard_for(f"round/{number}/facilitator"),
-                writer,
+                publish,
             )
-            if writer:
-                await writer.record(f"facilitator-{number}", "facilitator.returned", agenda)
+            if writer or trace:
+                await publish(f"facilitator-{number}", "facilitator.returned", agenda)
             for challenge in agenda["challenges"]:
                 briefs[challenge["target"]] = json.dumps(
                     {**material, "facilitator_question": challenge}, ensure_ascii=False
@@ -343,8 +362,8 @@ async def deliberate(
                 name: hashlib.sha256(value.encode()).hexdigest() for name, value in briefs.items()
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
-        if writer:
-            await writer.record(
+        if writer or trace:
+            await publish(
                 f"seal-{number}",
                 "round.sealed",
                 seal,
@@ -363,9 +382,9 @@ async def deliberate(
         report["council_id"] = council_id
     if evidence:
         report["review_evidence"] = evidence
-    if writer:
-        report["council_id"] = writer.id
-        await writer.record("memo", "council.closed", report)
+    if writer or trace:
+        report["council_id"] = council_id
+        await publish("memo", "council.closed", report)
     return report
 
 

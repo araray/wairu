@@ -1,4 +1,4 @@
-"""Private, metadata-only observations at the lite dispatcher boundary."""
+"""Private, metadata-only observations at Wairu dispatcher and council boundaries."""
 
 from __future__ import annotations
 
@@ -17,6 +17,36 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 _SCHEMA = "wairu.trace.v1"
 _TURN_SCHEMA = "wairu.trace.v2"
+_COUNCIL_SCHEMA = "wairu.trace.council.v1"
+_COUNCIL_KINDS = frozenset(
+    {
+        "council.opened",
+        "seat.started",
+        "seat.returned",
+        "facilitator.started",
+        "facilitator.returned",
+        "round.sealed",
+        "council.closed",
+    }
+)
+_COUNCIL_STATUSES = frozenset(
+    {
+        "voted",
+        "abstained",
+        "failed",
+        "timed_out",
+        "identity_unknown",
+        "route_mismatch",
+        "budget_denied",
+        "budget_unconfirmed",
+        "invalid_ballot",
+        "invalid_challenges",
+        "published",
+        "no_source_ballots",
+        "advisory",
+        "unresolved",
+    }
+)
 _RECEIPT_KINDS = frozenset({"effect.reconciled", "turn.replayed", "turn.suspended"})
 _KINDS = frozenset(
     {
@@ -65,9 +95,19 @@ _BUILTINS = frozenset(
 class TraceRecorder:
     """One ordered producer on the host loop and one private file writer."""
 
-    def __init__(self, path: Path, capacity: int = 512, *, turn_id: str | None = None):
+    def __init__(
+        self,
+        path: Path,
+        capacity: int = 512,
+        *,
+        turn_id: str | None = None,
+        council_id: str | None = None,
+    ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
-        self._schema = _TURN_SCHEMA if turn else _SCHEMA
+        if turn and council_id is not None:
+            raise ValueError("Choose one trace boundary")
+        self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
+        self._schema = _COUNCIL_SCHEMA if self.council_id else (_TURN_SCHEMA if turn else _SCHEMA)
         self._file = os.fdopen(
             os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
             "w",
@@ -85,10 +125,11 @@ class TraceRecorder:
         self._thread.start()
         self._event(
             "run.started",
-            boundary="lite_dispatcher",
+            boundary="model_council" if self.council_id else "lite_dispatcher",
             fidelity="semantic",
             unix_time_ns=time.time_ns(),
             **({"turn": turn} if turn else {}),
+            **({"council": self.council_id} if self.council_id else {}),
         )
 
     def _record(self, kind, **fields):
@@ -163,6 +204,34 @@ class TraceRecorder:
         if self._schema == _TURN_SCHEMA and kind in _RECEIPT_KINDS:
             self._event(kind, journal_seq=journal_seq)
 
+    def council_event(
+        self,
+        kind: str,
+        *,
+        number=None,
+        ordinal=None,
+        status=None,
+        prompt_tokens=None,
+        completion_tokens=None,
+        journal_seq=None,
+    ) -> None:
+        """Queue only fixed vocabulary and numerical measurements from the host."""
+        if self._schema != _COUNCIL_SCHEMA or kind not in _COUNCIL_KINDS:
+            raise ValueError("Invalid council observation")
+        fields = {
+            k: v
+            for k, v in (("round", number), ("ordinal", ordinal), ("journal_seq", journal_seq))
+            if type(v) is int and v > 0
+        }
+        if status in _COUNCIL_STATUSES:
+            fields["status"] = status
+        if kind in {"seat.returned", "facilitator.returned"}:
+            fields["prompt_tokens"] = prompt_tokens if type(prompt_tokens) is int else None
+            fields["completion_tokens"] = (
+                completion_tokens if type(completion_tokens) is int else None
+            )
+        self._event(kind, **fields)
+
     def close(self, exit_code: int):
         # Closing happens after processing stops. The reserved final observation
         # reports overflow even if the last producer event was dropped.
@@ -176,7 +245,9 @@ def inspect_trace(path: Path) -> dict:
     kinds: Counter = Counter()
     seq = gaps = 0
     closed = False
-    run_id = turn_id = None
+    run_id = turn_id = council_id = None
+    outcomes: Counter = Counter()
+    participants: dict[tuple[int, int], dict] = {}
     schema = _SCHEMA
     with path.open("rb") as stream:
         while line := stream.readline(8193):
@@ -196,23 +267,81 @@ def inspect_trace(path: Path) -> dict:
                     turn_id = row.get("turn")
                     if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
                         raise ValueError("invalid trace turn identity")
-            if schema not in (_SCHEMA, _TURN_SCHEMA) or row.get("schema") != schema:
+                elif schema == _COUNCIL_SCHEMA:
+                    council_id = row.get("council")
+                    if (
+                        row.get("kind") != "run.started"
+                        or not isinstance(council_id, str)
+                        or not re.fullmatch(r"[0-9a-f]{32}", council_id)
+                    ):
+                        raise ValueError("Invalid council trace identity")
+            if (
+                schema not in (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA)
+                or row.get("schema") != schema
+            ):
                 raise ValueError("invalid trace schema")
             kind, number = row.get("kind"), row.get("seq")
+            if schema == _COUNCIL_SCHEMA:
+                allowed_kinds = _COUNCIL_KINDS | {"run.started", "run.closed"}
+                if "status" in row:
+                    if not isinstance(row["status"], str) or row["status"] not in _COUNCIL_STATUSES:
+                        raise ValueError("Invalid council trace outcome")
+                    outcomes[row["status"]] += 1
+            else:
+                allowed_kinds = _KINDS | _RECEIPT_KINDS if schema == _TURN_SCHEMA else _KINDS
             if (
                 type(number) is not int
                 or number <= seq
                 or row.get("run") != run_id
                 or not isinstance(kind, str)
-                or (kind not in _KINDS and not (schema == _TURN_SCHEMA and kind in _RECEIPT_KINDS))
+                or kind not in allowed_kinds
                 or not isinstance(run_id, str)
                 or not re.fullmatch(r"[0-9a-f]{32}", run_id)
             ):
                 raise ValueError("invalid trace sequence or run identity")
-            if kind in _RECEIPT_KINDS and (
-                type(row.get("journal_seq")) is not int or row["journal_seq"] < 1
-            ):
+            if (
+                kind in _RECEIPT_KINDS or (schema == _COUNCIL_SCHEMA and "journal_seq" in row)
+            ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
                 raise ValueError("invalid trace journal cursor")
+            if schema == _COUNCIL_SCHEMA and kind in {
+                "seat.started",
+                "seat.returned",
+                "facilitator.started",
+                "facilitator.returned",
+            }:
+                round_number, ordinal = row.get("round"), row.get("ordinal")
+                role, event = kind.split(".")
+                elapsed = row.get("elapsed_ns")
+                if (
+                    type(round_number) is not int
+                    or not 1 <= round_number <= 3
+                    or type(elapsed) is not int
+                    or elapsed < 0
+                    or (role == "seat" and (type(ordinal) is not int or ordinal < 1))
+                    or (role == "facilitator" and ordinal is not None)
+                ):
+                    raise ValueError("Invalid council participant observation")
+                key = (round_number, ordinal or 0)
+                item = participants.setdefault(
+                    key,
+                    {
+                        "round": round_number,
+                        "role": role,
+                        **({"ordinal": ordinal} if ordinal else {}),
+                        "outcome": "unconfirmed",
+                        "duration_ns": None,
+                    },
+                )
+                if event == "started":
+                    item["started_ns"] = elapsed
+                else:
+                    item["outcome"] = row.get("status", "unconfirmed")
+                    if "started_ns" in item:
+                        if elapsed < item["started_ns"]:
+                            raise ValueError("Invalid council participant duration")
+                        item["duration_ns"] = elapsed - item["started_ns"]
+                if "journal_seq" in row:
+                    item["journal_seq"] = row["journal_seq"]
             gaps += number - seq - 1
             kinds[kind] += 1
             seq = number
@@ -223,6 +352,15 @@ def inspect_trace(path: Path) -> dict:
         "schema": schema,
         "run": run_id,
         **({"turn_id": turn_id} if turn_id else {}),
+        **(
+            {
+                "council_id": council_id,
+                "outcomes": dict(outcomes),
+                "participants": [participants[key] for key in sorted(participants)],
+            }
+            if council_id
+            else {}
+        ),
         "closed": closed,
         "missing_events": gaps,
         "counts": dict(kinds),
