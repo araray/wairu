@@ -285,7 +285,7 @@ async def retry_call(
                     "Giving up after %d attempt(s) (%s): %s",
                     attempt,
                     error_class.value,
-                    exc,
+                    type(exc).__name__,
                 )
                 raise
 
@@ -296,7 +296,7 @@ async def retry_call(
                 attempt,
                 active_policy.max_attempts,
                 delay,
-                exc,
+                type(exc).__name__,
             )
             if on_retry is not None:
                 outcome = on_retry(exc, attempt, delay)

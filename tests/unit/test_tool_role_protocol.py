@@ -689,3 +689,18 @@ async def test_coding_round_limit_ends_with_tools_disabled(tool_role):
     assert [bool(call["tools"]) for call in llm.chat_calls] == [True, False]
     handler.assert_awaited_once()
     assert result.response_text == "bounded answer"
+
+
+@pytest.mark.parametrize("failure", [None, TypeError, TimeoutError])
+async def test_dispatch_logs_exclude_tool_payloads_and_exception_text(caplog, failure):
+    marker = "private-sentinel-426"
+    handler = AsyncMock(return_value=marker, side_effect=failure(marker) if failure else None)
+    tool = _make_tool("read", handler)
+    llm = ToolRoleLLMCore(
+        chat_texts=["", "end"], raw_seq=[_openai_raw(("id", "read", {"text": marker}))],
+    )
+    caplog.set_level("INFO")
+    await ToolDispatcher(llm, "sid", tools=[tool]).run_turn("inspect", "SYS")
+    handler.assert_awaited_once()
+    assert "Executing tool read" in caplog.text
+    assert marker not in caplog.text

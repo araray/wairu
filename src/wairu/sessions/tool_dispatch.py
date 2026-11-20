@@ -552,10 +552,7 @@ async def _run_tool_invocation(
     except TypeError as e:
         # Argument mismatch — common with LLM-generated calls
         logger.warning(
-            "Tool %s argument error: %s (args: %s)",
-            tool_name,
-            e,
-            arguments,
+            "Tool %s rejected its arguments (%s)", tool_name, type(e).__name__,
         )
         return {
             "success": False,
@@ -563,7 +560,7 @@ async def _run_tool_invocation(
             "error": f"Invalid arguments for {tool_name}: {e}",
         }
     except Exception as e:
-        logger.error("Tool %s execution failed: %s", tool_name, e)
+        logger.error("Tool %s raised %s", tool_name, type(e).__name__)
         return {
             "success": False,
             "result": None,
@@ -1342,7 +1339,7 @@ class ToolDispatcher:
         for call in tool_calls:
             tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
             if tool_def is None:
-                logger.warning("LLM called unknown tool: %s", call["name"])
+                logger.warning("LLM requested an unknown tool")
                 round_results.append(
                     {
                         "tool_name": call["name"],
@@ -1419,11 +1416,7 @@ class ToolDispatcher:
                 )
                 continue
 
-            logger.info(
-                "Executing tool: %s(%s)",
-                call["name"],
-                ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items()),
-            )
+            logger.info("Executing tool %s", tool_def.name)
             await self._emit_tool_activity(call["name"], call["arguments"], "start")
             # R-1: only tools that declare themselves idempotent may be
             # retried on transient failures.  For everything else one
@@ -1460,12 +1453,10 @@ class ToolDispatcher:
             # F3: post_tool hook gets a result summary; exit ignored.
             await self._run_post_tool_hook(tool_def, exec_result)
             if tool_outcome_ok(call["name"], exec_result):
-                logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
+                logger.info("Tool %s succeeded", tool_def.name)
                 await self._emit_tool_activity(call["name"], call["arguments"], "success")
             else:
-                logger.warning(
-                    "Tool %s failed: %s", call["name"], exec_result.get("error", "unknown error")
-                )
+                logger.warning("Tool %s failed", tool_def.name)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
             round_results.append(
                 {
@@ -1538,9 +1529,7 @@ class ToolDispatcher:
         """
         round_results: list[dict[str, Any]] = []
         for call in tool_calls:
-            logger.warning(
-                "Tool %s blocked by moderation before execution: %s", call["name"], reason
-            )
+            logger.warning("Moderation blocked tool execution")
             await self._emit_tool_activity(call["name"], call["arguments"], "error")
             round_results.append(
                 {
