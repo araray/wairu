@@ -8,6 +8,7 @@ import inspect
 import json
 import re
 import sqlite3
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ import typer
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.journal import JournalWriter, default_journal
+from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.swarm_receipts import read_swarm
 
 app = typer.Typer(help="Consult an operator-selected council of model routes.")
@@ -64,7 +66,8 @@ def _ballot(text: str, options: list[str]) -> dict[str, Any]:
 
 
 async def _consult(
-    llm: Any, seat: Seat, brief: str, system: str, options: list[str], seat_seconds: int
+    llm: Any, seat: Seat, brief: str, system: str, options: list[str], seat_seconds: int,
+    guard: BudgetGuard | None = None,
 ) -> dict:
     record = {"seat": seat.name, "requested": seat.target, "resolved": None, "usage": None}
     try:
@@ -77,12 +80,15 @@ async def _consult(
                 enable_rag=False,
                 tools=None,
                 max_tokens=1200,
+                **({"spend_guard": guard} if guard else {}),
             ),
             timeout=seat_seconds,
         )
     except asyncio.TimeoutError:
         return {**record, "status": "timed_out"}
     except Exception as exc:
+        if guard and (status := guard.failure_status(exc)):
+            return {**record, "status": status, "error": str(exc)}
         return {**record, "status": "failed", "error_type": type(exc).__name__}
 
     provider, model = usage.provider, usage.model
@@ -119,6 +125,7 @@ async def _round(
     rounds: int,
     evidence: dict | None,
     writer: JournalWriter | None,
+    budget_id: str | None = None,
 ) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -127,12 +134,17 @@ async def _round(
     material = {"question": question, "options": options}
     if evidence is not None:
         material["review_evidence"] = evidence
+    if budget_id:
+        ledger = BudgetLedger(writer.journal if writer else default_journal(), str(Path.cwd().resolve()))
+        await asyncio.to_thread(ledger.status, budget_id)
+        council_id = writer.id if writer else uuid.uuid4().hex
     if writer:
         await writer.record(
             "open",
             "council.opened",
             {
                 "version": 1,
+                **({"budget_id": budget_id} if budget_id else {}),
                 **material,
                 "round_limit": rounds,
                 "roster": [{"seat": seat.name, "target": seat.target} for seat in seats],
@@ -146,11 +158,18 @@ async def _round(
             getattr(llm, "chat_with_usage", None)
         ):
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
+        if budget_id:
+            require_guarded_chat(llm)
         limit = asyncio.Semaphore(3)
 
         async def consult(seat: Seat, brief: str, number: int) -> dict:
             async with limit:
-                record = await _consult(llm, seat, brief, system, options, seat_seconds)
+                guard = (
+                    await asyncio.to_thread(
+                        ledger.bind, budget_id, f"council/{council_id}/round/{number}/seat/{seat.name}"
+                    ) if budget_id else None
+                )
+                record = await _consult(llm, seat, brief, system, options, seat_seconds, guard)
                 if writer:
                     await writer.record(
                         f"{number}:{seat.name}",
@@ -182,6 +201,9 @@ async def _round(
     report = dict(history[-1])
     if len(history) > 1:
         report["rounds"] = history
+    if budget_id:
+        report["budget"] = await asyncio.to_thread(ledger.status, budget_id)
+        report["council_id"] = council_id
     if evidence:
         report["review_evidence"] = evidence
     if writer:
@@ -275,6 +297,7 @@ def run(
     seat: list[str] = typer.Option(..., "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
     timeout: int = typer.Option(120, "--seat-timeout", min=1, help="Seconds per seat per round."),
+    budget: str | None = typer.Option(None, "--budget", help="Share an existing workspace spending limit across every seat and round."),
     rounds: int = typer.Option(
         1,
         "--max-rounds",
@@ -326,6 +349,7 @@ def run(
                 rounds,
                 evidence,
                 writer,
+                budget,
             )
         )
     except (ValueError, OSError, sqlite3.Error) as exc:

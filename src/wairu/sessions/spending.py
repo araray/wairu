@@ -216,6 +216,14 @@ class BudgetGuard:
         self.owner = owner
         self.output_limit = output_limit
 
+    @staticmethod
+    def failure_status(exc: Exception) -> str | None:
+        from llmcore.routing.reservations import SpendError, SpendUnconfirmed
+
+        if isinstance(exc, SpendUnconfirmed):
+            return "budget_unconfirmed"
+        return "budget_denied" if isinstance(exc, SpendError) else None
+
     async def admit(self, attempt, quote):
         await asyncio.to_thread(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True
