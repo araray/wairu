@@ -14,7 +14,10 @@ Tests cover:
 
 from __future__ import annotations
 
+import asyncio
 import os
+import shlex
+import sys
 import tempfile
 from pathlib import Path
 from typing import ClassVar
@@ -725,6 +728,50 @@ class TestShellPlugin:
         result = await shell.run_command(command="sleep 10", timeout=1)
         assert result["timed_out"] is True
         assert result["returncode"] == -1
+
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups and flock")
+    @pytest.mark.parametrize("stop", ["cancel", "timeout"])
+    async def test_stopping_command_releases_descendant_lock(self, shell, tmp_path, stop):
+        import fcntl
+
+        ready = tmp_path / "ready"
+        lock_path = tmp_path / "held"
+        child = (
+            "import fcntl, sys, time; from pathlib import Path; "
+            "lock = open(sys.argv[1], 'w'); fcntl.flock(lock, fcntl.LOCK_EX); "
+            "print('child started', flush=True); Path(sys.argv[2]).touch(); time.sleep(10)"
+        )
+        command = shlex.join([sys.executable, "-c", child, str(lock_path), str(ready)]) + " & wait"
+        task = asyncio.create_task(shell.run_command(command, timeout=2 if stop == "timeout" else 20))
+        async with asyncio.timeout(4):
+            while not ready.exists():  # noqa: ASYNC110 - the child signals via filesystem
+                await asyncio.sleep(0.01)
+            if stop == "timeout":
+                result = await task
+                assert result["timed_out"] and result["stdout"] == "child started\n"
+            else:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            with lock_path.open("r") as probe:
+                while True:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.01)
+
+    async def test_caps_are_per_stream_and_count_characters(self, shell):
+        shell.max_output = 4
+        script = (
+            "import sys; "
+            "sys.stdout.buffer.write(('é' * 2000000).encode()); "
+            "sys.stderr.buffer.write(b'1234' + b'5' * 2000000)"
+        )
+        result = await shell.run_command(shlex.join([sys.executable, "-c", script]))
+        assert result["returncode"] == 0
+        assert result["stdout"] == "éééé\n... (truncated at 4 chars)"
+        assert result["stderr"] == "1234\n... (truncated at 4 chars)"
 
     @pytest.mark.asyncio
     async def test_run_command_blocked(self, shell):

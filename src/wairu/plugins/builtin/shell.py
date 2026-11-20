@@ -15,7 +15,10 @@ All destructive operations (``run_command``, ``write_file``) default to
 from __future__ import annotations
 
 import asyncio
+import codecs
 import logging
+import os
+import signal
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
@@ -27,6 +30,64 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TIMEOUT: int = 30  # seconds
 _DEFAULT_MAX_OUTPUT: int = 50_000  # characters
 _DEFAULT_MAX_READ: int = 1_000_000  # characters
+
+
+class _OutputPrefix:
+    """Keep a character-limited UTF-8 prefix while draining the entire pipe."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(0, limit)
+        self.remaining = self.limit
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.parts: list[str] = []
+        self.truncated = False
+
+    def append(self, data: bytes, *, final: bool = False) -> None:
+        if self.truncated:
+            return
+        decoded = self.decoder.decode(data, final=final)
+        prefix = decoded[: self.remaining]
+        if prefix:
+            self.parts.append(prefix)
+            self.remaining -= len(prefix)
+        self.truncated = len(decoded) > len(prefix)
+
+    def finish(self) -> str:
+        self.append(b"", final=True)
+        text = "".join(self.parts)
+        if self.truncated:
+            return text + f"\n... (truncated at {self.limit} chars)"
+        return text
+
+
+class _CommandCapture(asyncio.SubprocessProtocol):
+    def __init__(self, limit: int) -> None:
+        self.stdout = _OutputPrefix(limit)
+        self.stderr = _OutputPrefix(limit)
+        self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        (self.stdout if fd == 1 else self.stderr).append(data)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if exc is None:
+            self.closed.set_result(None)
+        else:
+            self.closed.set_exception(exc)
+
+
+async def _terminate_command(transport: asyncio.SubprocessTransport, capture: _CommandCapture) -> None:
+    # POSIX shells and ordinary children share the private group created at spawn.
+    # Close our read ends too: a detached descendant can retain a pipe descriptor.
+    try:
+        if os.name == "posix":
+            try:
+                os.killpg(transport.get_pid(), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        transport.close()
+        await asyncio.shield(capture.closed)
 
 
 class ShellPlugin(WairuPlugin):
@@ -100,40 +161,46 @@ class ShellPlugin(WairuPlugin):
         effective_timeout = timeout if timeout > 0 else self.timeout
 
         try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            capture = _CommandCapture(self.max_output)
+            spawn = asyncio.create_task(
+                asyncio.get_running_loop().subprocess_shell(
+                    lambda: capture,
+                    command,
+                    stdin=None,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=os.name == "posix",
+                )
             )
+            try:
+                transport, _ = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                # Cancellation during process creation still owns the new child.
+                transport, _ = await spawn
+                await _terminate_command(transport, capture)
+                raise
 
             try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=effective_timeout,
-                )
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
+                await asyncio.wait_for(asyncio.shield(capture.closed), effective_timeout)
+            except TimeoutError:
+                await _terminate_command(transport, capture)
+                diagnostic = f"Command timed out after {effective_timeout}s"
                 return {
                     "returncode": -1,
-                    "stdout": "",
-                    "stderr": f"Command timed out after {effective_timeout}s",
+                    "stdout": capture.stdout.finish(),
+                    "stderr": "\n".join(filter(None, (capture.stderr.finish(), diagnostic))),
                     "timed_out": True,
                 }
-
-            stdout = (stdout_bytes or b"").decode("utf-8", errors="replace")
-            stderr = (stderr_bytes or b"").decode("utf-8", errors="replace")
-
-            # Truncate large outputs
-            if len(stdout) > self.max_output:
-                stdout = stdout[: self.max_output] + f"\n... (truncated at {self.max_output} chars)"
-            if len(stderr) > self.max_output:
-                stderr = stderr[: self.max_output] + f"\n... (truncated at {self.max_output} chars)"
+            except asyncio.CancelledError:
+                await _terminate_command(transport, capture)
+                raise
+            finally:
+                transport.close()
 
             return {
-                "returncode": proc.returncode or 0,
-                "stdout": stdout,
-                "stderr": stderr,
+                "returncode": transport.get_returncode(),
+                "stdout": capture.stdout.finish(),
+                "stderr": capture.stderr.finish(),
                 "timed_out": False,
             }
 
