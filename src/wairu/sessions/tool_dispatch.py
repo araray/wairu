@@ -75,6 +75,7 @@ from wairu.sessions.mutation_preview import (
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
+from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
@@ -1376,6 +1377,8 @@ class ToolDispatcher:
                             [t.model_dump(mode="json") for t in llmcore_tools or []],
                             max_tool_rounds - _round, iteration,
                         )
+                    except StopBeforeDispatch:
+                        raise asyncio.CancelledError(MEMBER_STOP) from None
                     except Exception as exc:
                         raise SteeringError(f"Cannot deliver worker instruction: {exc}") from exc
                     if steered:

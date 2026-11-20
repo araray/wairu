@@ -58,7 +58,7 @@ from wairu.sessions.signals import (
     token_regex as _token_regex,
 )
 from wairu.sessions.spending import BudgetGuard
-from wairu.sessions.swarm_control import MEMBER_STOP
+from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
@@ -537,8 +537,6 @@ class SubagentRunner:
                 continue
 
             turns += 1
-            if self._inbox:
-                result.session_id = dispatcher.session_id
             pending_cost = float(getattr(dispatcher.usage_tally, "turn_cost_usd", 0.0) or 0.0)
             for executed in turn.tools_executed:
                 name = executed.get("tool_name")
@@ -547,7 +545,15 @@ class SubagentRunner:
 
             text = turn.response_text or ""
             if self._inbox and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
-                if not await asyncio.to_thread(self._inbox.close_if_empty):
+                try:
+                    closed = await asyncio.to_thread(self._inbox.close_if_empty)
+                except (StopBeforeDispatch, asyncio.CancelledError) as exc:
+                    result.iterations = turns
+                    self._fold_usage(dispatcher, result)
+                    if isinstance(exc, StopBeforeDispatch):
+                        raise asyncio.CancelledError(MEMBER_STOP) from None
+                    raise
+                if not closed:
                     if dispatcher.last_service is None:
                         result.error = "Cannot steer without evidence of the worker's last service"
                         break

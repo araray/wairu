@@ -6,7 +6,7 @@ import time
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.swarm_control import request_member_stop
+from wairu.sessions.swarm_control import StopBeforeDispatch, request_member_stop
 from wairu.sessions.swarm_inbox import WorkerInbox, read_message, submit_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
@@ -52,6 +52,11 @@ async def test_inbox_identity_scope_order_stop_and_old_generation_fence(tmp_path
             submit_message(*args, token, content)
     assert submit_message(*args, "two", "next")["sequence"] > first["sequence"]
     request_member_stop(db, "tree", receipt.id, 1, 1)
+    stopped = WorkerInbox(*args, lambda service: None)
+    with pytest.raises(StopBeforeDispatch):
+        stopped._record_dispatch(first["sequence"], {})
+    with pytest.raises(StopBeforeDispatch):
+        stopped.close_if_empty()
     assert read_message(db, "tree", "parent", receipt.id, "one")["text"] == "private"
     with pytest.raises(ValueError, match="Unknown swarm"):
         read_message(db, "tree", "other", receipt.id, "one")

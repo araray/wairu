@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 
 from wairu.sessions.journal import SessionJournal, contract_digest
-from wairu.sessions.swarm_control import MEMBER_STOP, ensure_stop_table
+from wairu.sessions.swarm_control import StopBeforeDispatch, ensure_stop_table
 from wairu.sessions.swarm_history import (
     content_digest,
     conversation,
@@ -56,7 +56,7 @@ def _scope(db, workspace, parent, batch):
     return admission
 
 
-def _active(db, batch, member, generation, admission):
+def _active(db, batch, member, generation, admission, *, dispatch=False):
     if admission["generation"] != generation:
         raise ValueError(f"Stale generation. This swarm is on generation {admission['generation']}")
     if member not in (
@@ -65,23 +65,26 @@ def _active(db, batch, member, generation, admission):
         raise ValueError("Member was not admitted in this generation")
     if time.time() >= admission["generation_deadline"]:
         raise ValueError("Swarm generation deadline elapsed")
+    if _stopped(db, batch, member, generation):
+        if dispatch:
+            raise StopBeforeDispatch
+        raise ValueError("Worker has stopped")
     if db.execute(
-        """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=? AND generation<=?
-        UNION ALL SELECT 1 FROM swarm_inbox_closed WHERE batch=? AND member=? AND generation=?
+        """SELECT 1 FROM swarm_inbox_closed WHERE batch=? AND member=? AND generation=?
         UNION ALL SELECT 1 FROM events WHERE stream=? AND command IN (?,?) LIMIT 1""",
-        (
-            batch,
-            member,
-            generation,
-            batch,
-            member,
-            generation,
-            batch,
-            f"{generation}:close",
-            f"{generation}:result-{member}",
-        ),
+        (batch, member, generation, batch, f"{generation}:close", f"{generation}:result-{member}"),
     ).fetchone():
-        raise ValueError("Worker has stopped or closed its inbox")
+        raise ValueError("Worker has closed its inbox")
+
+
+def _stopped(db, batch, member, generation):
+    return (
+        db.execute(
+            "SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=? AND generation<=?",
+            (batch, member, generation),
+        ).fetchone()
+        is not None
+    )
 
 
 def submit_message(
@@ -203,11 +206,8 @@ class WorkerInbox:
 
     def close_if_empty(self) -> bool:
         with self.journal.transaction(write=True) as db:
-            if db.execute(
-                "SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=? AND generation<=?",
-                (self.batch, self.member, self.generation),
-            ).fetchone():
-                raise asyncio.CancelledError(MEMBER_STOP)
+            if _stopped(db, self.batch, self.member, self.generation):
+                raise StopBeforeDispatch
             if self._next(db):
                 return False
             db.execute(
@@ -219,7 +219,7 @@ class WorkerInbox:
     def _record_dispatch(self, sequence, checkpoint):
         with self.journal.transaction(write=True) as db:
             admission = _scope(db, self.workspace, self.parent, self.batch)
-            _active(db, self.batch, self.member, self.generation, admission)
+            _active(db, self.batch, self.member, self.generation, admission, dispatch=True)
             db.execute(
                 "INSERT INTO swarm_deliveries(message,generation,checkpoint) VALUES(?,?,?)",
                 (
