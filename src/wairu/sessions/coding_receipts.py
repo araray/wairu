@@ -26,22 +26,26 @@ def contract_digest(contract: dict[str, Any]) -> str:
 
 
 def local_edit(definition: Any) -> bool:
-    """Only built-in single-replacement and write handlers have these outcome semantics."""
+    """Check the concrete handler before trusting its single-file post-image."""
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
 
-    function = {"patch_file": FilesPlugin.patch_file, "write_file": ShellPlugin.write_file}
+    function = {
+        "patch_file": FilesPlugin.patch_file,
+        "edit_file": FilesPlugin.edit_file,
+        "write_file": ShellPlugin.write_file,
+    }
     handler = getattr(definition, "handler", None)
     return (
         definition is not None
-        and getattr(handler, "__func__", None) is function.get(definition.name)
         and definition.name in function
+        and getattr(handler, "__func__", None) is function[definition.name]
         and getattr(definition, "execution_target", None) != "remote"
     )
 
 
 def reconcile_edit(
-    call: dict[str, Any], definition: Any, proof: dict[str, str] | None
+    call: dict[str, Any], definition: Any, proof: dict[str, Any] | None
 ) -> dict[str, Any]:
     detail = f"Tool {call['name']} ({call['id']}) has no settled result"
     if not proof or not local_edit(definition):
@@ -55,11 +59,15 @@ def reconcile_edit(
         matches = False
     if not matches:
         raise UnsettledTurn("outcome_unknown", detail + " and its approved post-image is absent")
+    observed = {"path": target, "revision": proof["after"], "recovery": "post_image_observed"}
+    if call["name"] == "edit_file":
+        observed["failed"] = proof["failed_edits"]
     return {
         "call_id": call["id"],
         "tool_name": call["name"],
         "success": True,
-        "result": {"path": target, "revision": proof["after"], "recovery": "post_image_observed"},
+        "result": observed,
+        "recovery": "post_image_observed",
     }
 
 

@@ -38,6 +38,7 @@ from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.text_edits import (
+    apply_text_edits,
     byte_revision,
     decode_editable,
     replace_unique_text,
@@ -540,29 +541,7 @@ class FilesPlugin(WairuPlugin):
         except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 
-        applied = 0
-        errors: list[str] = []
-        for i, edit in enumerate(edits):
-            if not isinstance(edit, dict):
-                errors.append(f"edit {i}: not an object")
-                continue
-            old = edit.get("old")
-            new = edit.get("new", "")
-            if not isinstance(old, str) or not old:
-                errors.append(f"edit {i}: missing or empty 'old'")
-                continue
-            if not isinstance(new, str):
-                errors.append(f"edit {i}: replacement must be text")
-                continue
-            updated, occurrences = replace_unique_text(content, old, new)
-            if occurrences == 0:
-                errors.append(f"edit {i}: old text not found")
-                continue
-            if occurrences > 1:
-                errors.append(f"edit {i}: old text appears {occurrences} times (not unique)")
-                continue
-            content = updated
-            applied += 1
+        content, applied, errors = apply_text_edits(content, edits)
 
         if applied == 0:
             return {

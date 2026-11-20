@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from wairu.plugins.text_edits import byte_revision, decode_editable, replace_unique_text
+from wairu.plugins.text_edits import apply_text_edits, byte_revision, decode_editable, replace_unique_text
 from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,7 @@ class MutationPreview:
     error: Optional[str] = None
     revision: str | None = None
     proposed_revision: str | None = None
+    failed_edits: int | None = None
 
 
 def mutation_target_path(
@@ -139,9 +140,25 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
         except (OSError, ValueError) as e:
             return MutationPreview(path=str(target), error=f"could not read file: {e}")
 
-    proposed, error = _propose_content(tool_name, arguments, current)
+    failed_edits = None
+    if tool_name == "edit_file":
+        edits = arguments.get("edits")
+        if not isinstance(edits, list) or not edits or current is None:
+            return MutationPreview(
+                path=str(target),
+                is_creation=not exists,
+                revision=revision,
+                error="edits require an existing file and a non-empty list",
+            )
+        proposed, applied, errors = apply_text_edits(current, edits)
+        failed_edits = len(errors)
+        error = None if applied else "no edit applies cleanly (tool will fail)"
+    else:
+        proposed, error = _propose_content(tool_name, arguments, current)
     if error is not None:
-        return MutationPreview(path=str(target), is_creation=not exists, error=error, revision=revision)
+        return MutationPreview(
+            path=str(target), is_creation=not exists, error=error, revision=revision
+        )
 
     return MutationPreview(
         path=str(target),
@@ -149,6 +166,7 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
         diff=unified_diff_text(current, proposed, str(target)),
         revision=revision,
         proposed_revision=byte_revision(proposed.encode("utf-8")),
+        failed_edits=failed_edits,
     )
 
 
@@ -189,30 +207,6 @@ def _propose_content(
         if occurrences > 1:
             return "", f"old_string appears {occurrences} times (tool will fail)"
         return proposed, None
-
-    if tool_name == "edit_file":
-        edits = arguments.get("edits")
-        if not isinstance(edits, list) or not edits:
-            return "", "edits argument missing or empty"
-        if current is None:
-            return "", "file does not exist (tool will fail)"
-        content = current
-        applied = 0
-        for edit in edits:
-            if not isinstance(edit, dict):
-                continue
-            old = edit.get("old")
-            new = edit.get("new", "")
-            if not isinstance(old, str) or not old or not isinstance(new, str):
-                continue  # the tool skips this edit too
-            proposed, count = replace_unique_text(content, old, new)
-            if count != 1:
-                continue
-            content = proposed
-            applied += 1
-        if applied == 0:
-            return "", "no edit applies cleanly (tool will fail)"
-        return content, None
 
     return "", f"no preview support for tool {tool_name!r}"
 

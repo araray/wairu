@@ -3,6 +3,7 @@
 import hashlib
 import re
 from pathlib import Path
+from typing import Any
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
 
@@ -73,3 +74,31 @@ def replace_unique_text(text: str, old: str, new: str) -> tuple[str, int]:
         )
     replacement = re.sub(r"(?<!\r)\n", lambda _: ending, new)
     return text[: first.start()] + replacement + text[first.end() :], 1
+
+
+def apply_text_edits(content: str, edits: list[Any]) -> tuple[str, int, list[str]]:
+    """Apply unique replacements in order and report every skipped edit."""
+    applied = 0
+    errors: list[str] = []
+    for i, edit in enumerate(edits):
+        if not isinstance(edit, dict):
+            errors.append(f"edit {i}: not an object")
+            continue
+        old = edit.get("old")
+        new = edit.get("new", "")
+        if not isinstance(old, str) or not old:
+            errors.append(f"edit {i}: missing or empty 'old'")
+            continue
+        if not isinstance(new, str):
+            errors.append(f"edit {i}: replacement must be text")
+            continue
+        updated, occurrences = replace_unique_text(content, old, new)
+        if occurrences == 0:
+            errors.append(f"edit {i}: old text not found")
+            continue
+        if occurrences > 1:
+            errors.append(f"edit {i}: old text appears {occurrences} times (not unique)")
+            continue
+        content = updated
+        applied += 1
+    return content, applied, errors

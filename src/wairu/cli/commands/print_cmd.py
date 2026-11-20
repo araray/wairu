@@ -793,6 +793,7 @@ def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
             "name": executed.get("tool_name"),
             "approved": True,
             "ok": tool_outcome_ok(executed["tool_name"], executed),
+            **({"recovery": executed["recovery"]} if "recovery" in executed else {}),
         }
         for executed in turn.tools_executed
     ]

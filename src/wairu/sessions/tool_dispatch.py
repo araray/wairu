@@ -1613,6 +1613,7 @@ class ToolDispatcher:
 
             execution_arguments = call["arguments"]
             expected_post = None
+            preview = None
             if getattr(tool_def, "requires_approval", False):
                 context = await self._build_approval_context(
                     tool_def, call["arguments"], local=tool_source is None
@@ -1669,10 +1670,21 @@ class ToolDispatcher:
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = None
-                if (tool_source is None and expected_post and local_edit(tool_def)
-                        and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
-                    proof = {"path": execution_arguments["path"], "before": execution_arguments["expected_revision"],
-                             "after": expected_post}
+                if (
+                    tool_source is None
+                    and expected_post
+                    and local_edit(tool_def)
+                    and not (
+                        self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+                    )
+                ):
+                    proof = {
+                        "path": execution_arguments["path"],
+                        "before": execution_arguments["expected_revision"],
+                        "after": expected_post,
+                    }
+                    if preview is not None and preview.failed_edits is not None:
+                        proof["failed_edits"] = preview.failed_edits
                 await receipts.add("effect.started", call["id"], call_id=call["id"], proof=proof)
             if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
                 if recorder:
