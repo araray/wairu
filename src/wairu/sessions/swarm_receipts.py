@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.swarm_control import member_stops
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.subagents import SubagentResult
 
@@ -46,12 +47,14 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     ]
     state = "open"
     generation = 1
+    controls = opened.get("member_control")
     deadline = opened.get("generation_deadline")
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
             state = "open"
             generation = body["generation"]
+            controls = body.get("member_control")
             deadline = body.get("generation_deadline")
             for ordinal in body["ordinals"]:
                 member = members[ordinal - 1]
@@ -67,14 +70,35 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             if kind == "member.started":
                 member["state"] = "started"
             else:
-                member["state"] = "completed" if body["result"]["ok"] else "failed"
+                result = body["result"]
+                member["state"] = (
+                    "cancelled"
+                    if result.get("cancelled")
+                    else "completed"
+                    if result["ok"]
+                    else "failed"
+                )
                 member["result"] = body["result"]
         else:
             raise ValueError("Unknown swarm state transition")
+    if controls:
+        stops = member_stops(journal, workspace, batch)
+        for member in members:
+            when = stops.get((member.get("generation", 1), member["ordinal"]))
+            if when is not None:
+                member["stop_requested_at"] = when
+                if member["state"] in {"queued", "started"}:
+                    if member.get("generation", 1) == generation and state == "open":
+                        member["state"] = "stop_requested"
+                    elif member["state"] == "started":
+                        member["state"] = "stop_unconfirmed"
+                    else:
+                        member["state"] = "cancelled"
     return {
         "batch_id": batch,
         "session_id": opened["session_id"],
         "description": opened["description"],
+        **({"member_control": controls} if controls else {}),
         **({"budget_id": opened["budget_id"]} if "budget_id" in opened else {}),
         **({"fork": opened["fork"]} if "fork" in opened else {}),
         **(

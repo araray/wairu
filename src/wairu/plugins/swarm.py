@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import time
 from collections import Counter
+from collections.abc import Awaitable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
-from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.swarm_scheduling import RouteScheduler
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -130,6 +133,19 @@ class LocalSwarm:
             counts = Counter(member["state"] for member in roster["members"])
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
+            pending = [
+                m
+                for m in roster["members"]
+                if m["state"] in {"started", "stop_requested", "queued"}
+            ]
+            for member in pending[:5]:
+                item = repr(member["item"])
+                preview = item if len(item) <= 65 else item[:64] + "…"
+                lines.append(f"Member {member['ordinal']} · {member['state']} · {preview}")
+            if len(pending) > 5:
+                lines.append(
+                    f"See all {len(pending)} pending members with wairu swarm status {receipt.id}."
+                )
             for route in roster.get("routes", []):
                 wait = max(0, math.ceil(route["blocked_until"] - time.time()))
                 detail = f" · retry in {wait}s" if wait else ""
@@ -154,6 +170,20 @@ class LocalSwarm:
             if balance["quote_breached"]:
                 lines.append("New admissions frozen after a provider overrun.")
         return "\n".join(lines)
+
+    def stop_active_member(self, ordinal: int) -> Awaitable[dict]:
+        """Bind an operator action to the active batch and generation before yielding."""
+        if self._active_batch is None:
+            raise ValueError("No active swarm in this session")
+        receipt, _ = self._active_batch
+        return asyncio.to_thread(
+            request_member_stop,
+            self.journal,
+            receipt.workspace,
+            receipt.id,
+            ordinal,
+            receipt.generation,
+        )
 
     async def prepare_parent_turn(self, provider: str | None, model: str | None) -> None:
         """Capture the cursor before the parent model can append the swarm request itself."""
@@ -210,12 +240,14 @@ class LocalSwarm:
                     except Exception as exc:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
                 deadline = time.time() + GENERATION_SECONDS
+                controls = self._can_stop_members()
                 await receipt.record(
                     "open",
                     "batch.opened",
                     {
                         "version": 1,
                         "generation_deadline": deadline,
+                        **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         "session_id": receipt.parent,
                         "description": description,
@@ -235,6 +267,7 @@ class LocalSwarm:
                     list(range(1, len(items) + 1)),
                     history=history,
                     deadline=deadline,
+                    controls=controls,
                     schedule=schedule,
                     budget_id=budget_id,
                 )
@@ -284,6 +317,10 @@ class LocalSwarm:
                     raise ValueError(
                         "No eligible members. Inspect the roster for unconfirmed attempts."
                     )
+                prior_stops = any(
+                    m["state"] in {"stop_requested", "stop_unconfirmed", "cancelled"}
+                    for m in roster["members"]
+                )
                 has_unknown = (
                     any(m["state"] == "started" for m in roster["members"]) and not retry_unknown
                 )
@@ -293,10 +330,18 @@ class LocalSwarm:
                 receipt.tail = roster["through_seq"]
                 receipt.generation = roster["generation"] + 1
                 deadline = time.time() + GENERATION_SECONDS
+                controls = self._can_stop_members()
+                if roster.get("member_control") and not controls:
+                    raise ValueError("This batch requires selected-member stop support to resume")
                 await receipt.record(
                     "resume",
                     "batch.resumed",
-                    {"ordinals": ordinals, "retry_unknown": retry_unknown, "generation_deadline": deadline},
+                    {
+                        "ordinals": ordinals,
+                        "retry_unknown": retry_unknown,
+                        "generation_deadline": deadline,
+                        **({"member_control": 1} if controls else {}),
+                    },
                 )
                 return await self._launch(
                     receipt,
@@ -306,7 +351,9 @@ class LocalSwarm:
                     scoped,
                     ordinals,
                     has_unknown=has_unknown,
+                    prior_stops=prior_stops,
                     deadline=deadline,
+                    controls=controls,
                     history=manifest.get("fork"),
                     schedule=schedule == 1,
                     budget_id=budget_id,
@@ -315,6 +362,9 @@ class LocalSwarm:
             return {"ok": False, "error": str(exc)}
         finally:
             self._running = False
+
+    def _can_stop_members(self) -> bool:
+        return "requested_stops" in inspect.signature(self.plugin.review_items).parameters
 
     def _can_schedule(self) -> bool:
         check = getattr(self.plugin, "supports_request_scheduling", None)
@@ -330,6 +380,8 @@ class LocalSwarm:
         ordinals: list[int],
         *,
         deadline: float,
+        controls: bool,
+        prior_stops: bool = False,
         has_unknown: bool = False,
         schedule: bool = False,
         history: dict[str, Any] | None = None,
@@ -340,6 +392,15 @@ class LocalSwarm:
 
         async def member_event(position, result):
             await receipt.member_event(ordinals[position - 1], result)
+
+        async def requested_stops() -> set[int]:
+            requests = await asyncio.to_thread(
+                member_stops, self.journal, receipt.workspace, receipt.id
+            )
+            # Older accepted stops also fence automatic resume if the operator
+            # races the successor between roster inspection and generation commit.
+            stopped = {member for (gen, member) in requests if gen <= receipt.generation}
+            return {i for i, member in enumerate(ordinals, 1) if member in stopped}
 
         try:
             schedules = None
@@ -367,6 +428,7 @@ class LocalSwarm:
                     items,
                     prompts,
                     observe_member=member_event,
+                    **({"requested_stops": requested_stops} if controls else {}),
                     scoped=scoped,
                     **({"request_schedules": schedules} if schedules else {}),
                     **({"spend_guards": guards} if guards else {}),
@@ -374,6 +436,9 @@ class LocalSwarm:
                 ),
                 timeout=max(0, deadline - time.time()),
             )
+            if prior_stops:
+                result["ok"] = False
+                result["prior_member_stops"] = True
             if has_unknown:
                 result["ok"] = False
                 result["unresolved_attempts"] = True

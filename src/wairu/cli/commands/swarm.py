@@ -7,6 +7,7 @@ from pathlib import Path
 import typer
 
 from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_receipts import read_swarm
 
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
@@ -32,3 +33,19 @@ def status(batch_id: str) -> None:
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(roster))
+
+
+@app.command("stop")
+def stop(
+    batch_id: str,
+    member: int = typer.Option(..., min=1, help="Original member ordinal from swarm status."),
+    generation: int | None = typer.Option(None, min=1, help="Require this observed generation."),
+) -> None:
+    """Ask the current coordinator to stop one member. Siblings keep running."""
+    try:
+        receipt = request_member_stop(
+            default_journal(), str(Path.cwd().resolve()), batch_id, member, generation
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))

@@ -3,9 +3,9 @@
 import asyncio
 import importlib.util
 import inspect
+import json
 import socket
 import time
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -58,6 +58,8 @@ def routes(tmp_path, monkeypatch):
                 headers={"Retry-After": "4"},
                 json={"error": {"message": "requests per minute exceeded"}},
             )
+        if text.endswith("wait for operator"):
+            await asyncio.Event().wait()
         if text in {"redirect", "temporarily offline"}:
             response = response_types[type(request)]
             if text == "redirect":
@@ -282,6 +284,7 @@ def test_followup_after_local_tool_obeys_remaining_budget(routes):
 @pytest.mark.parametrize("message", ["redirect", "temporarily offline", "negotiate"])
 def test_one_reservation_per_paid_http_attempt(routes, message):
     from llmcore.providers.kimi_provider import KimiProvider
+
     from wairu.sessions.spending import BudgetLedger
 
     config, calls = routes
@@ -353,6 +356,19 @@ def test_uncertain_counts_stay_unknown_in_the_published_vote(routes):
         }
 
 
+async def make_guarded_swarm(config, client, journal, budget, parent, provider, max_parallel=1):
+    files = FilesPlugin({"allowed_dirs": [str(config.parent)]})
+    await files.initialize()
+    plugin = SubagentsPlugin({"max_parallel": max_parallel})
+    await plugin.initialize()
+    plugin.set_llmcore(client)
+    dispatcher = ToolDispatcher(client, parent, tools=files.get_tools())
+    plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=provider + "-fixture")
+    result = LocalSwarm(dispatcher, plugin, journal=journal)
+    result.set_enabled(True, budget_id=budget)
+    return result
+
+
 async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_completes(routes):
     from llmcore.api import LLMCore
 
@@ -362,20 +378,6 @@ async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_c
     budget = create("0.0001")
     journal = default_journal()
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
-
-    async def swarm(parent, provider):
-        files = FilesPlugin({"allowed_dirs": [str(config.parent)]})
-        await files.initialize()
-        plugin = SubagentsPlugin({"max_parallel": 1})
-        await plugin.initialize()
-        plugin.set_llmcore(client)
-        dispatcher = ToolDispatcher(client, parent, tools=files.get_tools())
-        plugin.configure_parent(
-            dispatcher=dispatcher, provider=provider, model=provider + "-fixture"
-        )
-        result = LocalSwarm(dispatcher, plugin, journal=journal)
-        result.set_enabled(True, budget_id=budget)
-        return result
 
     async def waiting(parent):
         async with asyncio.timeout(6):
@@ -389,10 +391,14 @@ async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_c
 
     tasks = []
     try:
-        slow = await swarm("original", "deepseek")
-        competitor = await swarm("competitor", "deepseek")
-        healthy = await swarm("healthy", "kimi")
-        recovered = await swarm("original", "deepseek")
+        slow = await make_guarded_swarm(config, client, journal, budget, "original", "deepseek")
+        competitor = await make_guarded_swarm(
+            config, client, journal, budget, "competitor", "deepseek"
+        )
+        healthy = await make_guarded_swarm(config, client, journal, budget, "healthy", "kimi")
+        recovered = await make_guarded_swarm(
+            config, client, journal, budget, "original", "deepseek"
+        )
         original = asyncio.create_task(
             slow.run("review", "Check {{item}}", ["pressure-first", "remaining"])
         )
@@ -446,12 +452,14 @@ async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer
     routes, monkeypatch
 ):
     from unittest.mock import AsyncMock
+
     from llmcore.api import LLMCore
 
     if "request_schedule" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore resolved-route scheduling")
     from llmcore.memory.manager import MemoryManager
     from llmcore.providers.kimi_provider import KimiProvider
+
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
@@ -481,5 +489,35 @@ async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer
         slow, healthy = scheduler.snapshot(writer.id, 1)
         assert slow["throttled"] == 1 and slow["blocked_until"] > time.time()
         assert healthy["throttled"] == 0 and healthy["active"] == 0
+    finally:
+        await client.close()
+
+
+async def test_stop_in_provider_retains_hold_and_sibling_receipt(routes):
+    config, calls = routes
+    journal = default_journal()
+    budget = create("0.0001")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    swarm = await make_guarded_swarm(config, client, journal, budget, "parent", "deepseek")
+    try:
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(
+                swarm.run("review", "Check {{item}}", ["wait for operator", "sibling"])
+            )
+            async with asyncio.timeout(8):
+                while not calls:
+                    await asyncio.sleep(0.01)
+            batch = cli(["swarm", "list"])[0]["id"]
+            assert cli(["swarm", "stop", batch, "--member", "1"])["generation"] == 1
+            async with asyncio.timeout(8):
+                result = await task
+        assert [m["ok"] for m in result["members"]] == [False, True]
+        assert result["members"][0]["cancelled"]
+        balance = cli(["budget", "show", budget, "--attempts"])
+        assert len(calls) == len(balance["attempts"]) == 2
+        assert {a["state"] for a in balance["attempts"]} == {"unknown", "settled"}
+        assert balance["held"] == 8217 and balance["settled"] == 11
+        roster = cli(["swarm", "status", batch])
+        assert roster["routes"][0]["active"] == roster["routes"][0]["queued"] == 0
     finally:
         await client.close()

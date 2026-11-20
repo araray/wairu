@@ -91,3 +91,125 @@ async def test_recover_queued_then_explicitly_retry_unknown_after_process_death(
     assert roster["members"][1]["history"] == [{"generation": 1, "state": "started"}]
     assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "gamma", "beta"]
     assert not (await recovering.resume(batch))["ok"]
+
+
+def run_controlled_batch(root, started):
+    from wairu.sessions.journal import default_journal
+
+    async def run():
+        os.chdir(root)
+        swarm = await make_swarm(root, started=started)
+        swarm.journal = default_journal()
+        result = await swarm.run("review", "Review {{item}}", ["alpha", "beta", "gamma", "delta"])
+        assert [m["ordinal"] for m in result["members"]] == [1, 2, 3, 4]
+        assert not result["ok"]
+
+    asyncio.run(run())
+
+
+async def test_second_process_stops_active_and_queued_members_while_siblings_finish(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = multiprocessing.get_context("spawn")
+    started = ctx.Event()
+    host = ctx.Process(target=run_controlled_batch, args=(tmp_path, started))
+    host.start()
+    journal = default_journal()
+    try:
+        assert await asyncio.to_thread(started.wait, 30)
+        batch = journal.streams(str(tmp_path), "swarm")[0]["id"]
+        cli = CliRunner()
+
+        def stop(member, generation=1):
+            return cli.invoke(
+                app,
+                ["swarm", "stop", batch, "--member", str(member), "--generation", str(generation)],
+            )
+
+        assert stop(2, generation=2).exit_code != 0
+        assert stop(1).exit_code != 0
+        assert stop(5).exit_code != 0
+        first = stop(3)
+        assert first.exit_code == 0, first.output
+        assert json.loads(first.stdout) == json.loads(stop(3).stdout)
+        assert stop(2).exit_code == 0
+        await asyncio.to_thread(host.join, 10)
+        assert host.exitcode == 0
+        status = cli.invoke(app, ["swarm", "status", batch])
+        roster = json.loads(status.stdout)
+        assert [m["state"] for m in roster["members"]] == [
+            "completed",
+            "cancelled",
+            "cancelled",
+            "completed",
+        ]
+        assert all(m["result"]["usage"]["partial"] for m in roster["members"][1:3])
+        assert roster["members"][1]["result"]["session_id"]
+        assert roster["state"] == "partial"
+        assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "delta"]
+        assert stop(4).exit_code != 0
+        assert json.loads(stop(3).stdout) == json.loads(first.stdout)
+        recovered = await make_swarm(tmp_path)
+        recovered.journal = journal
+        assert "No eligible members" in (await recovered.resume(batch, retry_unknown=True))["error"]
+        sibling = tmp_path / "other"
+        sibling.mkdir()
+        monkeypatch.chdir(sibling)
+        assert stop(2).exit_code != 0
+    finally:
+        if host.is_alive():
+            host.kill()
+        host.join(10)
+
+
+async def test_durable_stop_before_coordinator_death_fences_retry_unknown(tmp_path, monkeypatch):
+    import signal
+
+    import pytest
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_control import request_member_stop
+
+    if not hasattr(signal, "SIGSTOP"):
+        pytest.skip("requires suspending the coordinator before it can observe the stop")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = multiprocessing.get_context("spawn")
+    started = ctx.Event()
+    host = ctx.Process(target=run_controlled_batch, args=(tmp_path, started))
+    host.start()
+    journal = default_journal()
+    try:
+        assert await asyncio.to_thread(started.wait, 30)
+        os.kill(host.pid, signal.SIGSTOP)
+        await asyncio.to_thread(os.waitpid, host.pid, os.WUNTRACED)
+        batch = journal.streams(str(tmp_path), "swarm")[0]["id"]
+        request_member_stop(journal, str(tmp_path), batch, 2, 1)
+        assert read_swarm(journal, str(tmp_path), batch)["members"][1]["state"] == "stop_requested"
+    finally:
+        if host.is_alive():
+            host.kill()
+        host.join(10)
+    recovered = await make_swarm(tmp_path)
+    recovered.journal = journal
+    result = await recovered.resume(batch, retry_unknown=True)
+    assert result["prior_member_stops"] and not result["ok"]
+    assert [m["ordinal"] for m in result["members"]] == [3, 4]
+    roster = read_swarm(journal, str(tmp_path), batch)
+    assert roster["generation"] == 2 and roster["state"] == "partial"
+    assert roster["members"][1]["state"] == "stop_unconfirmed"
+    assert (tmp_path / "invocations").read_text().splitlines() == [
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+    ]

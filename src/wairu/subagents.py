@@ -42,6 +42,7 @@ import inspect
 import logging
 import uuid
 from collections.abc import Awaitable, Iterable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -147,6 +148,7 @@ class SubagentResult:
     session_id: str | None = None
     metered_calls: int = 0
     unmetered_calls: int = 0
+    cancelled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -156,6 +158,8 @@ class SubagentResult:
             "iterations": self.iterations,
             "tools_used": list(self.tools_used),
         }
+        if self.cancelled:
+            payload["cancelled"] = True
         if self.error:
             payload["error"] = self.error
         if self.session_id:
@@ -166,6 +170,8 @@ class SubagentResult:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
         }
+        if self.cancelled:
+            usage["partial"] = True
         if self.unmetered_calls:
             usage.update(metered_calls=self.metered_calls, unmetered_calls=self.unmetered_calls)
         if self.cost_usd:
@@ -398,6 +404,13 @@ class SubagentRunner:
         with correlation_scope(child_cid):
             try:
                 await self._drive(description, result)
+            except asyncio.CancelledError as exc:
+                if exc.args != (_MEMBER_STOP,):
+                    raise
+                result.ok = False
+                result.cancelled = True
+                result.error = "Stopped by operator"
+                return result
             except Exception as e:  # pragma: no cover - defensive catch-all
                 logger.warning("Subagent %s crashed: %s", self._child_index, e)
                 result.ok = False
@@ -476,6 +489,10 @@ class SubagentRunner:
                     self._system_prompt,
                     max_tool_rounds=self._max_tool_rounds,
                 )
+            except asyncio.CancelledError:
+                result.iterations = turns
+                self._fold_usage(dispatcher, result)
+                raise
             except Exception as e:
                 turns += 1
                 pending_error = str(e)
@@ -602,6 +619,8 @@ class SubagentRunner:
             logger.debug("Subagent escalation skipped: %s", e)
 
 
+_MEMBER_STOP = object()
+MemberStops = Callable[[], Awaitable[set[int]]]
 MemberObserver = Callable[[int, SubagentResult | None], Awaitable[None]]
 
 
@@ -611,6 +630,7 @@ async def run_subagents_parallel(
     *,
     max_parallel: int = 3,
     observe_member: MemberObserver | None = None,
+    requested_stops: MemberStops | None = None,
 ) -> list[SubagentResult]:
     """Run several subagents concurrently, capped at ``max_parallel`` (F10).
 
@@ -632,19 +652,49 @@ async def run_subagents_parallel(
         raise ValueError("runners and descriptions must be the same length")
     semaphore = asyncio.Semaphore(max(1, int(max_parallel)))
 
+    running: dict[int, asyncio.Task] = {}
+
     async def _guarded(ordinal: int, runner: SubagentRunner, description: str) -> SubagentResult:
-        async with semaphore:
-            if observe_member:
-                await observe_member(ordinal, None)
-            result = await runner.run(description)
+        async with AsyncExitStack() as slot:
+            try:
+                await slot.enter_async_context(semaphore)
+                if observe_member:
+                    await observe_member(ordinal, None)
+                # Fence launch after committing the started event. A stop that was
+                # already accepted for a queued child must precede its first send.
+                if requested_stops and ordinal in await requested_stops():
+                    raise asyncio.CancelledError(_MEMBER_STOP)
+                result = await runner.run(description)
+            except asyncio.CancelledError as exc:
+                if exc.args != (_MEMBER_STOP,):
+                    raise
+                result = SubagentResult(cancelled=True, error="Stopped by operator")
+            finally:
+                # Once the worker returns, its real result wins a simultaneous stop.
+                # A later stop must never interrupt the receipt commit.
+                running.pop(ordinal, None)
             if observe_member:
                 await observe_member(ordinal, result)
             return result
 
-    # Wait for siblings to stop if recording fails or the caller cancels.
+    async def watch(stops: MemberStops) -> None:
+        while running:
+            for ordinal in await stops():
+                task = running.pop(ordinal, None)
+                if task is not None:
+                    task.cancel(_MEMBER_STOP)
+            await asyncio.sleep(0.15)
+
     async with asyncio.TaskGroup() as workers:
         tasks = [
             workers.create_task(_guarded(i, runner, description))
             for i, (runner, description) in enumerate(zip(runners, descriptions, strict=True), 1)
         ]
+        if requested_stops:
+            running.update(enumerate(tasks, 1))
+            monitor = workers.create_task(watch(requested_stops))
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                monitor.cancel()
     return [task.result() for task in tasks]

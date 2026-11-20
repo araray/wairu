@@ -44,6 +44,7 @@ from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.subagents import (
     MemberObserver,
+    MemberStops,
     SubagentRunner,
     run_subagents_parallel,
     scope_tool_entries,
@@ -374,6 +375,7 @@ class SubagentsPlugin(WairuPlugin):
         *,
         scoped: list,
         observe_member: MemberObserver | None = None,
+        requested_stops: MemberStops | None = None,
         history: dict[str, Any] | None = None,
         spend_guards: list[BudgetGuard] | None = None,
         request_schedules: list[MemberSchedule] | None = None,
@@ -391,7 +393,8 @@ class SubagentsPlugin(WairuPlugin):
             )
         ]
         results = await run_subagents_parallel(
-            runners, prompts, max_parallel=self._max_parallel, observe_member=observe_member
+            runners, prompts, max_parallel=self._max_parallel, observe_member=observe_member,
+            requested_stops=requested_stops,
         )
         return {
             "description": description,
