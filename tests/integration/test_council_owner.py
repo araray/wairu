@@ -1,6 +1,7 @@
 """Kill a council CLI at durable boundaries and recover it from a different process."""
 
 import asyncio
+import hashlib
 import json
 import subprocess
 import sys
@@ -38,11 +39,22 @@ def install_provider(directory, stop="", *, offline=False):
             route = self.preview_chat_target(target)
             role = "moderator" if "source_round" in brief else route.model
             with (directory / "calls").open("a") as log:
-                log.write(json.dumps([role, brief["question"], kwargs["system_message"]]) + "\n")
+                log.write(
+                    json.dumps([role, brief["question"], kwargs["system_message"], message]) + "\n"
+                )
             if stop == f"first-{role}" or (stop == role and "previous_round" in brief):
                 await pause()
             reply = (
-                {"challenges": []}
+                {
+                    "challenges": [
+                        {
+                            "target": "lead",
+                            "source": "reviewer",
+                            "question": "Can we revert?",
+                            "field": "strongest_objection",
+                        }
+                    ]
+                }
                 if role == "moderator"
                 else {
                     "choice": "A",
@@ -228,6 +240,15 @@ def test_resume_at_a_durable_boundary_sends_only_outstanding_requests(
     memo = invoke(["council", "resume", first["council_id"]])
     assert memo["status"] == "advisory" and memo["rounds"][0] == first["rounds"][0]
     assert invoke(cmd) == memo
+    second_round = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()][2:]
+    for role, _, _, brief in second_round:
+        digest = hashlib.sha256(brief.encode()).hexdigest()
+        if role == "moderator":
+            assert memo["facilitation"]["brief_sha256"] == digest
+        else:
+            seat = "lead" if role == "one" else "reviewer"
+            assert memo["seat_brief_sha256"][seat] == digest
+    assert memo["facilitation"]["brief_revision"] == 1
     assert sorted(sent(workspace)) == ["moderator", "one", "one", "two", "two"]
 
 
@@ -304,7 +325,7 @@ def test_reopened_review_uses_frozen_prompts_and_rejects_a_remapped_roster(works
     monkeypatch.setattr(print_cmd, "_create_llmcore", create)
     memo = invoke(cmd)
     calls = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
-    voters = [prompt for role, _, prompt in calls if role != "moderator"]
+    voters = [prompt for role, _, prompt, _ in calls if role != "moderator"]
     assert len(voters) == 4 and len(set(voters)) == 1
     assert memo["rounds"][0] == first["rounds"][0]
 

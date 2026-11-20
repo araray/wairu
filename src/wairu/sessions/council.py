@@ -192,10 +192,12 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
 
 
 async def _facilitate(
-    llm, facilitator, material, system, number, seat_seconds, guard, publish
+    llm, facilitator, material, system, number, seat_seconds, guard, publish, *, sort_brief_keys
 ) -> dict:
     prior = material["previous_round"]
-    brief = json.dumps({**material, "source_round": number - 1}, ensure_ascii=False)
+    brief = json.dumps(
+        {**material, "source_round": number - 1}, ensure_ascii=False, sort_keys=sort_brief_keys
+    )
     receipt = {
         "source_round": number - 1,
         "for_round": number,
@@ -250,6 +252,13 @@ async def deliberate(
         facilitator_system = (
             runtime.render_system("wairu/council/facilitate") if facilitator else None
         )
+    # SQLite canonicalizes journal keys. Bind the wire encoding so a restored challenge
+    # or swarm packet produces the same bytes as its first delivery.
+    sort_brief_keys = (
+        previous.opened.get("brief_encoding") == "sorted-json-v1"
+        if previous
+        else review_between_rounds
+    )
     material = {"question": question, "options": options}
     if evidence is not None:
         material["review_evidence"] = evidence
@@ -356,6 +365,7 @@ async def deliberate(
                 **(
                     {
                         "owner_parent": writer.parent,
+                        "brief_encoding": "sorted-json-v1",
                         "seat_seconds": seat_seconds,
                         "voter_system": system,
                         "facilitator_system": facilitator_system,
@@ -425,7 +435,7 @@ async def deliberate(
             return record
 
     for number in range(first_round, rounds + 1):
-        brief = json.dumps(material, ensure_ascii=False)
+        brief = json.dumps(material, ensure_ascii=False, sort_keys=sort_brief_keys)
         briefs = dict.fromkeys((seat.name for seat in seats), brief)
         agenda = None
         if number > 1 and facilitator:
@@ -440,14 +450,25 @@ async def deliberate(
                 seat_seconds,
                 await guard_for(f"round/{number}/facilitator{suffix}"),
                 publish,
+                sort_brief_keys=sort_brief_keys,
             )
+            if sort_brief_keys:
+                agenda["brief_revision"] = revision
+            elif prior_agenda is not None:
+                agenda = {k: v for k, v in prior_agenda.items() if k != "brief_revision"}
+                if agenda["status"] == "published":
+                    agenda["challenges"] = _challenges(
+                        agenda["response"], material["previous_round"], number - 1
+                    )
             if review_between_rounds:
                 agenda["attempt"] = moderator_attempt
             if prior_agenda is None and (writer or trace):
                 await publish(f"facilitator-{number}", "facilitator.returned", agenda)
             for challenge in agenda["challenges"]:
                 briefs[challenge["target"]] = json.dumps(
-                    {**material, "facilitator_question": challenge}, ensure_ascii=False
+                    {**material, "facilitator_question": challenge},
+                    ensure_ascii=False,
+                    sort_keys=sort_brief_keys,
                 )
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
