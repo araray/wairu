@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Optional
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.sessions.spending import BudgetGuard
 from wairu.subagents import (
     MemberObserver,
     SubagentRunner,
@@ -298,7 +299,8 @@ class SubagentsPlugin(WairuPlugin):
         return await history.freeze(self._llmcore, batch)
 
     def _runner_from_scope(
-        self, scoped: list, child_iters: int, history: dict[str, Any] | None = None
+        self, scoped: list, child_iters: int, history: dict[str, Any] | None = None,
+        spend_guard: BudgetGuard | None = None,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -309,6 +311,7 @@ class SubagentsPlugin(WairuPlugin):
             max_iterations=child_iters,
             max_cost=self._max_cost,
             history=history,
+            spend_guard=spend_guard,
             provider=history["provider"] if history else self._provider,
             model=history["model"] if history else self._model,
             child_index=self._child_counter,
@@ -361,11 +364,15 @@ class SubagentsPlugin(WairuPlugin):
         scoped: list,
         observe_member: MemberObserver | None = None,
         history: dict[str, Any] | None = None,
+        spend_guards: list[BudgetGuard] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
-        runners = [self._runner_from_scope(scoped, self._max_iterations, history) for _ in items]
+        runners = [
+            self._runner_from_scope(scoped, self._max_iterations, history, guard)
+            for _, guard in zip(items, spend_guards if spend_guards is not None else [None] * len(items), strict=True)
+        ]
         results = await run_subagents_parallel(
             runners, prompts, max_parallel=self._max_parallel, observe_member=observe_member
         )

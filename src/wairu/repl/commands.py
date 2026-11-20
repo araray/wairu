@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sqlite3
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -829,7 +830,7 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork]|off|status or /swarm resume BATCH_ID [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID]|off|status or /swarm resume BATCH_ID [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -844,13 +845,32 @@ class REPLCommandHandler:
             else:
                 result = await swarm.resume(tokens[1], retry_unknown=len(tokens) == 3)
                 console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
-        elif choice not in ("", "status", "on", "on --fork", "off"):
-            console.print("Usage: /swarm on [--fork] | off | status", markup=False)
-        elif choice.startswith("on") and self.session.active_engine != "lite":
+        elif choice.split()[:1] == ["on"] and self.session.active_engine != "lite":
             console.print("Local review workers require /engine lite.")
         else:
-            if choice in ("on", "on --fork", "off"):
-                swarm.set_enabled(choice != "off", allow_fork=choice == "on --fork")
+            if choice.split()[:1] == ["on"]:
+                tokens = args.split()[1:]
+                budget_id, allow_fork = None, False
+                try:
+                    while tokens:
+                        option = tokens.pop(0)
+                        if option == "--fork" and not allow_fork:
+                            allow_fork = True
+                        elif option == "--budget" and budget_id is None and tokens and not tokens[0].startswith("-"):
+                            budget_id = tokens.pop(0)
+                        else:
+                            raise ValueError("Usage: /swarm on [--fork] [--budget ID]")
+                    await asyncio.to_thread(swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    console.print(str(exc), markup=False)
+                    return True
+            elif choice == "off":
+                swarm.set_enabled(False)
+            elif choice not in ("", "status"):
+                console.print("Usage: /swarm on [--fork] [--budget ID] | off | status", markup=False)
+                return True
+            if swarm.enabled and swarm.budget_id:
+                console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)
             if swarm.enabled and swarm.allow_fork:
                 console.print("Parent-history forks are enabled for this session.")
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")

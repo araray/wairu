@@ -74,6 +74,7 @@ from wairu.sessions.mutation_preview import (
     mutation_target_path,
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
+from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.usage import UsageTally
 
 logger = logging.getLogger(__name__)
@@ -944,7 +945,11 @@ class ToolDispatcher:
         tool_allow: Optional[Iterable[str]] = None,
         continuation_instruction: Optional[str] = None,
         rune_catalog: Optional[Any] = None,
+        spend_guard: BudgetGuard | None = None,
     ) -> None:
+        self._spend_guard = spend_guard
+        if spend_guard is not None:
+            require_guarded_chat(llmcore)
         self.coding_loop = coding_loop
         self._recorder = recorder
         self._llmcore = llmcore
@@ -2229,6 +2234,14 @@ class ToolDispatcher:
 
     async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
         self._last_response_streamed = False
+        if self._spend_guard is not None:
+            result = await self._llmcore.chat_with_usage(**kwargs, spend_guard=self._spend_guard)
+            if not isinstance(result, tuple) or len(result) != 2:
+                from llmcore.routing.reservations import SpendUnconfirmed
+                raise SpendUnconfirmed("Guarded transport returned no usage envelope")
+            text, usage = result
+            self._record_usage(usage)
+            return text
         if self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported:
             try:
                 response = await self._llmcore.chat(stream=True, **kwargs)

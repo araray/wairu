@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
@@ -53,6 +54,7 @@ class LocalSwarm:
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self.allow_fork = False
+        self.budget_id: str | None = None
         self._history: ParentHistory | None = None
         self._history_error = "No completed parent history was captured for this turn"
         self._running = False
@@ -88,7 +90,10 @@ class LocalSwarm:
     def enabled(self) -> bool:
         return self._enabled_for is not None and self._enabled_for == self.dispatcher.session_id
 
-    def set_enabled(self, enabled: bool, *, allow_fork: bool = False) -> None:
+    def set_enabled(self, enabled: bool, *, allow_fork: bool = False, budget_id: str | None = None) -> None:
+        if enabled and budget_id is not None:
+            BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
+        self.budget_id = budget_id if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self.allow_fork = enabled and allow_fork
         self._history = None
@@ -140,6 +145,7 @@ class LocalSwarm:
             return {"ok": False, "error": "Enable parent history with /swarm on --fork"}
         if fork and (not self._history or self._history.session != self.dispatcher.session_id):
             return {"ok": False, "error": self._history_error}
+        budget_id = self.budget_id
         self._running = True
         try:
             receipt = SwarmReceipts(
@@ -163,6 +169,7 @@ class LocalSwarm:
                         "items": items,
                         "prompt_template": prompt_template,
                         "policy": policy,
+                        **({"budget_id": budget_id} if budget_id else {}),
                         **({"fork": history} if history else {}),
                     },
                 )
@@ -174,6 +181,7 @@ class LocalSwarm:
                     scoped,
                     list(range(1, len(items) + 1)),
                     history=history,
+                    budget_id=budget_id,
                 )
         finally:
             self._running = False
@@ -202,6 +210,12 @@ class LocalSwarm:
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
                     )
+                budget_id = manifest.get("budget_id")
+                if self.budget_id is not None and self.budget_id != budget_id:
+                    raise ValueError("This batch was admitted under a different budget")
+                if budget_id is not None:
+                    ledger = BudgetLedger(self.journal, receipt.workspace)
+                    await asyncio.to_thread(ledger.status, budget_id)
                 if manifest.get("fork") and not self.allow_fork:
                     raise ValueError("Enable /swarm on --fork to reuse this batch's parent history")
                 eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
@@ -232,6 +246,7 @@ class LocalSwarm:
                     ordinals,
                     has_unknown=has_unknown,
                     history=manifest.get("fork"),
+                    budget_id=budget_id,
                 )
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -249,6 +264,7 @@ class LocalSwarm:
         *,
         has_unknown: bool = False,
         history: dict[str, Any] | None = None,
+        budget_id: str | None = None,
     ) -> dict[str, Any]:
         state = "failed"
 
@@ -256,6 +272,16 @@ class LocalSwarm:
             await receipt.member_event(ordinals[position - 1], result)
 
         try:
+            guards = None
+            if budget_id:
+                ledger = BudgetLedger(self.journal, receipt.workspace)
+                guards = [
+                    await asyncio.to_thread(
+                        ledger.bind, budget_id,
+                        f"swarm/{receipt.id}/generation/{receipt.generation}/member/{ordinal}"
+                    )
+                    for ordinal in ordinals
+                ]
             result = await asyncio.wait_for(
                 self.plugin.review_items(
                     description,
@@ -263,6 +289,7 @@ class LocalSwarm:
                     prompts,
                     observe_member=member_event,
                     scoped=scoped,
+                    **({"spend_guards": guards} if guards else {}),
                     **({"history": history} if history else {}),
                 ),
                 timeout=7200,
@@ -276,6 +303,8 @@ class LocalSwarm:
             for member in result.get("members", []):
                 ordinal = ordinals[member["ordinal"] - 1]
                 member.update(ordinal=ordinal, id=f"{receipt.id}/{ordinal}")
+            if budget_id:
+                result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
             return {"batch_id": receipt.id, "generation": receipt.generation, **result}
         except TimeoutError:
             state = "timed_out"

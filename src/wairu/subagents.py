@@ -55,6 +55,7 @@ from wairu.sessions.signals import (
 from wairu.sessions.signals import (
     token_regex as _token_regex,
 )
+from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 logger = logging.getLogger(__name__)
@@ -348,10 +349,12 @@ class SubagentRunner:
         max_tool_rounds: int = 6,
         coding_loop: bool = False,
         history: dict[str, Any] | None = None,
+        spend_guard: BudgetGuard | None = None,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
+        self._spend_guard = spend_guard
         self._parent_session_id = str(parent_session_id)
         # Defense in depth: even if a caller passed unscoped entries, strip the
         # delegation tools and approval-gated tools here too.
@@ -423,6 +426,7 @@ class SubagentRunner:
             provider=self._provider,
             model=self._model,
             sources=[source],
+            spend_guard=self._spend_guard,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=None,
@@ -467,6 +471,9 @@ class SubagentRunner:
                 turns += 1
                 pending_error = str(e)
                 result.error = str(e)
+                if self._spend_guard and (status := self._spend_guard.failure_status(e)):
+                    result.error = f"{status}: {e}"
+                    break
                 logger.debug("Subagent %s turn error: %s", self._child_index, e)
                 continue
 
