@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -828,12 +829,21 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Enable, disable or inspect local review workers: /swarm [on|off]")
+    @command("swarm", help="Control local review workers: /swarm on|off|status or /swarm resume BATCH_ID [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
         if swarm is None:
             console.print("Swarm unavailable. Initialize the lite session and its plugins.")
+        elif choice.startswith("resume "):
+            tokens = args.split()
+            if len(tokens) not in (2, 3) or (len(tokens) == 3 and tokens[2] != "--retry-unknown"):
+                console.print("Usage: /swarm resume BATCH_ID [--retry-unknown]", markup=False)
+            elif self.session.active_engine != "lite":
+                console.print("Local review workers require /engine lite.")
+            else:
+                result = await swarm.resume(tokens[1], retry_unknown=len(tokens) == 3)
+                console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
         elif choice not in ("", "status", "on", "off"):
             console.print("Usage: /swarm [on|off|status]", markup=False)
         elif choice == "on" and self.session.active_engine != "lite":

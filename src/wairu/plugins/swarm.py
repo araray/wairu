@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.swarm_receipts import SwarmReceipts, default_journal
+from wairu.sessions.swarm_receipts import SwarmReceipts, default_journal, read_swarm
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -95,42 +95,135 @@ class LocalSwarm:
             raise LookupError("Unknown swarm tool")
         return await self.run(**arguments)
 
-    async def run(self, description: str, prompt_template: str, items: list[str]) -> dict[str, Any]:
+    def _unavailable(self) -> str | None:
         if not self.enabled:
-            return {"ok": False, "error": "Enable this session's swarm with /swarm on."}
+            return "Enable this session's swarm with /swarm on."
+        if self._running:
+            return "A swarm is already running in this session."
+        return None
+
+    async def run(self, description: str, prompt_template: str, items: list[str]) -> dict[str, Any]:
+        if reason := self._unavailable():
+            return {"ok": False, "error": reason}
         try:
             prompts = expand_swarm_prompts(description, prompt_template, items)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
-        if self._running:
-            return {"ok": False, "error": "A swarm is already running in this session."}
         self._running = True
-        receipt = SwarmReceipts(self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id)
-        state = "failed"
         try:
-            await receipt.record(
-                "open",
-                "batch.opened",
-                {
-                    "version": 1,
-                    "session_id": self.dispatcher.session_id,
-                    "description": description,
-                    "items": items,
-                    "prompt_template": prompt_template,
-                },
+            receipt = SwarmReceipts(
+                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id
             )
+            with receipt.claim():
+                scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                await receipt.record(
+                    "open",
+                    "batch.opened",
+                    {
+                        "version": 1,
+                        "session_id": receipt.parent,
+                        "description": description,
+                        "items": items,
+                        "prompt_template": prompt_template,
+                        "policy": policy,
+                    },
+                )
+                return await self._launch(
+                    receipt, description, items, prompts, scoped, list(range(1, len(items) + 1))
+                )
+        finally:
+            self._running = False
+
+    async def resume(self, batch: str, *, retry_unknown: bool = False) -> dict[str, Any]:
+        """Operator-only recovery. Finished members retain their original receipts."""
+        if reason := self._unavailable():
+            return {"ok": False, "error": reason}
+        self._running = True
+        try:
+            receipt = SwarmReceipts(
+                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, batch
+            )
+            first = await asyncio.to_thread(
+                self.journal.events, receipt.workspace, "swarm", receipt.id, limit=1
+            )
+            manifest = first[0]["body"]
+            if manifest["session_id"] != receipt.parent:
+                raise ValueError("Attach to the original parent session before resuming the batch")
+            with receipt.claim():
+                roster = await asyncio.to_thread(
+                    read_swarm, self.journal, receipt.workspace, receipt.id
+                )
+                scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                if manifest.get("policy") != policy:
+                    raise ValueError(
+                        "The original reader, route or budget policy differs from this session"
+                    )
+                eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
+                selected = [m for m in roster["members"] if m["state"] in eligible]
+                if not selected:
+                    raise ValueError(
+                        "No eligible members. Inspect the roster for unconfirmed attempts."
+                    )
+                has_unknown = (
+                    any(m["state"] == "started" for m in roster["members"]) and not retry_unknown
+                )
+                ordinals = [m["ordinal"] for m in selected]
+                items = [m["item"] for m in selected]
+                prompts = [manifest["prompt_template"].replace(ITEM, item) for item in items]
+                receipt.tail = roster["through_seq"]
+                receipt.generation = roster["generation"] + 1
+                await receipt.record(
+                    "resume",
+                    "batch.resumed",
+                    {"ordinals": ordinals, "retry_unknown": retry_unknown},
+                )
+                return await self._launch(
+                    receipt,
+                    manifest["description"],
+                    items,
+                    prompts,
+                    scoped,
+                    ordinals,
+                    has_unknown=has_unknown,
+                )
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._running = False
+
+    async def _launch(
+        self,
+        receipt: SwarmReceipts,
+        description: str,
+        items: list[str],
+        prompts: list[str],
+        scoped: list,
+        ordinals: list[int],
+        *,
+        has_unknown: bool = False,
+    ) -> dict[str, Any]:
+        state = "failed"
+
+        async def member_event(position, result):
+            await receipt.member_event(ordinals[position - 1], result)
+
+        try:
             result = await asyncio.wait_for(
                 self.plugin.review_items(
-                    description, items, prompts, observe_member=receipt.member_event
+                    description, items, prompts, observe_member=member_event, scoped=scoped
                 ),
                 timeout=7200,
             )
+            if has_unknown:
+                result["ok"] = False
+                result["unresolved_attempts"] = True
             state = (
                 "completed" if result["ok"] else "partial" if result.get("members") else "failed"
             )
             for member in result.get("members", []):
-                member["id"] = f"{receipt.id}/{member['ordinal']}"
-            return {"batch_id": receipt.id, **result}
+                ordinal = ordinals[member["ordinal"] - 1]
+                member.update(ordinal=ordinal, id=f"{receipt.id}/{ordinal}")
+            return {"batch_id": receipt.id, "generation": receipt.generation, **result}
         except TimeoutError:
             state = "timed_out"
             return {
@@ -142,8 +235,4 @@ class LocalSwarm:
             state = "cancelled"
             raise
         finally:
-            try:
-                if receipt.tail:
-                    await receipt.record("close", "batch.closed", {"state": state})
-            finally:
-                self._running = False
+            await receipt.record("close", "batch.closed", {"state": state})

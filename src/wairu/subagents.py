@@ -141,6 +141,7 @@ class SubagentResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    session_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -152,6 +153,8 @@ class SubagentResult:
         }
         if self.error:
             payload["error"] = self.error
+        if self.session_id:
+            payload["session_id"] = self.session_id
         if self.correlation_id:
             payload["correlation_id"] = self.correlation_id
         usage: dict[str, Any] = {
@@ -401,6 +404,7 @@ class SubagentRunner:
             return
 
         child_session_id = f"{self._parent_session_id}-sub{self._child_index}-{uuid.uuid4().hex[:8]}"
+        result.session_id = child_session_id
         await self._ensure_session(child_session_id)
 
         source = ScopedToolSource(self._tool_entries)

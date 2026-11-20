@@ -35,8 +35,8 @@ persona allowlist, and usage tally).
 
 from __future__ import annotations
 
-import asyncio
 import logging
+from pathlib import Path
 from typing import Any, ClassVar, Optional
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
@@ -299,16 +299,13 @@ class SubagentsPlugin(WairuPlugin):
             on_activity=self._on_child_activity,
         )
 
-    async def review_items(
-        self, description: str, items: list[str], prompts: list[str], *,
-        observe_member: MemberObserver | None = None,
-    ) -> dict[str, Any]:
-        """Launch local review members against the same parent read-only tool snapshot."""
+    def review_scope(self) -> tuple[list, dict[str, Any]]:
+        """Capture the concrete readers, roots and budgets for this admission."""
         from wairu.plugins.builtin.files import FilesPlugin
         from wairu.plugins.builtin.shell import ShellPlugin
 
         parent = self._parent_dispatcher
-        entries = await asyncio.to_thread(parent.list_tool_entries)
+        entries = parent.list_tool_entries()
         readers = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
         scoped = scope_tool_entries(
             [
@@ -319,6 +316,20 @@ class SubagentsPlugin(WairuPlugin):
             allow_default=self._allow_tools,
             persona_allow=parent.tool_allowlist,
         )
+        policy = {
+            "readers": {td.name: sorted(str(Path(root).expanduser().resolve())
+                                        for root in td.handler.__self__.allowed_dirs)
+                        for td, _ in scoped},
+            "provider": self._provider, "model": self._model, "iterations": self._max_iterations,
+            "cost_limit": self._max_cost, "parallel": self._max_parallel,
+        }
+        return scoped, policy
+
+    async def review_items(
+        self, description: str, items: list[str], prompts: list[str], *, scoped: list,
+        observe_member: MemberObserver | None = None,
+    ) -> dict[str, Any]:
+        """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [self._runner_from_scope(scoped, self._max_iterations) for _ in items]

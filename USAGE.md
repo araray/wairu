@@ -88,8 +88,30 @@ can contain 2–128 distinct items. The default concurrency is three, configurab
 with `[wairu.subagents] max_parallel`. Results preserve input order and include
 the member's actual tool usage and completion status. Use `/swarm status` and
 `/swarm off` to inspect and close new admissions. Switching engine or attaching
-to another session clears the setting. This first release supports new local
-reviews. Restart recovery, member resume and forked history are planned.
+to another session clears the setting. The journal records local review progress across restarts.
+
+When you enable a local review swarm, Wairu saves its approved template, item order,
+worker summaries and reported usage in a private SQLite journal under the Wairu data
+directory. From a second terminal in the same working directory, run the following.
+
+```bash
+wairu swarm list
+wairu swarm status BATCH_ID
+```
+
+Each member keeps its batch ID and ordinal. A `started` member has no committed result
+yet. A batch can remain `open` after a host crash. Inspection reads its receipts
+without launching any work or contacting a model.
+
+To continue in the original parent session and working directory, enter `/swarm on`
+and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
+and failed members under the original reader, route and budget settings.
+Completed members keep their results. The roster retains the previous generation.
+If the host died after a member started, that attempt may already have incurred
+provider charges. To authorize another attempt for it, use
+`/swarm resume BATCH_ID --retry-unknown`. Only one local coordinator can own
+the batch. Forking the parent conversation and resuming a child's exact model
+history are separate features still in development.
 
 ### Inspect a lite run offline
 
@@ -795,16 +817,3 @@ wairu run --help
 wairu fly --help
 wairu mcp --help
 ```
-
-When you enable a local review swarm, Wairu saves its approved template, item order,
-worker summaries and reported usage in a private SQLite journal under the Wairu data
-directory. From a second terminal in the same working directory, run the following.
-
-```bash
-wairu swarm list
-wairu swarm status BATCH_ID
-```
-
-Each member keeps its batch ID and ordinal. A `started` member has no committed result
-yet. A batch can remain `open` after a host crash. Inspection reads its receipts
-without launching any work or contacting a model.
