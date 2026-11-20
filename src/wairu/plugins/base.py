@@ -209,12 +209,15 @@ def tool(
             # Prefer resolved hint, fall back to raw annotation.
             annotation = hints.get(param_name, param.annotation)
 
-            # Resolve type annotation to JSON Schema type string.
-            param_type = "string"
-            if annotation != inspect.Parameter.empty:
-                param_type = _PYTHON_TYPE_TO_JSON.get(annotation, "string")
+            param_info: dict[str, Any] = {"type": _PYTHON_TYPE_TO_JSON.get(annotation, "string")}
+            if annotation not in _PYTHON_TYPE_TO_JSON and annotation is not inspect.Parameter.empty:
+                # Parameterized containers and unions need their nested schema.
+                from pydantic import PydanticSchemaGenerationError, TypeAdapter
 
-            param_info: dict[str, Any] = {"type": param_type}
+                try:
+                    param_info = TypeAdapter(annotation).json_schema()
+                except (PydanticSchemaGenerationError, TypeError, NameError):
+                    pass
 
             if param.default != inspect.Parameter.empty:
                 param_info["default"] = param.default

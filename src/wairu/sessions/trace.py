@@ -24,6 +24,7 @@ _KINDS = frozenset(
         "attempt.returned",
         "attempt.failed",
         "attempt.usage",
+        "round.rejected",
         "call.proposed",
         "call.unknown",
         "call.denied",
@@ -135,6 +136,9 @@ class TraceRecorder:
             prompt_tokens=prompt if type(prompt) is int else None,
             completion_tokens=completion if type(completion) is int else None,
         )
+
+    def round_rejected(self) -> None:
+        self._event("round.rejected", attempt=self._attempt)
 
     def propose(self, name: str) -> int:
         self._call += 1

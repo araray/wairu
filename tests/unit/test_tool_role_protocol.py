@@ -740,3 +740,50 @@ async def test_replayed_id_across_coding_steps_cannot_repeat_effect():
     result = await host.run_turn("inspect", "system")
     assert "duplicate tool call ID" in result.response_text
     handler.assert_awaited_once()
+
+
+@pytest.mark.parametrize("bad_args", [
+    {"change": {}},
+    {"change": {"lines": [True]}},
+    {"change": {"lines": [1]}, "surprise": 1},
+])
+async def test_schema_failure_in_second_call_prevents_first_effect(bad_args):
+    handler = AsyncMock(return_value="touched")
+    read = _make_tool("read", handler)
+    edit = _make_tool("edit", handler)
+    edit.parameters = {
+        "type": "object", "required": ["change"], "additionalProperties": False,
+        "properties": {"change": {"$ref": "#/$defs/edit"}},
+        "$defs": {"edit": {"type": "object", "required": ["lines"],
+                           "properties": {"lines": {"type": "array", "items": {"type": "integer"}}}}},
+    }
+    llm = ToolRoleLLMCore([""], [_openai_raw(("first", "read", {}), ("second", "edit", bad_args))])
+    host = ToolDispatcher(llm, "sid", tools=[read, edit], coding_loop=True)
+    turn = await host.run_turn("two steps", "system")
+    assert "call 2 violates its argument schema" in turn.response_text
+    handler.assert_not_awaited()
+
+
+async def test_annotated_edit_schema_accepts_nested_edits_and_rejects_text():
+    from jsonschema import Draft202012Validator
+
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.tool_dispatch import convert_tools_to_llmcore
+
+    plugin = FilesPlugin()
+    await plugin.initialize()
+    (schema,) = [t.parameters for t in convert_tools_to_llmcore(plugin.get_tools()) if t.name == "edit_file"]
+    check = Draft202012Validator(schema)
+    assert check.is_valid({"path": "sample", "edits": [{"old": "a", "new": "b"}]})
+    assert not check.is_valid({"path": "sample", "edits": "a -> b"})
+    assert not check.is_valid({"path": "sample", "edits": [], "unknown": 3})
+
+
+async def test_unresolved_schema_ref_stops_group_before_effects():
+    handler = AsyncMock()
+    tool = _make_tool("edit", handler)
+    tool.parameters = {"type": "object", "properties": {"x": {"$ref": "urn:wairu:test:missing"}}}
+    llm = ToolRoleLLMCore([""], [_openai_raw(("id", "edit", {"x": 1}))])
+    result = await ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True).run_turn("edit", "sys")
+    assert "invalid schema" in result.response_text
+    handler.assert_not_awaited()

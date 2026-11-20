@@ -268,11 +268,16 @@ def convert_tools_to_llmcore(
     llmcore_tools: list[Tool] = []
 
     for td in tool_definitions:
+        schema = _parameters_to_json_schema(td.parameters)
+        handler = getattr(td, "handler", None)
+        if hasattr(handler, "_tool_definition") and inspect.ismethod(handler):
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(handler).parameters.values()):
+                schema.setdefault("additionalProperties", False)
         llmcore_tools.append(
             Tool(
                 name=td.name,
                 description=td.description,
-                parameters=_parameters_to_json_schema(td.parameters),
+                parameters=schema,
             )
         )
 
@@ -288,7 +293,7 @@ def _parameters_to_json_schema(parameters: Any) -> dict[str, Any]:
         schema = dict(parameters)
         properties, required = _normalize_schema_properties(
             schema.get("properties", {}),
-            schema.get("required", []),
+            schema.get("required", []), full=True,
         )
         schema["type"] = schema.get("type") or "object"
         schema["properties"] = properties
@@ -309,12 +314,12 @@ def _parameters_to_json_schema(parameters: Any) -> dict[str, Any]:
 
 
 def _is_object_schema(parameters: dict[str, Any]) -> bool:
-    return parameters.get("type") == "object" and isinstance(parameters.get("properties"), dict)
+    return parameters.get("type") == "object" or isinstance(parameters.get("properties"), dict)
 
 
 def _normalize_schema_properties(
     raw_properties: Any,
-    raw_required: Any,
+    raw_required: Any, *, full: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     properties: dict[str, Any] = {}
     required: list[str] = []
@@ -331,13 +336,37 @@ def _normalize_schema_properties(
         else:
             prop = {"type": "string", "description": str(param_info)}
 
-        if "type" not in prop:
-            prop["type"] = "string"
-        if bool(prop.pop("required", False)):
+        if not full and set(prop) <= {"description", "default", "required"}:
+            prop.setdefault("type", "string")
+        if isinstance(prop.get("required"), bool) and prop.pop("required"):
             required.append(name)
         properties[name] = prop
 
     return properties, list(dict.fromkeys(required))
+
+
+def _validate_coding_group(calls: list[dict[str, Any]], catalog: dict[str, Any]) -> None:
+    """Validate every invocation against the advertised schema before permitting effects."""
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError, ValidationError
+    from jsonschema.validators import validator_for
+    from referencing import Registry
+    from referencing.exceptions import Unresolvable
+
+    for position, call in enumerate(calls, 1):
+        schema = catalog.get(call["name"])
+        if schema is None:
+            raise ValueError(f"call {position} requested a tool outside the advertised catalog")
+        try:
+            cls = validator_for(schema, default=Draft202012Validator)
+            # Use a local-only registry: a schema reference cannot trigger a network request.
+            cls.check_schema(schema)
+            cls(schema, registry=Registry()).validate(call["arguments"])
+            json.dumps(call["arguments"], allow_nan=False)
+        except ValidationError as exc:
+            raise ValueError(f"call {position} violates its argument schema ({exc.validator})") from None
+        except (SchemaError, Unresolvable, RecursionError, ValueError) as exc:
+            raise ValueError(f"call {position} has an invalid schema or non-JSON arguments") from exc
 
 
 def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1267,6 +1296,7 @@ class ToolDispatcher:
         pending_approvals: list[dict[str, Any]] = []
 
         seen_call_ids: set[str] = set()
+        catalog = {tool.name: tool.parameters for tool in llmcore_tools or []}
         exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
         for _round in range(max_tool_rounds):
             # F2: a streamed response was produced by a tools=None chat, so
@@ -1286,7 +1316,12 @@ class ToolDispatcher:
                     seen_call_ids.update(ids)
                 if len(tool_calls) > 1 and any(call["name"] in exclusive for call in tool_calls):
                     raise ValueError("an exclusive tool must be the only call in its round")
+                if strict and tool_calls:
+                    _validate_coding_group(tool_calls, catalog)
+
             except ValueError as exc:
+                if self._recorder:
+                    self._recorder.round_rejected()
                 response_text = f"Tool round rejected: {exc}."
                 break
             if not tool_calls:
@@ -1330,6 +1365,7 @@ class ToolDispatcher:
                 ] or None
             else:
                 llmcore_tools = None
+            catalog = {tool.name: tool.parameters for tool in llmcore_tools or []}
             feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
             if feedback_messages is not None:
                 response = await self._chat(
