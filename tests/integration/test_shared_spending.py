@@ -1445,3 +1445,89 @@ def test_exhausted_budget_refuses_moderator_and_followup_before_transport(pinned
     assert [r["status"] for r in followup["seats"]] == ["budget_denied", "budget_denied"]
     assert memo["recommendation"] is None and memo["budget"]["settled"] == 11
     assert len(calls) == 1 and len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == 1
+
+
+def test_owner_redirect_reopens_the_exact_council_and_preserves_prior_disagreement(pinned_routes):
+    config, calls = pinned_routes
+    budget = create("0.0002")
+    root = ["--config", str(config), "council"]
+    run = ["run", "--question", "Cut over now?", "--option", "A", "--option", "B",
+           "--seat", f"reader={KIMI}", "--seat", f"reviewer={DEEP}", "--budget", budget,
+           "--facilitator", DEEP, "--max-rounds", "3", "--review-between-rounds"]
+
+    async def respond(payload, default):
+        brief = json.loads(payload["messages"][-1]["content"])
+        if "source_round" in brief:
+            return {"role": "assistant", "content": '{"challenges":[]}'}
+        ballot = json.loads(default["content"])
+        if brief["brief_revision"] == 2 or payload["model"] == "deepseek-fixture":
+            ballot.update(choice="B", strongest_objection="Concurrent writes are possible.")
+        return {"role": "assistant", "content": json.dumps(ballot)}
+
+    calls.scripted_reply = respond
+    first = cli(root + run)
+    identifier = first["council_id"]
+    assert first["status"] == "awaiting_owner" and first["votes"] == {"A": 1, "B": 1}
+    assert first["boundary"]["round"] == first["brief_revision"] == 1 and len(calls) == 2
+    assert cli(root + ["show", identifier]) == first
+    fence = ["--seal", str(first["boundary"]["seal_seq"]), "--revision", "1"]
+    command = root + ["review", identifier]
+    redirect = ["redirect", *fence, "--operation", "reframe", "--question", "Backfill first?",
+                "--reason", "The verifier saw concurrent writes."]
+    stale = CliRunner().invoke(app, command + ["pass", "--seal", "1", "--revision", "1"])
+    assert stale.exit_code != 0 and "Stale council" in stale.output and len(calls) == 2
+    wrong = CliRunner().invoke(app, command + ["redirect", *fence, "--question", "Changed?"])
+    assert wrong.exit_code != 0 and len(calls) == 2
+    second = cli(command + redirect + ["--trace-file", str(config.parent / "review.jsonl")])
+    assert second["status"] == "awaiting_owner" and second["brief_revision"] == 2
+    assert second["rounds"][0] == first["rounds"][0] and second["votes"] == {"A": 0, "B": 2}
+    assert second["recommendation"] == "B" and len(calls) == 5
+    for _, payload in calls[2:]:
+        material = json.loads(payload["messages"][-1]["content"])
+        assert material["question"] == "Backfill first?"
+        assert material["previous_round_context"] == {"question": "Cut over now?", "brief_revision": 1}
+        assert material["redirect_reason"] == "The verifier saw concurrent writes."
+        assert [r["ballot"]["choice"] for r in material["previous_round"]] == ["A", "B"]
+    assert cli(command + redirect) == second and len(calls) == 5
+    conflict = CliRunner().invoke(app, command + ["pass", *fence, "--operation", "reframe"])
+    assert conflict.exit_code != 0 and "different council decision" in conflict.output
+    assert cli(["trace", "show", str(config.parent / "review.jsonl")])["counts"]["owner.decided"] == 1
+    trace = (config.parent / "review.jsonl").read_text()
+    assert "Backfill" not in trace and "concurrent writes" not in trace and '"brief_revision":2' in trace
+    end = ["end", "--seal", str(second["boundary"]["seal_seq"]), "--revision", "2"]
+    final = cli(command + end)
+    assert final["ended_by_owner"]["action"] == "end" and final["rounds"] == second["rounds"]
+    assert final["status"] == "advisory" and final["brief_revision"] == 2
+    assert cli(command + end) == cli(root + ["show", identifier]) == final
+    assert cli(command + redirect) == second and len(calls) == 5
+    balance = cli(["budget", "show", budget, "--attempts"])
+    assert balance["settled"] == 55 and balance["held"] == 0
+    assert {a["owner"] for a in balance["attempts"]} == {
+        f"council/{identifier}/revision/{revision}/round/{number}/{actor}"
+        for revision, number, actors in [(1, 1, ["seat/reader", "seat/reviewer"]),
+                                         (2, 2, ["facilitator", "seat/reader", "seat/reviewer"])]
+        for actor in actors
+    }
+
+
+def test_pass_counts_only_the_new_round_after_other_work_exhausts_funds(pinned_routes):
+    config, calls = pinned_routes
+    budget = create("0.000016434")
+    root = ["--config", str(config), "council"]
+    first = cli(root + ["run", "--question", "Ship?", "--option", "A", "--option", "B",
+                        "--seat", f"reader={KIMI}", "--seat", f"reviewer={DEEP}",
+                        "--budget", budget, "--max-rounds", "2", "--review-between-rounds"])
+    assert first["recommendation"] == "A" and len(calls) == 2
+    # Another owner holds one model-sized reservation and has no known settlement.
+    from llmcore.routing.reservations import SpendQuote
+    from wairu.sessions.spending import BudgetLedger
+
+    ledger = BudgetLedger(default_journal(), str(config.parent))
+    ledger.reserve(budget, "other", "other-request", SpendQuote("fixture", "model", "rev", 8192, 25, 1, 1), dispatch=True)
+    cmd = root + ["review", first["council_id"], "pass", "--seal", str(first["boundary"]["seal_seq"]),
+                  "--revision", "1"]
+    final = cli(cmd, expected=1)
+    assert len(calls) == 2 and final["recommendation"] is None
+    assert all(seat["status"] == "budget_denied" for seat in final["seats"])
+    assert final["rounds"][0]["recommendation"] == "A" and final["budget"]["held"] == 8217
+    assert cli(cmd, expected=1) == final and len(calls) == 2

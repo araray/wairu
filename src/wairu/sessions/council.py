@@ -9,10 +9,11 @@ import json
 import re
 import uuid
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.trace import TraceRecorder
@@ -232,11 +233,22 @@ async def deliberate(
     *,
     preset: dict | None = None,
     trace: TraceRecorder | None = None,
+    review_between_rounds: bool = False,
+    previous: CouncilReview | None = None,
+    intent: dict | None = None,
 ) -> dict:
-    system = runtime.render_system("wairu/council/independent_review")
+    if review_between_rounds and (writer is None or rounds < 2):
+        raise ValueError("Owner review requires recording and at least two rounds")
     if facilitator and rounds < 2:
         raise ValueError("A facilitator needs at least two council rounds")
-    facilitator_system = runtime.render_system("wairu/council/facilitate") if facilitator else None
+    if previous:
+        system = previous.opened["voter_system"]
+        facilitator_system = previous.opened.get("facilitator_system")
+    else:
+        system = runtime.render_system("wairu/council/independent_review")
+        facilitator_system = (
+            runtime.render_system("wairu/council/facilitate") if facilitator else None
+        )
     material = {"question": question, "options": options}
     if evidence is not None:
         material["review_evidence"] = evidence
@@ -254,12 +266,41 @@ async def deliberate(
         raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
     if budget_id:
         require_guarded_chat(llm)
-    if preset:
-        seats = [seat.pin(llm, output_limit) for seat in seats]
-        facilitator = facilitator.pin(llm, output_limit) if facilitator else None
+    if preset or review_between_rounds:
+        pinned = [seat.pin(llm, output_limit) for seat in seats]
+        moderator = facilitator.pin(llm, output_limit) if facilitator else None
+        if previous and (pinned != seats or moderator != facilitator):
+            raise ValueError("Configured council routes changed since this roster was admitted")
+        seats, facilitator = pinned, moderator
+    revision = 1
+    first_round = 1
+    returned = {}
+    prior_agenda = None
+    if previous:
+        seal = previous.seals[-1]["body"]
+        decision = seal["decision"]
+        revision = decision["brief_revision"] + int(intent["action"] == "redirect")
+        first_round = seal["round"] + 1
+        material["previous_round"] = ballot_projection(decision["seats"])
+        material["previous_round_context"] = {
+            "question": decision["question"],
+            "brief_revision": decision["brief_revision"],
+        }
+        for event in previous.pending_events():
+            if event["kind"] == "seat.returned":
+                row = event["body"]["record"]
+                returned[row["seat"]] = row
+            elif event["kind"] == "facilitator.returned":
+                prior_agenda = event["body"]
+    if review_between_rounds:
+        material["brief_revision"] = revision
+        if intent and intent["action"] == "redirect":
+            material["redirect_reason"] = intent["reason"]
     ordinals = {seat.name: pos for pos, seat in enumerate(seats, 1)}
 
     async def publish(command: str, kind: str, body: dict) -> None:
+        if review_between_rounds and kind != "owner.decided":
+            body = {**body, "brief_revision": revision}
         if writer:
             await writer.record(command, kind, body)
         if trace:
@@ -267,6 +308,7 @@ async def deliberate(
             usage = record.get("usage") or {}
             trace.council_event(
                 kind,
+                revision=revision if review_between_rounds else None,
                 number=body.get("round", body.get("for_round")),
                 ordinal=ordinals.get(record.get("seat")),
                 status=record.get("status"),
@@ -275,12 +317,29 @@ async def deliberate(
                 journal_seq=writer.tail if writer else None,
             )
 
-    if writer or trace:
+    if previous:
+        if not any(e["kind"] == "owner.decided" for e in previous.pending_events()):
+            await publish(f"owner-{intent['operation']}", "owner.decided", intent)
+    elif writer or trace:
         await publish(
             "open",
             "council.opened",
             {
-                "version": 2 if facilitator or preset or trace else 1,
+                "version": 3
+                if review_between_rounds
+                else (2 if facilitator or preset or trace else 1),
+                **(
+                    {
+                        "owner_parent": writer.parent,
+                        "seat_seconds": seat_seconds,
+                        "voter_system": system,
+                        "facilitator_system": facilitator_system,
+                        "pinned_seats": [asdict(s) for s in seats],
+                        "pinned_facilitator": asdict(facilitator) if facilitator else None,
+                    }
+                    if review_between_rounds
+                    else {}
+                ),
                 **({"preset": preset} if preset else {}),
                 **(
                     {
@@ -301,16 +360,21 @@ async def deliberate(
         )
     history = []
     limit = asyncio.Semaphore(3)
+    owner_prefix = f"revision/{revision}/" if review_between_rounds else ""
 
     async def guard_for(owner: str) -> BudgetGuard | None:
         if budget_id:
-            return await asyncio.to_thread(ledger.bind, budget_id, f"council/{council_id}/{owner}")
+            return await asyncio.to_thread(
+                ledger.bind, budget_id, f"council/{council_id}/{owner_prefix}{owner}"
+            )
         return None
 
     async def consult(seat: Seat, brief: str, number: int) -> dict:
+        if seat.name in returned:
+            return returned[seat.name]
         async with limit:
             guard = await guard_for(f"round/{number}/seat/{seat.name}")
-            if trace or (writer and (facilitator or preset)):
+            if trace or (writer and (facilitator or preset or review_between_rounds)):
                 await publish(
                     f"start:{number}:{seat.name}",
                     "seat.started",
@@ -331,12 +395,12 @@ async def deliberate(
                 )
             return record
 
-    for number in range(1, rounds + 1):
+    for number in range(first_round, rounds + 1):
         brief = json.dumps(material, ensure_ascii=False)
         briefs = dict.fromkeys((seat.name for seat in seats), brief)
         agenda = None
         if number > 1 and facilitator:
-            agenda = await _facilitate(
+            agenda = prior_agenda or await _facilitate(
                 llm,
                 facilitator,
                 material,
@@ -346,7 +410,7 @@ async def deliberate(
                 await guard_for(f"round/{number}/facilitator"),
                 publish,
             )
-            if writer or trace:
+            if prior_agenda is None and (writer or trace):
                 await publish(f"facilitator-{number}", "facilitator.returned", agenda)
             for challenge in agenda["challenges"]:
                 briefs[challenge["target"]] = json.dumps(
@@ -364,16 +428,27 @@ async def deliberate(
                 name: hashlib.sha256(value.encode()).hexdigest() for name, value in briefs.items()
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
+        if review_between_rounds:
+            decision["brief_revision"] = revision
+            if intent:
+                decision["owner_decision"] = intent
+            seal["decision"] = decision
+            if budget_id:
+                seal["budget"] = await asyncio.to_thread(ledger.status, budget_id)
         if writer or trace:
             await publish(
                 f"seal-{number}",
                 "round.sealed",
                 seal,
             )
+        if review_between_rounds:
+            recorded = await asyncio.to_thread(CouncilReview.read, writer)
+            memo = recorded.report(recorded.seals, awaiting=number < rounds)
+            if number == rounds:
+                await publish("memo", "council.closed", memo)
+            return memo
         history.append(decision)
-        material["previous_round"] = [
-            {"seat": r["seat"], "status": r["status"], "ballot": r.get("ballot")} for r in records
-        ]
+        material["previous_round"] = ballot_projection(records)
     report = dict(history[-1])
     if preset is not None:
         report["preset"] = preset
@@ -388,6 +463,10 @@ async def deliberate(
         report["council_id"] = council_id
         await publish("memo", "council.closed", report)
     return report
+
+
+def ballot_projection(records: list[dict]) -> list[dict]:
+    return [{"seat": r["seat"], "status": r["status"], "ballot": r.get("ballot")} for r in records]
 
 
 def summarize_round(

@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ import typer
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
+from wairu.sessions.council_review import CouncilReview, owner_decision
 from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
@@ -77,6 +79,8 @@ def recorded_councils() -> list[dict]:
 
 def recorded_memo(council_id: str) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
+    if events and events[0]["body"].get("version") == 3:
+        return CouncilReview(council_id, events).inspect()
     if events and events[-1]["kind"] == "council.closed":
         return events[-1]["body"]
     return {"council_id": council_id, "status": "incomplete", "events": events}
@@ -134,8 +138,8 @@ async def consult_options(
     preset: str | None = None,
     council_config: dict | None = None,
     trace_file: Path | None = None,
+    review_between_rounds: bool = False,
 ) -> dict:
-    from wairu.cli.commands.print_cmd import _create_llmcore
 
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
@@ -161,42 +165,71 @@ async def consult_options(
             if rounds < 2:
                 raise ValueError("--facilitator requires --max-rounds 2 or 3")
             moderator = Seat.from_spec("facilitator=" + facilitator)
+    if review_between_rounds and rounds < 2:
+        raise ValueError("Review between rounds requires two or three rounds")
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
-    parent = getattr(session, "llmcore_session_id", None) or "operator"
+    parent = (
+        review_owner(session)
+        if review_between_rounds
+        else (getattr(session, "llmcore_session_id", None) or "operator")
+    )
     writer = (
         JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-        if record
+        if record or review_between_rounds
         else None
     )
+    with writer.claim() if review_between_rounds else nullcontext():
+        return await _drive(
+            session,
+            config,
+            grimoire,
+            seats,
+            writer,
+            trace_file,
+            question=brief,
+            options=options,
+            seat_seconds=seat_seconds,
+            rounds=rounds,
+            evidence=evidence,
+            budget_id=budget,
+            facilitator=moderator,
+            preset=selected.snapshot() if selected else None,
+            review_between_rounds=review_between_rounds,
+        )
+
+
+def review_owner(session: REPLSession | None) -> str:
     if session is None:
-        runtime = build_grimoire_runtime(grimoire or {})
-        llm = await _create_llmcore(config, seats[0].provider, seats[0].model, runtime.grimoire)
+        return "local-cli"
+    identifier = getattr(session, "llmcore_session_id", None) or getattr(
+        session, "session_id", None
+    )
+    if not identifier:
+        raise ValueError("Council review requires an identifiable parent session")
+    return f"session/{identifier}"
+
+
+async def _drive(session, config, grimoire, seats, writer, trace_file, **round_options) -> dict:
+    from wairu.cli.commands.print_cmd import _create_llmcore
+
+    continuing = round_options.get("previous") is not None
+    if session is None:
+        runtime = None if continuing else build_grimoire_runtime(grimoire or {})
+        llm = await _create_llmcore(
+            config, seats[0].provider, seats[0].model, runtime.grimoire if runtime else None
+        )
     else:
         llm = session._llmcore
         if llm is None:
             raise ValueError("Council requires an initialized llmcore client")
-        runtime = session._require_grimoire_runtime()
+        runtime = None if continuing else session._require_grimoire_runtime()
     trace = None
     exit_code = 1
     try:
         if trace_file is not None:
             trace = TraceRecorder(trace_file, council_id=writer.id if writer else uuid.uuid4().hex)
-        report = await deliberate(
-            llm,
-            runtime,
-            seats,
-            brief,
-            options,
-            seat_seconds,
-            rounds,
-            evidence,
-            writer,
-            budget,
-            moderator,
-            preset=selected.snapshot() if selected else None,
-            trace=trace,
-        )
-        exit_code = 0 if any(r["status"] in {"voted", "abstained"} for r in report["seats"]) else 1
+        report = await deliberate(llm, runtime, seats, writer=writer, trace=trace, **round_options)
+        exit_code = council_exit_code(report)
         return report
     except asyncio.CancelledError:
         exit_code = 130
@@ -206,6 +239,110 @@ async def consult_options(
             await asyncio.to_thread(trace.close, exit_code)
         if session is None:
             await llm.close()
+
+
+def council_exit_code(report: dict) -> int:
+    return (
+        0
+        if report["status"] == "awaiting_owner"
+        or any(r["status"] in {"voted", "abstained"} for r in report["seats"])
+        else 1
+    )
+
+
+async def review_options(
+    *,
+    council_id: str,
+    action: str,
+    seal: int,
+    revision: int,
+    operation: str | None,
+    question: str | None,
+    reason: str | None,
+    trace_file: Path | None,
+    session=None,
+    config=None,
+) -> dict:
+    intent = owner_decision(action, seal, revision, operation, question, reason)
+    parent = review_owner(session)
+    writer = JournalWriter(
+        default_journal(), str(Path.cwd().resolve()), parent, "council", council_id
+    )
+    # Read and validate the stream before creating a lease for this identifier.
+    initial = await asyncio.to_thread(CouncilReview.read, writer)
+    if replay := initial.admit(intent, parent):
+        return replay
+    with writer.claim():
+        saved = await asyncio.to_thread(CouncilReview.read, writer)
+        if replay := saved.admit(intent, parent):
+            return replay
+        writer.tail = saved.events[-1]["seq"]
+        opened, seals = saved.opened, saved.seals
+        last = seals[-1]["body"]
+        if action == "end" or last["round"] == opened["round_limit"]:
+            report = saved.report(seals, awaiting=False)
+            if action == "end":
+                report["ended_by_owner"] = intent
+            trace = TraceRecorder(trace_file, council_id=writer.id) if trace_file else None
+            code = 1
+            try:
+                await writer.record("memo", "council.closed", report)
+                code = council_exit_code(report)
+                if trace:
+                    trace.council_event(
+                        "council.closed",
+                        revision=report["brief_revision"],
+                        status=report["status"],
+                        journal_seq=writer.tail,
+                    )
+            finally:
+                if trace:
+                    await asyncio.to_thread(trace.close, code)
+            return report
+        seats = [Seat(**entry) for entry in opened["pinned_seats"]]
+        facilitator = Seat(**opened["pinned_facilitator"]) if opened["pinned_facilitator"] else None
+        return await _drive(
+            session,
+            config,
+            None,
+            seats,
+            writer,
+            trace_file,
+            question=intent.get("question", last["decision"]["question"]),
+            options=opened["options"],
+            seat_seconds=opened["seat_seconds"],
+            rounds=opened["round_limit"],
+            evidence=opened.get("review_evidence"),
+            budget_id=opened.get("budget_id"),
+            facilitator=facilitator,
+            preset=opened.get("preset"),
+            review_between_rounds=True,
+            previous=saved,
+            intent=intent,
+        )
+
+
+@app.command("review")
+def review(
+    ctx: typer.Context,
+    council_id: str,
+    action: str,
+    seal: int = typer.Option(..., "--seal", min=1),
+    revision: int = typer.Option(..., "--revision", min=1),
+    operation: str | None = typer.Option(None, "--operation"),
+    question: str | None = typer.Option(None, "--question"),
+    reason: str | None = typer.Option(None, "--reason"),
+    trace_file: Path | None = typer.Option(None, "--trace-file"),
+) -> None:
+    """Pass, redirect or end a recorded council at its displayed seal and revision."""
+    try:
+        report = asyncio.run(
+            review_options(**ctx.params, config=(ctx.obj or {}).get("config_path"))
+        )
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    raise typer.Exit(council_exit_code(report))
 
 
 @app.command("run")
@@ -239,6 +376,11 @@ def run(
         max=3,
         help="Later rounds see the preceding round's sealed ballots.",
     ),
+    review_between_rounds: bool = typer.Option(
+        False,
+        "--review-between-rounds",
+        help="Record the council and return control after each nonfinal round.",
+    ),
     record: bool = typer.Option(
         False,
         "--record",
@@ -265,8 +407,7 @@ def run(
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
-    if not any(r["status"] in {"voted", "abstained"} for r in report["seats"]):
-        raise typer.Exit(1)
+    raise typer.Exit(council_exit_code(report))
 
 
 def format_memo(report: dict) -> str:
@@ -304,6 +445,10 @@ def format_memo(report: dict) -> str:
         lines.append(f"Preset {saved['name']} · revision {saved['revision']} · {saved['sha256']}")
     for index, result in enumerate(report.get("rounds", [report]), 1):
         lines.append(f"Round {index} · {result['status']}")
+        if "brief_revision" in result:
+            lines.append(f"  Brief {result['brief_revision']} · {result['question']}")
+        if (decision := result.get("owner_decision")) and decision["action"] == "redirect":
+            lines.append(f"  Redirect · {decision['reason']}")
         if agenda := result.get("facilitation"):
             lines.append(f"Facilitator {agenda['requested']} · {agenda['status']}")
             for c in agenda["challenges"]:
@@ -324,6 +469,15 @@ def format_memo(report: dict) -> str:
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")
     if identifier := report.get("council_id"):
         lines.append(f"Council ID · {identifier}")
+    if boundary := report.get("boundary"):
+        lines.append(
+            f"Awaiting owner after round {boundary['round']}. Choose pass, redirect or end."
+        )
+        lines.append(
+            f"/council review {report['council_id']} pass --seal {boundary['seal_seq']} --revision {boundary['brief_revision']}"
+        )
+    if report.get("ended_by_owner"):
+        lines.append("Ended by owner")
     return "\n".join(lines)
 
 
@@ -339,13 +493,13 @@ async def council_command(session: REPLSession, args: str) -> str:
             '/council run --question "Decision?" --option A --option B '
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
-            "Use --record to reopen the memo. --question-file, --seat-timeout, --budget, "
+            "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, presets, list or show")
+        raise ValueError("Use /council run, review, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -357,6 +511,8 @@ async def council_command(session: REPLSession, args: str) -> str:
             return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
+        if verb == "review":
+            return format_memo(await review_options(session=session, **context.params))
         section = {}
         if verb == "presets" or context.params.get("preset"):
             from wairu.cli.main import _load_toml_config

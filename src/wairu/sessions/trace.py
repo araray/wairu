@@ -21,6 +21,7 @@ _COUNCIL_SCHEMA = "wairu.trace.council.v1"
 _COUNCIL_KINDS = frozenset(
     {
         "council.opened",
+        "owner.decided",
         "seat.started",
         "seat.returned",
         "facilitator.started",
@@ -209,6 +210,7 @@ class TraceRecorder:
         kind: str,
         *,
         number=None,
+        revision=None,
         ordinal=None,
         status=None,
         prompt_tokens=None,
@@ -220,7 +222,12 @@ class TraceRecorder:
             raise ValueError("Invalid council observation")
         fields = {
             k: v
-            for k, v in (("round", number), ("ordinal", ordinal), ("journal_seq", journal_seq))
+            for k, v in (
+                ("round", number),
+                ("brief_revision", revision),
+                ("ordinal", ordinal),
+                ("journal_seq", journal_seq),
+            )
             if type(v) is int and v > 0
         }
         if status in _COUNCIL_STATUSES:
