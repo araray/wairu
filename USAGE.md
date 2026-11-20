@@ -80,6 +80,12 @@ Each step receives the permitted tools until the round limit. The last model req
 receives the remaining evidence for its answer. A failed verifier appears as
 `ok: false` in headless JSON. The default profile remains `legacy`.
 
+On a compatible llmcore build, native tool results attach to the assistant
+message that requested them. A reviewer can read a file, read it again after
+an edit in a later assignment, and compare both results even when the service
+reuses a tool-call ID. Recorded coding turns check the feedback protocol on
+recovery. Resume with a build that supports the protocol used to save the turn.
+
 #### Recover a headless coding turn
 
 Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,
@@ -117,7 +123,7 @@ In `wairu run --engine lite`, enter `/swarm on`, then ask for an independent
 review of two or more named modules. Wairu advertises `agent_swarm` for this
 session. The submitted batch goes through the parent approval policy. Each worker
 receives its own expanded prompt, session and permitted local file readers. A batch
-can contain 2–128 distinct items. The default concurrency is three, configurable
+of entirely new reviewers takes 2–128 distinct items. The default concurrency is three, configurable
 with `[wairu.subagents] max_parallel`. Results preserve input order and include
 the member's actual tool usage and completion status. Use `/swarm status` and
 `/swarm off` to inspect and close new admissions. Switching engine or attaching
