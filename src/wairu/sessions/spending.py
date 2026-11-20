@@ -32,10 +32,10 @@ def usd_limit(text: str) -> int:
 
 
 def require_guarded_chat(client: Any) -> None:
-    if "spend_guard" not in inspect.signature(client.chat).parameters or not callable(
-        getattr(client, "chat_with_usage", None)
-    ):
-        raise ValueError("This llmcore build lacks shared spending admission")
+    for method in ("chat", "chat_with_usage"):
+        call = getattr(client, method, None)
+        if not callable(call) or "spend_guard" not in inspect.signature(call).parameters:
+            raise ValueError("This llmcore build lacks shared spending admission")
 
 
 class BudgetLedger:

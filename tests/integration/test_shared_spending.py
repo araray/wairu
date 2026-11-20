@@ -7,7 +7,6 @@ import socket
 import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from typer.testing import CliRunner
 
@@ -29,6 +28,7 @@ def routes(tmp_path, monkeypatch):
     if "spend_guard" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore shared spending")
     pytest.importorskip("openai")
+    httpx = pytest.importorskip("httpx")
     from llmcore.model_cards.schema import ModelCard
     from llmcore.providers.deepseek_provider import DeepSeekProvider
     from llmcore.providers.kimi_provider import KimiProvider
@@ -305,3 +305,19 @@ def test_one_reservation_per_paid_http_attempt(routes, message):
     assert [r["state"] for r in records] == (
         ["unknown", "settled"] if message == "negotiate" else ["unknown"]
     )
+
+
+def test_offline_quote_uses_real_bundled_card_and_moves_no_money(tmp_path, monkeypatch):
+    pytest.importorskip("llmcore.routing.reservations")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    budget = create("0.000000001")
+    for route in ("deepseek/deepseek-v4-flash", "kimi/moonshot-v1-8k"):
+        quoted = cli(["budget", "quote", budget, route])
+        assert quoted["ceiling"] > 1 and not quoted["fits_available_funds"]
+        assert quoted["quote"]["model"] == route.partition("/")[2]
+        assert quoted["quote"]["output_limit"] == 25
+        assert len(quoted["quote"]["price_revision"]) == 64
+    result = CliRunner().invoke(app, ["budget", "quote", budget, "kimi/missing-card"])
+    assert result.exit_code != 0 and "USD text tariff" in result.output
+    assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []

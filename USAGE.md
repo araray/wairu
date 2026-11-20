@@ -156,6 +156,51 @@ from the pinned parent snapshot. Their earlier failed attempts remain in the ros
 This option requires persisted llmcore history and a build supporting
 `fork_session(system_message=...)`.
 
+### Share one spending limit across workers and council seats
+
+From the working directory where you intend to run the review, create a budget
+and copy the returned `budget_id`. The example allocates five US dollars at
+the installed model-card tariffs and caps each completion at 1,200 tokens.
+
+```sh
+wairu budget create --usd 5.00 --max-output-tokens 1200
+wairu budget quote BUDGET_ID deepseek/deepseek-v4-flash
+wairu budget quote BUDGET_ID kimi/moonshot-v1-8k
+```
+
+The quote reads a local card and the current balance. Concurrent workers can
+change that balance before a request starts. Admission happens immediately before
+each SDK send. The guarded adapters support direct DeepSeek and Kimi text chat
+completions with local function tools. Choose a route that your account supports.
+When a model lacks a USD token tariff, add a verified model card under
+`~/.config/llmcore/model_cards/PROVIDER/` and start a fresh process.
+
+Enter `/swarm on --budget BUDGET_ID` in the lite REPL. Add `--fork` to allow
+parent-history forks. The budget covers child model requests, including tool
+feedback and resumed members. The interactive parent conversation is billed
+separately. To include council deliberation in the same limit, pass the same ID
+in the same working directory.
+
+```sh
+wairu council run --budget BUDGET_ID --question-file migration.md \
+    --option expand-first --option cutover \
+    --seat analyst=deepseek/deepseek-v4-flash --seat reviewer=kimi/moonshot-v1-8k
+wairu budget show BUDGET_ID --attempts
+```
+
+Amounts are integer billionths of a US dollar. Each attempt reserves the
+model's full input window plus its enforced output allowance at the highest
+applicable card rates. A small prompt can therefore need a larger reservation
+than its eventual charge. Matching provider-reported counts settle the attempt
+at its pinned rates and release the unused allocation. `settled` measures
+card-priced usage; the provider's invoice can differ.
+
+Inspect `owner` to find the seat and round or the worker and generation.
+`started` after a process crash and `unknown` after an ambiguous reply both
+retain the full reservation. A new coordinator inherits that balance. A
+reported overrun freezes new admissions. A council seat denied admission
+contributes no vote, and the memo still includes the other seats.
+
 ### File revision checks
 
 `read_file_lines` returns a SHA-256 revision of the whole file, even for a single

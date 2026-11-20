@@ -113,3 +113,17 @@ def test_usd_precision():
     ]:
         with pytest.raises(ValueError):
             usd_limit(bad)
+
+
+def test_guard_needs_explicit_support_on_usage_entrypoint():
+    from wairu.sessions.spending import require_guarded_chat
+
+    class LegacyMeter:
+        async def chat(self, *, spend_guard):
+            pass
+
+        async def chat_with_usage(self, **kwargs):
+            pass
+
+    with pytest.raises(ValueError, match="lacks shared spending"):
+        require_guarded_chat(LegacyMeter())
