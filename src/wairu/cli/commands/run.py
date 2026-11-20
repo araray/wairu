@@ -122,6 +122,7 @@ def run_command(
     early_config: Optional[dict[str, Any]] = None,
     persona: Optional[str] = None,
     engine: Optional[str] = None,
+    tui_backend: Optional[str] = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -147,7 +148,22 @@ def run_command(
     if early_config is None:
         early_config = _load_config_early(config)
 
-    launch_textual = _resolve_textual_launch(tui, early_config)
+    interactive = early_config.get("wairu", {}).get("interactive", {})
+    backend = tui_backend or interactive.get("tui_backend") or "textual"
+    if tui_backend and tui is False:
+        raise ConfigurationError("--tui-backend conflicts with --no-tui.")
+    fullscreen = bool(tui_backend) or _resolve_textual_launch(tui, early_config)
+    if fullscreen and backend not in ("avui", "textual"):
+        raise ConfigurationError("Choose the avui or textual TUI backend.")
+    launch_textual = fullscreen and backend == "textual"
+    launch_avui = fullscreen and backend == "avui"
+    if launch_avui:
+        try:
+            from wairu.tui.avui_app import WairuAvui  # noqa: F401
+        except ImportError as exc:
+            raise ConfigurationError(
+                "Install the AVUI Python wheel and its dependencies in Wairu's environment."
+            ) from exc
     # Rich streaming stays on unless the user explicitly passed --no-tui (the
     # full-screen app also relies on the streaming callbacks being wired).
     enable_streaming = tui is not False
@@ -164,6 +180,7 @@ def run_command(
                 persona=persona,
                 engine=engine,
                 launch_textual=launch_textual,
+                **({"launch_avui": True} if launch_avui else {}),
             )
         )
     except KeyboardInterrupt:
@@ -184,6 +201,7 @@ async def _run_interactive(
     persona: Optional[str] = None,
     engine: Optional[str] = None,
     launch_textual: bool = False,
+    launch_avui: bool = False,
 ) -> None:
     """
     Run the interactive session.
@@ -250,7 +268,7 @@ async def _run_interactive(
     # Display welcome banner with actual values. Skipped for the full-screen
     # app — it renders its own header, and a rich banner would flash then be
     # cleared when the alternate screen takes over.
-    if not launch_textual:
+    if not (launch_textual or launch_avui):
         display_welcome(
             version=__version__,
             provider=effective_provider,
@@ -277,7 +295,11 @@ async def _run_interactive(
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
 
-        if launch_textual:
+        if launch_avui:
+            from wairu.tui.avui_app import WairuAvui
+
+            await WairuAvui(repl_session).run()
+        elif launch_textual:
             # F2 "Full": hand the initialized session to the Textual app.
             # Imported here (not at module top) so textual stays optional.
             from wairu.tui.textual_app import run_textual_app

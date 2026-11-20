@@ -1,0 +1,175 @@
+"""Interactive AVUI client over the existing Wairu session UI contract."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Callable
+from typing import Any
+
+from avui import Application
+from avui.layout import Length
+from avui.widget import WidgetConfig
+from avui.widgets import (
+    AgentComposer,
+    AgentComposerConfig,
+    AgentTranscript,
+    AgentTranscriptModel,
+    Label,
+    Stack,
+    TranscriptRole,
+    TranscriptStatus,
+)
+from rich.text import Text
+
+
+class WairuAvui:
+    def __init__(self, session: Any, backend: Any = None) -> None:
+        self.session = session
+        self.app = Application(id="wairu", title="Wairu", backend=backend)
+        self.model = AgentTranscriptModel()
+        self.transcript = AgentTranscript(
+            WidgetConfig("conversation", focusable=False), model=self.model
+        )
+        self.composer = AgentComposer(
+            WidgetConfig("prompt", focusable=True, tab_index=1),
+            AgentComposerConfig(persist_history=False),
+        )
+        self.composer.set_submission_handler(self.submit)
+        self.status = Label("Enter sends a message · /cancel interrupts · /quit exits")
+        self.root = Stack(self.transcript, self.status, self.composer)
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(3)])
+        self.app.set_root(self.root)
+        self.turn: asyncio.Task | None = None
+        self.pending: asyncio.Future[bool] | None = None
+        self.decision_id = 0
+        self.streaming_block: int | None = None
+
+    def _append(
+        self, role: TranscriptRole, text: str, status: TranscriptStatus = TranscriptStatus.COMPLETE
+    ) -> int:
+        return self.model.append_block(role, text, time.time_ns() // 1_000_000, status)
+
+    def token(self, delta: str) -> None:
+        if self.streaming_block is None:
+            self.streaming_block = self._append(
+                TranscriptRole.ASSISTANT, "", TranscriptStatus.STREAMING
+            )
+        self.model.append_chunk(self.streaming_block, delta)
+
+    def _settle_stream(self, status: TranscriptStatus) -> None:
+        if self.streaming_block is not None:
+            self.model.set_status(self.streaming_block, status)
+            self.streaming_block = None
+
+    def assistant_message(self, text: str) -> None:
+        streamed = (
+            self.model.block(self.streaming_block) if self.streaming_block is not None else None
+        )
+        self._settle_stream(TranscriptStatus.COMPLETE)
+        if streamed is None or streamed.content != text:
+            self._append(TranscriptRole.ASSISTANT, text)
+
+    def tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
+        self._append(TranscriptRole.SYSTEM, f"{tool_name} · {status}")
+
+    def system(self, markup: str) -> None:
+        self._append(TranscriptRole.SYSTEM, Text.from_markup(markup).plain)
+
+    def error(self, text: str) -> None:
+        self._settle_stream(TranscriptStatus.FAILED)
+        self._append(TranscriptRole.SYSTEM, text, TranscriptStatus.FAILED)
+
+    def usage(self, footer: str) -> None:
+        if self.pending is None:
+            self.status.set_text(Text.from_markup(footer).plain)
+
+    def todos(self, todos: list) -> None:
+        if todos:
+            self._append(
+                TranscriptRole.SYSTEM,
+                "\n".join(
+                    f"{item.get('status', '')}  {item.get('content', item.get('title', ''))}"
+                    for item in todos
+                    if isinstance(item, dict)
+                ),
+            )
+
+    async def approve(self, tool_def: Any, arguments: dict, context: Any = None) -> bool:
+        if self.pending is not None:
+            return False
+        self.decision_id += 1
+        future = self.pending = asyncio.get_running_loop().create_future()
+        prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"
+        self.status.set_text(prompt)
+        details = json.dumps(arguments, ensure_ascii=False, indent=2, default=str)
+        diff = getattr(getattr(context, "preview", None), "diff", None)
+        self._append(TranscriptRole.SYSTEM, f"{prompt}\n{details}" + (f"\n{diff}" if diff else ""))
+        try:
+            return await future
+        finally:
+            self.pending = None
+            self.status.set_text("Decision closed")
+
+    def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
+        command = draft.strip()
+        if command == "/quit":
+            self.app.stop(reason="operator quit")
+        elif command == "/cancel":
+            if self.turn is not None:
+                self.turn.cancel()
+        elif command.split()[:1] in (["/allow"], ["/deny"]):
+            if (
+                self.pending is None
+                or self.pending.done()
+                or command not in (f"/allow {self.decision_id}", f"/deny {self.decision_id}")
+            ):
+                done(False, "No matching pending decision")
+                return
+            self.pending.set_result(command.startswith("/allow "))
+        elif self.turn is not None and not self.turn.done():
+            done(False, "Turn in progress")
+            return
+        elif command:
+            self._append(TranscriptRole.USER, draft)
+            self.turn = asyncio.create_task(self._process(draft))
+        done(True, "")
+
+    async def _process(self, draft: str) -> None:
+        try:
+            if draft.lstrip().startswith("/"):
+                from wairu.repl import commands
+
+                with commands.console.capture() as capture:
+                    keep_running = await self.session._command_handler.handle(draft.strip())
+                output = Text.from_ansi(capture.get()).plain.strip()
+                if output:
+                    self._append(TranscriptRole.SYSTEM, output)
+                if not keep_running:
+                    self.app.stop(reason="operator quit")
+            else:
+                await self.session._chat(draft)
+        except asyncio.CancelledError:
+            self._settle_stream(TranscriptStatus.CANCELLED)
+            self.status.set_text("Turn cancelled")
+            raise
+        except Exception as exc:
+            self.error(str(exc))
+        finally:
+            self._settle_stream(TranscriptStatus.COMPLETE)
+
+    async def run(self) -> None:
+        for row in self.session.get_transcript():
+            if row.get("role") in ("user", "assistant"):
+                self._append(TranscriptRole(row["role"]), str(row.get("content", "")))
+        self.session.attach_ui(self)
+        try:
+            await self.app.run_until_stopped()
+        finally:
+            if self.pending is not None and not self.pending.done():
+                self.pending.set_result(False)
+            if self.turn is not None:
+                self.turn.cancel()
+                await asyncio.gather(self.turn, return_exceptions=True)
+            self.session.attach_ui(None)

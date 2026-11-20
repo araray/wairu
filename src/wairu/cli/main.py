@@ -428,6 +428,9 @@ def run(
             "off. Default (no flag): the standard streaming REPL."
         ),
     ),
+    tui_backend: Optional[str] = typer.Option(
+        None, "--tui-backend", help="Select a full-screen client: avui or textual."
+    ),
     persona: Optional[str] = typer.Option(
         None,
         "--persona",
@@ -464,6 +467,7 @@ def run(
         session=session,
         tui=tui,
         early_config=early_config,
+        **({"tui_backend": tui_backend} if tui_backend else {}),
         persona=persona,
         engine=engine,
     )

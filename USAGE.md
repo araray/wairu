@@ -91,6 +91,22 @@ the member's actual tool usage and completion status. Use `/swarm status` and
 to another session clears the setting. This first release supports new local
 reviews. Restart recovery, member resume and forked history are planned.
 
+### Run the AVUI terminal preview
+
+Install the wheel built from the local AVUI checkout into the Python environment
+that runs Wairu, then select the backend explicitly.
+
+```sh
+python -m pip install /av/repos/avui/python/dist/avui-0.0.0-py3-none-any.whl
+wairu run --tui-backend avui --engine lite
+```
+
+Enter sends a message. The transcript displays streamed replies, tool activity
+and approval details. Type the displayed `/allow ID` or `/deny ID` to decide the
+pending request. Use `/cancel` during a turn and `/quit` to leave. The preview
+uses the existing Wairu session, permissions and slash commands. The AVUI
+checkout's wheel currently carries version 0.0.0. The tested consumer used Python 3.12.
+
 ### Consult a model council
 
 Supply a question file, alternatives and named seats. Replace the example route
