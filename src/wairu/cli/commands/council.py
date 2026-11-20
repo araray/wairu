@@ -271,12 +271,41 @@ async def review_options(
     intent = owner_decision(action, seal, revision, operation, question, reason)
     if action == "end" and retry_unknown_at is not None:
         raise ValueError("Retry requires a pass or redirect")
+    return await _continue_council(
+        council_id, intent, retry_unknown_at, trace_file, session, config
+    )
+
+
+async def resume_options(
+    *,
+    council_id: str,
+    retry_unknown_at: int | None,
+    trace_file: Path | None,
+    session=None,
+    config=None,
+) -> dict:
+    """Recover the already admitted round, preserving every sealed owner boundary."""
+    return await _continue_council(council_id, None, retry_unknown_at, trace_file, session, config)
+
+
+async def _continue_council(council_id, intent, retry_unknown_at, trace_file, session, config):
     parent = review_owner(session)
     writer = JournalWriter(
         default_journal(), str(Path.cwd().resolve()), parent, "council", council_id
     )
     # Read and validate the stream before creating a lease for this identifier.
     initial = await asyncio.to_thread(CouncilReview.read, writer)
+    if intent is None:
+        initial.require_owner(parent)
+        if initial.events[-1]["kind"] == "council.closed":
+            return initial.inspect()
+        if initial.seals:
+            last = initial.seals[-1]
+            if last == initial.events[-1] and last["body"]["round"] < initial.opened["round_limit"]:
+                return initial.report(initial.seals, awaiting=True)
+            intent = next(
+                e["body"] for e in reversed(initial.events) if e["kind"] == "owner.decided"
+            )
     if replay := initial.admit(intent, parent):
         return replay
     try:
@@ -286,10 +315,11 @@ async def review_options(
                 return replay
             writer.tail = saved.events[-1]["seq"]
             opened, seals = saved.opened, saved.seals
-            last = seals[-1]["body"]
-            if action == "end" or last["round"] == opened["round_limit"]:
+            last = seals[-1]["body"] if seals else None
+            ending = intent is not None and intent["action"] == "end"
+            if ending or (last and last["round"] == opened["round_limit"]):
                 report = saved.report(seals, awaiting=False)
-                if action == "end":
+                if ending:
                     report["ended_by_owner"] = intent
                 trace = TraceRecorder(trace_file, council_id=writer.id) if trace_file else None
                 code = 1
@@ -322,7 +352,9 @@ async def review_options(
                 seats,
                 writer,
                 trace_file,
-                question=intent.get("question", last["decision"]["question"]),
+                question=intent.get("question", last["decision"]["question"])
+                if intent
+                else opened["question"],
                 options=opened["options"],
                 seat_seconds=opened["seat_seconds"],
                 rounds=opened["round_limit"],
@@ -339,9 +371,38 @@ async def review_options(
         snapshot = await asyncio.to_thread(CouncilReview.read, writer)
         if replay := snapshot.admit(intent, parent):
             return replay
-        if retry_unknown_at is None and snapshot.command_event(intent["operation"]):
-            return {**snapshot.inspect(), "status": "running", "operation": intent["operation"]}
+        if retry_unknown_at is None and (
+            intent is None or snapshot.command_event(intent["operation"])
+        ):
+            return {
+                **snapshot.inspect(),
+                "status": "running",
+                "operation": intent["operation"] if intent else None,
+            }
         raise
+
+
+@app.command("resume")
+def resume(
+    ctx: typer.Context,
+    council_id: str,
+    retry_unknown_at: int | None = typer.Option(
+        None,
+        "--retry-unknown-at",
+        min=1,
+        help="Authorize fresh attempts for unconfirmed requests at this observed journal cursor.",
+    ),
+    trace_file: Path | None = typer.Option(None, "--trace-file"),
+) -> None:
+    """Finish an interrupted owner-reviewed round or display its existing decision boundary."""
+    try:
+        report = asyncio.run(
+            resume_options(**ctx.params, config=(ctx.obj or {}).get("config_path"))
+        )
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    raise typer.Exit(council_exit_code(report))
 
 
 @app.command("review")
@@ -478,28 +539,12 @@ def format_memo(report: dict) -> str:
             lines.append(f"Journal cursor · {report['through_seq']}")
         if decision := report.get("owner_decision"):
             lines.append(f"Owner operation · {decision['operation']}")
-            if report["status"] == "incomplete" and report.get("unconfirmed"):
-                command = [
-                    "/council",
-                    "review",
-                    report["council_id"],
-                    decision["action"],
-                    "--seal",
-                    str(decision["seal_seq"]),
-                    "--revision",
-                    str(decision["brief_revision"]),
-                    "--operation",
-                    decision["operation"],
-                ]
-                if decision["action"] == "redirect":
-                    command.extend(
-                        ("--question", decision["question"], "--reason", decision["reason"])
-                    )
+        if report["status"] == "incomplete" and "through_seq" in report:
+            command = ["/council", "resume", report["council_id"]]
+            if report.get("unconfirmed"):
                 command.extend(("--retry-unknown-at", str(report["through_seq"])))
-                lines.append(
-                    "To authorize another attempt for every unconfirmed request at this cursor:"
-                )
-                lines.append(shlex.join(command))
+                lines.append("Another attempt for each unconfirmed request requires owner consent.")
+            lines.append(shlex.join(command))
         return "\n".join(lines)
     lines = [report["question"]]
     if saved := report.get("preset"):
@@ -559,7 +604,7 @@ async def council_command(session: REPLSession, args: str) -> str:
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, review, presets, list or show")
+        raise ValueError("Use /council run, review, resume, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -571,6 +616,8 @@ async def council_command(session: REPLSession, args: str) -> str:
             return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
+        if verb == "resume":
+            return format_memo(await resume_options(session=session, **context.params))
         if verb == "review":
             return format_memo(await review_options(session=session, **context.params))
         section = {}

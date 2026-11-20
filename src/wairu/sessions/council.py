@@ -280,11 +280,17 @@ async def deliberate(
     returned = {}
     prior_agenda = None
     attempts = {}
-    if previous:
+    if previous and intent:
         seal = previous.seals[-1]["body"]
         decision = seal["decision"]
         revision = decision["brief_revision"] + int(intent["action"] == "redirect")
         first_round = seal["round"] + 1
+        material["previous_round"] = ballot_projection(decision["seats"])
+        material["previous_round_context"] = {
+            "question": decision["question"],
+            "brief_revision": decision["brief_revision"],
+        }
+    if previous:
         tail = writer.tail
         await previous.authorize_retry(writer, intent, retry_unknown_at)
         if trace and writer.tail != tail:
@@ -295,11 +301,6 @@ async def deliberate(
                 journal_seq=writer.tail,
             )
         attempts = previous.attempt_numbers()
-        material["previous_round"] = ballot_projection(decision["seats"])
-        material["previous_round_context"] = {
-            "question": decision["question"],
-            "brief_revision": decision["brief_revision"],
-        }
         for event in previous.pending_events():
             if event["kind"] == "seat.returned":
                 row = event["body"]["record"]
@@ -342,7 +343,7 @@ async def deliberate(
             )
 
     if previous:
-        if not any(e["kind"] == "owner.decided" for e in previous.pending_events()):
+        if intent and not any(e["kind"] == "owner.decided" for e in previous.pending_events()):
             await publish(f"owner-{intent['operation']}", "owner.decided", intent)
     elif writer or trace:
         await publish(

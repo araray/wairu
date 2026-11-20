@@ -39,7 +39,7 @@ def install_provider(directory, stop="", *, offline=False):
             role = "moderator" if "source_round" in brief else route.model
             with (directory / "calls").open("a") as log:
                 log.write(json.dumps([role, brief["question"], kwargs["system_message"]]) + "\n")
-            if stop == role and "previous_round" in brief:
+            if stop == f"first-{role}" or (stop == role and "previous_round" in brief):
                 await pause()
             reply = (
                 {"challenges": []}
@@ -89,28 +89,30 @@ def invoke(args, *, error=None):
     return json.loads(result.stdout)
 
 
+def open_args():
+    return [
+        "council",
+        "run",
+        "--question",
+        "Ship?",
+        "--option",
+        "A",
+        "--option",
+        "B",
+        "--seat",
+        "lead=alpha/one",
+        "--seat",
+        "reviewer=beta/two",
+        "--facilitator",
+        "beta/mod",
+        "--max-rounds",
+        "2",
+        "--review-between-rounds",
+    ]
+
+
 def open_council():
-    first = invoke(
-        [
-            "council",
-            "run",
-            "--question",
-            "Ship?",
-            "--option",
-            "A",
-            "--option",
-            "B",
-            "--seat",
-            "lead=alpha/one",
-            "--seat",
-            "reviewer=beta/two",
-            "--facilitator",
-            "beta/mod",
-            "--max-rounds",
-            "2",
-            "--review-between-rounds",
-        ]
-    )
+    first = invoke(open_args())
     command = [
         "council",
         "review",
@@ -223,10 +225,88 @@ def test_resume_at_a_durable_boundary_sends_only_outstanding_requests(
         monkeypatch.setattr(
             print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0]
         )
-    memo = invoke(cmd)
+    memo = invoke(["council", "resume", first["council_id"]])
     assert memo["status"] == "advisory" and memo["rounds"][0] == first["rounds"][0]
     assert invoke(cmd) == memo
     assert sorted(sent(workspace)) == ["moderator", "one", "one", "two", "two"]
+
+
+@pytest.mark.parametrize("boundary", ["council.opened", "first-one", "votes-complete"])
+def test_resume_first_round_reaches_its_original_owner_boundary(workspace, monkeypatch, boundary):
+    with stopped_command(workspace, open_args(), boundary):
+        [record] = invoke(["council", "list"])
+        identifier = record["id"]
+        resume = ["council", "resume", identifier]
+        assert invoke(resume)["status"] == "running"
+        if boundary == "first-one":
+            deadline = time.monotonic() + 8
+            while True:
+                display = invoke(["council", "show", identifier])
+                if any(e["kind"] == "seat.returned" for e in display["events"]):
+                    break
+                assert time.monotonic() < deadline
+    args = resume
+    if boundary == "first-one":
+        invoke(resume, error="unconfirmed")
+        assert [u["seat"] for u in display["unconfirmed"]] == ["lead"]
+        args = [*resume, "--retry-unknown-at", str(display["through_seq"])]
+    if boundary == "votes-complete":
+        monkeypatch.setattr(
+            print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0]
+        )
+    first = invoke(args)
+    assert first["status"] == "awaiting_owner" and first["boundary"]["round"] == 1
+    assert sorted(sent(workspace)) == (
+        ["one", "one", "two"] if boundary == "first-one" else ["one", "two"]
+    )
+    assert first == invoke(resume)
+    end = invoke(
+        [
+            "council",
+            "review",
+            identifier,
+            "end",
+            "--seal",
+            str(first["boundary"]["seal_seq"]),
+            "--revision",
+            "1",
+        ]
+    )
+    assert end == invoke(resume) and end["rounds"] == first["rounds"]
+
+
+def test_reopened_review_uses_frozen_prompts_and_rejects_a_remapped_roster(workspace, monkeypatch):
+    from wairu.cli.commands import council
+
+    first, cmd = open_council()
+    create, _ = install_provider(workspace)
+
+    async def changed(*args):
+        client = await create()
+        preview = client.preview_chat_target
+
+        def remap(target, **kwargs):
+            route = preview(target, **kwargs)
+            route.provider = "replacement"
+            return route
+
+        client.preview_chat_target = remap
+        return client
+
+    def pack_removed(*args):
+        raise AssertionError("a recorded council tried to reopen a mutable prompt pack")
+
+    monkeypatch.setattr(council, "build_grimoire_runtime", pack_removed)
+    monkeypatch.setattr(print_cmd, "_create_llmcore", changed)
+    invoke(cmd, error="routes changed")
+    assert invoke(["council", "show", first["council_id"]]) == first
+    assert len(sent(workspace)) == 2
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    memo = invoke(cmd)
+    calls = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
+    voters = [prompt for role, _, prompt in calls if role != "moderator"]
+    assert len(voters) == 4 and len(set(voters)) == 1
+    assert memo["rounds"][0] == first["rounds"][0]
 
 
 if __name__ == "__main__":

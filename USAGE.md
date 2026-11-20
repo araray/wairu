@@ -524,8 +524,50 @@ Use `/council presets migration` in the composer for the same preview.
 the revision, ordered seats, routes, round limit and facilitator. Wairu resolves
 each configured instance before the first vote. With a shared budget it checks
 each route’s tariff as well. A recorded memo keeps its preset after you edit or
-remove the TOML entry. The call count bounds council invocations. Transport
-attempts and charges are tracked by the spending ledger.
+remove the TOML entry. The preset count covers one invocation per scheduled participant. Owner-authorized
+retries can add calls. The spending ledger tracks transport attempts and charges.
+
+### Review a council between rounds
+
+Add `--review-between-rounds` to a two- or three-round council. Wairu records
+the question, voter and facilitator prompts, roster, evidence and responses in
+the private workspace journal. When a nonfinal round seals, the command returns
+`awaiting_owner`. You can read the dissent and spend before deciding whether
+to fund another round. No further seat or facilitator runs while it waits.
+
+For the two-round migration preset above, this example changes the question
+after the first vote. The shell variables come from the first command’s JSON.
+
+```sh
+first=$(wairu council run --preset migration --question-file migration.md \
+  --option expand-first --option cutover --review-between-rounds)
+id=$(jq -r '.council_id' <<<"$first")
+seal=$(jq -r '.boundary.seal_seq' <<<"$first")
+rev=$(jq -r '.boundary.brief_revision' <<<"$first")
+wairu council review "$id" redirect --seal "$seal" --revision "$rev" \
+  --question "Which migration can we roll back in ten minutes?" \
+  --reason "The release window changed." --operation rollback-review
+```
+
+Choose `pass` with the displayed seal and revision to ask the original question
+again, or `end` to publish the current memo offline. A redirect keeps the
+earlier votes and objections under their original question. Only the new round
+counts toward the revised recommendation. Repeating an identical review
+operation returns its original result. The classic REPL and AVUI accept the
+same arguments after `/council`. An interactive council belongs to its
+originating session. For a standalone council, run the commands under the same
+local account in the same workspace.
+
+If the process stops, use `wairu council show "$id"` to inspect it. Use
+`wairu council resume "$id"` to finish the admitted round, including an
+interrupted opening round. This stops again at the next owner boundary.
+When a submitted request has no recorded outcome, `show` lists each affected
+seat or facilitator and the current `through_seq`. To pay for another attempt
+for **all of those requests**, run `wairu council resume "$id"
+--retry-unknown-at CURSOR` with that value. A later interruption needs a fresh
+cursor. Completed contributions are reused. Any unknown charge on a shared
+budget remains reserved, and each authorized retry gets its own spend record.
+Use a fresh `--trace-file` on each command you want to observe.
 
 For timings and outcomes, pass `--trace-file council.jsonl` and read it with
 `wairu trace show council.jsonl`. The trace identifies seats by roster position.
