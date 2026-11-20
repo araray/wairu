@@ -10,6 +10,7 @@ installed.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 
@@ -28,16 +29,17 @@ from wairu.long_term_memory import LongTermMemory, capture_episode  # noqa: E402
 
 
 class TinyEmbedder:
-    """Bag-of-words hash embedding — deterministic within a process."""
+    """Give fixture tokens stable coordinates across Python processes."""
 
     async def embed(self, texts):
         return [self._vector(t) for t in texts]
 
     @staticmethod
     def _vector(text: str) -> list[float]:
-        vec = [0.0] * 32
+        vec = [0.0] * 256
         for token in re.findall(r"[a-z0-9]+", str(text).lower()):
-            vec[hash(token) % 32] += 1.0
+            index = hashlib.sha256(token.encode()).digest()[0]
+            vec[index] += 1.0
         norm = math.sqrt(sum(v * v for v in vec)) or 1.0
         return [v / norm for v in vec]
 
