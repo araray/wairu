@@ -437,6 +437,41 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
         await run
 
 
+def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, monkeypatch):
+    import os
+    import sys
+    from pathlib import Path
+
+    from wairu.cli.commands.council import recorded_councils, recorded_memo
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    user = tmp_path / ".config" / "wairu" / "config.toml"
+    user.parent.mkdir(parents=True)
+    user.write_text('[wairu.council.presets.review]\nrevision=1\n'
+                    'seats=["reader=fixture/one","reviewer=fixture/two"]\n')
+    cfg = tmp_path / "wairu.toml"
+    cfg.write_text('[llmcore]\ndefault_provider="fixture"\ndefault_model="model"\n'
+                   '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+                   f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
+                   '[wairu.council.presets.review]\nrevision=2\nmax_rounds=2\n'
+                   'facilitator="fixture/moderator"\n')
+    run_terminal_case(
+        [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg),
+         "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+        {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": str(tmp_path / "config"),
+         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+        [(b"Enter sends", b"/council presets review"),
+         (b"5 model calls", b'/council run --preset review --question "Ship?" --option A --option B --record'),
+         (b"Recommendation", b"/quit")],
+        cwd=tmp_path, dimensions=(24, 80),
+    )
+    [row] = recorded_councils()
+    memo = recorded_memo(row["id"])
+    assert memo["preset"]["revision"] == 2 and memo["preset"]["max_model_calls"] == 5
+    assert memo["facilitation"]["status"] == "published" and memo["recommendation"] == "A"
+
+
 def run_cli_with_fixture_provider():
     import shlex
     import sys
@@ -451,13 +486,21 @@ def run_cli_with_fixture_provider():
     backend.get_name.return_value = "fixture"
     backend.default_model = "model"
     backend.get_max_context_length.return_value = 32000
-    backend.get_supported_parameters.return_value = {}
+    backend.get_supported_parameters.return_value = {"max_tokens": {}}
     backend.count_tokens.return_value = 1
     backend.count_message_tokens.return_value = 20
     backend.assistant_replay_metadata.return_value = {}
     backend.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
 
     async def respond(*, context, tools, **kwargs):
+        if not tools and context[-1].role == "user" and context[-1].content.startswith("{"):
+            brief = json.loads(context[-1].content)
+            if "source_round" in brief:
+                reply = {"challenges": []}
+            else:
+                reply = {"choice": "A", "rationale": "Verified.", "strongest_objection": "Cost.",
+                         "verification": "Measure the rollback."}
+            return {"message": {"content": json.dumps(reply)}}
         if any(m.role == "user" and "Start verifier" in (m.content or "") for m in context):
             command = (
                 "import fcntl,time; from pathlib import Path; lock=open('verifier.lock','w'); "

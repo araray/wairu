@@ -310,3 +310,91 @@ async def test_classic_repl_run_and_offline_memo_reuse_the_parent(tmp_path, monk
         assert await handler.handle('/council run --question "unclosed')
     assert "No closing quotation" in captured.get()
     assert len(client.calls) == 2 and not client.closed
+
+
+def _run_until_interrupted(tmp_path, reached, when):
+    import asyncio
+    import os
+
+    os.chdir(tmp_path)
+    os.environ["HOME"] = str(tmp_path)
+    base = Provider({"p:a": ("A", "a"), "q:b": ("B", "b")})
+
+    async def dispatch(brief, *, target, **kwargs):
+        material = json.loads(brief)
+        moderator = "source_round" in material
+        if (when == "facilitator" and moderator) or (
+            when == "seat" and "previous_round" in material and not moderator
+        ):
+            reached.set()
+            await asyncio.Event().wait()
+        if moderator:
+            return moderator_reply(material, target, [CHALLENGE])
+        return await base.chat_with_usage(brief, target=target, **kwargs)
+
+    async def connect(*args):
+        return SimpleNamespace(chat=base.chat, chat_with_usage=dispatch, close=base.close)
+
+    print_cmd._create_llmcore = connect
+    CliRunner().invoke(app, [
+        "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
+        "--seat", SEATS[0], "--seat", SEATS[1], "--max-rounds", "2",
+        "--facilitator", "p/mod", "--record",
+    ])
+
+
+@pytest.mark.parametrize("when", ["facilitator", "seat"])
+def test_killed_council_reopens_sealed_round_without_reissuing_a_request(tmp_path, monkeypatch, when):
+    import multiprocessing
+
+    from wairu.cli.commands.council import format_memo
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    context = multiprocessing.get_context("spawn")
+    reached = context.Event()
+    child = context.Process(target=_run_until_interrupted, args=(tmp_path, reached, when))
+    child.start()
+    try:
+        assert reached.wait(25), child.exitcode
+    finally:
+        if child.is_alive():
+            child.kill()
+        child.join(10)
+    assert child.exitcode is not None and child.exitcode < 0
+
+    async def offline(*args):
+        raise AssertionError("Inspection must never create a model client")
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", offline)
+    cli = CliRunner()
+    [row] = json.loads(cli.invoke(app, ["council", "list"]).stdout)
+    reopened = cli.invoke(app, ["council", "show", row["id"]])
+    assert reopened.exit_code == 0
+    report = json.loads(reopened.stdout)
+    assert report["status"] == "incomplete"
+    events = report["events"]
+    assert [r["body"]["round"] for r in events if r["kind"] == "round.sealed"] == [1]
+    assert [r["body"]["round"] for r in events if r["kind"] == "seat.returned"] == [1, 1]
+    assert "Round 1 sealed" in format_memo(report) and "outcome unconfirmed" in format_memo(report)
+    replies = [r["body"] for r in events if r["kind"] == "facilitator.returned"]
+    if when == "seat":
+        assert replies[0]["challenges"][0]["source_round"] == 1
+        assert events[-1]["kind"] == "seat.started" and events[-1]["body"]["round"] == 2
+    else:
+        assert replies == [] and events[-1]["kind"] == "facilitator.started"
+
+
+@pytest.mark.parametrize("body", [
+    'revision=true\nseats=["one=p/a","two=q/b"]',
+    'revision=1\nseats=["one=p/a","one=q/b"]',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nmax_rounds=0',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nfacilitator="p/mod"',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nmax_rounds=2\nfacilitator="missing"',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nallow_tools=true',
+])
+def test_invalid_configured_preset_is_rejected_by_offline_preview(tmp_path, body):
+    config = tmp_path / "roster.toml"
+    config.write_text("[wairu.council.presets.review]\n" + body)
+    result = CliRunner().invoke(app, ["--config", str(config), "council", "presets", "review"])
+    assert result.exit_code == 2, (result.output, result.exception)

@@ -13,6 +13,7 @@ import typer
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.council import Seat, deliberate, parse_seats
+from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.swarm_receipts import read_swarm
 
 app = typer.Typer(help="Consult an operator-selected council of model routes.")
@@ -92,6 +93,21 @@ def show(council_id: str) -> None:
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _preset_rows(section: dict, selector: str | None) -> list[dict]:
+    names = [selector] if selector is not None else preset_names(section)
+    return [resolve_preset(section, name).snapshot() for name in names]
+
+
+@app.command("presets")
+def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None:
+    """Inspect configured council rosters and their digests without a model call."""
+    try:
+        config = (ctx.obj or {}).get("early_config", {}).get("wairu", {})
+        typer.echo(json.dumps(_preset_rows(config.get("council", {}), name), indent=2))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 async def consult_options(
     *,
     question_file,
@@ -108,6 +124,8 @@ async def consult_options(
     config=None,
     grimoire=None,
     session=None,
+    preset=None,
+    council_config=None,
 ):
     from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -116,17 +134,25 @@ async def consult_options(
     brief = (
         Path(question_file).read_text(encoding="utf-8") if question_file is not None else question
     ).strip()
-    seats = parse_seats(seat)
     options = [value.strip() for value in option]
     if not brief or len(options) < 2 or not all(options) or len(set(options)) != len(options):
         raise ValueError("Provide a nonempty brief and at least two distinct nonempty options.")
     if member and not swarm:
         raise ValueError("--member requires --swarm-evidence")
+    selected = None
     moderator = None
-    if facilitator is not None:
-        if rounds < 2:
-            raise ValueError("--facilitator requires --max-rounds 2 or 3")
-        moderator = Seat.from_spec("facilitator=" + facilitator)
+    if preset is not None:
+        if seat or rounds is not None or facilitator is not None:
+            raise ValueError("--preset supplies the seats, rounds and facilitator together")
+        selected = resolve_preset(council_config if council_config is not None else {}, preset)
+        seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
+    else:
+        seats = parse_seats(seat)
+        rounds = rounds if rounds is not None else 1
+        if facilitator is not None:
+            if rounds < 2:
+                raise ValueError("--facilitator requires --max-rounds 2 or 3")
+            moderator = Seat.from_spec("facilitator=" + facilitator)
     evidence = swarm_evidence(swarm, member) if swarm else None
     parent = getattr(session, "llmcore_session_id", None) or "operator"
     writer = (
@@ -155,6 +181,7 @@ async def consult_options(
             writer,
             budget,
             moderator,
+            preset=selected.snapshot() if selected else None,
         )
     finally:
         if session is None:
@@ -169,7 +196,10 @@ def run(
     facilitator: str | None = typer.Option(
         None, "--facilitator", help="Nonvoting PROVIDER/MODEL for questions between sealed rounds."
     ),
-    seat: list[str] = typer.Option(..., "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
+    preset: str | None = typer.Option(
+        None, "--preset", help="Configured roster NAME or NAME@SHA256."
+    ),
+    seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
     timeout: int = typer.Option(120, "--seat-timeout", min=1, help="Seconds per seat per round."),
     budget: str | None = typer.Option(
@@ -177,8 +207,8 @@ def run(
         "--budget",
         help="Share an existing workspace spending limit across every seat and round.",
     ),
-    rounds: int = typer.Option(
-        1,
+    rounds: int | None = typer.Option(
+        None,
         "--max-rounds",
         min=1,
         max=3,
@@ -204,6 +234,7 @@ def run(
                 **ctx.params,
                 config=cfg.get("config_path"),
                 grimoire=cfg.get("early_config", {}).get("wairu", {}).get("grimoire", {}),
+                council_config=cfg.get("early_config", {}).get("wairu", {}).get("council", {}),
             )
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -244,6 +275,8 @@ def format_memo(report: dict) -> str:
             lines.append(f"Round {number} · {label} · outcome unconfirmed")
         return "\n".join(lines)
     lines = [report["question"]]
+    if saved := report.get("preset"):
+        lines.append(f"Preset {saved['name']} · revision {saved['revision']} · {saved['sha256']}")
     for index, result in enumerate(report.get("rounds", [report]), 1):
         lines.append(f"Round {index} · {result['status']}")
         if agenda := result.get("facilitation"):
@@ -281,12 +314,12 @@ async def council_command(session, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "--swarm-evidence and --member also work.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, list or show")
+        raise ValueError("Use /council run, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -298,5 +331,23 @@ async def council_command(session, args: str) -> str:
             return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
-        report = await consult_options(session=session, **context.params)
+        section = {}
+        if verb == "presets" or context.params.get("preset"):
+            from wairu.cli.main import _load_toml_config
+
+            config = await asyncio.to_thread(_load_toml_config, session.config_path)
+            section = config.get("wairu", {}).get("council", {})
+        if verb == "presets":
+            rows = _preset_rows(section, context.params["name"])
+            lines = []
+            for row in rows:
+                lines.append(
+                    f"{row['name']} · revision {row['revision']} · {row['max_rounds']} round(s) · up to {row['max_model_calls']} model calls"
+                )
+                lines.append("  " + ", ".join(row["seats"]))
+                if row["facilitator"]:
+                    lines.append(f"  Facilitator · {row['facilitator']}")
+                lines.append(f"  --preset {row['name']}@{row['sha256']}")
+            return "\n".join(lines) or "No council presets configured."
+        report = await consult_options(session=session, council_config=section, **context.params)
         return format_memo(report)

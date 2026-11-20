@@ -503,6 +503,30 @@ A started request with no recorded reply has an unconfirmed outcome. Opening
 that record again makes zero model calls. The next chat message uses the
 existing parent session.
 
+For a council you consult often, save its roster in `~/.config/wairu/config.toml`
+or in the file given to `wairu --config`. Seats stay in the order listed.
+
+```toml
+[wairu.council.presets.migration]
+revision = 1
+seats = ["analyst=providerA/modelA", "reviewer=providerB/modelB"]
+max_rounds = 2
+facilitator = "providerC/modelC"
+```
+
+```sh
+wairu council presets migration
+wairu council run --preset migration --question-file migration.md --option expand-first --option cutover --record
+```
+
+Use `/council presets migration` in the composer for the same preview.
+`--preset NAME@SHA256` requires the exact roster you inspected. The digest covers
+the revision, ordered seats, routes, round limit and facilitator. Wairu resolves
+each configured instance before the first vote. With a shared budget it checks
+each route’s tariff as well. A recorded memo keeps its preset after you edit or
+remove the TOML entry. The call count bounds council invocations. Transport
+attempts and charges are tracked by the spending ledger.
+
 To have the council consider an existing swarm, add `--swarm-evidence BATCH_ID`.
 Use `--member 1 --member 3` to send only those members' summaries and states
 to the selected routes. The memo identifies the receipt sequence and packet

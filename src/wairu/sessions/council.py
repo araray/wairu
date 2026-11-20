@@ -9,7 +9,7 @@ import json
 import re
 import uuid
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +22,26 @@ class Seat:
     name: str
     provider: str
     model: str
+    instance: str | None = None
+    adapter: str | None = None
 
     @property
     def target(self) -> str:
         return f"{self.provider}:{self.model}"
+
+    def pin(self, llm, output_limit: int | None) -> Seat:
+        from llmcore.exceptions import ConfigError
+
+        preview = getattr(llm, "preview_chat_target", None)
+        if not callable(preview):
+            raise ValueError("Configured council presets require llmcore target preview")
+        try:
+            resolved = preview(f"{self.target}#{self.provider}", guarded_output_tokens=output_limit)
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+        if not resolved.instance or not resolved.provider or resolved.model != self.model:
+            raise ValueError(f"Cannot pin council route {self.target}")
+        return replace(self, instance=resolved.instance, adapter=resolved.provider)
 
     @classmethod
     def from_spec(cls, spec: str) -> Seat:
@@ -83,7 +99,7 @@ async def _ask(
             llm.chat_with_usage(
                 brief,
                 system_message=system,
-                target=seat.target,
+                target=f"{seat.target}#{seat.instance}" if seat.instance else seat.target,
                 save_session=False,
                 enable_rag=False,
                 tools=None,
@@ -116,7 +132,14 @@ async def _ask(
     instance = getattr(usage, "configured_instance", None)
     if isinstance(instance, str) and instance:
         record["configured_instance"] = instance
-    if (record.get("configured_instance", provider), model) != (seat.provider, seat.model):
+    if seat.instance:
+        matches = (provider, model, instance) == (seat.adapter, seat.model, seat.instance)
+    else:
+        matches = (record.get("configured_instance", provider), model) == (
+            seat.provider,
+            seat.model,
+        )
+    if not matches:
         return {**record, "status": "route_mismatch"}
     return {**record, "status": "returned"}
 
@@ -204,6 +227,8 @@ async def deliberate(
     writer: JournalWriter | None,
     budget_id: str | None = None,
     facilitator: Seat | None = None,
+    *,
+    preset: dict | None = None,
 ) -> dict:
     system = runtime.render_system("wairu/council/independent_review")
     if facilitator and rounds < 2:
@@ -212,11 +237,13 @@ async def deliberate(
     material = {"question": question, "options": options}
     if evidence is not None:
         material["review_evidence"] = evidence
+    output_limit = None
     if budget_id:
         ledger = BudgetLedger(
             writer.journal if writer else default_journal(), str(Path.cwd().resolve())
         )
-        await asyncio.to_thread(ledger.status, budget_id)
+        balance = await asyncio.to_thread(ledger.status, budget_id)
+        output_limit = min(1200, balance["output_token_limit"])
         council_id = writer.id if writer else uuid.uuid4().hex
     if "target" not in inspect.signature(llm.chat).parameters or not callable(
         getattr(llm, "chat_with_usage", None)
@@ -224,12 +251,16 @@ async def deliberate(
         raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
     if budget_id:
         require_guarded_chat(llm)
+    if preset:
+        seats = [seat.pin(llm, output_limit) for seat in seats]
+        facilitator = facilitator.pin(llm, output_limit) if facilitator else None
     if writer:
         await writer.record(
             "open",
             "council.opened",
             {
-                "version": 2 if facilitator else 1,
+                "version": 2 if facilitator or preset else 1,
+                **({"preset": preset} if preset else {}),
                 **(
                     {
                         "facilitator": facilitator.target,
@@ -258,7 +289,7 @@ async def deliberate(
     async def consult(seat: Seat, brief: str, number: int) -> dict:
         async with limit:
             guard = await guard_for(f"round/{number}/seat/{seat.name}")
-            if writer and facilitator:
+            if writer and (facilitator or preset):
                 await writer.record(
                     f"start:{number}:{seat.name}",
                     "seat.started",
@@ -323,6 +354,8 @@ async def deliberate(
             {"seat": r["seat"], "status": r["status"], "ballot": r.get("ballot")} for r in records
         ]
     report = dict(history[-1])
+    if preset is not None:
+        report["preset"] = preset
     if len(history) > 1:
         report["rounds"] = history
     if budget_id:

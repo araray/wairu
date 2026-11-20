@@ -1,0 +1,73 @@
+"""Resolve a named council roster from the host's effective configuration."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from wairu.sessions.council import Seat, parse_seats
+from wairu.sessions.journal import contract_digest
+
+
+@dataclass(frozen=True)
+class CouncilPreset:
+    name: str
+    revision: int
+    seats: tuple[Seat, ...]
+    rounds: int
+    facilitator: Seat | None
+
+    def snapshot(self) -> dict:
+        contract = {
+            "schema": "wairu.council.preset.v1",
+            "name": self.name,
+            "revision": self.revision,
+            "seats": [f"{s.name}={s.provider}/{s.model}" for s in self.seats],
+            "max_rounds": self.rounds,
+            "facilitator": f"{self.facilitator.provider}/{self.facilitator.model}"
+            if self.facilitator
+            else None,
+        }
+        calls = len(self.seats) * self.rounds + (self.rounds - 1 if self.facilitator else 0)
+        return {**contract, "sha256": contract_digest(contract), "max_model_calls": calls}
+
+
+def preset_names(section: dict) -> list[str]:
+    if not isinstance(section, dict):
+        raise ValueError("Council configuration must be a TOML table")
+    names = section.get("presets", {})
+    if not isinstance(names, dict):
+        raise ValueError("Council presets must form a named TOML table")
+    return sorted(names)
+
+
+def resolve_preset(section: dict, selector: str) -> CouncilPreset:
+    name, sep, digest = selector.partition("@")
+    if not re.fullmatch(r"[\w.-]+", name) or (sep and not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("Choose a council preset by NAME or NAME@SHA256")
+    if name not in preset_names(section):
+        raise ValueError(f"Unknown council preset {name!r}")
+    entry = section["presets"][name]
+    fields = {"revision", "seats", "max_rounds", "facilitator"}
+    if not isinstance(entry, dict) or entry.keys() - fields:
+        raise ValueError(f"Invalid fields in council preset {name!r}")
+    revision, specs, rounds = entry.get("revision"), entry.get("seats"), entry.get("max_rounds", 1)
+    if type(revision) is not int or revision < 1:
+        raise ValueError("A council preset needs a positive integer revision")
+    if not isinstance(specs, list) or not all(isinstance(s, str) for s in specs):
+        raise ValueError("Preset seats must be an ordered array of NAME=PROVIDER/MODEL strings")
+    if type(rounds) is not int or not 1 <= rounds <= 3:
+        raise ValueError("A council preset runs one to three rounds")
+    seats = tuple(parse_seats(specs))
+    facilitator = None
+    if "facilitator" in entry:
+        value = entry["facilitator"]
+        if not isinstance(value, str) or rounds < 2:
+            raise ValueError(
+                "A preset facilitator needs a provider/model route and at least two rounds"
+            )
+        facilitator = Seat.from_spec("facilitator=" + value)
+    preset = CouncilPreset(name, revision, seats, rounds, facilitator)
+    if sep and preset.snapshot()["sha256"] != digest:
+        raise ValueError("Council preset changed since inspection. Inspect the current roster.")
+    return preset

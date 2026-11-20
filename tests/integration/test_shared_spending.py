@@ -1351,3 +1351,52 @@ async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pin
         host.app.stop(reason="fixture complete")
         await mounted
         await client.close()
+
+
+def test_reviewed_preset_pins_configured_roster_before_dispatch_and_is_replayable(pinned_routes):
+    from pathlib import Path
+
+    config, calls = pinned_routes
+    base = config.read_text()
+    text = (
+        '\n[wairu.council.presets.migration]\nrevision=7\nmax_rounds=2\n'
+        f'seats=["reader={KIMI}", "reviewer={DEEP}"]\nfacilitator="{DEEP}"\n'
+    )
+    config.write_text(base + text)
+    root = ["--config", str(config), "council"]
+    [preview] = cli(root + ["presets", "migration"])
+    assert preview["seats"] == [f"reader={KIMI}", f"reviewer={DEEP}"] and not calls
+    pin = "migration@" + preview["sha256"]
+    budget = create("0.0001")
+    def args(selector):
+        return root + ["run", "--preset", selector, "--question", "Migrate?",
+                       "--option", "A", "--option", "B", "--record", "--budget", budget]
+
+    # Changing only the moderator invalidates the preview despite the same revision number.
+    config.write_text(base + text.replace(f'facilitator="{DEEP}"', 'facilitator="absent/review"'))
+    stale = CliRunner().invoke(app, args(pin))
+    assert stale.exit_code != 0 and "changed since inspection" in stale.output
+    unknown = CliRunner().invoke(app, args("migration"))
+    assert unknown.exit_code != 0 and "not configured" in unknown.output
+    assert not calls and cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+    assert cli(root + ["list"]) == []
+    config.write_text(base + text)
+    for override in [["--seat", f"other={KIMI}"], ["--max-rounds", "1"], ["--facilitator", KIMI]]:
+        rejected = CliRunner().invoke(app, args(pin) + override)
+        assert rejected.exit_code != 0 and not calls
+
+    async def respond(payload, default):
+        material = json.loads(payload["messages"][-1]["content"])
+        if "source_round" in material:
+            return {"role": "assistant", "content": '{"challenges":[]}'}
+        return default
+    calls.scripted_reply = respond
+    memo = cli(args(pin))
+    assert memo["preset"] == preview and memo["recommendation"] == "A" and len(calls) == 5
+    for row in memo["seats"]:
+        assert row["configured_instance"] == row["requested"].split(":")[0]
+    opened = next(default_journal().replay(str(Path.cwd()), "council", memo["council_id"]))
+    assert opened["body"]["preset"] == preview
+    config.write_text(base)
+    assert cli(root + ["presets"]) == []
+    assert cli(root + ["show", memo["council_id"]]) == memo and len(calls) == 5
