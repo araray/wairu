@@ -16,6 +16,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 _SCHEMA = "wairu.trace.v1"
+_TURN_SCHEMA = "wairu.trace.v2"
+_RECEIPT_KINDS = frozenset({"effect.reconciled", "turn.replayed", "turn.suspended"})
 _KINDS = frozenset(
     {
         "run.started",
@@ -63,7 +65,9 @@ _BUILTINS = frozenset(
 class TraceRecorder:
     """One ordered producer on the host loop and one private file writer."""
 
-    def __init__(self, path: Path, capacity: int = 512):
+    def __init__(self, path: Path, capacity: int = 512, *, turn_id: str | None = None):
+        turn = uuid.UUID(turn_id).hex if turn_id is not None else None
+        self._schema = _TURN_SCHEMA if turn else _SCHEMA
         self._file = os.fdopen(
             os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
             "w",
@@ -84,12 +88,13 @@ class TraceRecorder:
             boundary="lite_dispatcher",
             fidelity="semantic",
             unix_time_ns=time.time_ns(),
+            **({"turn": turn} if turn else {}),
         )
 
     def _record(self, kind, **fields):
         self._seq += 1
         return {
-            "schema": _SCHEMA,
+            "schema": self._schema,
             "run": self._run,
             "seq": self._seq,
             "elapsed_ns": time.monotonic_ns() - self._start,
@@ -153,6 +158,11 @@ class TraceRecorder:
     def tool_event(self, kind: str, call: int):
         self._event(kind, attempt=self._attempt, call=call)
 
+    def receipt(self, kind: str, journal_seq: int) -> None:
+        """Link to the durable event without copying any of its contents."""
+        if self._schema == _TURN_SCHEMA and kind in _RECEIPT_KINDS:
+            self._event(kind, journal_seq=journal_seq)
+
     def close(self, exit_code: int):
         # Closing happens after processing stops. The reserved final observation
         # reports overflow even if the last producer event was dropped.
@@ -166,7 +176,8 @@ def inspect_trace(path: Path) -> dict:
     kinds: Counter = Counter()
     seq = gaps = 0
     closed = False
-    run_id = None
+    run_id = turn_id = None
+    schema = _SCHEMA
     with path.open("rb") as stream:
         while line := stream.readline(8193):
             if len(line) > 8192:
@@ -176,21 +187,32 @@ def inspect_trace(path: Path) -> dict:
             if not line.endswith(b"\n"):
                 break
             row = json.loads(line)
-            if not isinstance(row, dict) or row.get("schema") != _SCHEMA or closed:
+            if not isinstance(row, dict):
                 raise ValueError("invalid trace record")
             if run_id is None:
                 run_id = row.get("run")
+                schema = row.get("schema")
+                if schema == _TURN_SCHEMA:
+                    turn_id = row.get("turn")
+                    if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
+                        raise ValueError("invalid trace turn identity")
+            if schema not in (_SCHEMA, _TURN_SCHEMA) or row.get("schema") != schema:
+                raise ValueError("invalid trace schema")
             kind, number = row.get("kind"), row.get("seq")
             if (
                 type(number) is not int
                 or number <= seq
                 or row.get("run") != run_id
                 or not isinstance(kind, str)
-                or kind not in _KINDS
+                or (kind not in _KINDS and not (schema == _TURN_SCHEMA and kind in _RECEIPT_KINDS))
                 or not isinstance(run_id, str)
                 or not re.fullmatch(r"[0-9a-f]{32}", run_id)
             ):
                 raise ValueError("invalid trace sequence or run identity")
+            if kind in _RECEIPT_KINDS and (
+                type(row.get("journal_seq")) is not int or row["journal_seq"] < 1
+            ):
+                raise ValueError("invalid trace journal cursor")
             gaps += number - seq - 1
             kinds[kind] += 1
             seq = number
@@ -198,8 +220,9 @@ def inspect_trace(path: Path) -> dict:
             if closed and gaps != row.get("dropped"):
                 raise ValueError("trace drop count disagrees with sequence gaps")
     return {
-        "schema": _SCHEMA,
+        "schema": schema,
         "run": run_id,
+        **({"turn_id": turn_id} if turn_id else {}),
         "closed": closed,
         "missing_events": gaps,
         "counts": dict(kinds),

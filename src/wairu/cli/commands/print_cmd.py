@@ -240,13 +240,13 @@ def print_command(
     recorder = None
     exit_code = EXIT_FATAL
     try:
-        if trace_file:
-            recorder = TraceRecorder(trace_file)
         receipts = (
             CodingReceipts(default_journal(), str(Path.cwd().resolve()), resume_turn)
             if journaled
             else None
         )
+        if trace_file:
+            recorder = TraceRecorder(trace_file, **({"turn_id": receipts.id} if receipts else {}))
         binding = (
             contract_digest(
                 {
@@ -270,6 +270,8 @@ def print_command(
                 if resume_turn is not None:
                     receipts.load()
                     if receipts.closed is not None:
+                        if recorder:
+                            recorder.receipt("turn.replayed", receipts.tail)
                         _emit_headless(receipts.closed, output_format)
                         exit_code = EXIT_OK
                         return exit_code
@@ -318,6 +320,8 @@ def print_command(
             )
         return exit_code
     except UnsettledTurn as exc:
+        if recorder and receipts.tail:
+            recorder.receipt("turn.suspended", receipts.tail)
         if output_format == "json":
             print(json.dumps({"turn_id": receipts.id, "state": exc.state, "detail": str(exc)}))
         else:

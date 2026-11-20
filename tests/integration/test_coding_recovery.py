@@ -184,7 +184,9 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace):
     with turn.claim(), pytest.raises(ValueError, match="Another coordinator"):
         with CodingReceipts(turn.journal, turn.workspace, turn.id).claim():
             pytest.fail("second coordinator admitted")
-    code, payload, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    code, payload, stderr = run_host(
+        workspace, ["--resume-turn", turn.id, "--trace-file", "resume.jsonl"]
+    )
     assert code == 0, (payload, stderr)
     assert payload["response"] == "Verified the edit."
     assert payload["session_id"] == f"headless-{turn.id}"
@@ -195,7 +197,32 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace):
     ]
     assert all(c["ok"] for c in payload["tool_calls"])
     assert payload["tool_calls"][1]["recovery"] == "post_image_observed"
-    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (0, payload)
+    assert run_host(workspace, ["--resume-turn", turn.id, "--trace-file", "closed.jsonl"])[:2] == (
+        0,
+        payload,
+    )
+    from wairu.sessions.trace import inspect_trace
+
+    trace = workspace / "resume.jsonl"
+    assert inspect_trace(trace)["turn_id"] == turn.id
+    (row,) = [
+        e
+        for e in map(json.loads, trace.read_text().splitlines())
+        if e["kind"] == "effect.reconciled"
+    ]
+    original = turn.journal.events(
+        turn.workspace, turn.category, turn.id, after=row["journal_seq"] - 1, limit=1
+    )[0]
+    assert (
+        original["kind"] == "tool.result" and original["body"]["result"]["call_id"] == "patch_file"
+    )
+    assert not any(private in trace.read_text() for private in [PROMPT, "answer.py", "value ="])
+    replay = inspect_trace(workspace / "closed.jsonl")
+    assert replay["turn_id"] == turn.id and replay["counts"] == {
+        "run.started": 1,
+        "turn.replayed": 1,
+        "run.closed": 1,
+    }
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     assert (workspace / "handlers").read_text().splitlines() == [
         "read_file_lines",

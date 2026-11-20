@@ -106,7 +106,10 @@ saved answer, including the original token and tool summaries.
 The private SQLite journal lives under `~/.local/share/wairu/journal`. The llmcore
 session store must also persist the conversation across processes. Use
 `wairu turn show TURN_ID --events` to read the complete local event payloads,
-including prompts and tool output. The metadata trace has separate content controls.
+including prompts and tool output. Add `--trace-file NEW_FILE` to the original
+run or a resume to capture metadata privately. In a recorded turn, `wairu trace show
+NEW_FILE` includes the same turn ID. Recovery events carry the journal sequence
+of the observed post-image, suspension or replay. Use a fresh trace file per process.
 
 #### Local review workers
 

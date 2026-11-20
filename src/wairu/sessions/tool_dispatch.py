@@ -1548,6 +1548,8 @@ class ToolDispatcher:
             executed=bool(executed),
             pending=pending[0] if pending else None,
         )
+        if self._recorder and result.get("recovery") == "post_image_observed":
+            self._recorder.receipt("effect.reconciled", receipts.tail)
         tools_executed.extend(executed)
         pending_approvals.extend(pending)
         return result
