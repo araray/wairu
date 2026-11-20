@@ -23,7 +23,7 @@ from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
 @pytest.fixture
-def routes(tmp_path, monkeypatch):
+def routes(tmp_path, monkeypatch, request):
     from llmcore.api import LLMCore
 
     if "spend_guard" not in inspect.signature(LLMCore.chat).parameters:
@@ -39,13 +39,15 @@ def routes(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     calls = []
+    budgeted = getattr(request, "param", "budgeted") == "budgeted"
 
     async def transport(_transport, request):
         payload = json.loads(await request.aread()) if request.method == "POST" else {}
         calls.append((request.url.path, payload))
         assert request.url.path == "/v1/chat/completions", request.url.path
         model = payload["model"]
-        assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 25
+        if budgeted:
+            assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 25
         text = payload["messages"][-1]["content"]
         message = {"role": "assistant", "content": "Checked. GOAL_COMPLETE"}
         usage = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
@@ -110,7 +112,7 @@ def routes(tmp_path, monkeypatch):
                 "id": "completion",
                 "object": "chat.completion",
                 "created": 1,
-                "model": model,
+                "model": model if budgeted else f"{model}-revision",
                 "choices": [
                     {
                         "index": 0,
@@ -633,5 +635,36 @@ async def test_resume_rechecks_only_the_original_routes_that_will_run(pinned_rou
         assert resumed["generation"] == 2 and [m["ordinal"] for m in resumed["members"]] == [2]
         assert [body["model"] for _, body in calls] == ["deepseek-fixture", "kimi-fixture", "kimi-fixture"]
         assert cli(["swarm", "status", batch])["members"][1]["history"][0]["result"]["last_service"]["provider"] == "kimi"
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+async def test_pinned_review_with_native_tool_feedback_bypasses_the_default_pool(pinned_routes, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    config, calls = pinned_routes
+    with config.open("a") as stream:
+        stream.write('\n[routing]\nenabled=true\ndefault_pool="review"\n'
+                     '[routing.pools.review]\ntargets=["deepseek:deepseek-fixture"]\n')
+    (config.parent / "example.py").write_text("route_check = 17\n")
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        assert client.routing.settings()["default_pool"] == "review"
+        swarm = await make_guarded_swarm(config, client, default_journal(), None, "pinned", "deepseek")
+        swarm.set_enabled(True, routes=[KIMI])
+        result = await swarm.run("inspect", "Review {{item}}", ["request a file", "another file"], model=KIMI)
+        assert result["ok"], result
+        assert result["members"][0]["tools_used"] == ["read_file_lines"]
+        assert [b["model"] for _, b in calls] == ["kimi-fixture"] * 3
+        assert any(m["role"] == "tool" and "route_check = 17" in str(m["content"])
+                   for m in calls[1][1]["messages"])
+        assert all(m["last_service"] == {"provider": "kimi", "model": "kimi-fixture",
+                                        "reported_model": "kimi-fixture-revision"} for m in result["members"])
     finally:
         await client.close()

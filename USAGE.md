@@ -143,7 +143,38 @@ Completed members keep their results. The roster retains the previous generation
 If the host died after a member started, that attempt may already have incurred
 provider charges. To authorize another attempt for it, use
 `/swarm resume BATCH_ID --retry-unknown`. Only one local coordinator can own
-the batch.
+the batch. To retry individual members, copy their original numbers and the generation
+from `wairu swarm status BATCH_ID`, then run the following in the parent session.
+
+```text
+/swarm resume BATCH_ID --generation 2 --member 4 --member 7
+```
+
+Wairu checks every selection before starting the next generation. A stale generation,
+completed member or ineligible entry rejects the whole request. Previous summaries
+and unselected work keep their original positions. Add `--retry-unknown` only when you
+intend to send a selected member whose previous dispatch has no confirmed result.
+
+### Choose different models for review workers
+
+In the lite REPL, grant the routes that this session may use. Replace the example names
+with configured llmcore provider instances and model IDs. Repeat `--route` for each choice.
+
+```text
+/swarm on --route kimi/modelA --route deepseek/modelB
+```
+
+Ask Wairu to review two files, with Kimi reviewing the first and DeepSeek the second.
+On the approval screen, the `agent_swarm` arguments should include
+`"member_models": ["kimi/modelA", "deepseek/modelB"]` alongside the two items. A single
+`"model": "kimi/modelA"` assigns all fresh workers to Kimi. Omitting both uses the usual
+parent settings. Add `--budget ID` to the enable command to check the selected tariffs
+and charge the workers to one ledger. Parent-history forks have their own inherited route.
+
+The roster and attached AVUI detail show the requested route and the last model receipt.
+`reported_model` is the identifier supplied by the provider when available. To resume,
+grant the routes used by the members you plan to retry. A previously completed sibling
+can keep a receipt for a route you no longer grant. Enabling again replaces the grant list.
 
 To let a review reuse the completed conversation, use `/swarm on --fork` in the
 lite REPL and ask Wairu to fork the parent history for the batch. Each approved
