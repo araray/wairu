@@ -687,7 +687,9 @@ class REPLSession:
             # F6: the memory plugin must resolve its [wairu.memory]
             # long_term gate from THIS session's effective config (which
             # honors --config), not from its own user-config fallback.
-            plugin_config: dict[str, dict[str, Any]] = {}
+            from wairu.plugins.registry import workspace_plugin_config
+
+            plugin_config = workspace_plugin_config(self._wairu_config_section("plugins"))
             memory_section = self._wairu_config_section("memory")
             if memory_section:
                 plugin_config["memory"] = dict(memory_section)

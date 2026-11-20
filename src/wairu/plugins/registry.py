@@ -328,6 +328,17 @@ class PluginRegistry:
         return f"<PluginRegistry loaded={len(self._plugins)} enabled={len(self._enabled)}>"
 
 
+def workspace_plugin_config(section: Any) -> dict[str, dict[str, Any]]:
+    """Read filesystem and code-search settings from the effective plugins section."""
+    if not isinstance(section, dict):
+        return {}
+    return {
+        name: dict(section[name])
+        for name in ("files", "shell", "semantiscan")
+        if isinstance(section.get(name), dict)
+    }
+
+
 def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int:
     """Hand the shared LLMCore instance to every plugin that accepts it.
 

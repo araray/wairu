@@ -168,7 +168,9 @@ def print_command(
     # this run's effective config (which honors --config), not from its own
     # user-config fallback.
     memory_section = wairu_config.get("memory", {}) if isinstance(wairu_config, dict) else {}
-    plugin_config: dict[str, dict[str, Any]] = {}
+    from wairu.plugins.registry import workspace_plugin_config
+
+    plugin_config = workspace_plugin_config(wairu_config.get("plugins"))
     if isinstance(memory_section, dict) and memory_section:
         plugin_config["memory"] = dict(memory_section)
     # F12: honor [wairu.plugins.media] (enabled + max_bytes); default enabled.

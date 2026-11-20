@@ -73,18 +73,23 @@ def coding_cli(tmp_path, monkeypatch):
     async def create(*args, **kwargs):
         return provider
 
-    async def load(*args, **kwargs):
-        files = FilesPlugin(config={"allowed_dirs": [str(tmp_path)]})
-        shell = ShellPlugin(config={"allowed_dirs": [str(tmp_path)]})
-        await files.initialize()
-        await shell.initialize()
-        return None, files.get_tools() + shell.get_tools()
+    # Exercise real configuration, discovery, binding, and shutdown, with the two
+    # builtin plugins required by the fixture.
+    from wairu.plugins.registry import PluginRegistry
+
+    async def discover(registry):
+        for cls in (FilesPlugin, ShellPlugin):
+            await registry._load_plugin_class(cls)
+            registry.enable(cls.name)
 
     monkeypatch.setattr(print_cmd, "_create_llmcore", create)
-    monkeypatch.setattr(print_cmd, "_load_tools", load)
+    monkeypatch.setattr(PluginRegistry, "discover_and_load", discover)
 
     def run(config, expected_value=2):
-        Path("fixture.toml").write_text(config)
+        Path("fixture.toml").write_text(
+            config + '\n[wairu.plugins.files]\nallowed_dirs = ["."]\n'
+            + '[wairu.plugins.shell]\nallowed_dirs = ["."]\n'
+        )
         Path("verify.py").write_text(
             f"from answer import value\nassert value == {expected_value}\n"
         )
