@@ -117,7 +117,7 @@ def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None
 
 async def consult_options(
     *,
-    question_file: Path | None,
+    question_file: Path | str | None,
     question: str | None,
     seat: list[str],
     option: list[str],
@@ -140,7 +140,7 @@ async def consult_options(
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
-        question = await asyncio.to_thread(question_file.read_text, encoding="utf-8")
+        question = await asyncio.to_thread(Path(question_file).read_text, encoding="utf-8")
     brief = (question or "").strip()
     options = [value.strip() for value in option]
     if not brief or len(options) < 2 or not all(options) or len(set(options)) != len(options):
