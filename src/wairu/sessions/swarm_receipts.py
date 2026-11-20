@@ -23,9 +23,14 @@ class SwarmReceipts(JournalWriter):
     async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
         claim = None
         if kind == "batch.opened" and body.get("version") == 3:
-            sources = continuation_records(body)
-
-            claim = partial(claim_sources, destination=self.id, workspace=self.workspace, parent=self.parent, sources=sources)
+            manifest_routes(body)
+            claim = partial(
+                claim_sources,
+                destination=self.id,
+                workspace=self.workspace,
+                parent=self.parent,
+                sources=body["continuations"],
+            )
 
         await super().record(
             f"{self.generation}:{command}",

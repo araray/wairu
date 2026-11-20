@@ -34,7 +34,9 @@ ITEM = "{{item}}"
 _OMITTED = object()
 
 
-def expand_swarm_prompts(description: str, prompt_template: str, items: list[str], *, minimum: int = 2) -> list[str]:
+def expand_swarm_prompts(
+    description: str, prompt_template: str, items: list[str], *, minimum: int = 2
+) -> list[str]:
     """Validate the whole new-member batch before admitting its first worker."""
     if not isinstance(description, str) or not description.strip():
         raise ValueError("description must be a nonempty string")
@@ -48,6 +50,35 @@ def expand_swarm_prompts(description: str, prompt_template: str, items: list[str
     if len({prompt.strip() for prompt in prompts}) != len(prompts):
         raise ValueError("expanded worker prompts must be distinct")
     return prompts
+
+
+def _review_inputs(description, template, items, resume_agent_ids):
+    items = [] if items is _OMITTED else items
+    raw = {} if resume_agent_ids is _OMITTED else resume_agent_ids
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("description must be a nonempty string")
+    if not isinstance(raw, dict) or not isinstance(items, list):
+        raise ValueError("resume_agent_ids must be an object and items must be an array")
+    if len(raw) + len(items) > MAX_MEMBERS:
+        raise ValueError(f"A swarm accepts at most {MAX_MEMBERS} combined members")
+    instructions = {}
+    for key, prompt in raw.items():
+        ref = key.strip() if isinstance(key, str) else key
+        member_ref(ref)
+        if ref in instructions:
+            raise ValueError("Repeated agent ID")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Each continuation requires a nonempty instruction")
+        instructions[ref] = prompt
+    if items or not instructions:
+        prompts = expand_swarm_prompts(
+            description, template, items, minimum=1 if instructions else 2
+        )
+    else:
+        if template is not None and (not isinstance(template, str) or ITEM not in template):
+            raise ValueError("prompt_template must contain {{item}}")
+        prompts = []
+    return items, prompts, instructions
 
 
 class LocalSwarm:
@@ -77,7 +108,7 @@ class LocalSwarm:
             name="agent_swarm",
             description=(
                 "Give independent code reviews to read-only workers. Send this call alone. "
-                "Replace {{item}} in the shared prompt with each item. Results follow item order."
+                "Use {{item}} in the template for new reviews. Continue saved reviews by agent ID when offered. Continued results precede new items."
             ),
             parameters={
                 "type": "object",
@@ -106,7 +137,11 @@ class LocalSwarm:
         return self._enabled_for is not None and self._enabled_for == self.dispatcher.session_id
 
     def set_enabled(
-        self, enabled: bool, *, allow_fork: bool = False, budget_id: str | None = None,
+        self,
+        enabled: bool,
+        *,
+        allow_fork: bool = False,
+        budget_id: str | None = None,
         routes: list[str] | None = None,
     ) -> None:
         if enabled and budget_id is not None:
@@ -119,12 +154,13 @@ class LocalSwarm:
         self.allow_fork = enabled and allow_fork
         self._history = None
         properties = self._tool.parameters["properties"]
-        support = getattr(self.plugin, "supports_pinned_forks", None)
+        support = getattr(self.plugin, "supports_continuations", None)
         if enabled and callable(support) and support() is True:
             self._tool.parameters["required"] = ["description"]
             properties["items"]["minItems"] = 0
             properties["resume_agent_ids"] = {
-                "type": "object", "maxProperties": MAX_MEMBERS,
+                "type": "object",
+                "maxProperties": MAX_MEMBERS,
                 "additionalProperties": {"type": "string", "minLength": 1},
                 "description": "Map worker agent IDs to new instructions. Continued workers see their own prior conversation and precede fresh items.",
             }
@@ -134,9 +170,15 @@ class LocalSwarm:
             properties.pop("resume_agent_ids", None)
         if self.route_grants:
             choice = {"type": "string", "enum": list(self.route_grants)}
-            properties["model"] = {**choice, "description": "Use this route for every fresh member."}
+            properties["model"] = {
+                **choice,
+                "description": "Use this route for every fresh member.",
+            }
             properties["member_models"] = {
-                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS, "items": choice,
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_MEMBERS,
+                "items": choice,
                 "description": "One granted route per item in input order. Use without model or fork.",
             }
         else:
@@ -255,18 +297,29 @@ class LocalSwarm:
                 raise ValueError(f"Swarm route is not granted: {grant!r}")
         limit = None
         if budget_id:
-            limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)["output_token_limit"]
+            limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)[
+                "output_token_limit"
+            ]
         resolved = {
-            grant: self.plugin.preview_member_route(grant, limit) for grant in dict.fromkeys(choices)
+            grant: self.plugin.preview_member_route(grant, limit)
+            for grant in dict.fromkeys(choices)
         }
         return [resolved[grant] for grant in choices]
 
-    def _check_source_route(self, route: MemberRoute, authority: str, budget_id: str | None) -> MemberRoute:
+    def _check_source_route(
+        self, route: MemberRoute, authority: str, budget_id: str | None
+    ) -> MemberRoute:
         if authority == "parent" and not self.allow_fork:
-            raise ValueError("Enable /swarm on --fork to continue a worker with inherited parent history")
-        resolved, = self._resolve_routes([route.grant], budget_id, inherited=authority != "grant")
-        if resolved.provider != route.provider or (route.instance and resolved.instance != route.instance):
-            raise ValueError("The original configured route now resolves to a different provider or instance")
+            raise ValueError(
+                "Enable /swarm on --fork to continue a worker with inherited parent history"
+            )
+        (resolved,) = self._resolve_routes([route.grant], budget_id, inherited=authority != "grant")
+        if resolved.provider != route.provider or (
+            route.instance and resolved.instance != route.instance
+        ):
+            raise ValueError(
+                "The original configured route now resolves to a different provider or instance"
+            )
         return resolved
 
     async def _continuations(self, receipt, requests, policy, budget_id):
@@ -274,13 +327,19 @@ class LocalSwarm:
         batches = {}
         seen = set()
         for ref in requests:
-            head = await asyncio.to_thread(current_member, self.journal, receipt.workspace, receipt.parent, ref)
+            head = await asyncio.to_thread(
+                current_member, self.journal, receipt.workspace, receipt.parent, ref
+            )
             batch, ordinal = member_ref(head)
             if batch not in batches:
                 roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, batch)
-                opened, = await asyncio.to_thread(self.journal.events, receipt.workspace, "swarm", batch, limit=1)
+                (opened,) = await asyncio.to_thread(
+                    self.journal.events, receipt.workspace, "swarm", batch, limit=1
+                )
                 if roster["session_id"] != receipt.parent or opened["body"]["policy"] != policy:
-                    raise ValueError("Source worker belongs to another parent session or reader policy")
+                    raise ValueError(
+                        "Source worker belongs to another parent session or reader policy"
+                    )
                 if roster.get("budget_id") and roster["budget_id"] != budget_id:
                     raise ValueError("Continue this worker under its original spending budget")
                 batches[batch] = roster, continuation_records(opened["body"])
@@ -299,62 +358,73 @@ class LocalSwarm:
                 raise ValueError("Source worker has no confirmed configured serving instance")
             requested = member.get("requested_route")
             route = MemberRoute(
-                requested["grant"] if requested else f"{service['configured_instance']}/{service['model']}",
-                service["provider"], service["configured_instance"],
+                requested["grant"]
+                if requested
+                else f"{service['configured_instance']}/{service['model']}",
+                service["provider"],
+                service["configured_instance"],
             )
             if requested and (
-                requested["provider"] != route.provider or route.model != service["model"]
+                requested["provider"] != route.provider
+                or route.model != service["model"]
                 or (requested.get("instance") and requested["instance"] != route.instance)
             ):
-                raise ValueError("Source worker's observed service differs from its requested route")
+                raise ValueError(
+                    "Source worker's observed service differs from its requested route"
+                )
             if ordinal <= len(ancestry):
                 authority = ancestry[ordinal - 1]["authority"]
             else:
                 authority = "parent" if "fork" in roster else "grant" if requested else "session"
-            resolved = await asyncio.to_thread(self._check_source_route, route, authority, budget_id)
+            resolved = await asyncio.to_thread(
+                self._check_source_route, route, authority, budget_id
+            )
             prefix = await self.plugin.review_transcript(result)
-            if "transcript" in result and result["transcript"] != prefix:
+            if "transcript" in result and any(
+                prefix.get(k) != v for k, v in result["transcript"].items()
+            ):
                 raise ValueError("Source worker conversation changed after its terminal receipt")
-            sources.append(dict(agent_id=member["agent_id"], source_id=head, generation=member.get("generation", 1),
-                                through_seq=roster["through_seq"], authority=authority, history=prefix))
+            sources.append(
+                dict(
+                    agent_id=member["agent_id"],
+                    source_id=head,
+                    generation=member.get("generation", 1),
+                    through_seq=roster["through_seq"],
+                    authority=authority,
+                    history=prefix,
+                )
+            )
             routes.append(resolved)
             items.append(member["item"])
         return sources, routes, items
 
     async def run(
-        self, description: str, prompt_template: str | None = None, items: list[str] = _OMITTED,
-        fork: bool = False, model: object = _OMITTED, member_models: object = _OMITTED,
-        resume_agent_ids: dict[str, str] = _OMITTED,
+        self,
+        description: str,
+        prompt_template: str | None = None,
+        items: object = _OMITTED,
+        fork: bool = False,
+        model: object = _OMITTED,
+        member_models: object = _OMITTED,
+        resume_agent_ids: object = _OMITTED,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
-        items = [] if items is _OMITTED else items
-        requests = {} if resume_agent_ids is _OMITTED else resume_agent_ids
         try:
-            if not isinstance(description, str) or not description.strip():
-                raise ValueError("description must be a nonempty string")
-            if not isinstance(requests, dict) or not isinstance(items, list):
-                raise ValueError("resume_agent_ids must be an object and items must be an array")
-            if len(requests) + len(items) > MAX_MEMBERS:
-                raise ValueError(f"A swarm accepts at most {MAX_MEMBERS} combined members")
-            for ref, prompt in requests.items():
-                member_ref(ref)
-                if not isinstance(prompt, str) or not prompt.strip():
-                    raise ValueError("Each continuation requires a nonempty instruction")
-            if requests and "resume_agent_ids" not in self._tool.parameters["properties"]:
-                raise ValueError("This session lacks llmcore worker continuation support")
-            if requests and fork:
-                raise ValueError("Parent forks and worker continuations cannot share a batch")
-            if items or not requests:
-                prompts = expand_swarm_prompts(description, prompt_template, items, minimum=1 if requests else 2)
-            else:
-                if prompt_template is not None and (not isinstance(prompt_template, str) or ITEM not in prompt_template):
-                    raise ValueError("prompt_template must contain {{item}}")
-                if model is not _OMITTED or member_models is not _OMITTED:
-                    raise ValueError("Model overrides apply only to fresh items")
-                prompts = []
+            items, prompts, requests = _review_inputs(
+                description, prompt_template, items, resume_agent_ids
+            )
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        if requests and "resume_agent_ids" not in self._tool.parameters["properties"]:
+            return {"ok": False, "error": "This session lacks llmcore worker continuation support"}
+        if requests and fork:
+            return {
+                "ok": False,
+                "error": "Parent forks and worker continuations cannot share a batch",
+            }
+        if not items and (model is not _OMITTED or member_models is not _OMITTED):
+            return {"ok": False, "error": "Model overrides apply only to fresh items"}
         if type(fork) is not bool:
             return {"ok": False, "error": "fork must be a boolean"}
         choices = []
@@ -379,12 +449,19 @@ class LocalSwarm:
                     service = self.dispatcher.last_service or {}
                     instance, model_id = service.get("configured_instance"), service.get("model")
                     if not instance or not model_id:
-                        raise ValueError("Cannot fork without the parent call's configured serving instance")
+                        raise ValueError(
+                            "Cannot fork without the parent call's configured serving instance"
+                        )
                     routes = await asyncio.to_thread(
-                        self._resolve_routes, [f"{instance}/{model_id}"] * len(items), budget_id,
+                        self._resolve_routes,
+                        [f"{instance}/{model_id}"] * len(items),
+                        budget_id,
                         inherited=True,
                     )
-                    if routes[0].provider != service.get("provider") or routes[0].instance != instance:
+                    if (
+                        routes[0].provider != service.get("provider")
+                        or routes[0].instance != instance
+                    ):
                         raise ValueError("Parent route changed before fork admission")
                 elif choices:
                     routes = await asyncio.to_thread(self._resolve_routes, choices, budget_id)
@@ -398,7 +475,9 @@ class LocalSwarm:
                 sources = []
                 if requests:
                     try:
-                        sources, prior_routes, prior_items = await self._continuations(receipt, requests, policy, budget_id)
+                        sources, prior_routes, prior_items = await self._continuations(
+                            receipt, requests, policy, budget_id
+                        )
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return {"ok": False, "error": str(exc)}
                     routes = prior_routes + (routes or [None] * len(items))
@@ -410,7 +489,11 @@ class LocalSwarm:
                     try:
                         history = await self.plugin.freeze_parent_history(self._history, receipt.id)
                         if routes:
-                            history.update(provider=routes[0].provider, model=routes[0].model, instance=routes[0].instance)
+                            history.update(
+                                provider=routes[0].provider,
+                                model=routes[0].model,
+                                instance=routes[0].instance,
+                            )
                     except Exception as exc:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
                 deadline = time.time() + GENERATION_SECONDS
@@ -420,8 +503,14 @@ class LocalSwarm:
                     "batch.opened",
                     {
                         "version": 3 if sources else 2 if routes else 1,
-                        **({"continuations": sources, "member_prompts": prompts} if sources else {}),
-                        **({"member_routes": [r.record() if r else None for r in routes]} if routes else {}),
+                        **(
+                            {"continuations": sources, "member_prompts": prompts} if sources else {}
+                        ),
+                        **(
+                            {"member_routes": [r.record() if r else None for r in routes]}
+                            if routes
+                            else {}
+                        ),
                         "generation_deadline": deadline,
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
@@ -449,13 +538,17 @@ class LocalSwarm:
                     schedule=schedule,
                     budget_id=budget_id,
                 )
-        except (ValueError, sqlite3.IntegrityError) as exc:
+        except (ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
         finally:
             self._running = False
 
     async def resume(
-        self, batch: str, *, retry_unknown: bool = False, members: list[int] | None = None,
+        self,
+        batch: str,
+        *,
+        retry_unknown: bool = False,
+        members: list[int] | None = None,
         generation: int | None = None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
@@ -476,8 +569,12 @@ class LocalSwarm:
                 roster = await asyncio.to_thread(
                     read_swarm, self.journal, receipt.workspace, receipt.id
                 )
-                if generation is not None and (type(generation) is not int or generation != roster["generation"]):
-                    raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
+                if generation is not None and (
+                    type(generation) is not int or generation != roster["generation"]
+                ):
+                    raise ValueError(
+                        f"Stale generation {generation}. This swarm is on generation {roster['generation']}"
+                    )
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
                 if manifest.get("policy") != policy:
                     raise ValueError(
@@ -497,10 +594,15 @@ class LocalSwarm:
                 if manifest.get("fork") and not self.allow_fork:
                     raise ValueError("Enable /swarm on --fork to reuse this batch's parent history")
                 eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
-                selected = [m for m in roster["members"] if m["state"] in eligible and not m.get("continued_as")]
+                selected = [
+                    m
+                    for m in roster["members"]
+                    if m["state"] in eligible and not m.get("continued_as")
+                ]
                 if members is not None:
                     if (
-                        not isinstance(members, list) or not members
+                        not isinstance(members, list)
+                        or not members
                         or any(type(n) is not int or n < 1 for n in members)
                         or len(set(members)) != len(members)
                     ):
@@ -508,7 +610,9 @@ class LocalSwarm:
                     requested = set(members)
                     ineligible = requested.difference(m["ordinal"] for m in selected)
                     if ineligible:
-                        raise ValueError(f"Ineligible swarm members: {sorted(ineligible)}. Inspect the roster before retrying.")
+                        raise ValueError(
+                            f"Ineligible swarm members: {sorted(ineligible)}. Inspect the roster before retrying."
+                        )
                     selected = [m for m in selected if m["ordinal"] in requested]
                 if not selected:
                     raise ValueError(
@@ -520,24 +624,45 @@ class LocalSwarm:
                 )
                 ordinals = [m["ordinal"] for m in selected]
                 pending = [
-                    m for m in roster["members"]
-                    if m["ordinal"] not in ordinals and not m.get("continued_as") and m["state"] in {"started", "queued", "failed"}
+                    m
+                    for m in roster["members"]
+                    if m["ordinal"] not in ordinals
+                    and not m.get("continued_as")
+                    and m["state"] in {"started", "queued", "failed"}
                 ]
                 has_unknown = any(m["state"] == "started" for m in pending)
                 routes = []
                 sources = continuation_records(manifest)
-                selected_sources = [sources[n-1] if n <= len(sources) else None for n in ordinals]
+                selected_sources = [sources[n - 1] if n <= len(sources) else None for n in ordinals]
                 if manifest["version"] >= 2:
                     for member, source in zip(selected, selected_sources, strict=True):
                         requested = member.get("requested_route")
-                        authority = source["authority"] if source else "parent" if manifest.get("fork") else "grant"
-                        route = await asyncio.to_thread(self._check_source_route, MemberRoute(**requested), authority, budget_id) if requested else None
+                        authority = (
+                            source["authority"]
+                            if source
+                            else "parent"
+                            if manifest.get("fork")
+                            else "grant"
+                        )
+                        route = (
+                            await asyncio.to_thread(
+                                self._check_source_route,
+                                MemberRoute(**requested),
+                                authority,
+                                budget_id,
+                            )
+                            if requested
+                            else None
+                        )
                         routes.append(route)
                         if source:
                             await self.plugin.verify_review_prefix(source["history"])
                 items = [m["item"] for m in selected]
-                prompts = ([manifest["member_prompts"][n-1] for n in ordinals] if sources else
-                           [manifest["prompt_template"].replace(ITEM, item) for item in items])
+                prompts = (
+                    [manifest["member_prompts"][n - 1] for n in ordinals]
+                    if sources
+                    else [manifest["prompt_template"].replace(ITEM, item) for item in items]
+                )
                 receipt.tail = roster["through_seq"]
                 receipt.generation = roster["generation"] + 1
                 deadline = time.time() + GENERATION_SECONDS
@@ -562,6 +687,11 @@ class LocalSwarm:
                     prompts,
                     scoped,
                     ordinals,
+                    prior_continuations=[
+                        m["ordinal"]
+                        for m in roster["members"]
+                        if m.get("continued_as") and m["state"] == "failed"
+                    ],
                     has_unknown=has_unknown,
                     remaining_members=[m["ordinal"] for m in pending],
                     prior_stops=prior_stops,
@@ -597,6 +727,7 @@ class LocalSwarm:
         deadline: float,
         controls: bool,
         prior_stops: bool = False,
+        prior_continuations: list[int] | None = None,
         has_unknown: bool = False,
         remaining_members: list[int] | None = None,
         routes: list[MemberRoute | None] | None = None,
@@ -609,11 +740,17 @@ class LocalSwarm:
         self._active_batch = (receipt, budget_id)
 
         async def member_event(position, result):
-            if result and not result.cancelled and (result.last_service or {}).get("configured_instance"):
+            if (
+                result
+                and not result.cancelled
+                and (result.last_service or {}).get("configured_instance")
+            ):
                 try:
                     result.transcript = await self.plugin.review_transcript(result.to_dict())
                 except (ValueError, OSError) as exc:
-                    logging.getLogger(__name__).debug("No closed worker history: %s", type(exc).__name__)
+                    logging.getLogger(__name__).debug(
+                        "No closed worker history: %s", type(exc).__name__
+                    )
             await receipt.member_event(ordinals[position - 1], result)
 
         async def requested_stops() -> set[int]:
@@ -645,6 +782,13 @@ class LocalSwarm:
                     )
                     for ordinal in ordinals
                 ]
+            histories = None
+            if sources:
+                histories = [
+                    {**src["history"], "source_id": src["source_id"]} if src else None
+                    for src in sources
+                ]
+                histories.extend([None] * (len(items) - len(histories)))
             result = await asyncio.wait_for(
                 self.plugin.review_items(
                     description,
@@ -656,10 +800,7 @@ class LocalSwarm:
                     **({"request_schedules": schedules} if schedules else {}),
                     **({"member_routes": routes} if routes else {}),
                     **({"spend_guards": guards} if guards else {}),
-                    **({"member_histories": [
-                        {**src["history"], "source_id": src["source_id"]} if src else None
-                        for src in sources
-                    ] + [None] * (len(items)-len(sources))} if sources else {}),
+                    **({"member_histories": histories} if histories else {}),
                     **({"history": history} if history else {}),
                 ),
                 timeout=max(0, deadline - time.time()),
@@ -667,6 +808,9 @@ class LocalSwarm:
             if prior_stops:
                 result["ok"] = False
                 result["prior_member_stops"] = True
+            if prior_continuations:
+                result["ok"] = False
+                result["continued_failed_members"] = prior_continuations
             if remaining_members:
                 result["ok"] = False
                 result["remaining_members"] = remaining_members
@@ -683,9 +827,15 @@ class LocalSwarm:
                     member["requested_route"] = routes[position].record()
                 source = sources[position] if sources and position < len(sources) else None
                 member_id = f"{receipt.id}/{ordinal}"
-                member.update(ordinal=ordinal, id=member_id, agent_id=source["agent_id"] if source else member_id)
+                member.update(
+                    ordinal=ordinal,
+                    id=member_id,
+                    agent_id=source["agent_id"] if source else member_id,
+                )
                 if source:
-                    member.update(source_id=source["source_id"], source_generation=source["generation"])
+                    member.update(
+                        source_id=source["source_id"], source_generation=source["generation"]
+                    )
             if budget_id:
                 result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
             return {"batch_id": receipt.id, "generation": receipt.generation, **result}

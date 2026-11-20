@@ -16,16 +16,30 @@ async def test_atomic_competing_joins_and_source_retry_fence(tmp_path):
 
     def contract(refs):
         return {
-            "version": 3, "items": list(refs), "member_prompts": ["follow up"] * len(refs),
-            "continuations": [{
-                "agent_id": ref, "source_id": ref, "generation": 1, "through_seq": 1,
-                "authority": "session", "history": {"session_id": ref, "messages": 2, "digest": "0" * 64},
-            } for ref in refs],
+            "version": 3,
+            "items": list(refs),
+            "member_prompts": ["follow up"] * len(refs),
+            "member_routes": [
+                {"grant": "fixture/review", "provider": "fixture", "instance": "fixture"}
+                for _ in refs
+            ],
+            "continuations": [
+                {
+                    "agent_id": ref,
+                    "source_id": ref,
+                    "generation": 1,
+                    "through_seq": 1,
+                    "authority": "session",
+                    "history": {"session_id": ref, "messages": 2, "digest": "0" * 64},
+                }
+                for ref in refs
+            ],
         }
 
     hosts = [SwarmReceipts(SessionJournal(tmp_path), "tree", "parent") for _ in range(2)]
     outcomes = await asyncio.gather(
-        *(h.record("open", "batch.opened", contract([second])) for h in hosts), return_exceptions=True
+        *(h.record("open", "batch.opened", contract([second])) for h in hosts),
+        return_exceptions=True,
     )
     (winner,) = [h for h, r in zip(hosts, outcomes, strict=True) if r is None]
     assert sum(isinstance(r, JournalConflict) for r in outcomes) == 1
@@ -42,3 +56,20 @@ async def test_atomic_competing_joins_and_source_retry_fence(tmp_path):
     await origin.record("retry-other", "batch.resumed", {"ordinals": [1]})
     with pytest.raises(JournalConflict, match="changed"):
         await extra.record("open", "batch.opened", contract([first]))
+
+
+def test_combined_limit_and_input_order_before_worker_admission():
+    from wairu.plugins.swarm import _review_inputs
+
+    one, two = "a" * 32 + "/1", "b" * 32 + "/2"
+    instructions = {f" {two} ": "B", one: "A"}
+    items = [str(i) for i in range(126)]
+    labels, prompts, pending = _review_inputs("review", "Scan {{item}}", items, instructions)
+    assert labels == items and prompts == ["Scan " + item for item in items]
+    assert list(pending.items()) == [(two, "B"), (one, "A")]
+    with pytest.raises(ValueError, match="128"):
+        _review_inputs("review", "Scan {{item}}", [*items, "one more"], instructions)
+    with pytest.raises(ValueError, match="Repeated"):
+        _review_inputs("review", None, [], {one: "A", one + " ": "B"})
+    with pytest.raises(ValueError, match="2 to"):
+        _review_inputs("review", "Scan {{item}}", ["only one"], {})

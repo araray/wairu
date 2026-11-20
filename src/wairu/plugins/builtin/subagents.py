@@ -358,6 +358,14 @@ class SubagentsPlugin(WairuPlugin):
             getattr(self._llmcore, "preview_chat_target", None)
         )
 
+    def supports_continuations(self) -> bool:
+        import inspect
+        fork = getattr(self._llmcore, "fork_session", None)
+        return (
+            self.supports_pinned_forks() and callable(getattr(self._llmcore, "get_session", None))
+            and callable(fork) and "system_message" in inspect.signature(fork).parameters
+        )
+
     def supports_request_scheduling(self) -> bool:
         import inspect
         for name in ("chat", "chat_with_usage"):

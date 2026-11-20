@@ -99,6 +99,7 @@ def continuation_records(opened: dict[str, Any]) -> list[dict]:
         "fork" in opened
         or not isinstance(items, list)
         or not 1 <= len(items) <= 128
+        or any(not isinstance(item, str) or not item.strip() for item in items)
         or not isinstance(sources, list)
         or not 1 <= len(sources) <= len(items)
         or not isinstance(prompts, list)
@@ -127,6 +128,13 @@ def continuation_records(opened: dict[str, Any]) -> list[dict]:
             or history["messages"] < 1
             or not isinstance(history.get("digest"), str)
             or not re.fullmatch("[0-9a-f]{64}", history["digest"])
+            or (
+                "instruction_digest" in history
+                and (
+                    not isinstance(history["instruction_digest"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", history["instruction_digest"])
+                )
+            )
         ):
             raise ValueError("Invalid continuation source evidence")
         agents.add(source["agent_id"])

@@ -442,12 +442,15 @@ class SubagentRunner:
             return
 
         child_session_id = f"{self._parent_session_id}-sub{self._child_index}-{uuid.uuid4().hex[:8]}"
+        instruction = self._system_prompt
         if self._fork_history is None:
             await self._ensure_session(child_session_id)
         else:
-            from wairu.sessions.swarm_history import fork_worker
+            from wairu.sessions.swarm_history import fork_worker, verify_review_prefix
+            if "source_id" in self._fork_history:
+                instruction = await verify_review_prefix(self._llmcore, self._fork_history)
             child_session_id = await fork_worker(
-                self._llmcore, self._fork_history, child_session_id, self._system_prompt
+                self._llmcore, self._fork_history, child_session_id, instruction
             )
         result.session_id = child_session_id
 
@@ -499,7 +502,7 @@ class SubagentRunner:
             try:
                 turn = await dispatcher.run_turn(
                     message,
-                    self._system_prompt,
+                    instruction,
                     max_tool_rounds=self._max_tool_rounds,
                 )
             except asyncio.CancelledError:

@@ -77,6 +77,10 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
     async def respond(*, context, tools, **kwargs):
         request_group.append(context)
         names = {t.name for t in tools or []}
+        if context[-1].content.endswith("Explain the inherited choice"):
+            assert any(m.role == "tool" and "agreed baseline" in m.content for m in context)
+            assert any(m.role == "assistant" and "Inherited choice verified" in m.content for m in context)
+            return answer("Rechecked the inherited decision. GOAL_COMPLETE")
         if "reference material from your parent" in context[-1].content:
             worker_tasks.append(context[-1].content)
             assert names and names <= {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
@@ -138,13 +142,13 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
                          '[routing.pools.parent]\ntargets=["fixture:review#routed"]\n')
     client = await _create_llmcore(config, "fixture", "review")
     calls = []
-    original = client.chat_with_usage
+    chat_with_usage = client.chat_with_usage
 
-    @wraps(original)
+    @wraps(chat_with_usage)
     async def metered(message, **kwargs):
         if "reference material from your parent" in message:
             calls.append(kwargs.get("target"))
-        return await original(message, **kwargs)
+        return await chat_with_usage(message, **kwargs)
 
     monkeypatch.setattr(client, "chat_with_usage", metered)
     try:
@@ -220,5 +224,14 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
         with pytest.raises(ValueError, match="differs"):
             await fork_worker(client, pin, "changed", "review only")
         assert len(request_group) == 6 + int(retry_failed)
+        if routed:
+            follow = {roster["members"][0]["agent_id"]: "Explain the inherited choice"}
+            swarm.set_enabled(True)
+            assert "--fork" in (await swarm.run("clarify", resume_agent_ids=follow))["error"]
+            assert len(request_group) == 6 + int(retry_failed)
+            swarm.set_enabled(True, allow_fork=True)
+            continued = await swarm.run("clarify", resume_agent_ids=follow)
+            assert continued["ok"], continued
+            assert continued["members"][0]["last_service"]["configured_instance"] == "routed"
     finally:
         await client.close()

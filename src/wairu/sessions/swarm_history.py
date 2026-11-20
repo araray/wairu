@@ -16,7 +16,11 @@ def conversation(session: Any) -> list[Any]:
 def content_digest(messages: list[Any]) -> str:
     # A fork gets fresh message IDs. The context builder lazily caches per-message token counts.
     return contract_digest(
-        {"messages": [m.model_dump(mode="json", exclude={"id", "session_id", "tokens"}) for m in messages]}
+        {
+            "messages": [
+                m.model_dump(mode="json", exclude={"id", "session_id", "tokens"}) for m in messages
+            ]
+        }
     )
 
 
@@ -104,6 +108,25 @@ async def fork_worker(client: Any, history: dict[str, Any], name: str, instructi
     return child_id
 
 
+async def _review_session(client: Any, session_id: str):
+    from llmcore.exceptions import LLMCoreError
+
+    fetch = getattr(client, "get_session", None)
+    if not callable(fetch):
+        raise ValueError("Worker conversation storage is unavailable")
+    try:
+        return await fetch(session_id)
+    except LLMCoreError as exc:
+        raise ValueError("Saved worker conversation is unavailable") from exc
+
+
+def _worker_instruction(session: Any) -> str:
+    systems = [m.content for m in session.messages if m.role == "system"]
+    if len(systems) != 1 or not isinstance(systems[0], str) or not systems[0].strip():
+        raise ValueError("Saved review must have one worker instruction")
+    return systems[0]
+
+
 async def review_transcript(client: Any, result: dict) -> dict:
     """Identify a closed worker prefix by its actual messages and its terminal receipt."""
     from llmcore.context.messages import sanitize_tool_message_pairs
@@ -112,26 +135,54 @@ async def review_transcript(client: Any, result: dict) -> dict:
     session_id = result.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("Worker receipt has no saved conversation")
-    session = await client.get_session(session_id)
+    session = await _review_session(client, session_id)
+    instruction = _worker_instruction(session)
     messages = conversation(session)
-    if (not messages or messages[-1].role != "assistant" or messages[-1].tool_calls
-            or sanitize_tool_message_pairs(messages) != messages or session.context_items):
+    if (
+        not messages
+        or messages[-1].role != "assistant"
+        or messages[-1].tool_calls
+        or sanitize_tool_message_pairs(messages) != messages
+        or session.context_items
+    ):
         raise ValueError("Worker conversation has an incomplete turn or unstaged context")
     final = messages[-1]
     text = (final.content or "").strip()
-    if not text or (token_regex(GOAL_COMPLETE).sub("", text).strip() if result["ok"] else text) != result.get("summary", ""):
+    if not text or (
+        token_regex(GOAL_COMPLETE).sub("", text).strip() if result["ok"] else text
+    ) != result.get("summary", ""):
         raise ValueError("Saved worker answer differs from its terminal receipt")
     service = result.get("last_service") or {}
     metadata = final.metadata or {}
-    if not service.get("configured_instance") or any(
-        metadata.get(key) != service.get(key) for key in ("provider", "model")
-    ) or ("configured_instance" in metadata and metadata["configured_instance"] != service["configured_instance"]):
+    if (
+        not service.get("configured_instance")
+        or any(metadata.get(key) != service.get(key) for key in ("provider", "model"))
+        or (
+            "configured_instance" in metadata
+            and metadata["configured_instance"] != service["configured_instance"]
+        )
+    ):
         raise ValueError("Worker conversation lacks matching evidence for its serving instance")
-    return {"session_id": session_id, "digest": content_digest(messages), "messages": len(messages)}
+    return {
+        "session_id": session_id,
+        "digest": content_digest(messages),
+        "messages": len(messages),
+        "instruction_digest": contract_digest({"system": instruction}),
+    }
 
 
-async def verify_review_prefix(client: Any, history: dict) -> None:
-    saved = await client.get_session(history["session_id"])
+async def verify_review_prefix(client: Any, history: dict) -> str:
+    saved = await _review_session(client, history["session_id"])
+    instruction = _worker_instruction(saved)
+    if "instruction_digest" in history and history["instruction_digest"] != contract_digest(
+        {"system": instruction}
+    ):
+        raise ValueError("Saved worker instruction differs from the admitted role")
     prefix = conversation(saved)
-    if saved.context_items or len(prefix) != history["messages"] or content_digest(prefix) != history["digest"]:
+    if (
+        saved.context_items
+        or len(prefix) != history["messages"]
+        or content_digest(prefix) != history["digest"]
+    ):
         raise ValueError("Saved worker conversation differs from the admitted prefix")
+    return instruction
