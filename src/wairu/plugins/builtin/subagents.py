@@ -306,6 +306,7 @@ class SubagentsPlugin(WairuPlugin):
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
+        *, review: bool = False,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -319,6 +320,7 @@ class SubagentsPlugin(WairuPlugin):
             spend_guard=spend_guard,
             request_schedule=request_schedule,
             member_route=member_route,
+            review=review,
             provider=member_route.provider if member_route else (history or {}).get("provider", self._provider),
             model=member_route.model if member_route else (history or {}).get("model", self._model),
             child_index=self._child_counter,
@@ -341,6 +343,14 @@ class SubagentsPlugin(WairuPlugin):
         from llmcore.usage import ChatUsage
         instance = target.instance if hasattr(ChatUsage, "configured_instance") else None
         return MemberRoute(grant, target.provider, instance)
+
+    async def review_transcript(self, result: dict) -> dict:
+        from wairu.sessions.swarm_history import review_transcript
+        return await review_transcript(self._llmcore, result)
+
+    async def verify_review_prefix(self, history: dict) -> None:
+        from wairu.sessions.swarm_history import verify_review_prefix
+        await verify_review_prefix(self._llmcore, history)
 
     def supports_pinned_forks(self) -> bool:
         from llmcore.usage import ChatUsage
@@ -403,18 +413,20 @@ class SubagentsPlugin(WairuPlugin):
         history: dict[str, Any] | None = None,
         spend_guards: list[BudgetGuard] | None = None,
         request_schedules: list[MemberSchedule] | None = None,
-        member_routes: list[MemberRoute] | None = None,
+        member_routes: list[MemberRoute | None] | None = None,
+        member_histories: list[dict | None] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
-            self._runner_from_scope(scoped, self._max_iterations, history, guard, schedule, route)
-            for _, guard, schedule, route in zip(
+            self._runner_from_scope(scoped, self._max_iterations, prefix, guard, schedule, route, review=True)
+            for _, guard, schedule, route, prefix in zip(
                 items,
                 spend_guards if spend_guards is not None else [None] * len(items),
                 request_schedules if request_schedules is not None else [None] * len(items),
                 member_routes if member_routes is not None else [None] * len(items),
+                member_histories if member_histories is not None else [history] * len(items),
                 strict=True,
             )
         ]

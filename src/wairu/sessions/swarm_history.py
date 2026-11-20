@@ -102,3 +102,36 @@ async def fork_worker(client: Any, history: dict[str, Any], name: str, instructi
         await client.delete_session(child_id)
         raise ValueError("Forked worker history differs from the admitted snapshot")
     return child_id
+
+
+async def review_transcript(client: Any, result: dict) -> dict:
+    """Identify a closed worker prefix by its actual messages and its terminal receipt."""
+    from llmcore.context.messages import sanitize_tool_message_pairs
+    from wairu.sessions.signals import GOAL_COMPLETE, token_regex
+
+    session_id = result.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("Worker receipt has no saved conversation")
+    session = await client.get_session(session_id)
+    messages = conversation(session)
+    if (not messages or messages[-1].role != "assistant" or messages[-1].tool_calls
+            or sanitize_tool_message_pairs(messages) != messages or session.context_items):
+        raise ValueError("Worker conversation has an incomplete turn or unstaged context")
+    final = messages[-1]
+    text = (final.content or "").strip()
+    if not text or (token_regex(GOAL_COMPLETE).sub("", text).strip() if result["ok"] else text) != result.get("summary", ""):
+        raise ValueError("Saved worker answer differs from its terminal receipt")
+    service = result.get("last_service") or {}
+    metadata = final.metadata or {}
+    if not service.get("configured_instance") or any(
+        metadata.get(key) != service.get(key) for key in ("provider", "model")
+    ) or ("configured_instance" in metadata and metadata["configured_instance"] != service["configured_instance"]):
+        raise ValueError("Worker conversation lacks matching evidence for its serving instance")
+    return {"session_id": session_id, "digest": content_digest(messages), "messages": len(messages)}
+
+
+async def verify_review_prefix(client: Any, history: dict) -> None:
+    saved = await client.get_session(history["session_id"])
+    prefix = conversation(saved)
+    if saved.context_items or len(prefix) != history["messages"] or content_digest(prefix) != history["digest"]:
+        raise ValueError("Saved worker conversation differs from the admitted prefix")

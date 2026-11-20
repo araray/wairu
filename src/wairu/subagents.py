@@ -151,6 +151,7 @@ class SubagentResult:
     metered_calls: int = 0
     unmetered_calls: int = 0
     last_service: dict[str, str] | None = None
+    transcript: dict[str, Any] | None = None
     cancelled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -161,6 +162,8 @@ class SubagentResult:
             "iterations": self.iterations,
             "tools_used": list(self.tools_used),
         }
+        if self.transcript is not None:
+            payload["transcript"] = self.transcript
         if self.last_service is not None:
             payload["last_service"] = self.last_service
         if self.cancelled:
@@ -369,11 +372,13 @@ class SubagentRunner:
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
+        review: bool = False,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
         self._member_route = member_route
+        self._review = review
         self._request_schedule = request_schedule
         self._spend_guard = spend_guard
         self._parent_session_id = str(parent_session_id)
@@ -563,14 +568,16 @@ class SubagentRunner:
     def _initial_message(self, description: str) -> str:
         """Frame the delegated task as the worker's first user message."""
         task = f"Task: {str(description).strip()}"
+        if self._fork_history and self._fork_history.get("source_id"):
+            return f"Continue your previous review with this new assignment.\n\n{task}"
         if self._fork_history is not None:
             return f"The preceding conversation is reference material from your parent. Work independently on this assignment.\n\n{task}"
         return task
 
     def _fold_usage(self, dispatcher: ToolDispatcher, result: SubagentResult) -> None:
         """Record the worker's usage on the result and into the parent tally."""
-        if self._member_route:
-            result.last_service = dispatcher.last_service
+        if self._member_route or self._review:
+            result.last_service = getattr(dispatcher, "last_service", None)
         tally = getattr(dispatcher, "usage_tally", None)
         if tally is None:
             return

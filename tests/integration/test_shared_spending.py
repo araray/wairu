@@ -729,3 +729,68 @@ async def test_pinned_review_with_native_tool_feedback_bypasses_the_default_pool
         )
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_reopen(pinned_routes, monkeypatch):
+    from unittest.mock import AsyncMock
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    config, sends = pinned_routes
+    (config.parent / "example.py").write_text("evidence_from_first_review = 19\n")
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), None, "parent", "deepseek")
+        swarm.set_enabled(True, routes=[KIMI])
+        original = await swarm.run("files", "Inspect {{item}}", ["request a file", "unrelated"], model=KIMI)
+        assert original["ok"], original
+        worker = original["members"][0]
+        assert worker["transcript"]["messages"] >= 4
+        before = await client.get_session(worker["session_id"])
+        root_id = worker["agent_id"]
+    finally:
+        await client.close()
+
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), None, "parent", "deepseek")
+        mixed = dict(description="review again", items=["fresh peer"], prompt_template="Inspect {{item}}",
+                     resume_agent_ids={root_id: "Explain the earlier evidence"})
+        old_count = len(sends)
+        denied = await swarm.execute("agent_swarm", mixed)
+        assert not denied["ok"] and "not granted" in denied["error"]
+        swarm.set_enabled(True, routes=[KIMI])
+        for illegal in [
+            {**mixed, "fork": True},
+            {**mixed, "resume_agent_ids": {root_id: "valid", "0"*32 + "/1": "missing"}},
+            {**mixed, "items": list(map(str, range(128)))},
+            {"description": "continue", "model": KIMI, "resume_agent_ids": {root_id: "again"}},
+        ]:
+            assert not (await swarm.execute("agent_swarm", illegal))["ok"]
+        assert len(sends) == old_count
+        assert len(default_journal().streams(str(config.parent), "swarm")) == 1
+        joined = await swarm.execute("agent_swarm", mixed)
+        assert joined["ok"], joined
+        old, fresh = joined["members"]
+        assert (old["ordinal"], old["item"], old["agent_id"], old["source_id"]) == (1, "request a file", root_id, root_id)
+        assert fresh["ordinal"] == 2 and fresh["agent_id"] == fresh["id"]
+        assert old["session_id"] != worker["session_id"]
+        assert (await client.get_session(worker["session_id"])).messages == before.messages
+        follow, new = [body for _, body in sends[old_count:]]
+        assert follow["model"] == "kimi-fixture" and new["model"] == "deepseek-fixture"
+        assert any(m["role"] == "tool" and "evidence_from_first_review = 19" in str(m["content"]) for m in follow["messages"])
+        assert "Explain the earlier evidence" in follow["messages"][-1]["content"]
+        assert len(new["messages"]) < len(follow["messages"]) and "evidence_from_first_review" not in json.dumps(new)
+        assert cli(["swarm", "status", original["batch_id"]])["members"][0]["continued_as"] == old["id"]
+        followup = await swarm.execute("agent_swarm", {"description": "closing", "resume_agent_ids": {root_id: "Final check"}})
+        assert followup["ok"], followup
+        last, = followup["members"]
+        assert last["source_id"] == old["id"] and last["agent_id"] == root_id
+        assert "Explain the earlier evidence" in json.dumps(sends[-1][1]["messages"])
+        stale = await swarm.run("stale", resume_agent_ids={old["id"]: "Go back"})
+        assert not stale["ok"] and "stale" in stale["error"]
+    finally:
+        await client.close()
