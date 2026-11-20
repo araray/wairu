@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
 from typing import Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
@@ -18,23 +14,6 @@ class SwarmReceipts(JournalWriter):
     ) -> None:
         super().__init__(journal, workspace, parent, "swarm", batch)
         self.generation = 1
-
-    @contextmanager
-    def claim(self) -> Iterator[None]:
-        """Hold a local cross-process coordinator lock until close or process death."""
-        directory = self.journal.path.parent
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = directory / f"{self.id}.lease"
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
-        with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as lock:
-            try:
-                lock.execute("BEGIN EXCLUSIVE")
-            except sqlite3.OperationalError as exc:
-                if exc.sqlite_errorcode in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                    raise ValueError("Another coordinator owns this batch") from exc
-                raise
-            yield
 
     async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
         await super().record(
