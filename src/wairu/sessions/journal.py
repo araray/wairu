@@ -33,7 +33,7 @@ class SessionJournal:
         self.path = directory / "sessions.sqlite3"
 
     @contextmanager
-    def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         if write:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -89,7 +89,7 @@ class SessionJournal:
         )
         digest = hashlib.sha256((kind + "\0" + payload).encode()).hexdigest()
         now = datetime.now(timezone.utc).isoformat()
-        with self._connect(write=True) as db:
+        with self.transaction(write=True) as db:
             row = db.execute("SELECT * FROM streams WHERE id=?", (stream,)).fetchone()
             if row is None:
                 if expected_tail != 0:
@@ -127,7 +127,7 @@ class SessionJournal:
     def streams(self, workspace: str, category: str, *, limit: int = 50) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
             raise ValueError("Limit must be between 1 and 500")
-        with self._connect() as db:
+        with self.transaction() as db:
             return [
                 dict(row)
                 for row in db.execute(
@@ -142,7 +142,7 @@ class SessionJournal:
     ) -> list[dict[str, Any]]:
         if after < 0 or not 1 <= limit <= 500:
             raise ValueError("Invalid journal cursor or page size")
-        with self._connect() as db:
+        with self.transaction() as db:
             if not db.execute(
                 "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
                 (workspace, category, stream),
@@ -164,7 +164,7 @@ class SessionJournal:
 
     def replay(self, workspace: str, category: str, stream: str) -> Iterator[dict[str, Any]]:
         """Read one ordered SQLite snapshot, also when the stream spans multiple pages."""
-        with self._connect() as db:
+        with self.transaction() as db:
             db.execute("BEGIN")
             if not db.execute(
                 "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",

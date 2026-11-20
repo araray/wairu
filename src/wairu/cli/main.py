@@ -28,6 +28,7 @@ import typer
 from rich.console import Console
 
 from wairu import __version__
+from wairu.cli.commands.budget import app as budget_app
 from wairu.cli.commands.council import app as council_app
 from wairu.cli.commands.swarm import app as swarm_app
 from wairu.cli.commands.turn import app as turn_app
@@ -81,6 +82,7 @@ app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 
+app.add_typer(budget_app, name="budget")
 app.add_typer(council_app, name="council")
 app.add_typer(swarm_app, name="swarm")
 app.add_typer(turn_app, name="turn")

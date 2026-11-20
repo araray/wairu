@@ -1,0 +1,225 @@
+"""Workspace-scoped SQLite reservations shared by council seats and swarm workers."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import uuid
+from dataclasses import asdict
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from wairu.sessions.journal import SessionJournal
+
+_MAX = 2**63 - 1
+
+
+def usd_limit(text: str) -> int:
+    try:
+        dollars = Decimal(text)
+        if not dollars.is_finite() or not Decimal("1e-9") <= dollars <= Decimal(
+            "9223372036.854775807"
+        ):
+            raise ValueError
+        numerator, denominator = dollars.as_integer_ratio()
+        value, remainder = divmod(numerator * 10**9, denominator)
+        if remainder:
+            raise ValueError
+        return value
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("Use a positive USD amount with at most nine fractional digits") from exc
+
+
+def require_guarded_chat(client: Any) -> None:
+    if "spend_guard" not in inspect.signature(client.chat).parameters or not callable(
+        getattr(client, "chat_with_usage", None)
+    ):
+        raise ValueError("This llmcore build lacks shared spending admission")
+
+
+class BudgetLedger:
+    def __init__(self, journal: SessionJournal, workspace: str) -> None:
+        self.journal = journal
+        self.workspace = workspace
+
+    def create(self, cap: int, output_limit: int) -> str:
+        if (
+            type(cap) is not int
+            or not 0 < cap <= _MAX
+            or type(output_limit) is not int
+            or not 0 < output_limit <= _MAX
+        ):
+            raise ValueError("Invalid spending or output limit")
+        budget = uuid.uuid4().hex
+        with self.journal.transaction(write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS budgets (
+                id TEXT PRIMARY KEY, workspace TEXT NOT NULL, cap INTEGER NOT NULL, output_limit INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS spend_attempts (
+                budget TEXT NOT NULL REFERENCES budgets(id), attempt TEXT NOT NULL, owner TEXT NOT NULL,
+                quote TEXT NOT NULL, ceiling INTEGER NOT NULL, state TEXT NOT NULL, receipt TEXT, amount TEXT,
+                PRIMARY KEY(budget, attempt))""")
+            db.execute(
+                "INSERT INTO budgets VALUES (?, ?, ?, ?)",
+                (budget, self.workspace, cap, output_limit),
+            )
+        return budget
+
+    def _budget(self, db, budget):
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'"
+        ).fetchone():
+            row = db.execute(
+                "SELECT * FROM budgets WHERE id=? AND workspace=?", (budget, self.workspace)
+            ).fetchone()
+            if row:
+                return row
+        raise ValueError("Unknown budget in this workspace")
+
+    @staticmethod
+    def _totals(db, budget):
+        held = spent = 0
+        breached = False
+        for state, ceiling, amount in db.execute(
+            "SELECT state, ceiling, amount FROM spend_attempts WHERE budget=?", (budget,)
+        ):
+            if state in {"reserved", "started", "unknown"}:
+                held += ceiling
+            elif state in {"settled", "overrun"}:
+                spent += int(amount)
+                breached |= state == "overrun"
+        return held, spent, breached
+
+    def status(self, budget: str, *, attempts: bool = False) -> dict:
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            row = self._budget(db, budget)
+            held, spent, breached = self._totals(db, budget)
+            summary = {
+                "budget_id": budget,
+                "unit": "nanoUSD",
+                "limit": row["cap"],
+                "held": held,
+                "settled": spent,
+                "available": 0 if breached else max(0, row["cap"] - held - spent),
+                "output_token_limit": row["output_limit"],
+                "quote_breached": breached,
+            }
+            if attempts:
+                summary["attempts"] = [
+                    {
+                        "id": r["attempt"],
+                        "owner": r["owner"],
+                        "state": r["state"],
+                        "ceiling": r["ceiling"],
+                        "quote": json.loads(r["quote"]),
+                        "receipt": json.loads(r["receipt"]) if r["receipt"] else None,
+                        "settled": int(r["amount"]) if r["amount"] is not None else None,
+                    }
+                    for r in db.execute(
+                        "SELECT * FROM spend_attempts WHERE budget=? ORDER BY rowid", (budget,)
+                    )
+                ]
+            return summary
+
+    def bind(self, budget: str, owner: str) -> BudgetGuard:
+        with self.journal.transaction() as db:
+            output = self._budget(db, budget)["output_limit"]
+        return BudgetGuard(self, budget, owner, output)
+
+    def reserve(self, budget, owner, attempt, quote, *, dispatch=False):
+        ceiling = quote.ceiling_nusd
+        if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
+            raise ValueError("Invalid USD reservation")
+        encoded = json.dumps(asdict(quote), sort_keys=True, separators=(",", ":"))
+        with self.journal.transaction(write=True) as db:
+            row = self._budget(db, budget)
+            previous = db.execute(
+                "SELECT * FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt)
+            ).fetchone()
+            if previous:
+                if (
+                    not dispatch
+                    and previous["state"] == "reserved"
+                    and (previous["owner"], previous["quote"]) == (owner, encoded)
+                ):
+                    return
+                raise ValueError("Attempt already admitted or changed")
+            held, spent, breached = self._totals(db, budget)
+            if breached or ceiling + held + spent > row["cap"]:
+                raise ValueError("Shared budget has insufficient unreserved funds")
+            if quote.output_limit > row["output_limit"]:
+                raise ValueError("Attempt exceeds the budget's output-token cap")
+            state = "started" if dispatch else "reserved"
+            db.execute(
+                "INSERT INTO spend_attempts VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+                (budget, attempt, owner, encoded, ceiling, state),
+            )
+
+    def transition_reserved(self, budget, owner, attempt, *, release: bool):
+        with self.journal.transaction(write=True) as db:
+            self._budget(db, budget)
+            destination = "released" if release else "started"
+            updated = db.execute(
+                "UPDATE spend_attempts SET state=? WHERE budget=? AND attempt=? AND owner=? AND state='reserved'",
+                (destination, budget, attempt, owner),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("Only an unstarted reservation can be dispatched or released")
+
+    def finish(self, budget, owner, attempt, usage, model):
+        with self.journal.transaction(write=True) as db:
+            self._budget(db, budget)
+            row = db.execute(
+                "SELECT * FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+                (budget, attempt, owner),
+            ).fetchone()
+            if not row or row["state"] in {"reserved", "released"}:
+                raise ValueError("No dispatched attempt for this owner")
+            receipt = json.dumps(
+                {"usage": usage, "model": model}, sort_keys=True, separators=(",", ":")
+            )
+            if receipt == row["receipt"]:
+                return
+            if row["state"] in {"settled", "overrun"}:
+                raise ValueError("Conflicting settlement receipt")
+            q = json.loads(row["quote"])
+            state, amount = "unknown", None
+            if usage is not None:
+                if (
+                    model != q["model"]
+                    or set(usage) != {"prompt_tokens", "completion_tokens"}
+                    or any(type(v) is not int or v < 0 for v in usage.values())
+                ):
+                    raise ValueError("Invalid provider usage receipt")
+                amount = (
+                    usage["prompt_tokens"] * q["input_nusd"]
+                    + usage["completion_tokens"] * q["output_nusd"]
+                )
+                state = (
+                    "overrun"
+                    if amount > row["ceiling"]
+                    or usage["prompt_tokens"] > q["input_limit"]
+                    or usage["completion_tokens"] > q["output_limit"]
+                    else "settled"
+                )
+            db.execute(
+                "UPDATE spend_attempts SET state=?, receipt=?, amount=? WHERE budget=? AND attempt=?",
+                (state, receipt, str(amount) if amount is not None else None, budget, attempt),
+            )
+
+
+class BudgetGuard:
+    def __init__(self, ledger, budget, owner, output_limit):
+        self.ledger = ledger
+        self.budget = budget
+        self.owner = owner
+        self.output_limit = output_limit
+
+    async def admit(self, attempt, quote):
+        await asyncio.to_thread(
+            self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True
+        )
+
+    async def finish(self, attempt, *, usage, model):
+        await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model)
