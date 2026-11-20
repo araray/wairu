@@ -38,7 +38,13 @@ _STATES = {
 
 def _summary(record: dict) -> str:
     result = record.get("result") or {}
-    return "\n".join(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
+    lines = []
+    if service := result.get("last_service"):
+        lines.append(f"Last service {service.get('provider') or '?'}/{service.get('model') or '?'}")
+        if reported := service.get("reported_model"):
+            lines.append(f"Provider reported {reported}")
+    lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
+    return "\n".join(lines)
 
 
 class SwarmInspector(AgentTaskActionService):
@@ -199,6 +205,7 @@ class SwarmInspector(AgentTaskActionService):
                     None,
                     (
                         f"Member {ordinal} · generation {attempt} · {display}",
+                        f"Requested {member['requested_route']['grant']}" if "requested_route" in member else "",
                         routes.get(ordinal),
                         member["item"][:1400],
                         _summary(member),

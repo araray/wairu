@@ -41,7 +41,10 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     resumed["members"][0].update(
         generation=7,
         state="completed",
-        result={"summary": "Verified 履歴"},
+        requested_route={"grant": "local/fast", "provider": "adapter"},
+        result={"summary": "Verified 履歴", "last_service": {
+            "provider": "adapter", "model": "fast", "reported_model": "fast-2026"
+        }},
         history=[{"generation": n, "state": "failed"} for n in range(1, 7)],
     )
     resumed["members"][109].update(generation=7, state="started")
@@ -50,7 +53,9 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     assert inspector.eligible == {"batch/110": (110, 7)}
     model = inspector.graph.model
     assert model.node("batch/1").state == AgentTaskState.SUCCEEDED
-    assert "Verified 履歴" in model.node("batch/1").detail
+    detail = model.node("batch/1").detail
+    for text in ("Verified 履歴", "Requested local/fast", "Last service adapter/fast", "Provider reported fast-2026"):
+        assert text in detail
     assert model.node("batch/1/generation/1") is None
     assert model.node("batch/1/generation/2") is not None
     assert len(model) == 134

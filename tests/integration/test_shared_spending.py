@@ -521,3 +521,117 @@ async def test_stop_in_provider_retains_hold_and_sibling_receipt(routes):
         assert roster["routes"][0]["active"] == roster["routes"][0]["queued"] == 0
     finally:
         await client.close()
+
+
+DEEP = "deepseek/deepseek-fixture"
+KIMI = "kimi/kimi-fixture"
+
+
+@pytest.fixture
+def pinned_routes(routes):
+    from llmcore.api import LLMCore
+    if not hasattr(LLMCore, "preview_chat_target"):
+        pytest.skip("requires llmcore exact target preview")
+    return routes
+
+
+async def test_one_batch_spreads_workers_across_routes_and_reports_each_receipt(pinned_routes):
+    from wairu.cli.commands.council import swarm_evidence
+
+    config, calls = pinned_routes
+    budget = create("0.0001")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), budget, "mixed", "deepseek", 2)
+        repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+        await repl.handle(f"/swarm on --route {DEEP} --budget {budget} --route {KIMI}")
+        props = swarm.get_tool_definitions()[0].parameters["properties"]
+        assert props["model"]["enum"] == props["member_models"]["items"]["enum"] == [DEEP, KIMI]
+        items = ["pressure-first", "other-deep", "kimi-one", "kimi-two"]
+        grants = [DEEP, DEEP, KIMI, KIMI]
+        result = await swarm.execute("agent_swarm", {
+            "description": "inspect", "prompt_template": "Review {{item}}", "items": items,
+            "member_models": grants,
+        })
+        assert result["ok"], result
+        sent = [body["model"] for _, body in calls]
+        assert sent.count("deepseek-fixture") == 3 and sent.count("kimi-fixture") == 2
+        # Both Kimi members use the healthy route while DeepSeek is cooling down.
+        assert [name for name in sent[:3]].count("kimi-fixture") == 2
+        roster = cli(["swarm", "status", result["batch_id"]])
+        assert [m["item"] for m in roster["members"]] == items
+        packet = swarm_evidence(result["batch_id"], [])
+        for grant, tool, row, evidence in zip(grants, result["members"], roster["members"], packet["members"], strict=True):
+            provider, model = grant.split("/")
+            assert tool["requested_route"] == row["requested_route"] == evidence["requested_route"] == {
+                "grant": grant, "provider": provider,
+            }
+            assert tool["last_service"] == row["result"]["last_service"] == evidence["last_service"] == {
+                "provider": provider, "model": model, "reported_model": model,
+            }
+        assert len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == len(calls)
+        await repl.handle("/swarm on")
+        assert "member_models" not in props and "model" not in props
+    finally:
+        await client.close()
+
+
+async def test_route_admission_precedes_all_workers_and_budget_holds(pinned_routes, monkeypatch):
+    config, calls = pinned_routes
+    budget = create("0.0001")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        journal = default_journal()
+        swarm = await make_guarded_swarm(config, client, journal, budget, "preflight", "deepseek")
+        missing = "missing/unavailable"
+        unpriced = "kimi/unpriced"
+        swarm.set_enabled(True, allow_fork=True, budget_id=budget, routes=[KIMI, missing, unpriced])
+        card = client.get_model_card
+        monkeypatch.setattr(client, "get_model_card", lambda p, m: None if m == "unpriced" else card(p, m))
+        for options, reason in [
+            ({"model": DEEP}, "not granted"), ({"model": None}, "not granted"),
+            ({"member_models": [KIMI]}, "one route per item"),
+            ({"member_models": None}, "one route per item"),
+            ({"model": KIMI, "member_models": [KIMI, KIMI]}, "either"),
+            ({"model": KIMI, "fork": True}, "inherit"),
+            ({"member_models": [KIMI, missing]}, "not configured"),
+            ({"member_models": [KIMI, unpriced]}, "tariff"),
+        ]:
+            result = await swarm.run("review", "Inspect {{item}}", ["one", "two"], **options)
+            assert not result["ok"] and reason in result["error"], result
+        assert not calls and not journal.streams(str(config.parent), "swarm")
+        assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+        result = await swarm.run("review", "Inspect {{item}}", ["one", "two"], model=KIMI)
+        assert result["ok"] and [b["model"] for _, b in calls] == ["kimi-fixture"] * 2
+    finally:
+        await client.close()
+
+
+async def test_resume_rechecks_only_the_original_routes_that_will_run(pinned_routes, monkeypatch):
+    from dataclasses import replace
+
+    config, calls = pinned_routes
+    budget = create("0.0001")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        journal = default_journal()
+        swarm = await make_guarded_swarm(config, client, journal, budget, "recover", "deepseek")
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI])
+        result = await swarm.run("review", "Inspect {{item}}", ["one", "unknown"], member_models=[DEEP, KIMI])
+        assert [m["ok"] for m in result["members"]] == [True, False]
+        batch = result["batch_id"]
+        recovered = await make_guarded_swarm(config, client, journal, budget, "recover", "deepseek")
+        recovered.set_enabled(True, budget_id=budget, routes=[DEEP])
+        assert "not granted" in (await recovered.resume(batch))["error"]
+        recovered.set_enabled(True, budget_id=budget, routes=[KIMI])
+        preview = recovered.plugin.preview_member_route
+        with monkeypatch.context() as altered:
+            altered.setattr(recovered.plugin, "preview_member_route", lambda *args: replace(preview(*args), provider="other"))
+            assert "different provider" in (await recovered.resume(batch))["error"]
+        assert cli(["swarm", "status", batch])["generation"] == 1 and len(calls) == 2
+        resumed = await recovered.resume(batch)
+        assert resumed["generation"] == 2 and [m["ordinal"] for m in resumed["members"]] == [2]
+        assert [body["model"] for _, body in calls] == ["deepseek-fixture", "kimi-fixture", "kimi-fixture"]
+        assert cli(["swarm", "status", batch])["members"][1]["history"][0]["result"]["last_service"]["provider"] == "kimi"
+    finally:
+        await client.close()

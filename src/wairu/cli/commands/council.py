@@ -261,6 +261,8 @@ def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
                 "state": member["state"],
                 "generation": member.get("generation", 1),
                 "summary": result.get("summary"),
+                **({"requested_route": member["requested_route"]} if "requested_route" in member else {}),
+                **({"last_service": result["last_service"]} if "last_service" in result else {}),
             }
         )
     packet = {
