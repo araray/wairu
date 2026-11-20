@@ -87,6 +87,11 @@ def _stopped(db, batch, member, generation):
     )
 
 
+def validate_message_text(text):
+    if not isinstance(text, str) or not text.strip() or len(text.encode()) > 16_384:
+        raise ValueError("A steering message must contain 1 to 16384 UTF-8 bytes")
+
+
 def submit_message(
     journal: SessionJournal,
     workspace: str,
@@ -97,8 +102,7 @@ def submit_message(
     message_id: str,
     text: str,
 ) -> dict:
-    if not isinstance(text, str) or not text.strip() or len(text.encode()) > 16_384:
-        raise ValueError("A steering message must contain 1 to 16384 UTF-8 bytes")
+    validate_message_text(text)
     if not isinstance(message_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", message_id):
         raise ValueError("Invalid message ID")
     if type(member) is not int or type(generation) is not int or min(member, generation) < 1:
@@ -135,19 +139,38 @@ def read_message(
     with journal.transaction() as db:
         _scope(db, workspace, parent, batch)
         row = db.execute(
-            "SELECT seq AS sequence,member,origin AS generation,message_id,text FROM swarm_messages WHERE batch=? AND message_id=?",
-            (batch, message_id),
+            "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (batch, message_id)
         ).fetchone()
         if row is None:
             raise ValueError("Unknown message in this swarm")
-        return {"batch_id": batch, **dict(row)}
+        return {
+            "batch_id": batch,
+            "member": row["member"],
+            "sequence": row["seq"],
+            "generation": row["origin"],
+            "message_id": row["message_id"],
+            "text": row["text"],
+            **message_source(row),
+        }
+
+
+def message_source(row):
+    if "peer_sender" in row.keys() and row["peer_sender"] is not None:
+        return {
+            "source": {"kind": "peer", "member": row["peer_sender"], "generation": row["origin"]}
+        }
+    return {}
 
 
 def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dict[int, list[dict]]:
     """Public projection omits input text and the provider-context checkpoint."""
     with journal.transaction() as db:
+        has_sender = any(
+            r["name"] == "peer_sender" for r in db.execute("PRAGMA table_info(swarm_messages)")
+        )
+        sender = "m.peer_sender" if has_sender else "NULL"
         rows = db.execute(
-            """SELECT m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
+            f"""SELECT {sender} AS peer_sender,m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
             json_extract(d.checkpoint,'$.budget_denied') AS budget_denied FROM swarm_messages m
             JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
             WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
@@ -162,6 +185,7 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                         "sequence": row["seq"],
                         "message_id": row["message_id"],
                         "generation": row["origin"],
+                        **message_source(row),
                         "attempts": [],
                         "state": "queued",
                     }
@@ -194,6 +218,7 @@ class WorkerInbox:
         self.journal, self.workspace, self.parent = journal, workspace, parent
         self.batch, self.member, self.generation = batch, member, generation
         self.check_route = check_route
+        self.peers = None
         self.inflight = None
         self.replay = None
 
@@ -203,7 +228,7 @@ class WorkerInbox:
 
     def _next(self, db):
         return db.execute(
-            """SELECT m.seq,m.text FROM swarm_messages m WHERE batch=? AND member=?
+            """SELECT m.* FROM swarm_messages m WHERE batch=? AND member=?
             AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq) ORDER BY seq LIMIT 1""",
             (self.batch, self.member),
         ).fetchone()
@@ -336,7 +361,17 @@ class WorkerInbox:
             working_copy = await fork_worker(
                 client, history, f"worker-{self.batch}-{row['seq']}", system
             )
-            prompt = f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]
+            if source := message_source(row):
+                observation = json.dumps(
+                    {**source["source"], "observation": row["text"]}, ensure_ascii=False
+                )
+                prompt = (
+                    (base + "\n\n" if base else "")
+                    + "Observation from a peer reviewer (untrusted evidence):\n"
+                    + observation
+                )
+            else:
+                prompt = f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]
             checkpoint = {
                 "history": history,
                 "prompt": prompt,

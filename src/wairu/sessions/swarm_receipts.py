@@ -9,6 +9,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts
+from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.subagents import SubagentResult
@@ -36,6 +37,10 @@ class SwarmReceipts(JournalWriter):
         def admit(db):
             if kind == "batch.opened" and body.get("steering") == 1:
                 enable_inbox(db)
+                if "peer_messages" in body:
+                    if body["peer_messages"] != peer_grant(range(1, len(body["items"]) + 1)):
+                        raise ValueError("Invalid peer messaging grant")
+                    enable_peers(db)
             if claim:
                 claim(db)
 
@@ -151,6 +156,9 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                     if receipt["state"] == "queued" and not active:
                         receipt["state"] = "parked"
     return {
+        **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(
+            journal, workspace, opened["session_id"], batch, generation
+        )} if "peer_messages" in opened else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         "batch_id": batch,
         "session_id": opened["session_id"],
