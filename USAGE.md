@@ -91,6 +91,22 @@ the member's actual tool usage and completion status. Use `/swarm status` and
 to another session clears the setting. This first release supports new local
 reviews. Restart recovery, member resume and forked history are planned.
 
+### Consult a model council
+
+Supply a question file, alternatives and named seats. Replace the example route
+names with exact provider and model names configured in your llmcore installation.
+
+```sh
+wairu council run --question-file migration.md --option expand-first --option cutover \
+    --seat analyst=providerA/modelA --seat reviewer=providerB/modelB
+```
+
+Each seat gets the same brief in an independent ephemeral conversation. The JSON
+memo retains every seat, rationale, objection, verification proposal and available
+token counts. A recommendation requires a majority of the whole roster and support
+from at least two distinct routes as resolved by llmcore. Ties remain unresolved.
+This command requests one advisory round. It can incur provider charges.
+
 ## Global Options
 
 These apply to the top-level `wairu` invocation (before any subcommand):

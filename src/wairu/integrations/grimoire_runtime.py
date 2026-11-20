@@ -80,6 +80,7 @@ class RequiredSpell:
 #: gates the bundled ``wairu-core`` pack on the same manifest.
 REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     RequiredSpell("wairu/headless/system"),
+    RequiredSpell("wairu/council/independent_review"),
     RequiredSpell("wairu/repl/system"),
     RequiredSpell("wairu/fly/system", dict(TOKEN_VARS)),
     RequiredSpell(

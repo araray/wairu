@@ -28,6 +28,7 @@ import typer
 from rich.console import Console
 
 from wairu import __version__
+from wairu.cli.commands.council import app as council_app
 from wairu.exceptions import WairuError
 
 
@@ -77,6 +78,8 @@ app = typer.Typer(
     rich_markup_mode="rich",
     pretty_exceptions_show_locals=False,
 )
+
+app.add_typer(council_app, name="council")
 
 # Rich console for output
 console = Console()
