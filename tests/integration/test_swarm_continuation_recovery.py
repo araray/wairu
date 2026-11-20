@@ -16,7 +16,7 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-async def open_swarm(root, started=None):
+async def open_swarm(root, started=None, *, generate_override=None):
     from llmcore.api import LLMCore
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
@@ -40,7 +40,7 @@ async def open_swarm(root, started=None):
             await asyncio.Event().wait()
         return {"content": "reviewed. GOAL_COMPLETE", "model": "review"}
 
-    adapter.chat_completion.side_effect = generate
+    adapter.chat_completion.side_effect = generate_override or generate
 
     def register(manager):
         manager._providers["fixture"] = adapter

@@ -75,6 +75,7 @@ from wairu.sessions.mutation_preview import (
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
+from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.usage import UsageTally
@@ -1245,6 +1246,8 @@ class ToolDispatcher:
         model: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         receipts: CodingReceipts | None = None,
+        worker_inbox: WorkerInbox | None = None,
+        iteration: int = 0,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -1306,6 +1309,8 @@ class ToolDispatcher:
 
         if self.coding_loop and max_tool_rounds <= 0:
             llmcore_tools = None
+        if worker_inbox and worker_inbox.checkpoint and not worker_inbox.checkpoint["tools"]:
+            llmcore_tools = None
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
         tools_executed: list[dict[str, Any]] = []
@@ -1362,6 +1367,19 @@ class ToolDispatcher:
             if cached is None:
                 if receipts:
                     await receipts.add("attempt.started", str(_round), step=_round)
+                steered = None
+                if worker_inbox:
+                    try:
+                        steered = await worker_inbox.prepare(
+                            self._llmcore, self._session_id, system_prompt, request_text,
+                            request_options.get("extra_messages"), self.last_service,
+                            [t.model_dump(mode="json") for t in llmcore_tools or []],
+                            max_tool_rounds - _round, iteration,
+                        )
+                    except Exception as exc:
+                        raise SteeringError(f"Cannot deliver worker instruction: {exc}") from exc
+                    if steered:
+                        request_text, self._member_route = steered
                 response = await self._chat(
                     request_text,
                     system_prompt,
@@ -1369,7 +1387,10 @@ class ToolDispatcher:
                     provider=provider,
                     model=model,
                     **request_options,
+                    **({"single_attempt": True} if steered else {}),
                 )
+                if steered:
+                    await asyncio.to_thread(worker_inbox.confirm)
                 response_text = str(response) if response else ""
             else:
                 response_text = cached["text"]
@@ -2134,6 +2155,7 @@ class ToolDispatcher:
         model: Optional[str] = None,
         extra_messages: Optional[list[Any]] = None,
         window_record_text: Optional[str] = None,
+        single_attempt: bool = False,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -2177,10 +2199,13 @@ class ToolDispatcher:
                 extra_messages=extra_messages,
             )
 
-        response = await retry_call(
-            _do_chat, policy=self._retry_policy,
-            delay_managed=self._request_schedule.handles_retry_delay if self._request_schedule else None,
-        )
+        if single_attempt:
+            response = await _do_chat()
+        else:
+            response = await retry_call(
+                _do_chat, policy=self._retry_policy,
+                delay_managed=self._request_schedule.handles_retry_delay if self._request_schedule else None,
+            )
         self._system_message_sent = True
         return response
 

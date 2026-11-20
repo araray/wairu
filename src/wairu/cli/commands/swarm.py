@@ -2,12 +2,14 @@
 
 import json
 import sqlite3
+import uuid
 from pathlib import Path
 
 import typer
 
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_control import request_member_stop
+from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_receipts import read_swarm
 
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
@@ -49,6 +51,46 @@ def stop(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
+
+
+@app.command("steer")
+def steer(
+    batch_id: str,
+    text: str,
+    member: int = typer.Option(..., min=1),
+    generation: int = typer.Option(..., min=1),
+    parent: str = typer.Option(..., help="Parent session ID from swarm status."),
+    message_id: str | None = typer.Option(
+        None, help="Reuse this ID when resubmitting the same message."
+    ),
+) -> None:
+    """Queue an operator instruction for one worker at its next model request."""
+    try:
+        receipt = submit_message(
+            default_journal(),
+            str(Path.cwd().resolve()),
+            parent,
+            batch_id,
+            member,
+            generation,
+            uuid.uuid4().hex if message_id is None else message_id,
+            text,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))
+
+
+@app.command("message")
+def message(batch_id: str, message_id: str, parent: str = typer.Option(...)) -> None:
+    """Read the original operator text from the specified parent session."""
+    try:
+        record = read_message(
+            default_journal(), str(Path.cwd().resolve()), parent, batch_id, message_id
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(record))
 
 
 @app.command("attach")

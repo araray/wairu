@@ -963,3 +963,53 @@ async def test_continued_review_keeps_budget_holds_and_retries_the_sealed_instru
         assert len(sends) == 5
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_routes, revoke):
+    from llmcore.api import LLMCore
+
+    if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:
+        pytest.skip("requires llmcore steering snapshots")
+    config, calls = pinned_routes
+    (config.parent / "example.py").write_text("immutable evidence\n")
+    budget = create("0.0002")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    swarm = await make_guarded_swarm(config, client, default_journal(), budget, "parent", "deepseek")
+    swarm.set_enabled(True, routes=[KIMI, DEEP], budget_id=budget)
+    task = asyncio.create_task(swarm.run("review", "Check {{item}}", ["request a file", "peer"],
+                                         member_models=[KIMI, DEEP]))
+    try:
+        async with asyncio.timeout(10):
+            while swarm._active_batch is None:
+                await asyncio.sleep(0)
+            receipt = await swarm.steer_active_member(1, "wait for operator")
+            await swarm.steer_active_member(1, "never sent")
+            if revoke:
+                swarm.set_enabled(True, routes=[DEEP], budget_id=budget)
+            else:
+                while not any(p["messages"][-1]["content"].endswith("wait for operator") for _, p in calls):
+                    await asyncio.sleep(0.01)
+                await swarm.stop_active_member(1)
+            result = await task
+        assert [m["ok"] for m in result["members"]] == [False, True]
+        msgs = cli(["swarm", "status", receipt["batch_id"]])["members"][0]["messages"]
+        balance = cli(["budget", "show", budget, "--attempts"])
+        assert len(balance["attempts"]) == len(calls)
+        assert "never sent" not in json.dumps(calls) and "wait for operator" not in json.dumps(balance)
+        if revoke:
+            assert "not granted" in result["members"][0]["error"]
+            assert [m["state"] for m in msgs] == ["parked", "parked"]
+            assert len(calls) == 2
+        else:
+            assert result["members"][0]["cancelled"]
+            assert [m["state"] for m in msgs] == ["unconfirmed", "parked"]
+            assert len(calls) == 3 and balance["held"] > 0
+            wire = calls[1][1]
+            assert wire["model"] == "kimi-fixture"
+            assert [m["role"] for m in wire["messages"][-3:]] == ["assistant", "tool", "user"]
+            assert "immutable evidence" in wire["messages"][-2]["content"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.close()

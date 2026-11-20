@@ -852,7 +852,7 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER|steer MEMBER TEXT or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -863,6 +863,15 @@ class REPLCommandHandler:
                 console.print(await swarm.status_text(), markup=False, highlight=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(f"Could not inspect swarm: {exc}", markup=False)
+        elif choice.split()[:1] == ["steer"]:
+            parts = args.split(maxsplit=2)
+            try:
+                if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdecimal():
+                    raise ValueError("Usage: /swarm steer MEMBER TEXT")
+                receipt = await swarm.steer_active_member(int(parts[1]), parts[2])
+                console.print(f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}.")
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["stop"]:
             tokens = args.split()
             try:

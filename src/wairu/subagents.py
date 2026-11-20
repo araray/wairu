@@ -59,6 +59,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_control import MEMBER_STOP
+from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.tool_dispatch import ToolDispatcher
@@ -373,12 +374,14 @@ class SubagentRunner:
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
         review: bool = False,
+        inbox: WorkerInbox | None = None,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
         self._member_route = member_route
         self._review = review
+        self._inbox = inbox
         self._request_schedule = request_schedule
         self._spend_guard = spend_guard
         self._parent_session_id = str(parent_session_id)
@@ -443,14 +446,16 @@ class SubagentRunner:
 
         child_session_id = f"{self._parent_session_id}-sub{self._child_index}-{uuid.uuid4().hex[:8]}"
         instruction = self._system_prompt
-        if self._fork_history is None:
+        checkpoint = self._inbox.checkpoint if self._inbox else None
+        history = checkpoint["history"] if checkpoint else self._fork_history
+        if history is None:
             await self._ensure_session(child_session_id)
         else:
             from wairu.sessions.swarm_history import fork_worker, verify_review_prefix
-            if "source_id" in self._fork_history:
-                instruction = await verify_review_prefix(self._llmcore, self._fork_history)
+            if checkpoint or "source_id" in history:
+                instruction = await verify_review_prefix(self._llmcore, history)
             child_session_id = await fork_worker(
-                self._llmcore, self._fork_history, child_session_id, instruction
+                self._llmcore, history, child_session_id, instruction
             )
         result.session_id = child_session_id
 
@@ -473,9 +478,9 @@ class SubagentRunner:
         )
 
         breaker = _make_circuit_breaker(self._max_iterations, self._max_cost)
-        message = self._initial_message(description)
+        message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
         hard_cap = self._max_iterations + 3
-        turns = 0
+        turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
         pending_cost = 0.0
 
@@ -503,8 +508,10 @@ class SubagentRunner:
                 turn = await dispatcher.run_turn(
                     message,
                     instruction,
-                    max_tool_rounds=self._max_tool_rounds,
+                    max_tool_rounds=checkpoint["rounds"] if checkpoint else self._max_tool_rounds,
+                    **({"worker_inbox": self._inbox, "iteration": turns} if self._inbox else {}),
                 )
+                checkpoint = None
             except asyncio.CancelledError:
                 result.iterations = turns
                 self._fold_usage(dispatcher, result)
@@ -513,6 +520,9 @@ class SubagentRunner:
                 turns += 1
                 pending_error = str(e)
                 result.error = str(e)
+                if self._inbox and (self._inbox.inflight is not None or self._inbox.checkpoint or
+                                     isinstance(e, SteeringError)):
+                    break
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
                     result.error = f"{status}: {e}"
                     break
@@ -534,6 +544,13 @@ class SubagentRunner:
                     result.tools_used.append(str(name))
 
             text = turn.response_text or ""
+            if self._inbox and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
+                if not await asyncio.to_thread(self._inbox.close_if_empty):
+                    if dispatcher.last_service is None:
+                        result.error = "Cannot steer without evidence of the worker's last service"
+                        break
+                    message = ""
+                    continue
             if _COMPLETE_RE.search(text):
                 result.ok = True
                 result.error = None

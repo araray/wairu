@@ -8,6 +8,8 @@ import logging
 import sqlite3
 import math
 import time
+import uuid
+from functools import partial
 from collections import Counter
 from collections.abc import Awaitable
 from pathlib import Path
@@ -19,6 +21,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_continuations import continuation_records, current_member, member_ref
 from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
+from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -225,6 +228,9 @@ class LocalSwarm:
                 lines.append(
                     f"See all {len(pending)} pending members with wairu swarm status {receipt.id}."
                 )
+            for member in roster["members"]:
+                for msg in member.get("messages", [])[-3:]:
+                    lines.append(f"Member {member['ordinal']} · message {msg['sequence']} · {msg['state']}")
             for route in roster.get("routes", []):
                 wait = max(0, math.ceil(route["blocked_until"] - time.time()))
                 detail = f" · retry in {wait}s" if wait else ""
@@ -263,6 +269,13 @@ class LocalSwarm:
             ordinal,
             receipt.generation,
         )
+
+    def steer_active_member(self, ordinal: int, text: str) -> Awaitable[dict]:
+        if not self.enabled or self._active_batch is None:
+            raise ValueError("No active swarm in this session")
+        receipt, _ = self._active_batch
+        return asyncio.to_thread(submit_message, self.journal, receipt.workspace, receipt.parent,
+                                 receipt.id, ordinal, receipt.generation, uuid.uuid4().hex, text)
 
     async def prepare_parent_turn(self, provider: str | None, model: str | None) -> None:
         """Capture the cursor before the parent model can append the swarm request itself."""
@@ -352,6 +365,8 @@ class LocalSwarm:
             seen.add(member["agent_id"])
             if member["state"] not in {"completed", "failed"} or member.get("stop_requested_at"):
                 raise ValueError("Only a settled worker with a saved conversation can continue")
+            if any(m["state"] != "delivered" for m in member.get("messages", [])):
+                raise ValueError("Resolve outstanding steering in the original worker before continuing")
             result = member["result"]
             service = result.get("last_service") or {}
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
@@ -498,6 +513,9 @@ class LocalSwarm:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
                 deadline = time.time() + GENERATION_SECONDS
                 controls = self._can_stop_members()
+                steering = self._can_steer()
+                ordinals = list(range(1, len(items) + 1))
+                inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, sources, history, budget_id) if steering else None
                 await receipt.record(
                     "open",
                     "batch.opened",
@@ -512,6 +530,7 @@ class LocalSwarm:
                             else {}
                         ),
                         "generation_deadline": deadline,
+                        **({"steering": 1} if steering else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         "session_id": receipt.parent,
@@ -529,12 +548,13 @@ class LocalSwarm:
                     items,
                     prompts,
                     scoped,
-                    list(range(1, len(items) + 1)),
+                    ordinals,
                     history=history,
                     sources=sources,
                     routes=routes,
                     deadline=deadline,
                     controls=controls,
+                    inboxes=inboxes,
                     schedule=schedule,
                     budget_id=budget_id,
                 )
@@ -593,11 +613,15 @@ class LocalSwarm:
                     await asyncio.to_thread(ledger.status, budget_id)
                 if manifest.get("fork") and not self.allow_fork:
                     raise ValueError("Enable /swarm on --fork to reuse this batch's parent history")
+                steering = manifest.get("steering")
+                if steering is not None and (steering != 1 or not self._can_steer()):
+                    raise ValueError("This batch requires compatible worker steering support")
                 eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
                 selected = [
                     m
                     for m in roster["members"]
                     if m["state"] in eligible and not m.get("continued_as")
+                    and (retry_unknown or not any(msg["attempts"] for msg in m.get("messages", [])))
                 ]
                 if members is not None:
                     if (
@@ -630,7 +654,10 @@ class LocalSwarm:
                     and not m.get("continued_as")
                     and m["state"] in {"started", "queued", "failed"}
                 ]
-                has_unknown = any(m["state"] == "started" for m in pending)
+                has_unknown = any(
+                    m["state"] == "started" or any(msg["attempts"] for msg in m.get("messages", []))
+                    for m in pending
+                )
                 routes = []
                 sources = continuation_records(manifest)
                 selected_sources = [sources[n - 1] if n <= len(sources) else None for n in ordinals]
@@ -670,6 +697,12 @@ class LocalSwarm:
                 version = roster.get("member_control")
                 if version is not None and (version != 1 or not controls):
                     raise ValueError("This batch requires selected-member stop support to resume")
+                inboxes = None
+                if steering:
+                    inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
+                                                  manifest.get("fork"), budget_id)
+                    for inbox in inboxes:
+                        await self.plugin.prepare_steering_retry(inbox)
                 await receipt.record(
                     "resume",
                     "batch.resumed",
@@ -677,6 +710,7 @@ class LocalSwarm:
                         "ordinals": ordinals,
                         "retry_unknown": retry_unknown,
                         "generation_deadline": deadline,
+                        **({"steering": 1} if steering else {}),
                         **({"member_control": 1} if controls else {}),
                     },
                 )
@@ -697,6 +731,7 @@ class LocalSwarm:
                     prior_stops=prior_stops,
                     deadline=deadline,
                     controls=controls,
+                    inboxes=inboxes,
                     history=manifest.get("fork"),
                     sources=selected_sources if sources else None,
                     routes=routes,
@@ -710,6 +745,41 @@ class LocalSwarm:
 
     def _can_stop_members(self) -> bool:
         return "requested_stops" in inspect.signature(self.plugin.review_items).parameters
+
+    def _worker_inboxes(self, receipt, ordinals, policy, routes, sources, history, budget_id):
+        inboxes = []
+        for i, ordinal in enumerate(ordinals):
+            source = sources[i] if sources and i < len(sources) else None
+            route = routes[i] if routes else None
+            if source:
+                authority = source["authority"]
+            elif history:
+                authority = "parent"
+            else:
+                authority = "grant" if route else "session"
+            check = partial(self._steering_route, policy, authority, route, budget_id, self.budget_id)
+            inboxes.append(WorkerInbox(self.journal, receipt.workspace, receipt.parent,
+                                       receipt.id, ordinal, receipt.generation, check))
+        return inboxes
+
+    def _can_steer(self) -> bool:
+        check = getattr(self.plugin, "supports_steering", None)
+        return callable(check) and check() is True and "inboxes" in inspect.signature(
+            self.plugin.review_items
+        ).parameters
+
+    def _steering_route(self, policy, authority, requested, budget_id, active_budget, service) -> MemberRoute:
+        if not self.enabled or self.plugin.review_scope()[1] != policy:
+            raise ValueError("The worker's current reader or route policy changed")
+        if self.budget_id != active_budget:
+            raise ValueError("The worker's active budget changed")
+        if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
+            raise ValueError("Worker lacks a confirmed serving instance")
+        actual = MemberRoute(f"{service['configured_instance']}/{service['model']}",
+                             service["provider"], service["configured_instance"])
+        if requested and requested != actual:
+            raise ValueError("Worker service differs from its admitted route")
+        return self._check_source_route(actual, authority, budget_id)
 
     def _can_schedule(self) -> bool:
         check = getattr(self.plugin, "supports_request_scheduling", None)
@@ -726,6 +796,7 @@ class LocalSwarm:
         *,
         deadline: float,
         controls: bool,
+        inboxes: list[WorkerInbox] | None = None,
         prior_stops: bool = False,
         prior_continuations: list[int] | None = None,
         has_unknown: bool = False,
@@ -797,6 +868,7 @@ class LocalSwarm:
                     observe_member=member_event,
                     **({"requested_stops": requested_stops} if controls else {}),
                     scoped=scoped,
+                    **({"inboxes": inboxes} if inboxes else {}),
                     **({"request_schedules": schedules} if schedules else {}),
                     **({"member_routes": routes} if routes else {}),
                     **({"spend_guards": guards} if guards else {}),

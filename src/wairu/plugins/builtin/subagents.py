@@ -306,7 +306,7 @@ class SubagentsPlugin(WairuPlugin):
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
-        *, review: bool = False,
+        *, review: bool = False, inbox=None,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -321,6 +321,7 @@ class SubagentsPlugin(WairuPlugin):
             request_schedule=request_schedule,
             member_route=member_route,
             review=review,
+            inbox=inbox,
             provider=member_route.provider if member_route else (history or {}).get("provider", self._provider),
             model=member_route.model if member_route else (history or {}).get("model", self._model),
             child_index=self._child_counter,
@@ -365,6 +366,15 @@ class SubagentsPlugin(WairuPlugin):
             self.supports_pinned_forks() and callable(getattr(self._llmcore, "get_session", None))
             and callable(fork) and "system_message" in inspect.signature(fork).parameters
         )
+
+    async def prepare_steering_retry(self, inbox) -> None:
+        await inbox.recover(self._llmcore)
+
+    def supports_steering(self) -> bool:
+        import inspect
+        return self.supports_continuations() and "feedback_messages" in inspect.signature(
+            self._llmcore.fork_session
+        ).parameters
 
     def supports_request_scheduling(self) -> bool:
         import inspect
@@ -423,18 +433,20 @@ class SubagentsPlugin(WairuPlugin):
         request_schedules: list[MemberSchedule] | None = None,
         member_routes: list[MemberRoute | None] | None = None,
         member_histories: list[dict | None] | None = None,
+        inboxes: list | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
-            self._runner_from_scope(scoped, self._max_iterations, prefix, guard, schedule, route, review=True)
-            for _, guard, schedule, route, prefix in zip(
+            self._runner_from_scope(scoped, self._max_iterations, prefix, guard, schedule, route, review=True, inbox=inbox)
+            for _, guard, schedule, route, prefix, inbox in zip(
                 items,
                 spend_guards if spend_guards is not None else [None] * len(items),
                 request_schedules if request_schedules is not None else [None] * len(items),
                 member_routes if member_routes is not None else [None] * len(items),
                 member_histories if member_histories is not None else [history] * len(items),
+                inboxes if inboxes is not None else [None] * len(items),
                 strict=True,
             )
         ]

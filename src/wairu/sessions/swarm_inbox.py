@@ -116,6 +116,21 @@ def submit_message(
     )
 
 
+def read_message(
+    journal: SessionJournal, workspace: str, parent: str, batch: str, message_id: str
+) -> dict:
+    """Explicit parent-scoped lookup of the original operator text for a parked message."""
+    with journal.transaction() as db:
+        _scope(db, workspace, parent, batch)
+        row = db.execute(
+            "SELECT seq AS sequence,member,origin AS generation,message_id,text FROM swarm_messages WHERE batch=? AND message_id=?",
+            (batch, message_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Unknown message in this swarm")
+        return {"batch_id": batch, **dict(row)}
+
+
 def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dict[int, list[dict]]:
     """Public projection omits input text and the provider-context checkpoint."""
     with journal.transaction() as db:
@@ -141,7 +156,8 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
             if row["generation"] is not None:
                 state = "delivered" if row["delivered"] else "unconfirmed"
                 group[-1]["attempts"].append(dict(generation=row["generation"], state=state))
-                group[-1]["state"] = state
+                if group[-1]["state"] != "delivered":
+                    group[-1]["state"] = state
         return by_member
 
 
@@ -150,6 +166,13 @@ class SteeringError(ValueError):
 
 
 class WorkerInbox:
+    """One original member ordinal in one coordinator generation.
+
+    The private fork freezes the prefix immediately preceding a steered model call.
+    An attempt becomes public before dispatch and is acknowledged after the pinned
+    service returns. Explicit recovery can reproduce that boundary in a new session.
+    """
+
     def __init__(
         self, journal, workspace, parent, batch, member, generation, check_route: Callable
     ):
@@ -158,6 +181,10 @@ class WorkerInbox:
         self.check_route = check_route
         self.inflight = None
         self.replay = None
+
+    @property
+    def checkpoint(self) -> dict | None:
+        return self.replay[1] if self.replay else None
 
     def _next(self, db):
         return db.execute(
@@ -234,7 +261,7 @@ class WorkerInbox:
         system: str,
         base: str,
         extras,
-        service: dict,
+        service: dict | None,
         tools: list[dict],
         rounds: int,
         iteration: int,
@@ -289,6 +316,8 @@ class WorkerInbox:
                 rounds=rounds,
                 iteration=iteration,
             )
+            if await asyncio.to_thread(self.check_route, service) != route:
+                raise ValueError("Worker route changed while capturing its checkpoint")
             await asyncio.to_thread(self._record_dispatch, row["seq"], checkpoint)
         except Exception:
             await client.delete_session(snapshot)
