@@ -145,3 +145,64 @@ async def test_hard_kill_recovers_continued_and_new_workers_without_crossing_con
         assert sends[3][:-1] == ["Task: Review alpha"] and len(sends[4]) == 1
     finally:
         await client.close()
+
+
+async def test_kimi_swarm_admission_cases_and_ordered_followups(tmp_path, monkeypatch):
+    """Replay the common input fields of the pinned Kimi AgentSwarmTool contract."""
+    from llmcore.usage import ChatUsage
+
+    if not hasattr(ChatUsage, "configured_instance"):
+        pytest.skip("requires configured serving-instance receipts")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    client, swarm = await open_swarm(tmp_path)
+    try:
+        template = "Review {{item}}"
+        invalid = [
+            (template, [f"src/{i}.ts" for i in range(1, 130)]),
+            (template, ["src/only.ts"]),
+            (None, ["src/a.ts", "src/b.ts"]),
+            ("Review files", ["src/a.ts", "src/b.ts"]),
+            (template, ["same", "same"]),
+        ]
+        for fmt, items in invalid:
+            result = await swarm.execute(
+                "agent_swarm",
+                {
+                    "description": "Review files",
+                    "items": items,
+                    **({"prompt_template": fmt} if fmt is not None else {}),
+                },
+            )
+            assert not result["ok"] and result["error"]
+        assert not (tmp_path / "sends.jsonl").exists()
+
+        prior_items = ["src/old-a.ts", "src/old-b.ts"]
+        original = await swarm.run("Review files", template, prior_items)
+        assert original["ok"], original
+        a, b = [m["agent_id"] for m in original["members"]]
+        inputs = {a: "Continue previous review A", b: "Continue previous review B"}
+        joined = await swarm.execute(
+            "agent_swarm",
+            {
+                "description": "Finish review",
+                "prompt_template": template,
+                "items": ["src/new.ts"],
+                "resume_agent_ids": inputs,
+            },
+        )
+        assert joined["ok"], joined
+        old_a, old_b, fresh = joined["members"]
+        assert [m["item"] for m in joined["members"]] == [*prior_items, "src/new.ts"]
+        assert [old_a["agent_id"], old_b["agent_id"]] == [a, b]
+        assert fresh["id"] == fresh["agent_id"] and "source_id" not in fresh
+        prompts = [json.loads(line) for line in (tmp_path / "sends.jsonl").read_text().splitlines()]
+        assert [p[-1].splitlines()[-1] for p in prompts[2:]] == [
+            "Task: Continue previous review A",
+            "Task: Continue previous review B",
+            "Task: Review src/new.ts",
+        ]
+        assert [p[:-1] for p in prompts[2:]] == [[prompts[0][-1]], [prompts[1][-1]], []]
+    finally:
+        await client.close()
