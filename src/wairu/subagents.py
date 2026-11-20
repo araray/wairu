@@ -58,6 +58,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.spending import BudgetGuard
+from wairu.sessions.swarm_control import MEMBER_STOP
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
@@ -405,7 +406,7 @@ class SubagentRunner:
             try:
                 await self._drive(description, result)
             except asyncio.CancelledError as exc:
-                if exc.args != (_MEMBER_STOP,):
+                if exc.args != (MEMBER_STOP,):
                     raise
                 result.ok = False
                 result.cancelled = True
@@ -619,7 +620,6 @@ class SubagentRunner:
             logger.debug("Subagent escalation skipped: %s", e)
 
 
-_MEMBER_STOP = object()
 MemberStops = Callable[[], Awaitable[set[int]]]
 MemberObserver = Callable[[int, SubagentResult | None], Awaitable[None]]
 
@@ -663,10 +663,10 @@ async def run_subagents_parallel(
                 # Fence launch after committing the started event. A stop that was
                 # already accepted for a queued child must precede its first send.
                 if requested_stops and ordinal in await requested_stops():
-                    raise asyncio.CancelledError(_MEMBER_STOP)
+                    raise asyncio.CancelledError(MEMBER_STOP)
                 result = await runner.run(description)
             except asyncio.CancelledError as exc:
-                if exc.args != (_MEMBER_STOP,):
+                if exc.args != (MEMBER_STOP,):
                     raise
                 result = SubagentResult(cancelled=True, error="Stopped by operator")
             finally:
@@ -682,7 +682,7 @@ async def run_subagents_parallel(
             for ordinal in await stops():
                 task = running.pop(ordinal, None)
                 if task is not None:
-                    task.cancel(_MEMBER_STOP)
+                    task.cancel(MEMBER_STOP)
             await asyncio.sleep(0.15)
 
     async with asyncio.TaskGroup() as workers:

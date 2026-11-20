@@ -8,6 +8,22 @@ import time
 from wairu.sessions.journal import SessionJournal
 
 
+# Task.cancel preserves this identity in CancelledError.args. Parent shutdown
+# and whole-batch cancellation must continue to propagate independently.
+MEMBER_STOP = object()
+
+
+class StopBeforeDispatch(Exception):
+    """A worker's stop already committed when its queued call reached admission."""
+
+
+def ensure_stop_table(db) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_member_stops (
+        batch TEXT NOT NULL REFERENCES streams(id), generation INTEGER NOT NULL,
+        member INTEGER NOT NULL, requested_at REAL NOT NULL,
+        PRIMARY KEY(batch,generation,member))""")
+
+
 def request_member_stop(
     journal: SessionJournal, workspace: str, batch: str, member: int, generation: int | None = None
 ) -> dict:
@@ -36,10 +52,7 @@ def request_member_stop(
         )
         if member not in members:
             raise ValueError("Member was not admitted in this generation")
-        db.execute("""CREATE TABLE IF NOT EXISTS swarm_member_stops (
-            batch TEXT NOT NULL REFERENCES streams(id), generation INTEGER NOT NULL,
-            member INTEGER NOT NULL, requested_at REAL NOT NULL,
-            PRIMARY KEY(batch,generation,member))""")
+        ensure_stop_table(db)
         key = (batch, current, member)
         prior = db.execute(
             "SELECT requested_at FROM swarm_member_stops WHERE batch=? AND generation=? AND member=?",

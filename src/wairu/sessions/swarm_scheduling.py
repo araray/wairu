@@ -12,6 +12,7 @@ from typing import Callable
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
+from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, ensure_stop_table
 
 MAX_ROUTE_CALLS = 3
 RECOVERY_SECONDS = 180
@@ -32,6 +33,7 @@ class RouteScheduler:
     def start_generation(self, batch: str, generation: int) -> None:
         """Called under the batch lease before the new generation can enqueue."""
         with self.journal.transaction(write=True) as db:
+            ensure_stop_table(db)
             db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
                 workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
                 capacity INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 0,
@@ -109,6 +111,14 @@ class RouteScheduler:
                 self._reap_dead(db, {r["batch"] for r in others if r["batch"] != owner.batch}, now)
                 # Recheck after releasing this write transaction; a live older ticket wins.
                 return min(POLL_SECONDS, owner.deadline - now)
+            # Compare the stop with the grant in the same write transaction.
+            # A busy coordinator's polling interval cannot let a stopped waiter send.
+            if db.execute(
+                """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
+                AND generation<=? LIMIT 1""",
+                (owner.batch, owner.member, owner.generation),
+            ).fetchone():
+                raise StopBeforeDispatch
             db.execute(
                 "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (now, token)
             )
@@ -236,6 +246,9 @@ class MemberSchedule:
             self._throttled_error = None
             yield
             state = "completed"
+        except StopBeforeDispatch:
+            state = "cancelled"
+            raise asyncio.CancelledError(MEMBER_STOP) from None
         except asyncio.CancelledError:
             state = "cancelled"
             raise

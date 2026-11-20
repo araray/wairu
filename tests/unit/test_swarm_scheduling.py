@@ -137,3 +137,48 @@ async def test_cancellation_and_deadline_retire_waiters(tmp_path):
             "expired",
             "cancelled",
         ]
+
+
+async def test_durable_stop_beats_an_eligible_route_slot_before_monitor_observes_it(tmp_path):
+    from wairu.sessions.swarm_control import MEMBER_STOP, request_member_stop
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+
+    journal = SessionJournal(tmp_path)
+    batch = SwarmReceipts(journal, "repo", "parent")
+    route = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    with batch.claim():
+        await batch.record(
+            "open",
+            "batch.opened",
+            {
+                "version": 1,
+                "items": ["alpha", "beta"],
+                "member_control": 1,
+                "session_id": "parent",
+                "description": "review",
+            },
+        )
+        route.start_generation(batch.id, 1)
+        active = route.bind(batch.id, 1, 1, 2000)
+        waiting = route.bind(batch.id, 1, 2, 2000)
+        for n in range(3):
+            assert route.poll(str(n), active, "p", "m") == 0
+
+        async def send():
+            async with waiting.slot("p", "m"):
+                pytest.fail("Dispatched a worker after its accepted stop")
+
+        task = asyncio.create_task(send())
+        async with asyncio.timeout(3):
+            while not route.snapshot(batch.id, 1)[0]["queued"]:
+                await asyncio.sleep(0.01)
+        request_member_stop(journal, "repo", batch.id, 2)
+        route.finish("0", "completed")
+        with pytest.raises(asyncio.CancelledError) as stopped:
+            await task
+        assert stopped.value.args == (MEMBER_STOP,)
+        with journal.transaction() as db:
+            ticket = db.execute(
+                "SELECT state,started_at FROM swarm_slots WHERE member=2"
+            ).fetchone()
+        assert tuple(ticket) == ("cancelled", None)
