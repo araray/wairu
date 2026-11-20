@@ -1,10 +1,12 @@
 """Drive the session latch, parent dispatcher, parallel child loops and actual file readers."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from typer.testing import CliRunner
 
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -70,6 +72,7 @@ class ReviewProvider:
 
 async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     for item in ("alpha.py", "beta.py"):
         (tmp_path / item).write_text(item.upper())
     provider = ReviewProvider()
@@ -95,6 +98,16 @@ async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkey
         (1, "alpha.py", ["read_file_lines"]),
         (2, "beta.py", ["read_file_lines"]),
     ]
+    from wairu.cli.main import app
+
+    cli = CliRunner()
+    listing = cli.invoke(app, ["swarm", "list"])
+    assert json.loads(listing.stdout)[0]["id"] == batch["batch_id"]
+    status = cli.invoke(app, ["swarm", "status", batch["batch_id"]])
+    roster = json.loads(status.stdout)
+    assert roster["state"] == "completed" and roster["through_seq"] == 6
+    assert [m["id"] for m in roster["members"]] == [m["id"] for m in batch["members"]]
+    assert all(m["state"] == "completed" for m in roster["members"])
     assert len(provider.children) == 2
     await repl.handle("/swarm off")
     assert swarm.get_tool_definitions() == []

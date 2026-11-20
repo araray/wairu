@@ -29,6 +29,7 @@ from rich.console import Console
 
 from wairu import __version__
 from wairu.cli.commands.council import app as council_app
+from wairu.cli.commands.swarm import app as swarm_app
 from wairu.exceptions import WairuError
 
 
@@ -80,6 +81,7 @@ app = typer.Typer(
 )
 
 app.add_typer(council_app, name="council")
+app.add_typer(swarm_app, name="swarm")
 
 # Rich console for output
 console = Console()

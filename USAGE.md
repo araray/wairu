@@ -795,3 +795,16 @@ wairu run --help
 wairu fly --help
 wairu mcp --help
 ```
+
+When you enable a local review swarm, Wairu saves its approved template, item order,
+worker summaries and reported usage in a private SQLite journal under the Wairu data
+directory. From a second terminal in the same working directory, run the following.
+
+```bash
+wairu swarm list
+wairu swarm status BATCH_ID
+```
+
+Each member keeps its batch ID and ordinal. A `started` member has no committed result
+yet. A batch can remain `open` after a host crash. Inspection reads its receipts
+without launching any work or contacting a model.

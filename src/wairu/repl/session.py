@@ -840,7 +840,11 @@ class REPLSession:
             )
             from wairu.plugins.swarm import LocalSwarm
 
-            self._swarm = LocalSwarm(self._tool_dispatcher, plugin)
+            from wairu.sessions.journal import SessionJournal
+
+            self._swarm = LocalSwarm(
+                self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal")
+            )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:
             logger.debug(f"Subagents plugin wiring skipped: {e}")

@@ -41,7 +41,7 @@ import asyncio
 import inspect
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -564,11 +564,15 @@ class SubagentRunner:
             logger.debug("Subagent escalation skipped: %s", e)
 
 
+MemberObserver = Callable[[int, SubagentResult | None], Awaitable[None]]
+
+
 async def run_subagents_parallel(
     runners: list[SubagentRunner],
     descriptions: list[str],
     *,
     max_parallel: int = 3,
+    observe_member: MemberObserver | None = None,
 ) -> list[SubagentResult]:
     """Run several subagents concurrently, capped at ``max_parallel`` (F10).
 
@@ -590,10 +594,19 @@ async def run_subagents_parallel(
         raise ValueError("runners and descriptions must be the same length")
     semaphore = asyncio.Semaphore(max(1, int(max_parallel)))
 
-    async def _guarded(runner: SubagentRunner, description: str) -> SubagentResult:
+    async def _guarded(ordinal: int, runner: SubagentRunner, description: str) -> SubagentResult:
         async with semaphore:
-            return await runner.run(description)
+            if observe_member:
+                await observe_member(ordinal, None)
+            result = await runner.run(description)
+            if observe_member:
+                await observe_member(ordinal, result)
+            return result
 
-    return await asyncio.gather(
-        *(_guarded(runner, desc) for runner, desc in zip(runners, descriptions, strict=True))
-    )
+    # Wait for siblings to stop if recording fails or the caller cancels.
+    async with asyncio.TaskGroup() as workers:
+        tasks = [
+            workers.create_task(_guarded(i, runner, description))
+            for i, (runner, description) in enumerate(zip(runners, descriptions, strict=True), 1)
+        ]
+    return [task.result() for task in tasks]

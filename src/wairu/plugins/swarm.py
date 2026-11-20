@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_receipts import SwarmReceipts, default_journal
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -37,9 +40,16 @@ class LocalSwarm:
 
     name = "subagents"
 
-    def __init__(self, dispatcher: ToolDispatcher, plugin: SubagentsPlugin) -> None:
+    def __init__(
+        self,
+        dispatcher: ToolDispatcher,
+        plugin: SubagentsPlugin,
+        *,
+        journal: SessionJournal | None = None,
+    ) -> None:
         self.dispatcher = dispatcher
         self.plugin = plugin
+        self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self._running = False
         self._tool = ToolDefinition(
@@ -95,11 +105,45 @@ class LocalSwarm:
         if self._running:
             return {"ok": False, "error": "A swarm is already running in this session."}
         self._running = True
+        receipt = SwarmReceipts(self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id)
+        state = "failed"
         try:
-            return await asyncio.wait_for(
-                self.plugin.review_items(description, items, prompts), timeout=7200
+            await receipt.record(
+                "open",
+                "batch.opened",
+                {
+                    "version": 1,
+                    "session_id": self.dispatcher.session_id,
+                    "description": description,
+                    "items": items,
+                    "prompt_template": prompt_template,
+                },
             )
-        except asyncio.TimeoutError:
-            return {"ok": False, "error": "Swarm reached its two-hour deadline."}
+            result = await asyncio.wait_for(
+                self.plugin.review_items(
+                    description, items, prompts, observe_member=receipt.member_event
+                ),
+                timeout=7200,
+            )
+            state = (
+                "completed" if result["ok"] else "partial" if result.get("members") else "failed"
+            )
+            for member in result.get("members", []):
+                member["id"] = f"{receipt.id}/{member['ordinal']}"
+            return {"batch_id": receipt.id, **result}
+        except TimeoutError:
+            state = "timed_out"
+            return {
+                "batch_id": receipt.id,
+                "ok": False,
+                "error": "Swarm reached its two-hour deadline.",
+            }
+        except asyncio.CancelledError:
+            state = "cancelled"
+            raise
         finally:
-            self._running = False
+            try:
+                if receipt.tail:
+                    await receipt.record("close", "batch.closed", {"state": state})
+            finally:
+                self._running = False

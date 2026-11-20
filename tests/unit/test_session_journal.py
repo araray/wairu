@@ -9,16 +9,16 @@ from wairu.sessions.journal import JournalConflict, SessionJournal
 
 
 def append(journal, **updates):
-    fields = dict(
-        stream="batch",
-        workspace="repo",
-        parent="parent",
-        category="swarm",
-        expected_tail=0,
-        command="submit",
-        kind="opened",
-        body={"items": ["a", "b"]},
-    )
+    fields = {
+        "stream": "batch",
+        "workspace": "repo",
+        "parent": "parent",
+        "category": "swarm",
+        "expected_tail": 0,
+        "command": "submit",
+        "kind": "opened",
+        "body": {"items": ["a", "b"]},
+    }
     return journal.append(**(fields | updates))
 
 

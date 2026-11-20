@@ -41,6 +41,7 @@ from typing import Any, ClassVar, Optional
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.subagents import (
+    MemberObserver,
     SubagentRunner,
     run_subagents_parallel,
     scope_tool_entries,
@@ -299,7 +300,8 @@ class SubagentsPlugin(WairuPlugin):
         )
 
     async def review_items(
-        self, description: str, items: list[str], prompts: list[str]
+        self, description: str, items: list[str], prompts: list[str], *,
+        observe_member: MemberObserver | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against the same parent read-only tool snapshot."""
         from wairu.plugins.builtin.files import FilesPlugin
@@ -320,7 +322,9 @@ class SubagentsPlugin(WairuPlugin):
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [self._runner_from_scope(scoped, self._max_iterations) for _ in items]
-        results = await run_subagents_parallel(runners, prompts, max_parallel=self._max_parallel)
+        results = await run_subagents_parallel(
+            runners, prompts, max_parallel=self._max_parallel, observe_member=observe_member
+        )
         return {
             "description": description,
             "ok": all(result.ok for result in results),
