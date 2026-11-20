@@ -41,6 +41,7 @@ from typing import Any, ClassVar, Optional
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.spending import BudgetGuard
+from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.subagents import (
     MemberObserver,
@@ -304,6 +305,7 @@ class SubagentsPlugin(WairuPlugin):
         self, scoped: list, child_iters: int, history: dict[str, Any] | None = None,
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
+        member_route: MemberRoute | None = None,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -316,13 +318,27 @@ class SubagentsPlugin(WairuPlugin):
             history=history,
             spend_guard=spend_guard,
             request_schedule=request_schedule,
-            provider=history["provider"] if history else self._provider,
-            model=history["model"] if history else self._model,
+            member_route=member_route,
+            provider=member_route.provider if member_route else (history or {}).get("provider", self._provider),
+            model=member_route.model if member_route else (history or {}).get("model", self._model),
             child_index=self._child_counter,
             escalation_manager=self._escalation_manager,
             parent_usage_tally=getattr(self._parent_dispatcher, "usage_tally", None),
             on_activity=self._on_child_activity,
         )
+
+    def preview_member_route(self, grant: str, output_limit: int | None) -> MemberRoute:
+        from llmcore.exceptions import ConfigError
+
+        instance, model = split_route(grant)
+        preview = getattr(self._llmcore, "preview_chat_target", None)
+        if not callable(preview):
+            raise ValueError("Model selection requires llmcore configured-target preview support")
+        try:
+            target = preview(f"{instance}:{model}#{instance}", guarded_output_tokens=output_limit)
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+        return MemberRoute(grant, target.provider)
 
     def supports_request_scheduling(self) -> bool:
         import inspect
@@ -379,22 +395,25 @@ class SubagentsPlugin(WairuPlugin):
         history: dict[str, Any] | None = None,
         spend_guards: list[BudgetGuard] | None = None,
         request_schedules: list[MemberSchedule] | None = None,
+        member_routes: list[MemberRoute] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
-            self._runner_from_scope(scoped, self._max_iterations, history, guard, schedule)
-            for _, guard, schedule in zip(
+            self._runner_from_scope(scoped, self._max_iterations, history, guard, schedule, route)
+            for _, guard, schedule, route in zip(
                 items,
                 spend_guards if spend_guards is not None else [None] * len(items),
                 request_schedules if request_schedules is not None else [None] * len(items),
+                member_routes if member_routes is not None else [None] * len(items),
                 strict=True,
             )
         ]
         results = await run_subagents_parallel(
             runners, prompts, max_parallel=self._max_parallel, observe_member=observe_member,
             requested_stops=requested_stops,
+            **({"member_routes": member_routes} if member_routes else {}),
         )
         return {
             "description": description,

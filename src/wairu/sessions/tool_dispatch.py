@@ -75,6 +75,7 @@ from wairu.sessions.mutation_preview import (
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
+from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.usage import UsageTally
 
@@ -948,9 +949,12 @@ class ToolDispatcher:
         rune_catalog: Optional[Any] = None,
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
+        member_route: MemberRoute | None = None,
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
+        self._member_route = member_route
+        self.last_service: dict | None = None
         if spend_guard is not None:
             require_guarded_chat(llmcore)
         self.coding_loop = coding_loop
@@ -2240,17 +2244,31 @@ class ToolDispatcher:
 
     async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
         self._last_response_streamed = False
-        if self._request_schedule is not None or self._spend_guard is not None:
+        route = self._member_route
+        if route or self._request_schedule is not None or self._spend_guard is not None:
+            if route:
+                kwargs.update(target=route.target, provider_name=route.provider, model_name=route.model)
             if self._request_schedule is not None:
                 kwargs["request_schedule"] = self._request_schedule
             if self._spend_guard is not None:
                 kwargs["spend_guard"] = self._spend_guard
             result = await self._llmcore.chat_with_usage(**kwargs)
             if not isinstance(result, tuple) or len(result) != 2:
+                if route:
+                    raise RouteEvidenceError("Pinned route returned no usage envelope")
                 from llmcore.routing.reservations import SpendUnconfirmed
                 raise SpendUnconfirmed("Guarded transport returned no usage envelope")
             text, usage = result
             self._record_usage(usage)
+            if route:
+                self.last_service = {
+                    key: value for key in ("provider", "model", "reported_model")
+                    if isinstance(value := getattr(usage, key, None), str) and value
+                }
+                if (self.last_service.get("provider"), self.last_service.get("model")) != (
+                    route.provider, route.model
+                ):
+                    raise RouteEvidenceError("Completion did not confirm the pinned route")
             return text
         if self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported:
             try:

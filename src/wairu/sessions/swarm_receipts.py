@@ -6,6 +6,7 @@ from typing import Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_control import member_stops
+from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.subagents import SubagentResult
 
@@ -39,12 +40,13 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     if not events or events[0]["kind"] != "batch.opened":
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]
-    if opened.get("version") != 1:
-        raise ValueError("Unsupported swarm receipt version")
+    routes = manifest_routes(opened)
     members = [
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
         for i, item in enumerate(opened["items"], 1)
     ]
+    for member, route in zip(members, routes):
+        member["requested_route"] = route.record()
     state = "open"
     generation = 1
     controls = opened.get("member_control")

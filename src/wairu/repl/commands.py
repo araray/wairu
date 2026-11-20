@@ -830,7 +830,7 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID]|off|status|stop MEMBER or /swarm resume BATCH_ID [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER or /swarm resume BATCH_ID [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -865,6 +865,7 @@ class REPLCommandHandler:
             if choice.split()[:1] == ["on"]:
                 tokens = args.split()[1:]
                 budget_id, allow_fork = None, False
+                routes = []
                 try:
                     while tokens:
                         option = tokens.pop(0)
@@ -872,16 +873,21 @@ class REPLCommandHandler:
                             allow_fork = True
                         elif option == "--budget" and budget_id is None and tokens and not tokens[0].startswith("-"):
                             budget_id = tokens.pop(0)
+                        elif option == "--route" and tokens and not tokens[0].startswith("-"):
+                            routes.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--budget ID]")
-                    await asyncio.to_thread(swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id)
+                            raise ValueError("Usage: /swarm on [--fork] [--budget ID] [--route PROVIDER/MODEL]")
+                    await asyncio.to_thread(
+                        swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
+                        **({"routes": routes} if routes else {}),
+                    )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
                     return True
             elif choice == "off":
                 swarm.set_enabled(False)
             else:
-                console.print("Usage: /swarm on [--fork] [--budget ID] | off | status", markup=False)
+                console.print("Usage: /swarm on [--fork] [--budget ID] [--route PROVIDER/MODEL] | off | status", markup=False)
                 return True
             if swarm.enabled and swarm.budget_id:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)

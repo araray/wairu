@@ -575,3 +575,38 @@ class TestSubagentsPlugin:
         batch = next(t for t in plugin.get_tools() if t.name == "batch_task")
         result = await batch.handler(tasks=[])
         assert result["ok"] is False
+
+
+@pytest.mark.parametrize("response", ["matching", "wrong", "missing", "malformed"])
+async def test_pinned_worker_verifies_each_completion_before_executing_its_tools(response):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+
+    from wairu.sessions.swarm_routes import MemberRoute
+
+    class Pinned(MockLLMCore):
+        async def chat_with_usage(self, **kwargs):
+            assert kwargs["target"] == "private:lab/review:1#private"
+            assert kwargs["model_name"] == "lab/review:1"
+            text = await super().chat(**kwargs)
+            if response == "malformed":
+                return text
+            provider = {"matching": "adapter", "wrong": "another", "missing": None}[response]
+            return text, SimpleNamespace(provider=provider, model="lab/review:1", reported_model="build-17")
+
+        async def chat(self, **kwargs):
+            pytest.fail("Retried using an unpinned chat method")
+
+    client = Pinned(tool_to_call="inspect")
+    read = AsyncMock(return_value={"ok": True})
+    runner = SubagentRunner(client, parent_session_id="parent", tool_entries=_entries(_mk_tool("inspect", handler=read)),
+                            member_route=MemberRoute("private/lab/review:1", "adapter"))
+    result = await runner.run("Inspect workspace")
+    if response == "matching":
+        assert result.ok and client.chat_count == 2
+        read.assert_awaited_once()
+        assert result.last_service == {"provider": "adapter", "model": "lab/review:1", "reported_model": "build-17"}
+    else:
+        assert not result.ok and client.chat_count == 1 and not result.tools_used
+        read.assert_not_awaited()
+        assert result.error and ("pinned route" in result.error.lower() or "usage envelope" in result.error)

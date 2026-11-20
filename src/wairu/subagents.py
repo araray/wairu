@@ -59,6 +59,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_control import MEMBER_STOP
+from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
@@ -149,6 +150,7 @@ class SubagentResult:
     session_id: str | None = None
     metered_calls: int = 0
     unmetered_calls: int = 0
+    last_service: dict[str, str] | None = None
     cancelled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -159,6 +161,8 @@ class SubagentResult:
             "iterations": self.iterations,
             "tools_used": list(self.tools_used),
         }
+        if self.last_service is not None:
+            payload["last_service"] = self.last_service
         if self.cancelled:
             payload["cancelled"] = True
         if self.error:
@@ -364,10 +368,12 @@ class SubagentRunner:
         history: dict[str, Any] | None = None,
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
+        member_route: MemberRoute | None = None,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
     ) -> None:
         self._llmcore = llmcore
+        self._member_route = member_route
         self._request_schedule = request_schedule
         self._spend_guard = spend_guard
         self._parent_session_id = str(parent_session_id)
@@ -450,6 +456,7 @@ class SubagentRunner:
             sources=[source],
             spend_guard=self._spend_guard,
             request_schedule=self._request_schedule,
+            member_route=self._member_route,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=None,
@@ -500,6 +507,8 @@ class SubagentRunner:
                 result.error = str(e)
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
                     result.error = f"{status}: {e}"
+                    break
+                if isinstance(e, RouteEvidenceError) or (self._member_route and classify(e) == ErrorClass.FATAL):
                     break
                 if self._request_schedule and (
                     isinstance(e, ScheduleDeadline) or classify(e) == ErrorClass.RATE_LIMIT
@@ -560,6 +569,8 @@ class SubagentRunner:
 
     def _fold_usage(self, dispatcher: ToolDispatcher, result: SubagentResult) -> None:
         """Record the worker's usage on the result and into the parent tally."""
+        if self._member_route:
+            result.last_service = dispatcher.last_service
         tally = getattr(dispatcher, "usage_tally", None)
         if tally is None:
             return
@@ -631,6 +642,7 @@ async def run_subagents_parallel(
     max_parallel: int = 3,
     observe_member: MemberObserver | None = None,
     requested_stops: MemberStops | None = None,
+    member_routes: list[MemberRoute] | None = None,
 ) -> list[SubagentResult]:
     """Run several subagents concurrently, capped at ``max_parallel`` (F10).
 
@@ -650,14 +662,16 @@ async def run_subagents_parallel(
     """
     if len(runners) != len(descriptions):
         raise ValueError("runners and descriptions must be the same length")
-    semaphore = asyncio.Semaphore(max(1, int(max_parallel)))
+    limit = max(1, int(max_parallel))
+    semaphore = asyncio.Semaphore(limit)
+    routed = RoutedWorkerSlots(member_routes, limit) if member_routes else None
 
     running: dict[int, asyncio.Task] = {}
 
     async def _guarded(ordinal: int, runner: SubagentRunner, description: str) -> SubagentResult:
         async with AsyncExitStack() as slot:
             try:
-                await slot.enter_async_context(semaphore)
+                await slot.enter_async_context(routed.slot(ordinal) if routed else semaphore)
                 if observe_member:
                     await observe_member(ordinal, None)
                 # Fence launch after committing the started event. A stop that was

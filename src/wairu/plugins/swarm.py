@@ -17,6 +17,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 MAX_MEMBERS = 128
 GENERATION_SECONDS = 2 * 60 * 60
 ITEM = "{{item}}"
+_OMITTED = object()
 
 
 def expand_swarm_prompts(description: str, prompt_template: str, items: list[str]) -> list[str]:
@@ -62,6 +64,7 @@ class LocalSwarm:
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self.allow_fork = False
+        self.route_grants: tuple[str, ...] = ()
         self.budget_id: str | None = None
         self._history: ParentHistory | None = None
         self._history_error = "No completed parent history was captured for this turn"
@@ -100,15 +103,29 @@ class LocalSwarm:
         return self._enabled_for is not None and self._enabled_for == self.dispatcher.session_id
 
     def set_enabled(
-        self, enabled: bool, *, allow_fork: bool = False, budget_id: str | None = None
+        self, enabled: bool, *, allow_fork: bool = False, budget_id: str | None = None,
+        routes: list[str] | None = None,
     ) -> None:
         if enabled and budget_id is not None:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
+        for grant in routes or []:
+            split_route(grant)
+        self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
         self.budget_id = budget_id if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self.allow_fork = enabled and allow_fork
         self._history = None
         properties = self._tool.parameters["properties"]
+        if self.route_grants:
+            choice = {"type": "string", "enum": list(self.route_grants)}
+            properties["model"] = {**choice, "description": "Use this route for every fresh member."}
+            properties["member_models"] = {
+                "type": "array", "minItems": 2, "maxItems": MAX_MEMBERS, "items": choice,
+                "description": "One granted route per item in input order. Use without model or fork.",
+            }
+        else:
+            properties.pop("model", None)
+            properties.pop("member_models", None)
         if self.allow_fork:
             properties["fork"] = {
                 "type": "boolean",
@@ -122,6 +139,8 @@ class LocalSwarm:
         if not self.enabled:
             return "Local swarm off."
         lines = ["Local swarm on."]
+        if self.route_grants:
+            lines.append("Granted routes: " + ", ".join(self.route_grants))
         if self.allow_fork:
             lines.append("Parent-history forks are enabled for this session.")
         budget_id = self.budget_id
@@ -209,8 +228,21 @@ class LocalSwarm:
             return "A swarm is already running in this session."
         return None
 
+    def _resolve_routes(self, choices: list, budget_id: str | None) -> list[MemberRoute]:
+        for grant in choices:
+            if not isinstance(grant, str) or grant not in self.route_grants:
+                raise ValueError(f"Swarm route is not granted: {grant!r}")
+        limit = None
+        if budget_id:
+            limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)["output_token_limit"]
+        resolved = {
+            grant: self.plugin.preview_member_route(grant, limit) for grant in dict.fromkeys(choices)
+        }
+        return [resolved[grant] for grant in choices]
+
     async def run(
-        self, description: str, prompt_template: str, items: list[str], fork: bool = False
+        self, description: str, prompt_template: str, items: list[str], fork: bool = False,
+        model: object = _OMITTED, member_models: object = _OMITTED,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -220,6 +252,15 @@ class LocalSwarm:
             return {"ok": False, "error": str(exc)}
         if type(fork) is not bool:
             return {"ok": False, "error": "fork must be a boolean"}
+        choices = []
+        if model is not _OMITTED or member_models is not _OMITTED:
+            if fork:
+                return {"ok": False, "error": "Forked members inherit their parent route"}
+            if model is not _OMITTED and member_models is not _OMITTED:
+                return {"ok": False, "error": "Choose either model or member_models"}
+            choices = [model] * len(items) if model is not _OMITTED else member_models
+            if not isinstance(choices, list) or len(choices) != len(items):
+                return {"ok": False, "error": "member_models requires one route per item"}
         if fork and not self.allow_fork:
             return {"ok": False, "error": "Enable parent history with /swarm on --fork"}
         if fork and (not self._history or self._history.session != self.dispatcher.session_id):
@@ -227,6 +268,10 @@ class LocalSwarm:
         budget_id = self.budget_id
         self._running = True
         try:
+            try:
+                routes = await asyncio.to_thread(self._resolve_routes, choices, budget_id) if choices else []
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             receipt = SwarmReceipts(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id
             )
@@ -245,7 +290,8 @@ class LocalSwarm:
                     "open",
                     "batch.opened",
                     {
-                        "version": 1,
+                        "version": 2 if routes else 1,
+                        **({"member_routes": [r.record() for r in routes]} if routes else {}),
                         "generation_deadline": deadline,
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
@@ -266,6 +312,7 @@ class LocalSwarm:
                     scoped,
                     list(range(1, len(items) + 1)),
                     history=history,
+                    routes=routes,
                     deadline=deadline,
                     controls=controls,
                     schedule=schedule,
@@ -325,6 +372,14 @@ class LocalSwarm:
                     any(m["state"] == "started" for m in roster["members"]) and not retry_unknown
                 )
                 ordinals = [m["ordinal"] for m in selected]
+                routes = []
+                if manifest["version"] == 2:
+                    expected = [MemberRoute(**m["requested_route"]) for m in selected]
+                    routes = await asyncio.to_thread(
+                        self._resolve_routes, [r.grant for r in expected], budget_id
+                    )
+                    if routes != expected:
+                        raise ValueError("The original configured route now resolves to a different provider")
                 items = [m["item"] for m in selected]
                 prompts = [manifest["prompt_template"].replace(ITEM, item) for item in items]
                 receipt.tail = roster["through_seq"]
@@ -356,6 +411,7 @@ class LocalSwarm:
                     deadline=deadline,
                     controls=controls,
                     history=manifest.get("fork"),
+                    routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,
                 )
@@ -384,6 +440,7 @@ class LocalSwarm:
         controls: bool,
         prior_stops: bool = False,
         has_unknown: bool = False,
+        routes: list[MemberRoute] | None = None,
         schedule: bool = False,
         history: dict[str, Any] | None = None,
         budget_id: str | None = None,
@@ -432,6 +489,7 @@ class LocalSwarm:
                     **({"requested_stops": requested_stops} if controls else {}),
                     scoped=scoped,
                     **({"request_schedules": schedules} if schedules else {}),
+                    **({"member_routes": routes} if routes else {}),
                     **({"spend_guards": guards} if guards else {}),
                     **({"history": history} if history else {}),
                 ),
@@ -447,7 +505,10 @@ class LocalSwarm:
                 "completed" if result["ok"] else "partial" if result.get("members") else "failed"
             )
             for member in result.get("members", []):
-                ordinal = ordinals[member["ordinal"] - 1]
+                position = member["ordinal"] - 1
+                ordinal = ordinals[position]
+                if routes:
+                    member["requested_route"] = routes[position].record()
                 member.update(ordinal=ordinal, id=f"{receipt.id}/{ordinal}")
             if budget_id:
                 result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
