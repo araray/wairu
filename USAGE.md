@@ -80,6 +80,36 @@ Each step receives the permitted tools until the round limit. The last model req
 receives the remaining evidence for its answer. A failed verifier appears as
 `ok: false` in headless JSON. The default profile remains `legacy`.
 
+#### Recover a headless coding turn
+
+Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,
+model steps, approvals and tool results locally. Wairu prints the turn ID to stderr
+before the first model request. From the same working directory, you can inspect
+progress in another terminal or continue after a process crash.
+
+```bash
+wairu -p "Fix the failing test and run it" --record-turn --allowed-tools patch_file,run_command
+wairu turn list
+wairu turn show TURN_ID
+wairu --resume-turn TURN_ID --allowed-tools patch_file,run_command --output-format json
+```
+
+Supply the original provider, model and approval settings when resuming. Wairu checks
+the effective tool policy, prompt, catalog and saved llmcore history. A settled call
+keeps its result. If an approved built-in file edit has started and the file matches
+its expected post-image, feedback includes `recovery: post_image_observed`. This
+describes the bytes Wairu found on restart. A changed file, a command without a result,
+or a model request without a response receipt stops recovery with a nonzero exit.
+Inspect `last_recovery_block` with `turn show`. Resuming a closed turn prints the
+saved answer, including the original token and tool summaries.
+
+The private SQLite journal lives under `~/.local/share/wairu/journal`. The llmcore
+session store must also persist the conversation across processes. Use
+`wairu turn show TURN_ID --events` to read the complete local event payloads,
+including prompts and tool output. The metadata trace has separate content controls.
+
+#### Local review workers
+
 In `wairu run --engine lite`, enter `/swarm on`, then ask for an independent
 review of two or more named modules. Wairu advertises `agent_swarm` for this
 session. The submitted batch goes through the parent approval policy. Each worker
@@ -110,8 +140,18 @@ Completed members keep their results. The roster retains the previous generation
 If the host died after a member started, that attempt may already have incurred
 provider charges. To authorize another attempt for it, use
 `/swarm resume BATCH_ID --retry-unknown`. Only one local coordinator can own
-the batch. Forking the parent conversation and resuming a child's exact model
-history are separate features still in development.
+the batch.
+
+To let a review reuse the completed conversation, use `/swarm on --fork` in the
+lite REPL and ask Wairu to fork the parent history for the batch. Each approved
+`agent_swarm` call with `fork=true` freezes the history from before the dispatching
+turn. Workers share that starting point and inherit the requested route. Each gets
+its own llmcore session, worker instruction and read-only tool catalog. The batch
+roster reports the snapshot ID, message count, route and content digest.
+Re-enable `/swarm on --fork` before resuming a forked batch. Eligible workers retry
+from the pinned parent snapshot. Their earlier failed attempts remain in the roster.
+This option requires persisted llmcore history and a build supporting
+`fork_session(system_message=...)`.
 
 ### File revision checks
 
