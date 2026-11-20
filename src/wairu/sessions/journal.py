@@ -1,0 +1,156 @@
+"""Local SQLite event streams with ordered, idempotent command receipts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_VERSION = 1
+
+
+class JournalConflict(ValueError):
+    """The command ID has a different meaning or the stream changed."""
+
+
+class SessionJournal:
+    """Private local journal. Opening a reader never creates a database."""
+
+    def __init__(self, directory: Path) -> None:
+        self.path = directory / "sessions.sqlite3"
+
+    @contextmanager
+    def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        if write:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.close(fd)
+        elif not self.path.is_file():
+            raise FileNotFoundError("No local session journal")
+        uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, _VERSION):
+                raise ValueError("Unsupported Wairu journal version")
+            if write:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                if version == 0:
+                    db.execute("""CREATE TABLE IF NOT EXISTS streams (
+                        id TEXT PRIMARY KEY, workspace TEXT NOT NULL, parent TEXT NOT NULL,
+                        category TEXT NOT NULL, created TEXT NOT NULL, tail INTEGER NOT NULL
+                    )""")
+                    db.execute("""CREATE INDEX IF NOT EXISTS streams_by_workspace
+                        ON streams(workspace, category, created DESC, id)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS events (
+                        stream TEXT NOT NULL REFERENCES streams(id), seq INTEGER NOT NULL,
+                        command TEXT NOT NULL, digest TEXT NOT NULL, kind TEXT NOT NULL,
+                        at TEXT NOT NULL, body TEXT NOT NULL,
+                        PRIMARY KEY(stream, seq), UNIQUE(stream, command)
+                    )""")
+                    db.execute(f"PRAGMA user_version={_VERSION}")
+            elif version == 0:
+                raise ValueError("Uninitialized Wairu journal")
+            yield db
+            if write:
+                db.commit()
+
+    def append(
+        self,
+        *,
+        stream: str,
+        workspace: str,
+        parent: str,
+        category: str,
+        expected_tail: int,
+        command: str,
+        kind: str,
+        body: dict[str, Any],
+    ) -> int:
+        """Atomically admit, fence and persist a command or return its original sequence."""
+        payload = json.dumps(
+            body, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+        )
+        digest = hashlib.sha256((kind + "\0" + payload).encode()).hexdigest()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect(write=True) as db:
+            row = db.execute("SELECT * FROM streams WHERE id=?", (stream,)).fetchone()
+            if row is None:
+                if expected_tail != 0:
+                    raise JournalConflict("Unknown stream at the expected revision")
+                db.execute(
+                    "INSERT INTO streams VALUES (?, ?, ?, ?, ?, 0)",
+                    (stream, workspace, parent, category, now),
+                )
+                tail = 0
+            else:
+                if (row["workspace"], row["parent"], row["category"]) != (
+                    workspace,
+                    parent,
+                    category,
+                ):
+                    raise JournalConflict("Stream outside the requested scope")
+                tail = row["tail"]
+                receipt = db.execute(
+                    "SELECT seq, digest FROM events WHERE stream=? AND command=?", (stream, command)
+                ).fetchone()
+                if receipt:
+                    if receipt["digest"] != digest:
+                        raise JournalConflict("Command ID already used for a different event")
+                    return receipt["seq"]
+            if tail != expected_tail:
+                raise JournalConflict("Stale journal revision")
+            seq = tail + 1
+            db.execute(
+                "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (stream, seq, command, digest, kind, now, payload),
+            )
+            db.execute("UPDATE streams SET tail=? WHERE id=?", (seq, stream))
+            return seq
+
+    def streams(self, workspace: str, category: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 500:
+            raise ValueError("Limit must be between 1 and 500")
+        with self._connect() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT id, parent, created, tail FROM streams WHERE workspace=? AND category=? "
+                    "ORDER BY created DESC, id LIMIT ?",
+                    (workspace, category, limit),
+                )
+            ]
+
+    def events(
+        self, workspace: str, category: str, stream: str, *, after: int = 0, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        if after < 0 or not 1 <= limit <= 500:
+            raise ValueError("Invalid journal cursor or page size")
+        with self._connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
+                (workspace, category, stream),
+            ).fetchone():
+                raise ValueError("Unknown stream in this workspace")
+            return [
+                {
+                    "seq": row["seq"],
+                    "at": row["at"],
+                    "kind": row["kind"],
+                    "body": json.loads(row["body"]),
+                }
+                for row in db.execute(
+                    "SELECT seq, at, kind, body FROM events WHERE stream=? AND seq>? "
+                    "ORDER BY seq LIMIT ?",
+                    (stream, after, limit),
+                )
+            ]

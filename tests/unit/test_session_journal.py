@@ -1,0 +1,79 @@
+"""Cross-process tail fencing, duplicate admission and read-only inspection."""
+
+import multiprocessing
+import os
+
+import pytest
+
+from wairu.sessions.journal import JournalConflict, SessionJournal
+
+
+def append(journal, **updates):
+    fields = dict(
+        stream="batch",
+        workspace="repo",
+        parent="parent",
+        category="swarm",
+        expected_tail=0,
+        command="submit",
+        kind="opened",
+        body={"items": ["a", "b"]},
+    )
+    return journal.append(**(fields | updates))
+
+
+def contender(directory, ordinal, ready, start, results):
+    journal = SessionJournal(directory)
+    ready.put(ordinal)
+    start.wait(10)
+    try:
+        append(
+            journal, expected_tail=1, command=str(ordinal), kind="claim", body={"ordinal": ordinal}
+        )
+    except JournalConflict:
+        results.put("conflict")
+    else:
+        results.put("committed")
+
+
+def test_first_reader_is_inert_and_duplicate_commands_return_original_receipt(tmp_path):
+    journal = SessionJournal(tmp_path / "private")
+    with pytest.raises(FileNotFoundError):
+        journal.streams("repo", "swarm")
+    assert not journal.path.parent.exists()
+    assert append(journal) == 1
+    assert append(journal, expected_tail=99) == 1
+    with pytest.raises(JournalConflict):
+        append(journal, body={"items": []})
+    with pytest.raises(JournalConflict):
+        append(journal, workspace="elsewhere")
+    assert journal.streams("elsewhere", "swarm") == []
+    with pytest.raises(ValueError, match="Unknown stream"):
+        journal.events("elsewhere", "swarm", "batch")
+    assert journal.events("repo", "swarm", "batch", after=1) == []
+    if os.name == "posix":
+        assert journal.path.stat().st_mode & 0o077 == 0
+
+
+def test_two_processes_cannot_advance_the_same_revision(tmp_path):
+    journal = SessionJournal(tmp_path)
+    append(journal)
+    context = multiprocessing.get_context("spawn")
+    ready, start, results = context.Queue(), context.Event(), context.Queue()
+    children = [
+        context.Process(target=contender, args=(tmp_path, i, ready, start, results)) for i in (1, 2)
+    ]
+    for child in children:
+        child.start()
+    try:
+        assert {ready.get(timeout=15) for _ in children} == {1, 2}
+        start.set()
+        assert {results.get(timeout=15) for _ in children} == {"committed", "conflict"}
+    finally:
+        for child in children:
+            child.join(5)
+            if child.is_alive():
+                child.kill()
+                child.join()
+    rows = SessionJournal(tmp_path).events("repo", "swarm", "batch")
+    assert [row["seq"] for row in rows] == [1, 2]
