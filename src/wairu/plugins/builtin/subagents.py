@@ -338,7 +338,15 @@ class SubagentsPlugin(WairuPlugin):
             target = preview(f"{instance}:{model}#{instance}", guarded_output_tokens=output_limit)
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
-        return MemberRoute(grant, target.provider)
+        from llmcore.usage import ChatUsage
+        instance = target.instance if hasattr(ChatUsage, "configured_instance") else None
+        return MemberRoute(grant, target.provider, instance)
+
+    def supports_pinned_forks(self) -> bool:
+        from llmcore.usage import ChatUsage
+        return hasattr(ChatUsage, "configured_instance") and callable(
+            getattr(self._llmcore, "preview_chat_target", None)
+        )
 
     def supports_request_scheduling(self) -> bool:
         import inspect

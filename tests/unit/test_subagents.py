@@ -577,7 +577,9 @@ class TestSubagentsPlugin:
         assert result["ok"] is False
 
 
-@pytest.mark.parametrize("response", ["matching", "wrong", "missing", "malformed"])
+@pytest.mark.parametrize(
+    "response", ["matching", "wrong", "missing", "malformed", "wrong-instance"]
+)
 async def test_pinned_worker_verifies_each_completion_before_executing_its_tools(response):
     from unittest.mock import AsyncMock
     from types import SimpleNamespace
@@ -591,21 +593,40 @@ async def test_pinned_worker_verifies_each_completion_before_executing_its_tools
             text = await super().chat(**kwargs)
             if response == "malformed":
                 return text
-            provider = {"matching": "adapter", "wrong": "another", "missing": None}[response]
-            return text, SimpleNamespace(provider=provider, model="lab/review:1", reported_model="build-17")
+            provider = {
+                "matching": "adapter",
+                "wrong": "another",
+                "missing": None,
+                "wrong-instance": "adapter",
+            }[response]
+            return text, SimpleNamespace(
+                provider=provider,
+                model="lab/review:1",
+                reported_model="build-17",
+                configured_instance="other" if response == "wrong-instance" else "private",
+            )
 
         async def chat(self, **kwargs):
             pytest.fail("Retried using an unpinned chat method")
 
     client = Pinned(tool_to_call="inspect")
     read = AsyncMock(return_value={"ok": True})
-    runner = SubagentRunner(client, parent_session_id="parent", tool_entries=_entries(_mk_tool("inspect", handler=read)),
-                            member_route=MemberRoute("private/lab/review:1", "adapter"))
+    runner = SubagentRunner(
+        client,
+        parent_session_id="parent",
+        tool_entries=_entries(_mk_tool("inspect", handler=read)),
+        member_route=MemberRoute("private/lab/review:1", "adapter", "private"),
+    )
     result = await runner.run("Inspect workspace")
     if response == "matching":
         assert result.ok and client.chat_count == 2
         read.assert_awaited_once()
-        assert result.last_service == {"provider": "adapter", "model": "lab/review:1", "reported_model": "build-17"}
+        assert result.last_service == {
+            "provider": "adapter",
+            "model": "lab/review:1",
+            "reported_model": "build-17",
+            "configured_instance": "private",
+        }
     else:
         assert not result.ok and client.chat_count == 1 and not result.tools_used
         read.assert_not_awaited()

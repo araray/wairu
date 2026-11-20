@@ -160,7 +160,9 @@ class LocalSwarm:
             for member in pending[:5]:
                 item = repr(member["item"])
                 preview = item if len(item) <= 65 else item[:64] + "…"
-                lines.append(f"Member {member['ordinal']} · {member['state']} · {preview}")
+                grant = member.get("requested_route", {}).get("grant")
+                detail = f" · {grant}" if grant else ""
+                lines.append(f"Member {member['ordinal']} · {member['state']}{detail} · {preview}")
             if len(pending) > 5:
                 lines.append(
                     f"See all {len(pending)} pending members with wairu swarm status {receipt.id}."
@@ -208,6 +210,7 @@ class LocalSwarm:
         """Capture the cursor before the parent model can append the swarm request itself."""
         self._history = None
         if self.enabled and self.allow_fork:
+            self.dispatcher.last_service = None
             try:
                 self._history = await self.plugin.capture_parent_history(provider, model)
             except Exception as exc:
@@ -228,9 +231,11 @@ class LocalSwarm:
             return "A swarm is already running in this session."
         return None
 
-    def _resolve_routes(self, choices: list, budget_id: str | None) -> list[MemberRoute]:
+    def _resolve_routes(
+        self, choices: list, budget_id: str | None, *, inherited: bool = False
+    ) -> list[MemberRoute]:
         for grant in choices:
-            if not isinstance(grant, str) or grant not in self.route_grants:
+            if not isinstance(grant, str) or (not inherited and grant not in self.route_grants):
                 raise ValueError(f"Swarm route is not granted: {grant!r}")
         limit = None
         if budget_id:
@@ -269,7 +274,20 @@ class LocalSwarm:
         self._running = True
         try:
             try:
-                routes = await asyncio.to_thread(self._resolve_routes, choices, budget_id) if choices else []
+                routes = []
+                if fork and self.plugin.supports_pinned_forks():
+                    service = self.dispatcher.last_service or {}
+                    instance, model_id = service.get("configured_instance"), service.get("model")
+                    if not instance or not model_id:
+                        raise ValueError("Cannot fork without the parent call's configured serving instance")
+                    routes = await asyncio.to_thread(
+                        self._resolve_routes, [f"{instance}/{model_id}"] * len(items), budget_id,
+                        inherited=True,
+                    )
+                    if routes[0].provider != service.get("provider") or routes[0].instance != instance:
+                        raise ValueError("Parent route changed before fork admission")
+                elif choices:
+                    routes = await asyncio.to_thread(self._resolve_routes, choices, budget_id)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             receipt = SwarmReceipts(
@@ -282,6 +300,8 @@ class LocalSwarm:
                 if fork:
                     try:
                         history = await self.plugin.freeze_parent_history(self._history, receipt.id)
+                        if routes:
+                            history.update(provider=routes[0].provider, model=routes[0].model, instance=routes[0].instance)
                     except Exception as exc:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
                 deadline = time.time() + GENERATION_SECONDS
@@ -395,9 +415,13 @@ class LocalSwarm:
                 if manifest["version"] == 2:
                     expected = [MemberRoute(**m["requested_route"]) for m in selected]
                     routes = await asyncio.to_thread(
-                        self._resolve_routes, [r.grant for r in expected], budget_id
+                        self._resolve_routes, [r.grant for r in expected], budget_id,
+                        inherited=bool(manifest.get("fork")),
                     )
-                    if routes != expected:
+                    if any(
+                        r.provider != old.provider or (old.instance and old.instance != r.instance)
+                        for r, old in zip(routes, expected, strict=True)
+                    ):
                         raise ValueError("The original configured route now resolves to a different provider")
                 items = [m["item"] for m in selected]
                 prompts = [manifest["prompt_template"].replace(ITEM, item) for item in items]

@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 
 class RouteEvidenceError(ValueError):
@@ -24,11 +24,15 @@ def split_route(grant: str) -> tuple[str, str]:
 class MemberRoute:
     grant: str
     provider: str  # Adapter identity used in the producer's usage envelope.
+    instance: str | None = None
 
     def __post_init__(self):
         split_route(self.grant)
         if not isinstance(self.provider, str) or not self.provider.strip():
             raise ValueError("Missing swarm route provider identity")
+        if self.instance is not None:
+            if not isinstance(self.instance, str) or not re.fullmatch(r"[\w.-]+", self.instance):
+                raise ValueError("Invalid configured swarm instance")
 
     @property
     def model(self) -> str:
@@ -37,10 +41,14 @@ class MemberRoute:
     @property
     def target(self) -> str:
         instance, model = split_route(self.grant)
-        return f"{instance}:{model}#{instance}"
+        return f"{instance}:{model}#{self.instance or instance}"
 
     def record(self) -> dict[str, str]:
-        return asdict(self)
+        return {
+            "grant": self.grant,
+            "provider": self.provider,
+            **({"instance": self.instance} if self.instance else {}),
+        }
 
 
 def manifest_routes(opened: dict) -> list[MemberRoute]:
@@ -51,13 +59,32 @@ def manifest_routes(opened: dict) -> list[MemberRoute]:
         return []
     records = opened.get("member_routes")
     if (
-        version != 2 or opened.get("fork") or not isinstance(records, list)
-        or len(records) != len(opened["items"]) or not records
+        version != 2
+        or not isinstance(records, list)
+        or not isinstance(opened.get("items"), list)
+        or len(records) != len(opened["items"])
+        or not records
     ):
         raise ValueError("Invalid swarm route manifest")
-    if any(not isinstance(record, dict) or set(record) != {"grant", "provider"} for record in records):
+    if any(
+        not isinstance(record, dict)
+        or set(record) not in ({"grant", "provider"}, {"grant", "provider", "instance"})
+        for record in records
+    ):
         raise ValueError("Invalid swarm member route record")
-    return [MemberRoute(**record) for record in records]
+    routes = [MemberRoute(**record) for record in records]
+    if "fork" in opened:
+        history = opened["fork"]
+        first = routes[0]
+        if not isinstance(history, dict) or not first.instance or any(r != first for r in routes):
+            raise ValueError("Invalid inherited swarm route")
+        if (history.get("instance"), history.get("provider"), history.get("model")) != (
+            first.instance,
+            first.provider,
+            first.model,
+        ):
+            raise ValueError("Forked worker route differs from its admitted parent")
+    return routes
 
 
 class RoutedWorkerSlots:
@@ -65,7 +92,7 @@ class RoutedWorkerSlots:
 
     def __init__(self, routes: list[MemberRoute], limit: int):
         self.limit = limit
-        self.pending = {i: (r.provider, r.model) for i, r in enumerate(routes, 1)}
+        self.pending = {i: (r.instance or r.provider, r.model) for i, r in enumerate(routes, 1)}
         self.active = Counter()
         self.changed = asyncio.Condition()
 

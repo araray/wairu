@@ -41,6 +41,8 @@ def _summary(record: dict) -> str:
     lines = []
     if service := result.get("last_service"):
         lines.append(f"Last service {service.get('provider') or '?'}/{service.get('model') or '?'}")
+        if (instance := service.get("configured_instance")) and instance != service.get("provider"):
+            lines.append(f"Configured instance {instance}")
         if reported := service.get("reported_model"):
             lines.append(f"Provider reported {reported}")
     lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)

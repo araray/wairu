@@ -1,7 +1,9 @@
 """Fork two workers through the REPL, the production llmcore facade and local session storage."""
 
+import copy
 import inspect
 import json
+from functools import wraps
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,9 +20,9 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-@pytest.mark.parametrize("retry_failed", [False, True])
+@pytest.mark.parametrize(("retry_failed", "routed"), [(False, False), (True, False), (True, True)])
 async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools(
-    tmp_path, monkeypatch, retry_failed
+    tmp_path, monkeypatch, retry_failed, routed
 ):
     from llmcore.api import LLMCore
     from llmcore.providers.base import BaseProvider
@@ -28,6 +30,10 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
 
     if "system_message" not in inspect.signature(LLMCore.fork_session).parameters:
         pytest.skip("requires llmcore with history-only forks")
+
+    from llmcore.usage import ChatUsage
+    if routed and not hasattr(ChatUsage, "configured_instance"):
+        pytest.skip("requires llmcore configured serving-instance receipts")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -111,6 +117,12 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
 
     def register(manager):
         manager._providers["fixture"] = provider
+        if routed:
+            # Both configurations expose the same adapter name. Only the routed one
+            # may receive the parent conversation or its forks.
+            other = copy.deepcopy(provider)
+            other.chat_completion.side_effect = AssertionError("wrong configured instance")
+            manager._providers.update(fixture=other, routed=provider)
         manager._default_provider_name = "fixture"
 
     monkeypatch.setattr(ProviderManager, "_load_configured_providers", register)
@@ -120,7 +132,21 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
         '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
         f"path={json.dumps(str(tmp_path / 'sessions'))}\n[embedding]\nenabled=false\n"
     )
+    if routed:
+        with config.open("a") as stream:
+            stream.write('[routing]\nenabled=true\ndefault_pool="parent"\n'
+                         '[routing.pools.parent]\ntargets=["fixture:review#routed"]\n')
     client = await _create_llmcore(config, "fixture", "review")
+    calls = []
+    original = client.chat_with_usage
+
+    @wraps(original)
+    async def metered(message, **kwargs):
+        if "reference material from your parent" in message:
+            calls.append(kwargs.get("target"))
+        return await original(message, **kwargs)
+
+    monkeypatch.setattr(client, "chat_with_usage", metered)
     try:
         files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
         await files.initialize()
@@ -169,6 +195,11 @@ async def test_forked_workers_share_closed_parent_pairs_and_keep_their_own_tools
         assert roster["state"] == "completed"
         pin = roster["fork"]
         assert (pin["provider"], pin["model"]) == ("fixture", "review")
+        if hasattr(ChatUsage, "configured_instance"):
+            instance = "routed" if routed else "fixture"
+            assert pin["instance"] == instance
+            assert calls == [f"{instance}:review#{instance}"] * (2 + int(retry_failed))
+            assert all(m["result"]["last_service"]["configured_instance"] == instance for m in roster["members"])
         children = [m["result"]["session_id"] for m in roster["members"]]
         assert len({*children, pin["session_id"], "parent"}) == 4
         snapshot = await client.get_session(pin["session_id"])

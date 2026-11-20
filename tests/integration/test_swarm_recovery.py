@@ -257,7 +257,9 @@ async def test_old_generation_stop_committed_during_resume_fences_first_send(tmp
     assert roster["members"][1]["state"] == "completed"
 
 
-async def test_selected_retry_is_atomic_generation_fenced_and_preserves_skipped_work(tmp_path, monkeypatch):
+async def test_selected_retry_is_atomic_generation_fenced_and_preserves_skipped_work(
+    tmp_path, monkeypatch
+):
     from wairu.sessions.swarm_receipts import SwarmReceipts
     from wairu.subagents import SubagentResult
 
@@ -265,28 +267,53 @@ async def test_selected_retry_is_atomic_generation_fenced_and_preserves_skipped_
     swarm = await make_swarm(tmp_path)
     receipt = SwarmReceipts(swarm.journal, str(tmp_path), "parent")
     _, policy = swarm.plugin.review_scope()
-    await receipt.record("open", "batch.opened", {
-        "version": 1, "items": ["alpha", "beta", "gamma", "delta", "epsilon"],
-        "prompt_template": "Review {{item}}", "description": "recover", "session_id": "parent",
-        "policy": policy, "member_control": 1,
-    })
+    await receipt.record(
+        "open",
+        "batch.opened",
+        {
+            "version": 1,
+            "items": ["alpha", "beta", "gamma", "delta", "epsilon"],
+            "prompt_template": "Review {{item}}",
+            "description": "recover",
+            "session_id": "parent",
+            "policy": policy,
+            "member_control": 1,
+        },
+    )
     await receipt.member_event(1, SubagentResult(ok=True))
     await receipt.member_event(2, SubagentResult(error="failed"))
     await receipt.member_event(3, None)
     await receipt.member_event(5, SubagentResult(cancelled=True))
     await receipt.record("close", "batch.closed", {"state": "partial"})
     commands = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
-    for args in ("--member 4 --member 1", "--member 4 --member 6", "--member 3", "--member 5 --retry-unknown",
-                 "--member 4 --member 4", "--member 4 --generation 2", "--member", "--generation -1"):
+    for args in (
+        "--member 4 --member 1",
+        "--member 4 --member 6",
+        "--member 3",
+        "--member 5 --retry-unknown",
+        "--member 4 --member 4",
+        "--member 4 --generation 2",
+        "--member",
+        "--generation -1",
+    ):
         await commands.handle(f"/swarm resume {receipt.id} {args}")
         assert read_swarm(swarm.journal, str(tmp_path), receipt.id)["generation"] == 1
         assert not (tmp_path / "invocations").exists()
     await commands.handle(f"/swarm resume {receipt.id} --member 4 --generation 1 --member 2")
     roster = read_swarm(swarm.journal, str(tmp_path), receipt.id)
     assert roster["state"] == "partial" and roster["generation"] == 2
-    assert [m["state"] for m in roster["members"]] == ["completed", "completed", "started", "completed", "cancelled"]
+    assert [m["state"] for m in roster["members"]] == [
+        "completed",
+        "completed",
+        "started",
+        "completed",
+        "cancelled",
+    ]
     assert (tmp_path / "invocations").read_text().splitlines() == ["beta", "delta"]
-    assert "Stale" in (await swarm.resume(receipt.id, members=[3], generation=1, retry_unknown=True))["error"]
+    assert (
+        "Stale"
+        in (await swarm.resume(receipt.id, members=[3], generation=1, retry_unknown=True))["error"]
+    )
     recovered = await swarm.resume(receipt.id, members=[3], generation=2, retry_unknown=True)
     assert recovered["prior_member_stops"] and [m["ordinal"] for m in recovered["members"]] == [3]
     assert (tmp_path / "invocations").read_text().splitlines() == ["beta", "delta", "gamma"]

@@ -2244,6 +2244,7 @@ class ToolDispatcher:
 
     async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
         self._last_response_streamed = False
+        self.last_service = None
         route = self._member_route
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
@@ -2261,12 +2262,10 @@ class ToolDispatcher:
             text, usage = result
             self._record_usage(usage)
             if route:
-                self.last_service = {
-                    key: value for key in ("provider", "model", "reported_model")
-                    if isinstance(value := getattr(usage, key, None), str) and value
-                }
-                if (self.last_service.get("provider"), self.last_service.get("model")) != (
-                    route.provider, route.model
+                service = self.last_service or {}
+                if (
+                    (service.get("provider"), service.get("model")) != (route.provider, route.model)
+                    or (route.instance and service.get("configured_instance") != route.instance)
                 ):
                     raise RouteEvidenceError("Completion did not confirm the pinned route")
             return text
@@ -2332,6 +2331,10 @@ class ToolDispatcher:
         ``ContextPreparationDetails`` both work.  All-``None`` counts record
         as an unmetered call.
         """
+        self.last_service = {
+            key: value for key in ("provider", "model", "reported_model", "configured_instance")
+            if isinstance(value := getattr(usage, key, None), str) and value
+        }
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
         if self._recorder is not None:

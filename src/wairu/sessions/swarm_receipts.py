@@ -45,8 +45,9 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
         for i, item in enumerate(opened["items"], 1)
     ]
-    for member, route in zip(members, routes):
-        member["requested_route"] = route.record()
+    if routes:
+        for member, route in zip(members, routes, strict=True):
+            member["requested_route"] = route.record()
     state = "open"
     generation = 1
     controls = opened.get("member_control")
