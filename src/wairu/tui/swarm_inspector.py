@@ -208,6 +208,10 @@ class SwarmInspector(AgentTaskActionService):
                     (
                         f"Member {ordinal} · generation {attempt} · {display}",
                         f"Requested {member['requested_route']['grant']}" if "requested_route" in member else "",
+                        f"Agent {member['agent_id']}" if member.get("source_id") else "",
+                        (f"Continues {member['source_id']} · generation {member['source_generation']}"
+                         if member.get("source_id") else ""),
+                        f"Continued in {member['continued_as']}" if member.get("continued_as") else "",
                         routes.get(ordinal),
                         member["item"][:1400],
                         _summary(member),

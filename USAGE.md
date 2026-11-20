@@ -136,7 +136,7 @@ Each member keeps its batch ID and ordinal. A `started` member has no committed 
 yet. A batch can remain `open` after a host crash. Inspection reads its receipts
 without launching any work or contacting a model.
 
-To continue in the original parent session and working directory, enter `/swarm on`
+To retry the original assignment in its parent session and working directory, enter `/swarm on`
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
 and failed members under the original reader, route and budget settings.
 Completed members keep their results. The roster retains the previous generation.
@@ -154,6 +154,42 @@ Wairu checks every selection before starting the next generation. A stale genera
 completed member or ineligible entry rejects the whole request. Previous summaries
 and unselected work keep their original positions. Add `--retry-unknown` only when you
 intend to send a selected member whose previous dispatch has no confirmed result.
+
+### Give a previous reviewer a new assignment
+
+In the same lite parent session, enable `/swarm on` and ask Wairu to follow up
+with a named reviewer. Copy its `agent_id` from `wairu swarm status BATCH_ID`.
+For example, ask the reviewer who checked the parser to explain an edge case
+and ask a fresh reviewer to inspect the formatter. The approval screen shows
+the two assignments in one `agent_swarm` call. Replace the example ID with
+the ID in your roster.
+
+```json
+{
+  "description": "Check the parser finding and review the formatter",
+  "resume_agent_ids": {
+    "0123456789abcdef0123456789abcdef/1": "Which inputs reproduce the parser finding?"
+  },
+  "prompt_template": "Review {{item}} for formatting regressions",
+  "items": ["src/formatter.py"]
+}
+```
+
+The follow-up reviewer sees its own saved messages and file-tool results, on
+the configured instance that served its last answer. The fresh reviewer starts
+with its own empty conversation. For a follow-up alone, omit `prompt_template`
+and `items`. The combined limit is 128. Results list follow-ups in submission
+order, then fresh items in their listed order.
+
+Restore the original route grant for a worker with an explicit model, the
+original budget for a budgeted worker and `--fork` for a worker that inherited
+parent history. Each continuation checks the parent session and reader policy.
+The stable `agent_id` follows later work. Each roster entry also has its own
+`id`, with `source_id` and `continued_as` linking adjacent batches. A selected
+member must have a settled result and a verifiable saved conversation. A worker
+interrupted during a follow-up can be retried from the new batch with
+`/swarm resume BATCH_ID --retry-unknown`. Wairu reuses the admitted instruction
+and prefix. The earlier uncertain charge stays visible.
 
 ### Choose different models for review workers
 

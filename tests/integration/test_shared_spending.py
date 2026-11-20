@@ -76,7 +76,13 @@ def routes(tmp_path, monkeypatch, request):
                     }
                 },
             )
-        if text.startswith("{"):
+        if text.startswith("Delegate "):
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "reviews", "type": "function", "function": {
+                    "name": "agent_swarm", "arguments": text.removeprefix("Delegate ")
+                }
+            }]}
+        elif text.startswith("{"):
             if "unmetered ballot" in text and model == "kimi-fixture":
                 usage = None
             message["content"] = json.dumps(
@@ -358,13 +364,13 @@ def test_uncertain_counts_stay_unknown_in_the_published_vote(routes):
         }
 
 
-async def make_guarded_swarm(config, client, journal, budget, parent, provider, max_parallel=1):
+async def make_guarded_swarm(config, client, journal, budget, parent, provider, max_parallel=1, approval_callback=None):
     files = FilesPlugin({"allowed_dirs": [str(config.parent)]})
     await files.initialize()
     plugin = SubagentsPlugin({"max_parallel": max_parallel})
     await plugin.initialize()
     plugin.set_llmcore(client)
-    dispatcher = ToolDispatcher(client, parent, tools=files.get_tools())
+    dispatcher = ToolDispatcher(client, parent, tools=files.get_tools(), approval_callback=approval_callback)
     plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=provider + "-fixture")
     result = LocalSwarm(dispatcher, plugin, journal=journal)
     result.set_enabled(True, budget_id=budget)
@@ -732,7 +738,9 @@ async def test_pinned_review_with_native_tool_feedback_bypasses_the_default_pool
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_reopen(pinned_routes, monkeypatch):
+async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_reopen(
+    pinned_routes, monkeypatch
+):
     from unittest.mock import AsyncMock
     from llmcore.memory.manager import MemoryManager
     from llmcore.providers.kimi_provider import KimiProvider
@@ -743,54 +751,175 @@ async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_
     monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     try:
-        swarm = await make_guarded_swarm(config, client, default_journal(), None, "parent", "deepseek")
+        swarm = await make_guarded_swarm(
+            config, client, default_journal(), None, "parent", "deepseek"
+        )
         swarm.set_enabled(True, routes=[KIMI])
-        original = await swarm.run("files", "Inspect {{item}}", ["request a file", "unrelated"], model=KIMI)
+        original = await swarm.run(
+            "files", "Inspect {{item}}", ["request a file", "unrelated"], model=KIMI
+        )
         assert original["ok"], original
         worker = original["members"][0]
         assert worker["transcript"]["messages"] >= 4
         before = await client.get_session(worker["session_id"])
+        (old_instruction,) = [m.content for m in before.messages if m.role == "system"]
         root_id = worker["agent_id"]
     finally:
         await client.close()
 
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     try:
-        swarm = await make_guarded_swarm(config, client, default_journal(), None, "parent", "deepseek")
-        mixed = dict(description="review again", items=["fresh peer"], prompt_template="Inspect {{item}}",
-                     resume_agent_ids={root_id: "Explain the earlier evidence"})
+        approve = AsyncMock(return_value=True)
+        swarm = await make_guarded_swarm(
+            config, client, default_journal(), None, "parent", "deepseek", approval_callback=approve
+        )
+        swarm.dispatcher.add_source(swarm)
+        # A new Grimoire render belongs to new workers. The continuing role was sealed earlier.
+        monkeypatch.setattr(
+            "wairu.subagents.subagent_system_prompt", lambda: "New review role for fresh workers"
+        )
+        mixed = dict(
+            description="review again",
+            items=["fresh peer"],
+            prompt_template="Inspect {{item}}",
+            resume_agent_ids={root_id: "Explain the earlier evidence"},
+        )
         old_count = len(sends)
         denied = await swarm.execute("agent_swarm", mixed)
         assert not denied["ok"] and "not granted" in denied["error"]
         swarm.set_enabled(True, routes=[KIMI])
         for illegal in [
             {**mixed, "fork": True},
-            {**mixed, "resume_agent_ids": {root_id: "valid", "0"*32 + "/1": "missing"}},
+            {**mixed, "resume_agent_ids": {root_id: "valid", "0" * 32 + "/1": "missing"}},
             {**mixed, "items": list(map(str, range(128)))},
             {"description": "continue", "model": KIMI, "resume_agent_ids": {root_id: "again"}},
         ]:
             assert not (await swarm.execute("agent_swarm", illegal))["ok"]
         assert len(sends) == old_count
         assert len(default_journal().streams(str(config.parent), "swarm")) == 1
-        joined = await swarm.execute("agent_swarm", mixed)
+        turn = await swarm.dispatcher.run_turn("Delegate " + json.dumps(mixed), "Parent role")
+        approve.assert_awaited_once()
+        joined = turn.tools_executed[0]["result"]
         assert joined["ok"], joined
         old, fresh = joined["members"]
-        assert (old["ordinal"], old["item"], old["agent_id"], old["source_id"]) == (1, "request a file", root_id, root_id)
+        assert (old["ordinal"], old["item"], old["agent_id"], old["source_id"]) == (
+            1,
+            "request a file",
+            root_id,
+            root_id,
+        )
         assert fresh["ordinal"] == 2 and fresh["agent_id"] == fresh["id"]
         assert old["session_id"] != worker["session_id"]
         assert (await client.get_session(worker["session_id"])).messages == before.messages
-        follow, new = [body for _, body in sends[old_count:]]
+        parent_request, follow, new, parent_feedback = [body for _, body in sends[old_count:]]
+        assert "agent_swarm" in {tool["function"]["name"] for tool in parent_request["tools"]}
+        assert any(m["role"] == "tool" for m in parent_feedback["messages"])
+        assert (
+            next(m["content"] for m in follow["messages"] if m["role"] == "system")
+            == old_instruction
+        )
+        assert (
+            next(m["content"] for m in new["messages"] if m["role"] == "system")
+            == "New review role for fresh workers"
+        )
         assert follow["model"] == "kimi-fixture" and new["model"] == "deepseek-fixture"
-        assert any(m["role"] == "tool" and "evidence_from_first_review = 19" in str(m["content"]) for m in follow["messages"])
+        assert any(
+            m["role"] == "tool" and "evidence_from_first_review = 19" in str(m["content"])
+            for m in follow["messages"]
+        )
         assert "Explain the earlier evidence" in follow["messages"][-1]["content"]
-        assert len(new["messages"]) < len(follow["messages"]) and "evidence_from_first_review" not in json.dumps(new)
-        assert cli(["swarm", "status", original["batch_id"]])["members"][0]["continued_as"] == old["id"]
-        followup = await swarm.execute("agent_swarm", {"description": "closing", "resume_agent_ids": {root_id: "Final check"}})
+        assert len(new["messages"]) < len(
+            follow["messages"]
+        ) and "evidence_from_first_review" not in json.dumps(new)
+        assert (
+            cli(["swarm", "status", original["batch_id"]])["members"][0]["continued_as"]
+            == old["id"]
+        )
+        followup = await swarm.execute(
+            "agent_swarm", {"description": "closing", "resume_agent_ids": {root_id: "Final check"}}
+        )
         assert followup["ok"], followup
-        last, = followup["members"]
+        (last,) = followup["members"]
         assert last["source_id"] == old["id"] and last["agent_id"] == root_id
+        from wairu.cli.commands.council import swarm_evidence
+
+        (evidence,) = swarm_evidence(followup["batch_id"], [1])["members"]
+        assert (evidence["agent_id"], evidence["source_id"], evidence["source_generation"]) == (
+            root_id, old["id"], joined["generation"]
+        )
         assert "Explain the earlier evidence" in json.dumps(sends[-1][1]["messages"])
         stale = await swarm.run("stale", resume_agent_ids={old["id"]: "Go back"})
         assert not stale["ok"] and "stale" in stale["error"]
+        # The normal native decoder must not collapse duplicate ID keys before approval.
+        count = len(sends)
+        raw = '{"description":"bad","resume_agent_ids":{"%s":"one","%s":"two"}}' % (
+            root_id,
+            root_id,
+        )
+        denied = await swarm.dispatcher.run_turn("Delegate " + raw, "Parent role")
+        assert "duplicate" in denied.response_text.lower() and not denied.tools_executed
+        approve.assert_awaited_once()
+        assert len(sends) == count + 1
+        current = await client.get_session(last["session_id"])
+        await client.delete_messages(
+            current.id, [next(m.id for m in current.messages if m.role == "system")]
+        )
+        changed = await swarm.run("changed", resume_agent_ids={root_id: "Continue"})
+        assert not changed["ok"] and "instruction" in changed["error"]
+        assert len(sends) == count + 1
+
+    finally:
+        await client.close()
+
+
+async def test_continued_review_keeps_budget_holds_and_retries_the_sealed_instruction(
+    pinned_routes,
+):
+    config, sends = pinned_routes
+    budget = create("0.0002")
+    journal = default_journal()
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, "owner", "deepseek")
+        origin = await swarm.run("inspect", "Check {{item}}", ["escalate unknown", "peer"])
+        source, sibling = origin["members"]
+        assert not source["ok"] and sibling["ok"] and source["transcript"]["digest"]
+        before = cli(["budget", "show", budget, "--attempts"])
+        assert before["held"] > 0 and len(before["attempts"]) == len(sends) == 2
+        follow = {source["agent_id"]: "First follow-up unknown"}
+        swarm.set_enabled(True)
+        assert "budget" in (await swarm.run("continue", resume_agent_ids=follow))["error"]
+        outsider = await make_guarded_swarm(
+            config, client, journal, budget, "other-parent", "deepseek"
+        )
+        assert "parent" in (await outsider.run("continue", resume_agent_ids=follow))["error"]
+        assert len(sends) == 2
+        swarm.set_enabled(True, budget_id=budget)
+        mixed = await swarm.run(
+            "continue", "Inspect {{item}}", ["independent"], resume_agent_ids=follow
+        )
+        assert [m["ok"] for m in mixed["members"]] == [False, True], mixed
+        assert "No eligible" in (await swarm.resume(origin["batch_id"]))["error"]
+        assert (await swarm.resume(mixed["batch_id"], members=[1], generation=1))["generation"] == 2
+        assert len(sends) == 5
+        history = sends[-1][1]["messages"]
+        assert sum("First follow-up unknown" in str(m["content"]) for m in history) == 1
+        assert sum("Check escalate unknown" in str(m["content"]) for m in history) == 1
+        balance = cli(["budget", "show", budget, "--attempts"])
+        assert len(balance["attempts"]) == 5 and balance["held"] == before["held"] * 3
+        # Remove one earlier message while preserving the final answer. Neither a selected
+        # retry nor a new mixed admission may enter any provider with a different prefix.
+        saved = await client.get_session(source["session_id"])
+        await client.delete_messages(
+            saved.id, [next(m.id for m in saved.messages if m.role == "user")]
+        )
+        assert "prefix" in (await swarm.resume(mixed["batch_id"], members=[1]))["error"]
+        assert read_swarm(journal, str(config.parent), mixed["batch_id"])["generation"] == 2
+        await client.delete_session(sibling["session_id"])
+        missing = await swarm.run(
+            "missing", "Inspect {{item}}", ["new member"], resume_agent_ids={sibling["id"]: "Again"}
+        )
+        assert not missing["ok"] and "unavailable" in missing["error"]
+        assert len(sends) == 5
     finally:
         await client.close()

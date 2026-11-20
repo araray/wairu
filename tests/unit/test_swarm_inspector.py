@@ -41,6 +41,7 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     resumed["members"][0].update(
         generation=7,
         state="completed",
+        agent_id="origin/7", source_id="previous/3", source_generation=4, continued_as="successor/1",
         requested_route={"grant": "local/fast", "provider": "adapter"},
         result={"summary": "Verified 履歴", "last_service": {
             "provider": "adapter", "model": "fast", "reported_model": "fast-2026"
@@ -56,6 +57,7 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     detail = model.node("batch/1").detail
     for text in ("Verified 履歴", "Requested local/fast", "Last service adapter/fast", "Provider reported fast-2026"):
         assert text in detail
+    assert all(line in detail for line in ("Agent origin/7", "Continues previous/3 · generation 4", "Continued in successor/1"))
     assert model.node("batch/1/generation/1") is None
     assert model.node("batch/1/generation/2") is not None
     assert len(model) == 134
