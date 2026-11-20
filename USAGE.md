@@ -289,6 +289,48 @@ An explicit retry after dispatch can repeat the last steered model call. The
 new attempt has its own generation and spending receipt. A changed saved
 conversation, worker role or service prevents recovery.
 
+### Let reviewers share an observation
+
+In the lite session, enter `/swarm on --peer-messages` before approving a
+review batch. You can combine it with `--route`, `--budget` or `--fork`.
+For example, ask one reviewer to inspect the original schema and another to
+inspect the migration. Ask the first to send its finding to the second while
+both are working. Each worker receives its own member number, the generation
+and the other positions covered by the grant.
+
+A worker calls the native `send_peer_message` tool with arguments like these.
+
+```json
+{"member": 2, "generation": 1, "text": "The original schema has no revision column."}
+```
+
+Wairu records the sender from the worker session. The recipient sees the
+attributed observation after its current model call and tool results. An
+operator instruction submitted next follows it in order. Each message is
+limited to 16,384 UTF-8 bytes. A grant admits 128 peer messages per generation
+and eight outstanding peer messages per recipient. Operator messages use
+their own admission path. Each recipient keeps its existing reader tools,
+model route and spending limit.
+
+Use `/swarm status` or `wairu swarm status BATCH_ID` to see incoming and
+outgoing receipts. A send receipt means the journal queued the observation.
+The recipient's `delivered` state records a model reply. To read the original
+text, use `wairu swarm message BATCH_ID MESSAGE_ID --parent SESSION_ID`.
+
+To stop new peer sends, enter `/swarm revoke-peers 1` in the parent AVUI
+composer, or Tab and `/revoke-peers 1` in the attached graph. Substitute
+the generation shown in the roster. A second shell in the workspace can also run
+`wairu swarm revoke-peers BATCH_ID --parent SESSION_ID --generation 1`.
+Messages accepted before revocation retain their place. This action applies
+to the specified batch generation. Use `/swarm on` without `--peer-messages`
+to turn off permission for future batches in the session.
+
+After a coordinator restart, enable the peer option in the original parent
+before resuming the batch. Inspect the receipts first. Repeating a failed
+sender that already influenced another worker, or dispatching a recipient
+whose last request has an unknown outcome, requires `--retry-unknown`.
+The original receipt and its attempts stay visible.
+
 ### Stop one swarm member while the others finish
 
 In the active AVUI composer, enter `/swarm status` to see member numbers and
