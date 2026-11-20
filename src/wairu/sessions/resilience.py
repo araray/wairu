@@ -24,6 +24,7 @@ import asyncio
 import errno
 import inspect
 import logging
+import math
 import random
 from dataclasses import dataclass
 from enum import Enum
@@ -100,6 +101,8 @@ def _classify_llmcore(exc: BaseException, exc_mod: Any) -> Optional[ErrorClass]:
 
     provider_error = _cls("ProviderError")
     if provider_error is not None and isinstance(exc, provider_error):
+        if getattr(exc, "retryable", None) is False:
+            return ErrorClass.FATAL
         if getattr(exc, "status_code", None) == _RATE_LIMIT_STATUS or _has_rate_limit_marker(exc):
             return ErrorClass.RATE_LIMIT
         if getattr(exc, "retryable", False):
@@ -177,7 +180,7 @@ def _has_rate_limit_marker(exc: BaseException) -> bool:
     return any(marker in text for marker in _RATE_LIMIT_MARKERS)
 
 
-def _retry_after_hint(exc: BaseException) -> Optional[float]:
+def retry_after_hint(exc: BaseException) -> Optional[float]:
     """Extract a server-provided retry delay (seconds) from an exception."""
     for attr in ("retry_after", "retry_after_seconds"):
         value = getattr(exc, attr, None)
@@ -187,7 +190,7 @@ def _retry_after_hint(exc: BaseException) -> Optional[float]:
             seconds = float(value)
         except (TypeError, ValueError):
             continue
-        if seconds >= 0.0:
+        if math.isfinite(seconds) and seconds >= 0.0:
             return seconds
     return None
 
@@ -249,6 +252,7 @@ async def retry_call(
     *,
     policy: Optional[RetryPolicy] = None,
     on_retry: Optional[RetryCallback] = None,
+    delay_managed: Callable[[BaseException], bool] | None = None,
     sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
 ) -> T:
     """Await ``fn()`` retrying TRANSIENT / RATE_LIMIT failures with backoff.
@@ -289,7 +293,10 @@ async def retry_call(
                 )
                 raise
 
-            delay = active_policy.compute_delay(attempt, retry_after=_retry_after_hint(exc))
+            delay = (
+                0.0 if delay_managed and delay_managed(exc)
+                else active_policy.compute_delay(attempt, retry_after=retry_after_hint(exc))
+            )
             logger.warning(
                 "Retryable %s error on attempt %d/%d — backing off %.2fs: %s",
                 error_class.value,

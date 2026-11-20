@@ -1,0 +1,139 @@
+"""Shared route admission with deterministic time and real cross-process leases."""
+
+import asyncio
+import multiprocessing as mp
+import signal
+import uuid
+from contextlib import ExitStack
+
+import pytest
+
+from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.swarm_scheduling import RECOVERY_SECONDS, RouteScheduler, ScheduleDeadline
+
+
+def test_fifo_capacity_and_independent_routes(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    with ExitStack() as stack:
+        owners = []
+        for _ in range(2):
+            writer = JournalWriter(journal, "repo", "parent", "swarm")
+            stack.enter_context(writer.claim())
+            scheduler.start_generation(writer.id, 1)
+            owners.append(scheduler.bind(writer.id, 1, 1, 2000))
+        a, b = owners
+        for i in range(3):
+            assert scheduler.poll(str(i), a, "account", "slow") == 0
+        assert scheduler.poll("earlier", b, "account", "slow") > 0
+        assert scheduler.poll("later", a, "account", "slow") > 0
+        assert scheduler.poll("healthy", a, "account", "fast") == 0
+        scheduler.finish("0", "completed")
+        assert scheduler.poll("later", a, "account", "slow") > 0
+        assert scheduler.poll("earlier", b, "account", "slow") == 0
+        scheduler.finish("earlier", "completed")
+        assert scheduler.poll("later", a, "account", "slow") == 0
+        slow = next(r for r in scheduler.snapshot(a.batch, 1) if r["model"] == "slow")
+        assert slow["active"] == 3 and slow["capacity"] == 3
+
+
+def test_persisted_cooldown_and_gradual_successful_probes(tmp_path):
+    journal = SessionJournal(tmp_path)
+    now = 1000.0
+    batch = uuid.uuid4().hex
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: now)
+    scheduler.start_generation(batch, 1)
+    owner = scheduler.bind(batch, 1, 1, 5000)
+    for key in ("throttle", "sibling"):
+        assert scheduler.poll(key, owner, "p", "m") == 0
+    scheduler.finish("throttle", "throttled", 90)
+    scheduler.finish("sibling", "throttled", 2)
+    (snapshot,) = scheduler.snapshot(batch, 1)
+    assert snapshot["capacity"] == 1 and snapshot["blocked_until"] == 1090
+
+    restarted = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+    restarted.start_generation(batch, 2)
+    member = restarted.bind(batch, 2, 2, 5000)
+    assert restarted.poll("later", member, "p", "m") == 90
+    now = 1090
+    assert restarted.poll("later", member, "p", "m") == 0
+    restarted.finish("later", "completed")
+    for expected in (2, 3):
+        now += RECOVERY_SECONDS
+        key = f"probe-{expected}"
+        assert restarted.poll(key, member, "p", "m") == 0
+        restarted.finish(key, "completed")
+        assert restarted.snapshot(batch, 2)[0]["capacity"] == expected
+
+
+def hold_slots(path, batch, ready):
+    journal = SessionJournal(path)
+    with JournalWriter(journal, "repo", "parent", "swarm", batch).claim():
+        scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+        scheduler.start_generation(batch, 1)
+        owner = scheduler.bind(batch, 1, 1, 3000)
+        for i in range(3):
+            assert scheduler.poll(str(i), owner, "p", "m") == 0
+        assert scheduler.poll("waiting", owner, "p", "m") > 0
+        ready.set()
+        signal.pause()
+
+
+def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path):
+    ctx = mp.get_context("spawn")
+    dead = uuid.uuid4().hex
+    ready = ctx.Event()
+    process = ctx.Process(target=hold_slots, args=(tmp_path, dead, ready))
+    process.start()
+    try:
+        assert ready.wait(15)
+        journal = SessionJournal(tmp_path)
+        live = JournalWriter(journal, "repo", "other", "swarm")
+        with live.claim():
+            scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+            scheduler.start_generation(live.id, 1)
+            owner = scheduler.bind(live.id, 1, 1, 3000)
+            assert scheduler.poll("fresh", owner, "p", "m") > 0
+            assert scheduler.snapshot(dead, 1)[0]["active"] == 3
+            process.kill()
+            process.join(8)
+            assert not process.is_alive()
+            scheduler.poll("fresh", owner, "p", "m")  # clears the four dead tickets
+            assert scheduler.poll("fresh", owner, "p", "m") == 0
+            assert scheduler.snapshot(dead, 1)[0]["abandoned"] == 4
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(8)
+
+
+async def test_cancellation_and_deadline_retire_waiters(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    member = scheduler.bind(batch, 1, 1, 2000)
+    assert scheduler.poll("blocked", member, "p", "m") == 0
+    scheduler.finish("blocked", "throttled", 500)
+    short = scheduler.bind(batch, 1, 2, 1002)
+    with pytest.raises(ScheduleDeadline):
+        async with short.slot("p", "m"):
+            pytest.fail("Provider runs past the generation deadline")
+
+    async def wait():
+        async with member.slot("p", "m"):
+            pytest.fail("Cancelled contender made it to the provider")
+
+    task = asyncio.create_task(wait())
+    async with asyncio.timeout(2):
+        while scheduler.snapshot(batch, 1)[0]["queued"] != 1:
+            await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with journal.transaction() as db:
+        assert [r[0] for r in db.execute("SELECT state FROM swarm_slots ORDER BY seq")] == [
+            "throttled",
+            "expired",
+            "cancelled",
+        ]

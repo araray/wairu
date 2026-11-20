@@ -26,6 +26,10 @@ class JournalConflict(ValueError):
     """The command ID has a different meaning or the stream changed."""
 
 
+class CoordinatorBusy(ValueError):
+    """Another live process or task holds the stream's coordinator lease."""
+
+
 class SessionJournal:
     """Private local journal. Opening a reader never creates a database."""
 
@@ -218,7 +222,7 @@ class JournalWriter:
                 lock.execute("BEGIN EXCLUSIVE")
             except sqlite3.OperationalError as exc:
                 if exc.sqlite_errorcode in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                    raise ValueError("Another coordinator owns this stream") from exc
+                    raise CoordinatorBusy("Another coordinator owns this stream") from exc
                 raise
             yield
 

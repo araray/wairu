@@ -1,0 +1,244 @@
+"""Workspace-scoped FIFO admission and adaptive concurrency for swarm model calls."""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Callable
+
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
+from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
+
+MAX_ROUTE_CALLS = 3
+RECOVERY_SECONDS = 180
+SHRINK_INTERVAL = 2
+POLL_SECONDS = 0.15
+
+
+class ScheduleDeadline(ValueError):
+    """A provider attempt cannot start within this generation's wall deadline."""
+
+
+class RouteScheduler:
+    def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time):
+        self.journal = journal
+        self.workspace = workspace
+        self.clock = clock
+
+    def start_generation(self, batch: str, generation: int) -> None:
+        """Called under the batch lease before the new generation can enqueue."""
+        with self.journal.transaction(write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
+                workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                capacity INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 0,
+                blocked_until REAL NOT NULL DEFAULT 0, last_shrink REAL,
+                probe_after REAL NOT NULL DEFAULT 0, PRIMARY KEY(workspace,provider,model))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS swarm_slots (
+                seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
+                provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
+                member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
+                started_at REAL, ended_at REAL)""")
+            db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
+                ON swarm_slots(workspace,provider,model,state,seq)""")
+            db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
+                ON swarm_slots(workspace,batch,generation)""")
+            db.execute(
+                """UPDATE swarm_slots SET state='abandoned', ended_at=?
+                WHERE workspace=? AND batch=? AND generation<? AND state IN ('queued','active')""",
+                (self.clock(), self.workspace, batch, generation),
+            )
+
+    def bind(self, batch: str, generation: int, member: int, deadline: float) -> MemberSchedule:
+        return MemberSchedule(self, batch, generation, member, deadline)
+
+    def _reap_dead(self, db, batches, now):
+        """Probe the same OS-released lease as resume, never infer death from elapsed time."""
+        for batch in batches:
+            writer = JournalWriter(self.journal, self.workspace, "", "swarm", batch)
+            try:
+                with writer.claim():
+                    db.execute(
+                        """UPDATE swarm_slots SET state='abandoned', ended_at=?
+                        WHERE workspace=? AND batch=? AND state IN ('queued','active')""",
+                        (now, self.workspace, batch),
+                    )
+            except CoordinatorBusy:
+                continue
+
+    def poll(self, token, owner, provider, model) -> float | None:
+        """Return the wait in seconds or zero after atomically claiming a slot."""
+        key = (self.workspace, provider, model)
+        with self.journal.transaction(write=True) as db:
+            now = self.clock()
+            if now >= owner.deadline:
+                raise ScheduleDeadline("Swarm generation reached its scheduling deadline")
+            db.execute(
+                """INSERT INTO swarm_routes(workspace,provider,model,capacity)
+                VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
+                (*key, MAX_ROUTE_CALLS),
+            )
+            db.execute(
+                """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at)
+                VALUES(?,?,?,?,?,?,?,'queued',?) ON CONFLICT(id) DO NOTHING""",
+                (token, *key, owner.batch, owner.generation, owner.member, now),
+            )
+            ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
+            if ticket["state"] != "queued":
+                raise ValueError("Swarm request is no longer queued")
+            route = db.execute(
+                """SELECT * FROM swarm_routes
+                WHERE workspace=? AND provider=? AND model=?""",
+                key,
+            ).fetchone()
+            if route["blocked_until"] > now:
+                if route["blocked_until"] >= owner.deadline:
+                    # Commit the queued record so the caller can record its expiry.
+                    return None
+                return route["blocked_until"] - now
+            others = db.execute(
+                """SELECT batch,state FROM swarm_slots
+                WHERE workspace=? AND provider=? AND model=? AND
+                    (state='active' OR (state='queued' AND seq<?))""",
+                (*key, ticket["seq"]),
+            ).fetchall()
+            if any(r["state"] == "queued" for r in others) or len(others) >= route["capacity"]:
+                self._reap_dead(db, {r["batch"] for r in others if r["batch"] != owner.batch}, now)
+                # Recheck after releasing this write transaction; a live older ticket wins.
+                return min(POLL_SECONDS, owner.deadline - now)
+            db.execute(
+                "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (now, token)
+            )
+            return 0.0
+
+    def finish(self, token: str, state: str, hint: float | None = None) -> None:
+        with self.journal.transaction(write=True) as db:
+            now = self.clock()
+            ticket = db.execute(
+                "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
+            ).fetchone()
+            if not ticket or ticket["state"] not in {"active", "queued"}:
+                return
+            db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
+            if ticket["state"] != "active" or state not in {"throttled", "completed"}:
+                return
+            key = (self.workspace, ticket["provider"], ticket["model"])
+            route = db.execute(
+                """SELECT * FROM swarm_routes
+                WHERE workspace=? AND provider=? AND model=?""",
+                key,
+            ).fetchone()
+            if state == "throttled":
+                shrink = (
+                    route["last_shrink"] is None or now - route["last_shrink"] >= SHRINK_INTERVAL
+                )
+                strikes = min(6, route["strikes"] + int(shrink))
+                backoff = min(60, 3 * 2 ** max(0, strikes - 1))
+                until = max(
+                    route["blocked_until"],
+                    now + max(hint or 0.0, random.uniform(backoff / 2, backoff)),
+                )
+                db.execute(
+                    """UPDATE swarm_routes SET capacity=?,strikes=?,blocked_until=?,
+                    last_shrink=?,probe_after=? WHERE workspace=? AND provider=? AND model=?""",
+                    (
+                        max(1, route["capacity"] // 2) if shrink else route["capacity"],
+                        strikes,
+                        until,
+                        now if shrink else route["last_shrink"],
+                        until + RECOVERY_SECONDS,
+                        *key,
+                    ),
+                )
+            elif (
+                route["strikes"]
+                and now >= route["probe_after"]
+                and ticket["started_at"] >= route["blocked_until"]
+            ):
+                capacity = min(MAX_ROUTE_CALLS, route["capacity"] + 1)
+                db.execute(
+                    """UPDATE swarm_routes SET capacity=?,strikes=?,probe_after=?
+                    WHERE workspace=? AND provider=? AND model=?""",
+                    (
+                        capacity,
+                        0 if capacity == MAX_ROUTE_CALLS else route["strikes"],
+                        now + RECOVERY_SECONDS,
+                        *key,
+                    ),
+                )
+
+    def snapshot(self, batch: str, generation: int) -> list[dict]:
+        with self.journal.transaction() as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='swarm_slots' AND type='table'"
+            ).fetchone():
+                return []
+            rows = db.execute(
+                """SELECT s.provider,s.model,r.capacity,r.blocked_until,
+                SUM(s.state='active') AS active,SUM(s.state='queued') AS queued,
+                SUM(s.state='throttled') AS throttled,SUM(s.state='abandoned') AS abandoned,
+                COUNT(*) AS attempts
+                FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
+                WHERE s.workspace=? AND s.batch=? AND s.generation=?
+                GROUP BY s.provider,s.model ORDER BY s.provider,s.model""",
+                (self.workspace, batch, generation),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+
+async def _write(operation, *args):
+    # A cancelled enqueue must finish before its cleanup can retire the ticket.
+    task = asyncio.create_task(asyncio.to_thread(operation, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+@dataclass
+class MemberSchedule:
+    scheduler: RouteScheduler
+    batch: str
+    generation: int
+    member: int
+    deadline: float
+
+    _throttled_error: Exception | None = None
+
+    def handles_retry_delay(self, exc: BaseException) -> bool:
+        return exc is self._throttled_error
+
+    @asynccontextmanager
+    async def slot(self, provider: str, model: str):
+        token = uuid.uuid4().hex
+        state, hint = "failed", None
+        try:
+            while True:
+                delay = await _write(self.scheduler.poll, token, self, provider, model)
+                if delay is None:
+                    raise ScheduleDeadline(
+                        "Route cannot admit another call before the swarm deadline"
+                    )
+                if delay == 0:
+                    break
+                await asyncio.sleep(delay)
+            self._throttled_error = None
+            yield
+            state = "completed"
+        except asyncio.CancelledError:
+            state = "cancelled"
+            raise
+        except ScheduleDeadline:
+            state = "expired"
+            raise
+        except Exception as exc:
+            if classify(exc) == ErrorClass.RATE_LIMIT:
+                self._throttled_error = exc
+                state, hint = "throttled", retry_after_hint(exc)
+            raise
+        finally:
+            await _write(self.scheduler.finish, token, state, hint)
