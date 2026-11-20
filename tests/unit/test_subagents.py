@@ -162,7 +162,7 @@ class TestScopeToolEntries:
         )
         names = {td.name for td, _ in scoped}
         assert names == {"read_file"}
-        assert RESTRICTED_TOOL_NAMES == {"task", "batch_task"}
+        assert RESTRICTED_TOOL_NAMES == {"task", "batch_task", "agent_swarm"}
 
     def test_requested_intersected_with_parent_tools(self):
         read = _mk_tool("read_file")

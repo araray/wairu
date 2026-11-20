@@ -66,6 +66,31 @@ wairu -p "hello" --provider deepseek --model deepseek-chat   # one-shot smoke te
 wairu run --provider deepseek --model deepseek-chat          # interactive
 ```
 
+### Dependent tool calls and local review swarms
+
+For lite sessions that need to inspect a file, revise it and run a verifier in one turn,
+enable the coding loop in the effective Wairu configuration.
+
+```toml
+[wairu.protocol]
+tool_loop = "coding"
+```
+
+Each step receives the permitted tools until the round limit. The last model request
+receives the remaining evidence for its answer. A failed verifier appears as
+`ok: false` in headless JSON. The default profile remains `legacy`.
+
+In `wairu run --engine lite`, enter `/swarm on`, then ask for an independent
+review of two or more named modules. Wairu advertises `agent_swarm` for this
+session. The submitted batch goes through the parent approval policy. Each worker
+receives its own expanded prompt, session and permitted local file readers. A batch
+can contain 2–128 distinct items. The default concurrency is three, configurable
+with `[wairu.subagents] max_parallel`. Results preserve input order and include
+the member's actual tool usage and completion status. Use `/swarm status` and
+`/swarm off` to inspect and close new admissions. Switching engine or attaching
+to another session clears the setting. This first release supports new local
+reviews. Restart recovery, member resume and forked history are planned.
+
 ## Global Options
 
 These apply to the top-level `wairu` invocation (before any subcommand):

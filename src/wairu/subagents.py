@@ -72,7 +72,7 @@ __all__ = [
 
 #: Tools a subagent may NEVER receive — the delegation tools themselves.
 #: Enforced so a worker cannot spawn further workers (depth-1 only).
-RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task"})
+RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task", "agent_swarm"})
 
 #: Completion / escalation sentinels the worker is asked to emit.  Mirrors the
 #: convention already used by the dispatcher's tool-results continuation.

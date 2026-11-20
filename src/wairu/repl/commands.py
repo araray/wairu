@@ -828,6 +828,22 @@ class REPLCommandHandler:
         )
         return True
 
+    @command("swarm", help="Enable, disable or inspect local review workers: /swarm [on|off]")
+    async def _cmd_swarm(self, args: str) -> bool:
+        swarm = getattr(self.session, "_swarm", None)
+        choice = args.strip().lower()
+        if swarm is None:
+            console.print("Swarm unavailable. Initialize the lite session and its plugins.")
+        elif choice not in ("", "status", "on", "off"):
+            console.print("Usage: /swarm [on|off|status]", markup=False)
+        elif choice == "on" and self.session.active_engine != "lite":
+            console.print("Local review workers require /engine lite.")
+        else:
+            if choice in ("on", "off"):
+                swarm.set_enabled(choice == "on")
+            console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
+        return True
+
     @command("tools", help="List tools visible to the dispatcher")
     async def _cmd_tools(self, args: str) -> bool:
         """List every tool on the dispatcher bus with risk/approval markers (F2)."""

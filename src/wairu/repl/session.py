@@ -210,6 +210,7 @@ class REPLSession:
         self._prompt_session: Optional[PromptSession] = None
         self._plugin_registry: Optional[Any] = None
         self._tool_dispatcher: Optional[ToolDispatcher] = None
+        self._swarm = None
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
         # lazily on first dispatcher turn and closed in cleanup().
         self._mcp_sources: list[Any] = []
@@ -837,6 +838,10 @@ class REPLSession:
                 model=self.model,
                 on_child_activity=self._on_child_activity,
             )
+            from wairu.plugins.swarm import LocalSwarm
+
+            self._swarm = LocalSwarm(self._tool_dispatcher, plugin)
+            self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:
             logger.debug(f"Subagents plugin wiring skipped: {e}")
 
@@ -1152,6 +1157,8 @@ class REPLSession:
             )
         if normalized == self.active_engine:
             return False, f"Engine already '{normalized}'."
+        if self._swarm is not None:
+            self._swarm.set_enabled(False)
         self._engine_override = normalized
         return True, f"Engine switched to '{normalized}'."
 
@@ -2147,6 +2154,8 @@ class REPLSession:
         Args:
             llmcore_session_id: The llmcore session id to attach to.
         """
+        if self._swarm is not None:
+            self._swarm.set_enabled(False)
         self.llmcore_session_id = llmcore_session_id
         await self._rebuild_transcript_from_llmcore()
         if self._tool_dispatcher is not None:

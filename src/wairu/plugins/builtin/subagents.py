@@ -35,6 +35,7 @@ persona allowlist, and usage tally).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, ClassVar, Optional
 
@@ -278,7 +279,9 @@ class SubagentsPlugin(WairuPlugin):
                 "tools_used": [],
             }
 
-        child_iters = self._resolve_iterations(max_iterations)
+        return self._runner_from_scope(scoped, self._resolve_iterations(max_iterations))
+
+    def _runner_from_scope(self, scoped: list, child_iters: int) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
             self._llmcore,
@@ -294,6 +297,39 @@ class SubagentsPlugin(WairuPlugin):
             parent_usage_tally=getattr(self._parent_dispatcher, "usage_tally", None),
             on_activity=self._on_child_activity,
         )
+
+    async def review_items(
+        self, description: str, items: list[str], prompts: list[str]
+    ) -> dict[str, Any]:
+        """Launch local review members against the same parent read-only tool snapshot."""
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.plugins.builtin.shell import ShellPlugin
+
+        parent = self._parent_dispatcher
+        entries = await asyncio.to_thread(parent.list_tool_entries)
+        readers = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
+        scoped = scope_tool_entries(
+            [
+                (td, source) for td, source in entries
+                if source is None and td.name in readers
+                and isinstance(getattr(td.handler, "__self__", None), (FilesPlugin, ShellPlugin))
+            ],
+            allow_default=self._allow_tools,
+            persona_allow=parent.tool_allowlist,
+        )
+        if not scoped:
+            return {"ok": False, "error": "No permitted workspace readers for this swarm."}
+        runners = [self._runner_from_scope(scoped, self._max_iterations) for _ in items]
+        results = await run_subagents_parallel(runners, prompts, max_parallel=self._max_parallel)
+        return {
+            "description": description,
+            "ok": all(result.ok for result in results),
+            "count": len(results),
+            "members": [
+                {"ordinal": i, "item": item, **result.to_dict()}
+                for i, (item, result) in enumerate(zip(items, results, strict=True), 1)
+            ],
+        }
 
     def _resolve_iterations(self, requested: Any) -> int:
         """Clamp a requested per-child budget to the configured ceiling."""
