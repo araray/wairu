@@ -1259,8 +1259,8 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
     assert cli(["council", "show", memo["council_id"]]) == memo and len(calls) == 5
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pinned_routes, interrupt):
+@pytest.mark.parametrize(("interrupt", "reviewed"), [(False, False), (True, False), (True, True)])
+async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pinned_routes, interrupt, reviewed):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.core import Size
@@ -1322,13 +1322,25 @@ async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pin
         await until(lambda: getattr(session, "ui", None) is host)
         await submit(f'/council run --question "Which change?" --option A --option B '
                      f'--seat reader={KIMI} --seat reviewer={DEEP} --facilitator {DEEP} '
-                     f'--max-rounds 2 --budget {budget} --record')
+                     f'--max-rounds 2 --budget {budget} --record' + (' --review-between-rounds' if reviewed else ''))
+        if reviewed:
+            from wairu.cli.commands.council import council_command
+            await until(lambda: seen("Awaiting owner"))
+            [row] = default_journal().streams(str(config.parent), "council")
+            first = cli(["council", "show", row["id"]])
+            assert len(calls) == 2 and first["status"] == "awaiting_owner"
+            command = f"review {row['id']} pass --seal {first['boundary']['seal_seq']} --revision 1"
+            with pytest.raises(ValueError, match="different parent session"):
+                await council_command(SimpleNamespace(llmcore_session_id="other"), command)
+            other = await asyncio.to_thread(CliRunner().invoke, app, ["council", *command.split()])
+            assert other.exit_code != 0 and "different parent session" in other.output
+            await submit("/council " + command)
         await asyncio.wait_for(entered.wait(), 10)
         [row] = default_journal().streams(str(config.parent), "council")
-        assert row["parent"] == "operator-session"
+        assert row["parent"] == ("session/operator-session" if reviewed else "operator-session")
         identifier = row["id"]
         await submit("/council list")
-        await until(lambda: seen(identifier))
+        await until(lambda: host.inspection is not None and host.inspection.done() and seen(identifier))
         await submit(f"/council show {identifier}")
         await until(lambda: seen("facilitator · outcome unconfirmed"))
         assert seen("Round 1 sealed") and len(calls) == 3 and not host.turn.done()
@@ -1338,7 +1350,21 @@ async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pin
             balance = cli(["budget", "show", budget, "--attempts"])
             assert balance["held"] == 8217 and balance["settled"] == 22
             assert [a["state"] for a in balance["attempts"] if a["owner"].endswith("/facilitator")] == ["unknown"]
-            assert cli(["council", "show", identifier])["status"] == "incomplete"
+            state = cli(["council", "show", identifier])
+            assert state["status"] == "incomplete"
+            if reviewed:
+                release.set()
+                await submit("/council " + command + f" --retry-unknown-at {state['through_seq']}")
+                await until(lambda: seen("Round 2 · advisory"))
+                memo = cli(["council", "show", identifier])
+                assert memo["rounds"][0] == first["rounds"][0]
+                balance = cli(["budget", "show", budget, "--attempts"])
+                assert balance["held"] == 8217 and balance["settled"] == 55
+                owner = f"council/{identifier}/revision/1/round/2/facilitator"
+                assert {(a["owner"], a["state"]) for a in balance["attempts"] if a["owner"].startswith(owner)} == {
+                    (owner, "unknown"), (owner + "/attempt/2", "settled")
+                }
+                assert len(calls) == 6
         else:
             release.set()
             await until(lambda: seen("Recommendation · A"))
@@ -1347,7 +1373,7 @@ async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pin
             assert memo["recommendation"] == "A" and memo["budget"]["held"] == 0
         await submit("Continue the parent session")
         await until(lambda: any("GOAL_COMPLETE" in block.content for block in host.model.blocks))
-        assert len(calls) == (4 if interrupt else 6)
+        assert len(calls) == (7 if reviewed else 4 if interrupt else 6)
     finally:
         release.set()
         host.app.stop(reason="fixture complete")

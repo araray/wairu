@@ -225,6 +225,8 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
             deadline = time.monotonic() + 20
 
             def reached():
+                if callable(marker):
+                    return marker()
                 return marker in data if isinstance(marker, bytes) else marker.exists()
 
             while not reached():
@@ -235,7 +237,7 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
         for marker, reply in actions:
             expect(marker)
             data.clear()
-            os.write(master, reply + (b"\r" if line_input else b""))
+            os.write(master, (reply() if callable(reply) else reply) + (b"\r" if line_input else b""))
         assert process.wait(timeout=5) == 0
         assert termios.tcgetattr(slave) == before
     finally:
@@ -437,7 +439,8 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
         await run
 
 
-def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, monkeypatch, reviewed):
     import os
     import sys
     from pathlib import Path
@@ -456,20 +459,35 @@ def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, mo
                    f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
                    '[wairu.council.presets.review]\nrevision=2\nmax_rounds=2\n'
                    'facilitator="fixture/moderator"\n')
+    def redirect():
+        [row] = recorded_councils()
+        boundary = recorded_memo(row["id"])["boundary"]
+        return (f"/council review {row['id']} redirect --seal {boundary['seal_seq']} "
+                f"--revision {boundary['brief_revision']} --question 'Stage first?' --reason 'Limit exposure'").encode()
+
+    def revised_memo_ready():
+        [row] = recorded_councils()
+        return recorded_memo(row["id"]).get("brief_revision") == 2
+
+    start = b'/council run --preset review --question "Ship?" --option A --option B --record'
     run_terminal_case(
         [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg),
          "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
         {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": str(tmp_path / "config"),
          "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
         [(b"Enter sends", b"/council presets review"),
-         (b"5 model calls", b'/council run --preset review --question "Ship?" --option A --option B --record'),
-         (b"Recommendation", b"/quit")],
+         (b"5 model calls", start + (b" --review-between-rounds" if reviewed else b"")),
+         *([(b"Awaiting owner", redirect)] if reviewed else []),
+         (revised_memo_ready if reviewed else b"Recommendation", b"/quit")],
         cwd=tmp_path, dimensions=(24, 80),
     )
     [row] = recorded_councils()
     memo = recorded_memo(row["id"])
     assert memo["preset"]["revision"] == 2 and memo["preset"]["max_model_calls"] == 5
     assert memo["facilitation"]["status"] == "published" and memo["recommendation"] == "A"
+    if reviewed:
+        assert [(r["question"], r["brief_revision"]) for r in memo["rounds"]] == [("Ship?", 1), ("Stage first?", 2)]
+        assert memo["owner_decision"]["reason"] == "Limit exposure"
 
 
 def run_cli_with_fixture_provider():
