@@ -541,9 +541,9 @@ after the first vote. The shell variables come from the first command’s JSON.
 ```sh
 first=$(wairu council run --preset migration --question-file migration.md \
   --option expand-first --option cutover --review-between-rounds)
-id=$(jq -r '.council_id' <<<"$first")
-seal=$(jq -r '.boundary.seal_seq' <<<"$first")
-rev=$(jq -r '.boundary.brief_revision' <<<"$first")
+id=$(printf '%s\n' "$first" | jq -r '.council_id')
+seal=$(printf '%s\n' "$first" | jq -r '.boundary.seal_seq')
+rev=$(printf '%s\n' "$first" | jq -r '.boundary.brief_revision')
 wairu council review "$id" redirect --seal "$seal" --revision "$rev" \
   --question "Which migration can we roll back in ten minutes?" \
   --reason "The release window changed." --operation rollback-review
