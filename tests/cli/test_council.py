@@ -23,7 +23,7 @@ class Provider:
         value = self.outcomes[target]
         if isinstance(value, Exception):
             raise value
-        choice, model = value
+        choice, model, *wire = value
         text = json.dumps(
             {
                 "choice": choice,
@@ -35,6 +35,7 @@ class Provider:
         return text, SimpleNamespace(
             provider=target.partition(":")[0],
             model=model,
+            reported_model=wire[0] if wire else None,
             prompt_tokens=10,
             completion_tokens=None,
             total_tokens=None,
@@ -171,3 +172,26 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     assert cli.invoke(app, ["council", "show", report["council_id"]]).exit_code != 0
+
+def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    same_build = {
+        "p:fast": ("A", "fast", "family/review:17"),
+        "p:latest": ("A", "latest", "family/review:17"),
+    }
+    specs = ["first=p/fast", "second=p/latest"]
+    run, _ = run_council(tmp_path, monkeypatch, specs, same_build, "--record")
+    assert run.exit_code == 0
+    memo = json.loads(run.stdout)
+    assert memo["votes"]["A"] == 2 and memo["recommendation"] is None
+    assert memo["support"]["A"] == {"distinct_routes": 2, "distinct_model_identities": 1, "route_only_seats": []}
+    assert [r["reported_model"] for r in memo["seats"]] == ["family/review:17"] * 2
+    replay = CliRunner().invoke(app, ["council", "show", memo["council_id"]])
+    assert json.loads(replay.stdout) == memo
+
+    run, _ = run_council(tmp_path, monkeypatch, specs + ["third=q/other"],
+                         {**same_build, "q:other": ("A", "other")})
+    memo = json.loads(run.stdout)
+    assert memo["recommendation"] == "A"
+    assert memo["support"]["A"] == {"distinct_routes": 3, "distinct_model_identities": 2, "route_only_seats": ["third"]}

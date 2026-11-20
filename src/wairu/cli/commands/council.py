@@ -98,6 +98,9 @@ async def _consult(
 
     provider, model = usage.provider, usage.model
     record["resolved"] = f"{provider}:{model}" if provider and model else None
+    reported = getattr(usage, "reported_model", None)
+    if isinstance(reported, str) and reported.strip():
+        record["reported_model"] = reported
     record["usage"] = {
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
@@ -228,9 +231,20 @@ def summarize_round(
 ) -> dict:
     votes = Counter(r["ballot"]["choice"] for r in records if r["status"] == "voted")
     recommendation = None
-    for option, count in votes.items():
-        supporters = {r["resolved"] for r in records if r.get("ballot", {}).get("choice") == option}
-        if count > len(seats) // 2 and len(supporters) >= 2:
+    support = {}
+    for option in options:
+        agreeing = [r for r in records if r["status"] == "voted" and r["ballot"]["choice"] == option]
+        resolved = {r["resolved"] for r in agreeing}
+        model_ids = {
+            (r["resolved"].partition(":")[0], r.get("reported_model") or r["resolved"].partition(":")[2])
+            for r in agreeing
+        }
+        support[option] = {
+            "distinct_routes": len(resolved),
+            "distinct_model_identities": len(model_ids),
+            "route_only_seats": [r["seat"] for r in agreeing if not r.get("reported_model")],
+        }
+        if votes[option] > len(seats) // 2 and len(resolved) >= 2 and len(model_ids) >= 2:
             recommendation = option
     return {
         "schema": "wairu.council.round.v1",
@@ -239,6 +253,7 @@ def summarize_round(
         "publication": "independent",
         "seats": records,
         "votes": {k: votes[k] for k in options},
+        "support": support,
         "recommendation": recommendation,
         "status": "advisory" if recommendation is not None else "unresolved",
     }

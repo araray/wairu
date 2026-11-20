@@ -176,6 +176,8 @@ The roster and attached AVUI detail show the requested route and the last model 
 grant the routes used by the members you plan to retry. A previously completed sibling
 can keep a receipt for a route you no longer grant. Enabling again replaces the grant list.
 
+### Fork completed parent history
+
 To let a review reuse the completed conversation, use `/swarm on --fork` in the
 lite REPL and ask Wairu to fork the parent history for the batch. Each approved
 `agent_swarm` call with `fork=true` freezes the history from before the dispatching
@@ -346,7 +348,10 @@ wairu council run --question-file migration.md --option expand-first --option cu
 Each seat gets the same brief in an independent ephemeral conversation. The JSON
 memo retains every seat, rationale, objection, verification proposal and available
 token counts. A recommendation requires a majority of the whole roster and support
-from at least two distinct routes as resolved by llmcore. Ties remain unresolved.
+from at least two distinct routes and two distinct provider-qualified model identities.
+When two aliases on one provider report the same model ID, both votes remain in the
+memo and count as one model identity. The per-option support record lists seats
+whose identity comes only from the resolved route. Ties remain unresolved.
 The default requests one advisory round. `--max-rounds 2` or `3` gives every seat
 the same sealed ballots from the preceding round. Provider charges apply per call.
 
