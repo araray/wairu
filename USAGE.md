@@ -254,6 +254,41 @@ can be recovered after process death. Any uncertain provider charge remains
 held under the separate spending ledger. Existing batches admitted without
 route scheduling retain their original concurrency policy.
 
+### Send an instruction to a running reviewer
+
+In the parent AVUI composer, enter `/swarm steer 2 Check the migration against the old schema.`
+while the batch runs. The receipt identifies the selected member and its generation.
+The worker finishes its current request and any approved file reads before it sees
+your instruction. A queued worker gets its original assignment first.
+
+In a second terminal in the same workspace, copy the parent session ID, batch ID,
+generation and member ordinal from the roster. Supply your own message ID to make
+resubmission safe if the terminal disconnects before printing the receipt.
+
+```sh
+wairu swarm status BATCH_ID
+wairu swarm steer BATCH_ID 'Check the old schema.' --parent SESSION_ID --member 2 --generation 1 --message-id schema-check
+wairu swarm message BATCH_ID schema-check --parent SESSION_ID
+```
+
+In `wairu swarm attach BATCH_ID`, Tab focuses the composer. Type
+`1 2 Check the old schema.` to address generation one, member two. The address
+stays in the draft as the graph refreshes. Enter submits it. The member detail
+shows message IDs, sequence numbers and attempts. The public roster omits
+instruction text.
+
+| Receipt | What to expect |
+|---|---|
+| `queued` | The journal accepted the instruction. Earlier messages for this worker go first. |
+| `delivered` | The pinned model call returned and the host acknowledged the receipt. The reviewer can still have work to do. |
+| `unconfirmed` | The host recorded a dispatch and lacks its acknowledgement. Inspect the member and any shared spending hold before retrying it in the original parent with `--retry-unknown`. |
+| `parked` | The worker stopped or the generation closed before sending the instruction. Its text is available through `swarm message`. A cancelled worker stays stopped. |
+| `budget_denied` | The shared ledger refused the request before any paid admission. When funds are available, an eligible member can retry from the saved prefix. |
+
+An explicit retry after dispatch can repeat the last steered model call. The
+new attempt has its own generation and spending receipt. A changed saved
+conversation, worker role or service prevents recovery.
+
 ### Stop one swarm member while the others finish
 
 In the active AVUI composer, enter `/swarm status` to see member numbers and
