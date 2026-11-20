@@ -179,6 +179,27 @@ can be recovered after process death. Any uncertain provider charge remains
 held under the separate spending ledger. Existing batches admitted without
 route scheduling retain their original concurrency policy.
 
+### Stop one swarm member while the others finish
+
+In the active AVUI composer, enter `/swarm status` to see member numbers and
+item previews, then `/swarm stop 2` to stop the second item. The same operation
+is available from another terminal in the batch's working directory.
+
+```sh
+wairu swarm status BATCH_ID
+wairu swarm stop BATCH_ID --member 2 --generation 1
+```
+
+Pass the generation from the roster to reject a stale selection. Omitting it
+targets the current generation. The command returns a durable stop request.
+Read the roster again for the outcome. A queued member can be stopped before
+its first model call. A request already on the wire may still be billed. A
+completed result that races a stop is retained. An interrupted member with an
+acknowledged stop is `cancelled`. If the coordinator dies before acknowledging
+a started member's stop, a successor reports `stop_unconfirmed`. Ordinary
+resume and `--retry-unknown` both respect the operator's stop. To run that
+item again, submit it as part of a new batch.
+
 ### Share one spending limit across workers and council seats
 
 From the working directory where you intend to run the review, create a budget

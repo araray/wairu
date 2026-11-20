@@ -43,6 +43,7 @@ class WairuAvui:
         self.app.set_root(self.root)
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
+        self.member_actions: set[asyncio.Task] = set()
         self.pending: asyncio.Future[bool] | None = None
         self.decision_id = 0
         self.streaming_block: int | None = None
@@ -132,6 +133,21 @@ class WairuAvui:
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
+        elif command.split()[:2] == ["/swarm", "stop"]:
+            tokens = command.split()
+            swarm = getattr(self.session, "_swarm", None)
+            try:
+                if len(tokens) != 3 or not tokens[2].isascii() or not tokens[2].isdecimal():
+                    raise ValueError("Usage: /swarm stop MEMBER")
+                if swarm is None:
+                    raise ValueError("Local swarm unavailable")
+                request = swarm.stop_active_member(int(tokens[2]))
+            except ValueError as exc:
+                done(False, str(exc))
+                return
+            action = asyncio.create_task(self._report_member_stop(request))
+            self.member_actions.add(action)
+            action.add_done_callback(self.member_actions.discard)
         elif self.turn is not None and not self.turn.done():
             done(False, "Turn in progress")
             return
@@ -139,6 +155,14 @@ class WairuAvui:
             self._append(TranscriptRole.USER, draft)
             self.turn = asyncio.create_task(self._process(draft))
         done(True, "")
+
+    async def _report_member_stop(self, request) -> None:
+        try:
+            receipt = await request
+            text = f"Stop requested for member {receipt['member']} in generation {receipt['generation']}."
+            self._append(TranscriptRole.SYSTEM, text)
+        except Exception as exc:
+            self._append(TranscriptRole.SYSTEM, f"Could not stop member: {exc}", TranscriptStatus.FAILED)
 
     async def _inspect_swarm(self) -> None:
         # Read receipts directly. Capturing the shared REPL console during a
@@ -191,4 +215,6 @@ class WairuAvui:
             if self.inspection is not None:
                 self.inspection.cancel()
                 await asyncio.gather(self.inspection, return_exceptions=True)
+            if self.member_actions:
+                await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)

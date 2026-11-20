@@ -830,7 +830,7 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID]|off|status or /swarm resume BATCH_ID [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID]|off|status|stop MEMBER or /swarm resume BATCH_ID [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -841,6 +841,15 @@ class REPLCommandHandler:
                 console.print(await swarm.status_text(), markup=False, highlight=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(f"Could not inspect swarm: {exc}", markup=False)
+        elif choice.split()[:1] == ["stop"]:
+            tokens = args.split()
+            try:
+                if len(tokens) != 2 or not tokens[1].isascii() or not tokens[1].isdecimal():
+                    raise ValueError("Usage: /swarm stop MEMBER")
+                receipt = await swarm.stop_active_member(int(tokens[1]))
+                console.print(f"Stop requested for member {receipt['member']} in generation {receipt['generation']}.")
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
         elif choice.startswith("resume "):
             tokens = args.split()
             if len(tokens) not in (2, 3) or (len(tokens) == 3 and tokens[2] != "--retry-unknown"):

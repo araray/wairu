@@ -130,6 +130,69 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
         await run
 
 
+async def test_busy_composer_stops_one_selected_review_at_80_columns(tmp_path, monkeypatch):
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
+    from wairu.plugins.swarm import LocalSwarm
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    entered = asyncio.Event()
+    calls = []
+
+    class Provider:
+        async def chat(self, message, **kwargs):
+            item = message.split()[-1]
+            calls.append(item)
+            if item == "alpha":
+                entered.set()
+                await asyncio.Event().wait()
+            return "Checked. GOAL_COMPLETE"
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            self.result = await self._swarm.run("Review", "Check {{item}}", ["alpha", "beta"])
+
+    session = Session()
+    provider = Provider()
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await files.initialize()
+    dispatcher = ToolDispatcher(provider, "parent", tools=files.get_tools())
+    plugin = SubagentsPlugin({"max_parallel": 1})
+    await plugin.initialize()
+    plugin.set_llmcore(provider)
+    plugin.configure_parent(dispatcher=dispatcher)
+    session._swarm = LocalSwarm(dispatcher, plugin)
+    session._swarm.set_enabled(True)
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
+    host = WairuAvui(session, backend)
+    mounted = asyncio.create_task(host.run())
+
+    async def submit(text):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(text)
+        assert host.composer.submit()
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        await submit("Review both")
+        await asyncio.wait_for(entered.wait(), 5)
+        await submit("/swarm status")
+        await wait_for(lambda: "Member 1" in backend.plain_text() and "alpha" in backend.plain_text())
+        await submit("/swarm stop 1")
+        await wait_for(lambda: host.turn.done())
+        await wait_for(lambda: "Stop requested for member 1" in backend.plain_text())
+        assert calls == ["alpha", "beta"]
+        roster = read_swarm(default_journal(), str(tmp_path), session.result["batch_id"])
+        assert [m["state"] for m in roster["members"]] == ["cancelled", "completed"]
+    finally:
+        host.app.stop(reason="test complete")
+        await mounted
+
+
 def run_terminal_case(command, env, actions, *, cwd=None):
     """Typing on first focus must reach the composer and quitting must restore the PTY."""
     import os
