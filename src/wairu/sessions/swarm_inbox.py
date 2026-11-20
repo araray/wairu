@@ -11,7 +11,12 @@ from collections.abc import Callable
 
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.swarm_control import MEMBER_STOP, ensure_stop_table
-from wairu.sessions.swarm_history import content_digest, conversation, verify_review_prefix
+from wairu.sessions.swarm_history import (
+    content_digest,
+    conversation,
+    fork_worker,
+    verify_review_prefix,
+)
 from wairu.sessions.swarm_routes import MemberRoute
 
 
@@ -135,7 +140,8 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
     """Public projection omits input text and the provider-context checkpoint."""
     with journal.transaction() as db:
         rows = db.execute(
-            """SELECT m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered FROM swarm_messages m
+            """SELECT m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
+            json_extract(d.checkpoint,'$.budget_denied') AS budget_denied FROM swarm_messages m
             JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
             WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
             (batch, workspace),
@@ -155,6 +161,8 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                 )
             if row["generation"] is not None:
                 state = "delivered" if row["delivered"] else "unconfirmed"
+                if row["budget_denied"]:
+                    state = "budget_denied"
                 group[-1]["attempts"].append(dict(generation=row["generation"], state=state))
                 if group[-1]["state"] != "delivered":
                     group[-1]["state"] = state
@@ -222,6 +230,16 @@ class WorkerInbox:
             )
         self.inflight = sequence
 
+    def budget_denied(self):
+        """Keep the frozen request for retry when the ledger proves zero paid admissions."""
+        with self.journal.transaction(write=True) as db:
+            db.execute(
+                """UPDATE swarm_deliveries SET checkpoint=json_set(checkpoint,'$.budget_denied',1)
+                   WHERE message=? AND generation=? AND delivered=0""",
+                (self.inflight, self.generation),
+            )
+        self.inflight = None
+
     def confirm(self):
         if self.inflight is None:
             return
@@ -247,6 +265,7 @@ class WorkerInbox:
         if not previous:
             return None
         seq, checkpoint = previous
+        checkpoint.pop("budget_denied", None)
         await verify_review_prefix(client, checkpoint["history"])
         route = await asyncio.to_thread(self.check_route, checkpoint["service"])
         if route.record() != checkpoint["route"]:
@@ -265,7 +284,7 @@ class WorkerInbox:
         tools: list[dict],
         rounds: int,
         iteration: int,
-    ) -> tuple[str, MemberRoute] | None:
+    ) -> tuple[str, MemberRoute, str] | None:
         if self.replay is not None:
             seq, checkpoint, route = self.replay
             if (
@@ -277,7 +296,7 @@ class WorkerInbox:
             await asyncio.to_thread(self.check_route, checkpoint["service"])
             await asyncio.to_thread(self._record_dispatch, seq, checkpoint)
             self.replay = None
-            return base, route
+            return base, route, session_id
         if service is None:
             return None
 
@@ -292,13 +311,17 @@ class WorkerInbox:
         snapshot = await client.fork_session(
             session_id,
             new_name=f"steer-{self.batch}-{row['seq']}",
-            include_context_items=False,
-            system_message=system,
+            include_context_items=True,
             **({"feedback_messages": extras} if extras else {}),
         )
+        working_copy = None
         try:
+            from llmcore.context.messages import sanitize_tool_message_pairs
+
             saved = await client.get_session(snapshot)
             messages = conversation(saved)
+            if sanitize_tool_message_pairs(messages) != messages:
+                raise ValueError("Worker steering requires a complete native tool group")
             history = dict(
                 session_id=snapshot,
                 messages=len(messages),
@@ -306,6 +329,9 @@ class WorkerInbox:
                 instruction_digest=contract_digest({"system": system}),
             )
             await verify_review_prefix(client, history)
+            working_copy = await fork_worker(
+                client, history, f"worker-{self.batch}-{row['seq']}", system
+            )
             prompt = f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]
             checkpoint = dict(
                 history=history,
@@ -320,6 +346,8 @@ class WorkerInbox:
                 raise ValueError("Worker route changed while capturing its checkpoint")
             await asyncio.to_thread(self._record_dispatch, row["seq"], checkpoint)
         except Exception:
+            if working_copy:
+                await client.delete_session(working_copy)
             await client.delete_session(snapshot)
             raise
-        return prompt, route
+        return prompt, route, working_copy

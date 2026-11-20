@@ -1379,16 +1379,26 @@ class ToolDispatcher:
                     except Exception as exc:
                         raise SteeringError(f"Cannot deliver worker instruction: {exc}") from exc
                     if steered:
-                        request_text, self._member_route = steered
-                response = await self._chat(
-                    request_text,
-                    system_prompt,
-                    tools=llmcore_tools,
-                    provider=provider,
-                    model=model,
-                    **request_options,
-                    **({"single_attempt": True} if steered else {}),
-                )
+                        request_text, self._member_route, self._session_id = steered
+                        # The working fork already contains this round’s complete tool group.
+                        request_options = {}
+                guard = self._spend_guard if steered else None
+                admissions = guard.admissions if guard else None
+                try:
+                    response = await self._chat(
+                        request_text,
+                        system_prompt,
+                        tools=llmcore_tools,
+                        provider=provider,
+                        model=model,
+                        **request_options,
+                        **({"single_attempt": True} if steered else {}),
+                    )
+                except Exception as exc:
+                    if (guard and guard.failure_status(exc) == "budget_denied"
+                            and guard.admissions == admissions):
+                        await asyncio.to_thread(worker_inbox.budget_denied)
+                    raise
                 if steered:
                     await asyncio.to_thread(worker_inbox.confirm)
                 response_text = str(response) if response else ""

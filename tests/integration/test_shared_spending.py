@@ -1013,3 +1013,45 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await client.close()
+
+
+async def test_steered_call_denied_before_transport_retries_from_its_saved_file(pinned_routes):
+    from llmcore.api import LLMCore
+    from wairu.sessions.spending import BudgetLedger
+
+    if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:
+        pytest.skip("requires llmcore steering snapshots")
+    config, calls = pinned_routes
+    f = config.parent / "example.py"
+    f.write_text("first revision\n")
+    budget = create("0.000008217")  # One maximum-sized attempt.
+    journal = default_journal()
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    swarm = await make_guarded_swarm(config, client, journal, budget, "parent", "deepseek")
+    task = asyncio.create_task(swarm.run("review", "Check {{item}}", ["request a file", "peer"]))
+    try:
+        async with asyncio.timeout(10):
+            while swarm._active_batch is None:
+                await asyncio.sleep(0)
+            receipt = await swarm.steer_active_member(1, "Check the observed revision")
+            result = await task
+        batch = receipt["batch_id"]
+        assert "budget_denied" in result["members"][0]["error"]
+        assert len(calls) == 1
+        [msg] = read_swarm(journal, str(config.parent), batch)["members"][0]["messages"]
+        assert msg["attempts"] == [{"state": "budget_denied", "generation": 1}]
+        f.write_text("different revision\n")
+        # Reconcile the withheld charge with the usage reported by the operator.
+        ledger = BudgetLedger(journal, str(config.parent))
+        [attempt] = ledger.status(budget, attempts=True)["attempts"]
+        ledger.finish(budget, attempt["owner"], attempt["id"], usage={"prompt_tokens": 0, "completion_tokens": 0},
+                      model="deepseek-fixture")
+        retried = await swarm.resume(batch, members=[1], generation=1)
+        assert retried["members"][0]["ok"], retried
+        assert len(calls) == 2 and "first revision" in json.dumps(calls[1])
+        assert "different revision" not in json.dumps(calls[1])
+        assert read_swarm(journal, str(config.parent), batch)["members"][0]["messages"][0]["state"] == "delivered"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.close()

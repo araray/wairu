@@ -220,6 +220,7 @@ class BudgetGuard:
         self.budget = budget
         self.owner = owner
         self.output_limit = output_limit
+        self.admissions = 0
 
     @staticmethod
     def failure_status(exc: Exception) -> str | None:
@@ -233,6 +234,7 @@ class BudgetGuard:
         await asyncio.to_thread(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True
         )
+        self.admissions += 1
 
     async def finish(self, attempt, *, usage, model):
         await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model)

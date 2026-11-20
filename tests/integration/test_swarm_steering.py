@@ -138,8 +138,27 @@ async def test_cli_steering_across_coordinator_death(tmp_path, monkeypatch, cut)
         assert not (await swarm.resume(batch, members=[1]))["ok"]
         peer = await swarm.resume(batch)
         assert [m["ordinal"] for m in peer["members"]] == [2] and peer["unresolved_attempts"]
+        if cut == "after_send":
+            # Mutate the private prefix through the producer store. A rejected recovery
+            # must leave the generation and the original queue intact.
+            with journal.transaction() as db:
+                entry = db.execute(
+                    "SELECT checkpoint FROM swarm_deliveries WHERE message=?", (first["sequence"],)
+                ).fetchone()
+            frozen = await client.get_session(
+                json.loads(entry["checkpoint"])["history"]["session_id"]
+            )
+            original = frozen.model_copy(deep=True)
+            await client.delete_messages(
+                frozen.id, [next(m.id for m in frozen.messages if m.role == "tool")]
+            )
+            refused = await swarm.resume(batch, members=[1], generation=2, retry_unknown=True)
+            assert "admitted prefix" in refused["error"]
+            assert read_swarm(journal, workspace, batch)["generation"] == 2
+            await client._session_manager.save_session(original)
         recovered = await swarm.resume(batch, members=[1], generation=2, retry_unknown=True)
         assert recovered["ok"], recovered
+        assert recovered["members"][0]["transcript"]["messages"] >= 7
         final = read_swarm(journal, workspace, batch)
         assert final["state"] == "completed"
         receipts = final["members"][0]["messages"]

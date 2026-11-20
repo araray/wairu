@@ -617,11 +617,23 @@ class LocalSwarm:
                 if steering is not None and (steering != 1 or not self._can_steer()):
                     raise ValueError("This batch requires compatible worker steering support")
                 eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
+                def needs_replay_authority(member):
+                    # Retry restores the latest checkpoint. Older messages in its prefix
+                    # will not be dispatched again.
+                    latest = max(
+                        (msg for msg in member.get("messages", []) if msg["attempts"]),
+                        key=lambda msg: (msg["attempts"][-1]["generation"], msg["sequence"]),
+                        default=None,
+                    )
+                    return latest is not None and any(
+                        attempt["state"] != "budget_denied" for attempt in latest["attempts"]
+                    )
+
                 selected = [
                     m
                     for m in roster["members"]
                     if m["state"] in eligible and not m.get("continued_as")
-                    and (retry_unknown or not any(msg["attempts"] for msg in m.get("messages", [])))
+                    and (retry_unknown or not needs_replay_authority(m))
                 ]
                 if members is not None:
                     if (
@@ -655,7 +667,7 @@ class LocalSwarm:
                     and m["state"] in {"started", "queued", "failed"}
                 ]
                 has_unknown = any(
-                    m["state"] == "started" or any(msg["attempts"] for msg in m.get("messages", []))
+                    m["state"] == "started" or needs_replay_authority(m)
                     for m in pending
                 )
                 routes = []

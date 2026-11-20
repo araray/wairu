@@ -520,11 +520,11 @@ class SubagentRunner:
                 turns += 1
                 pending_error = str(e)
                 result.error = str(e)
-                if self._inbox and (self._inbox.inflight is not None or self._inbox.checkpoint or
-                                     isinstance(e, SteeringError)):
-                    break
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
                     result.error = f"{status}: {e}"
+                    break
+                if self._inbox and (self._inbox.inflight is not None or self._inbox.checkpoint
+                                    or isinstance(e, SteeringError)):
                     break
                 if isinstance(e, RouteEvidenceError) or (self._member_route and classify(e) == ErrorClass.FATAL):
                     break
@@ -537,6 +537,8 @@ class SubagentRunner:
                 continue
 
             turns += 1
+            if self._inbox:
+                result.session_id = dispatcher.session_id
             pending_cost = float(getattr(dispatcher.usage_tally, "turn_cost_usd", 0.0) or 0.0)
             for executed in turn.tools_executed:
                 name = executed.get("tool_name")
@@ -596,6 +598,8 @@ class SubagentRunner:
 
     def _fold_usage(self, dispatcher: ToolDispatcher, result: SubagentResult) -> None:
         """Record the worker's usage on the result and into the parent tally."""
+        if self._inbox:
+            result.session_id = dispatcher.session_id
         if self._member_route or self._review:
             result.last_service = getattr(dispatcher, "last_service", None)
         tally = getattr(dispatcher, "usage_tally", None)
