@@ -284,6 +284,7 @@ class SubagentsPlugin(WairuPlugin):
             self._llmcore,
             parent_session_id=str(getattr(self._parent_dispatcher, "session_id", "wairu")),
             tool_entries=scoped,
+            coding_loop=getattr(self._parent_dispatcher, "coding_loop", False) is True,
             max_iterations=child_iters,
             max_cost=self._max_cost,
             provider=self._provider,

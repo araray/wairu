@@ -114,3 +114,17 @@ def test_legacy_feedback_closes_tool_catalog(coding_cli):
     assert provider.schemas[-1] == set()
     assert output["response"] == "Cannot continue without patch_file."
     assert Path("answer.py").read_text() == "value = 1\n"
+
+
+@pytest.mark.parametrize("protocol", ["auto", "off"])
+@pytest.mark.parametrize("expected_value,answer", [(2, "Verified."), (3, "Verification failed.")])
+def test_coding_feedback_can_read_edit_and_verify(coding_cli, protocol, expected_value, answer):
+    provider, run = coding_cli
+    result = run(
+        f'[wairu.protocol]\ntool_role = "{protocol}"\ntool_loop = "coding"\n',
+        expected_value=expected_value,
+    )
+    assert provider.calls == ["read_file_lines", "patch_file", "run_command"]
+    assert [call["name"] for call in result["tool_calls"]] == provider.calls
+    assert result["response"] == answer
+    assert Path("answer.py").read_text() == "value = 2\n"

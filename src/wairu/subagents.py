@@ -343,6 +343,7 @@ class SubagentRunner:
         parent_usage_tally: Optional[Any] = None,
         on_activity: Optional[ChildActivityCallback] = None,
         max_tool_rounds: int = 6,
+        coding_loop: bool = False,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
     ) -> None:
@@ -364,6 +365,7 @@ class SubagentRunner:
         self._escalation_manager = escalation_manager
         self._parent_usage_tally = parent_usage_tally
         self._on_activity = on_activity
+        self._coding_loop = coding_loop
         self._max_tool_rounds = max(1, int(max_tool_rounds))
         self._system_prompt = system_prompt if system_prompt is not None else subagent_system_prompt()
         self._continuation = continuation if continuation is not None else subagent_continuation()
@@ -405,6 +407,7 @@ class SubagentRunner:
         dispatcher = ToolDispatcher(
             self._llmcore,
             child_session_id,
+            coding_loop=self._coding_loop,
             provider=self._provider,
             model=self._model,
             sources=[source],

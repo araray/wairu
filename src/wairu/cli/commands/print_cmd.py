@@ -44,6 +44,7 @@ from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
     ToolTurnResult,
+    coding_loop_from_config,
     tool_role_mode_from_config,
 )
 
@@ -228,6 +229,7 @@ def print_command(
                 output_format=output_format,
                 approval_callback=approval_callback,
                 tool_role=tool_role,
+                coding_loop=coding_loop_from_config(protocol_section),
                 plugin_config=plugin_config,
                 hooks=hook_runner,
                 moderation=moderation_guard,
@@ -265,6 +267,7 @@ async def _run_headless(
     darwin_config: Optional[dict[str, Any]] = None,
     grimoire_config: Optional[dict[str, Any]] = None,
     persona_tool_allow: Optional[list[str]] = None,
+    coding_loop: bool = False,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -340,6 +343,7 @@ async def _run_headless(
             hooks=hooks,
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
+            coding_loop=coding_loop,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=moderation,
             # Answer the user directly with the tool results — the default

@@ -30,6 +30,7 @@ from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     convert_tools_to_llmcore,
+    coding_loop_from_config,
     tool_role_mode_from_config,
 )
 
@@ -644,6 +645,7 @@ class AutonomousSession:
             hooks=self._hook_runner,
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+            coding_loop=coding_loop_from_config(self._wairu_config_section("protocol")),
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=self._moderation_guard,
             # F7: active persona tool allowlist (None = all tools allowed).

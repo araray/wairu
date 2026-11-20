@@ -175,6 +175,11 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return name in parameters
 
 
+def coding_loop_from_config(section: Any) -> bool:
+    """Enable dependent tool rounds only for the explicitly selected coding profile."""
+    return isinstance(section, dict) and section.get("tool_loop") == "coding"
+
+
 def tool_role_mode_from_config(section: Any) -> str:
     """Parse the ``[wairu.protocol] tool_role`` config guard (R-2).
 
@@ -852,11 +857,13 @@ class ToolDispatcher:
         undo_manager: Optional["UndoManager"] = None,
         hooks: Optional["HookRunner"] = None,
         tool_role: str = "auto",
+        coding_loop: bool = False,
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
         continuation_instruction: Optional[str] = None,
         rune_catalog: Optional[Any] = None,
     ) -> None:
+        self.coding_loop = coding_loop
         self._llmcore = llmcore
         # W3: optional RuneCatalog — the single tool-registration path.
         # When set, _aggregate_tools stamps catalog policy (rune_id +
@@ -1197,6 +1204,8 @@ class ToolDispatcher:
         # extra user message carrying inline_images metadata (None otherwise).
         attachment_messages = self._build_attachment_messages(attachments)
 
+        if self.coding_loop and max_tool_rounds <= 0:
+            llmcore_tools = None
         response = await self._chat(
             message,
             system_prompt,
@@ -1215,7 +1224,7 @@ class ToolDispatcher:
             # it cannot contain tool calls — and get_last_raw_response()
             # still holds the PREVIOUS (tool-call) response, which must not
             # be re-inspected or its tools would run again.
-            if self._last_response_streamed:
+            if self._last_response_streamed or (self.coding_loop and not llmcore_tools):
                 break
             raw = await self._get_last_raw_response()
             tool_calls = extract_tool_calls(raw)
@@ -1250,19 +1259,21 @@ class ToolDispatcher:
                 )
                 break
 
-            # Feed results back.  IMPORTANT: do NOT pass tools= here — the model
-            # already made a native tool call this round.  With an R-2-capable
-            # llmcore the results travel as native tool-role messages (an
-            # assistant message carrying this round's tool_calls plus one
-            # role="tool" message per result, paired by tool_call_id);
-            # otherwise they are flattened into a single user-role text block
-            # exactly as before.
+            # The legacy profile reserves feedback for the answer. A coding
+            # turn can take dependent steps until its last execution round.
+            # Honor any allowlist revocation since the previous advertisement.
+            if self.coding_loop and _round + 1 < max_tool_rounds:
+                llmcore_tools = [
+                    tool for tool in llmcore_tools or [] if self._is_tool_allowed(tool.name)
+                ] or None
+            else:
+                llmcore_tools = None
             feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
             if feedback_messages is not None:
                 response = await self._chat(
                     self._continuation,
                     system_prompt,
-                    tools=None,
+                    tools=llmcore_tools,
                     provider=provider,
                     model=model,
                     extra_messages=feedback_messages,
@@ -1283,7 +1294,7 @@ class ToolDispatcher:
                     round_results, continuation=self._continuation
                 )
                 response = await self._chat(
-                    results_msg, system_prompt, tools=None, provider=provider, model=model
+                    results_msg, system_prompt, tools=llmcore_tools, provider=provider, model=model
                 )
             response_text = str(response) if response else ""
 
@@ -2235,5 +2246,6 @@ __all__ = [
     "find_tool_handler",
     "format_tool_result_content",
     "format_tool_results_as_message",
+    "coding_loop_from_config",
     "tool_role_mode_from_config",
 ]

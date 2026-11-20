@@ -203,6 +203,11 @@ max_delay = 30.0
 #   "off":  always use the legacy user-role text block.
 tool_role = "auto"
 
+# "coding" keeps approved tools available on intermediate feedback requests
+# for tasks such as read → edit → test. The final request at the round cap
+# has no tools. "legacy" preserves the original feedback-only request.
+tool_loop = "legacy"
+
 # -----------------------------------------------------------------------------
 # Content moderation (SF-1): two-stage gateway on the tool dispatcher
 # -----------------------------------------------------------------------------

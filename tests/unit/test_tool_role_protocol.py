@@ -21,6 +21,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock
+import pytest
 
 
 def _ensure_real_llmcore() -> None:
@@ -674,3 +675,17 @@ class TestContinuationThreadsBothPaths:
 
         assert native_instruction == "SAME TEXT"
         assert legacy_feedback.endswith("SAME TEXT")
+
+
+@pytest.mark.parametrize("tool_role", ["auto", "off"])
+async def test_coding_round_limit_ends_with_tools_disabled(tool_role):
+    handler = AsyncMock(return_value="done")
+    tool = _make_tool("read", handler)
+    llm = ToolRoleLLMCore(
+        chat_texts=["", "bounded answer"], raw_seq=[_openai_raw(("id", "read", {}))],
+    )
+    dispatcher = ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True, tool_role=tool_role)
+    result = await dispatcher.run_turn("inspect", "SYS", max_tool_rounds=1)
+    assert [bool(call["tools"]) for call in llm.chat_calls] == [True, False]
+    handler.assert_awaited_once()
+    assert result.response_text == "bounded answer"

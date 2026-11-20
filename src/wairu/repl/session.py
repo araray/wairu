@@ -35,7 +35,11 @@ from wairu.repl.commands import REPLCommandHandler
 # as conjure variables), so prompts and parsers cannot drift.
 from wairu.sessions import signals as _signals
 from wairu.sessions.correlation import correlation_scope
-from wairu.sessions.tool_dispatch import ToolDispatcher, tool_role_mode_from_config
+from wairu.sessions.tool_dispatch import (
+    ToolDispatcher,
+    coding_loop_from_config,
+    tool_role_mode_from_config,
+)
 from wairu.tui.components import (
     StreamRenderer,
     create_diff_panel,
@@ -754,6 +758,7 @@ class REPLSession:
                 hooks=self._hook_runner,
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
+                coding_loop=coding_loop_from_config(self._wairu_config_section("protocol")),
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
                 moderation=self._moderation_guard,
                 # Interactive chat: answer the user directly with the tool
