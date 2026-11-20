@@ -97,6 +97,7 @@ class TestBundledComposition:
     def test_required_spells_cover_the_wairu_surface(self):
         ids = {required.spell_id for required in REQUIRED_SPELLS}
         assert ids == {
+            "wairu/council/independent_review",
             "wairu/headless/system",
             "wairu/repl/system",
             "wairu/fly/system",

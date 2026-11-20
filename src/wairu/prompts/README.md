@@ -35,6 +35,7 @@ composed instance, so one overlay directory can override both surfaces.
 | `wairu/fly/iteration` | Per-iteration fly prompt (goal, budget, plan, augmentation) |
 | `wairu/fly/continuation_tool_results` | Continuation instruction after tool results |
 | `wairu/fly/retry_tools_approved` | Retry note after a human approves tools |
+| `wairu/council/independent_review` | Blind advisory ballot for an explicitly selected council seat |
 | `wairu/turn/continuation_direct_answer` | Direct-answer continuation (headless + REPL) |
 | `wairu/subagents/worker_system` | Research worker system prompt |
 | `wairu/subagents/continuation` | Research worker continuation |
