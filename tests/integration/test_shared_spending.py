@@ -38,7 +38,10 @@ def routes(tmp_path, monkeypatch, request):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    calls = []
+    class Calls(list):
+        pause_on = None
+
+    calls = Calls()
     budgeted = getattr(request, "param", "budgeted") == "budgeted"
 
     async def transport(_transport, request):
@@ -49,6 +52,10 @@ def routes(tmp_path, monkeypatch, request):
         if budgeted:
             assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 25
         text = payload["messages"][-1]["content"]
+        if calls.pause_on and text.endswith(calls.pause_on[0]):
+            entered, release = calls.pause_on[1:]
+            entered.set()
+            await release.wait()
         message = {"role": "assistant", "content": "Checked. GOAL_COMPLETE"}
         usage = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
         if (
@@ -977,17 +984,19 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     swarm = await make_guarded_swarm(config, client, default_journal(), budget, "parent", "deepseek")
     swarm.set_enabled(True, routes=[KIMI, DEEP], budget_id=budget)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls.pause_on = ("request a file", entered, release)
     task = asyncio.create_task(swarm.run("review", "Check {{item}}", ["request a file", "peer"],
                                          member_models=[KIMI, DEEP]))
     try:
         async with asyncio.timeout(10):
-            while swarm._active_batch is None:
-                await asyncio.sleep(0)
+            await entered.wait()
             receipt = await swarm.steer_active_member(1, "wait for operator")
             await swarm.steer_active_member(1, "never sent")
             if revoke:
                 swarm.set_enabled(True, routes=[DEEP], budget_id=budget)
-            else:
+            release.set()
+            if not revoke:
                 while not any(p["messages"][-1]["content"].endswith("wait for operator") for _, p in calls):
                     await asyncio.sleep(0.01)
                 await swarm.stop_active_member(1)
@@ -1010,6 +1019,7 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
             assert [m["role"] for m in wire["messages"][-3:]] == ["assistant", "tool", "user"]
             assert "immutable evidence" in wire["messages"][-2]["content"]
     finally:
+        release.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await client.close()
@@ -1028,12 +1038,14 @@ async def test_steered_call_denied_before_transport_retries_from_its_saved_file(
     journal = default_journal()
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     swarm = await make_guarded_swarm(config, client, journal, budget, "parent", "deepseek")
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls.pause_on = ("request a file", entered, release)
     task = asyncio.create_task(swarm.run("review", "Check {{item}}", ["request a file", "peer"]))
     try:
         async with asyncio.timeout(10):
-            while swarm._active_batch is None:
-                await asyncio.sleep(0)
+            await entered.wait()
             receipt = await swarm.steer_active_member(1, "Check the observed revision")
+            release.set()
             result = await task
         batch = receipt["batch_id"]
         assert "budget_denied" in result["members"][0]["error"]
@@ -1052,6 +1064,7 @@ async def test_steered_call_denied_before_transport_retries_from_its_saved_file(
         assert "different revision" not in json.dumps(calls[1])
         assert read_swarm(journal, str(config.parent), batch)["members"][0]["messages"][0]["state"] == "delivered"
     finally:
+        release.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await client.close()
