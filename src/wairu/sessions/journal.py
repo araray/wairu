@@ -233,8 +233,8 @@ class JournalWriter:
                 )
             )
             try:
-                self.tail = await asyncio.shield(write)
+                self.tail = max(self.tail, await asyncio.shield(write))
             except asyncio.CancelledError:
                 # Allow a committed member to advance the cursor before cancellation closes the batch.
-                self.tail = await write
+                self.tail = max(self.tail, await write)
                 raise

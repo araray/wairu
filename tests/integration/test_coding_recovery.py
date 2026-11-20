@@ -194,6 +194,7 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace):
         "run_command",
     ]
     assert all(c["ok"] for c in payload["tool_calls"])
+    assert payload["tool_calls"][1]["recovery"] == "post_image_observed"
     assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (0, payload)
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     assert (workspace / "handlers").read_text().splitlines() == [
@@ -222,5 +223,22 @@ def test_unknown_effects_do_not_repeat(workspace, crash, state):
     before = {p: p.read_bytes() for p in workspace.iterdir() if p.is_file()}
     code, payload, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 1 and payload["state"] == state
+    turn.load()
+    assert turn.status()["last_recovery_block"]["state"] == state
     for path, content in before.items():
         assert path.read_bytes() == content
+
+
+def test_changed_authority_and_modified_history_stop_before_pending_verifier(workspace):
+    turn = interrupted(workspace, "patch_file")
+    flags = ["--resume-turn", turn.id]
+    code, payload, _ = run_host(workspace, [*flags, "--permission-mode", "deny-all"])
+    assert (code, payload["state"]) == (1, "contract_changed")
+    (session_file,) = (workspace / "sessions").rglob(f"headless-{turn.id}.json")
+    history = json.loads(session_file.read_text())
+    history["messages"][0]["content"] = "externally replaced history"
+    session_file.write_text(json.dumps(history))
+    code, payload, _ = run_host(workspace, flags)
+    assert (code, payload["state"]) == (1, "history_changed")
+    assert not (workspace / "checks").exists()
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file"]

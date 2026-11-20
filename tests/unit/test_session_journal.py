@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from wairu.sessions.journal import JournalConflict, SessionJournal
+from wairu.sessions.journal import JournalConflict, JournalWriter, SessionJournal
 
 
 def append(journal, **updates):
@@ -77,3 +77,12 @@ def test_two_processes_cannot_advance_the_same_revision(tmp_path):
                 child.join()
     rows = SessionJournal(tmp_path).events("repo", "swarm", "batch")
     assert [row["seq"] for row in rows] == [1, 2]
+
+
+async def test_repeating_an_old_command_preserves_the_writer_cursor(tmp_path):
+    stream = JournalWriter(SessionJournal(tmp_path), "root", "", "test")
+    await stream.record("first", "first", {})
+    await stream.record("second", "second", {})
+    await stream.record("first", "first", {})
+    await stream.record("third", "third", {})
+    assert stream.tail == 3

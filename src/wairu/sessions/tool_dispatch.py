@@ -1636,6 +1636,8 @@ class ToolDispatcher:
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
                 approved = await self._request_approval(tool_def, call["arguments"], context)
+                if receipts:
+                    await receipts.approval(call["id"], approved, preview)
                 if recorder:
                     recorder.tool_event("approval.granted" if approved else "approval.denied", ref)
                 if not approved:

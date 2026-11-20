@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -79,12 +81,16 @@ class CodingReceipts(JournalWriter):
         self.opened: dict[str, Any] = {}
         self.steps: dict[int, dict[str, Any]] = {}
         self.results: dict[str, dict[str, Any]] = {}
+        self.approvals: dict[str, dict[str, Any]] = {}
+        self.blocked: dict[str, str] | None = None
         self.effects: dict[str, dict[str, Any]] = {}
         self.inflight: int | None = None
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any]) -> None:
+        if kind != "recovery.blocked":
+            self.blocked = None
         if kind == "turn.opened":
             if body.get("version") != 1:
                 raise ValueError("Unsupported coding turn receipt version")
@@ -94,6 +100,10 @@ class CodingReceipts(JournalWriter):
         elif kind == "attempt.settled":
             self.steps[body["step"]] = body
             self.inflight = None
+        elif kind == "approval.decided":
+            self.approvals[body["call_id"]] = body
+        elif kind == "recovery.blocked":
+            self.blocked = body
         elif kind == "effect.started":
             self.effects[body["call_id"]] = body
         elif kind == "tool.result":
@@ -116,6 +126,41 @@ class CodingReceipts(JournalWriter):
         await self.record(f"{kind}/{key}", kind, body)
         self._apply(kind, body)
 
+    @contextmanager
+    def coordinate(self) -> Iterator[None]:
+        """Keep a durable diagnostic for an unsettled turn before releasing its lease."""
+        import asyncio
+
+        with self.claim():
+            try:
+                yield
+            except UnsettledTurn as exc:
+                diagnostic = {"state": exc.state, "detail": str(exc)}
+                if self.opened and self.blocked != diagnostic:
+                    asyncio.run(self.add("recovery.blocked", str(self.tail), **diagnostic))
+                raise
+
+    async def approval(self, call_id: str, approved: bool, preview: Any) -> None:
+        decision = {
+            "call_id": call_id,
+            "approved": approved,
+            "file": {
+                "path": preview.path,
+                "before": preview.revision,
+                "after": preview.proposed_revision,
+            }
+            if preview
+            else None,
+        }
+        if call_id in self.approvals:
+            if decision != self.approvals[call_id]:
+                raise UnsettledTurn(
+                    "approval_changed",
+                    "The file preview or approval decision changed before execution",
+                )
+            return
+        await self.add("approval.decided", call_id, **decision)
+
     def check_pending(self) -> None:
         if self.inflight is not None:
             raise UnsettledTurn(
@@ -133,6 +178,7 @@ class CodingReceipts(JournalWriter):
             "model_steps_settled": len(self.steps),
             "unsettled_model_step": self.inflight,
             "session_hook": self.session_hook,
+            "last_recovery_block": self.blocked,
             "calls": [
                 {
                     "id": call["id"],

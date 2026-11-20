@@ -265,7 +265,7 @@ def print_command(
             if receipts
             else ""
         )
-        with receipts.claim() if receipts else nullcontext():
+        with receipts.coordinate() if receipts else nullcontext():
             if receipts:
                 if resume_turn is not None:
                     receipts.load()
