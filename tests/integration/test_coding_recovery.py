@@ -1,0 +1,226 @@
+"""Kill the real headless coding host at the provider and local effect boundaries."""
+
+import asyncio
+import json
+import multiprocessing
+import os
+import shlex
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from typer.testing import CliRunner
+
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import SessionJournal
+
+PROMPT = "Read the file, update the value, and run the verifier."
+
+
+def invoke_host(workspace, flags, crash, reached, result):
+    from llmcore.providers.base import BaseProvider
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.cli.main import app
+    from wairu.sessions import tool_dispatch
+
+    os.chdir(workspace)
+    os.environ["HOME"] = str(workspace)
+    os.environ["XDG_CONFIG_HOME"] = str(workspace / "config")
+    provider = AsyncMock(spec=BaseProvider)
+    provider.get_name.return_value = "fixture"
+    provider.default_model = "review-model"
+    provider.get_max_context_length.return_value = 32000
+    provider.get_supported_parameters.return_value = {}
+    provider.count_tokens.side_effect = lambda text, model=None: len(text.split())
+    provider.count_message_tokens.side_effect = lambda messages, model=None: sum(
+        len((msg.content or "").split()) for msg in messages
+    )
+    provider.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
+    provider.assistant_replay_metadata.return_value = {}
+
+    def append_line(path, value):
+        with Path(path).open("a") as out:
+            out.write(value + "\n")
+
+    async def respond(*, context, tools, **kwargs):
+        append_line("requests", "request")
+        assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
+        feedback = [m for m in context if m.role == "tool"]
+        if not feedback:
+            if crash == "model":
+                reached.set()
+                await asyncio.Event().wait()
+            name, args = "read_file_lines", {"path": "answer.py"}
+        else:
+            last = feedback[-1]
+            paired = context[context.index(last) - 1].tool_calls
+            assert paired[0]["id"] == last.tool_call_id
+            if last.tool_call_id == "read_file_lines":
+                assert "value = 1" in last.content
+                name = "patch_file"
+                args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+            elif last.tool_call_id == "patch_file":
+                assert "post_image_observed" in last.content or '"replaced": 1' in last.content
+                assert [m.tool_call_id for m in feedback] == ["read_file_lines", "patch_file"]
+                name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
+            else:
+                assert [m.tool_call_id for m in feedback] == [
+                    "read_file_lines",
+                    "patch_file",
+                    "run_command",
+                ]
+                assert "Exit code: 0" in last.content and "file checked" in last.content
+                return {"message": {"role": "assistant", "content": "Verified the edit."}}
+        assert name in {tool.name for tool in tools}
+        return {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": name,
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)},
+                    }
+                ],
+            }
+        }
+
+    provider.chat_completion.side_effect = respond
+
+    def load(manager):
+        manager._providers["fixture"] = provider
+        manager._default_provider_name = "fixture"
+
+    ProviderManager._load_configured_providers = load
+    real_execute = tool_dispatch.execute_tool
+
+    async def tracked(definition, *args, **kwargs):
+        append_line("handlers", definition.name)
+        returned = await real_execute(definition, *args, **kwargs)
+        if definition.name == crash:
+            reached.set()
+            await asyncio.Event().wait()
+        return returned
+
+    tool_dispatch.execute_tool = tracked
+    response = CliRunner().invoke(
+        app,
+        [
+            "--config",
+            "fixture.toml",
+            "--allowed-tools",
+            "run_command,patch_file",
+            "--output-format",
+            "json",
+            *flags,
+        ],
+    )
+    result.put((response.exit_code, response.stdout, response.stderr, repr(response.exception)))
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    (tmp_path / "answer.py").write_text("value = 1\n")
+    (tmp_path / "verify.py").write_text(
+        'from pathlib import Path\nassert Path("answer.py").read_bytes() == b"value = 2\\n"\n'
+        'with Path("checks").open("a") as out: out.write("file checked\\n")\nprint("file checked")\n'
+    )
+    (tmp_path / "fixture.toml").write_text(
+        '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+        f"path={json.dumps(str(tmp_path / 'sessions'))}\n[embedding]\nenabled=false\n"
+        '[wairu.plugins.files]\nallowed_dirs=["."]\n[wairu.plugins.shell]\nallowed_dirs=["."]\n'
+    )
+    return tmp_path
+
+
+def run_host(workspace, flags, *, crash=None):
+    context = multiprocessing.get_context("spawn")
+    reached, result = context.Event(), context.Queue()
+    child = context.Process(target=invoke_host, args=(workspace, flags, crash, reached, result))
+    child.start()
+    try:
+        if crash:
+            # Poll process liveness too, so a startup error yields the CLI diagnostic immediately.
+            for _ in range(300):
+                if reached.wait(0.2):
+                    child.kill()
+                    child.join(10)
+                    assert child.exitcode != 0
+                    return
+                if not child.is_alive():
+                    pytest.fail(str(result.get(timeout=2)))
+            pytest.fail(f"Host did not reach {crash}")
+        code, stdout, stderr, error = result.get(timeout=60)
+        assert stdout.strip(), (code, stderr, error)
+        return code, json.loads(stdout), stderr
+    finally:
+        child.join(2)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        result.close()
+
+
+def interrupted(workspace, name):
+    run_host(workspace, ["--record-turn", "-p", PROMPT], crash=name)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    (stream,) = journal.streams(str(workspace), "coding")
+    turn = CodingReceipts(journal, str(workspace), stream["id"])
+    turn.load()
+    assert turn.closed is None
+    return turn
+
+
+def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace):
+    turn = interrupted(workspace, "patch_file")
+    assert turn.status()["calls"][-1]["state"] == "started"
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert not (workspace / "checks").exists()
+    with turn.claim(), pytest.raises(ValueError, match="Another coordinator"):
+        with CodingReceipts(turn.journal, turn.workspace, turn.id).claim():
+            pytest.fail("second coordinator admitted")
+    code, payload, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0, (payload, stderr)
+    assert payload["response"] == "Verified the edit."
+    assert payload["session_id"] == f"headless-{turn.id}"
+    assert [c["name"] for c in payload["tool_calls"]] == [
+        "read_file_lines",
+        "patch_file",
+        "run_command",
+    ]
+    assert all(c["ok"] for c in payload["tool_calls"])
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (0, payload)
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "handlers").read_text().splitlines() == [
+        "read_file_lines",
+        "patch_file",
+        "run_command",
+    ]
+    assert len((workspace / "requests").read_text().splitlines()) == 4
+    turn.load()
+    assert turn.results["patch_file"]["result"]["result"]["recovery"] == "post_image_observed"
+    assert turn.closed == payload
+
+
+@pytest.mark.parametrize(
+    "crash,state",
+    [
+        ("patch_file", "outcome_unknown"),
+        ("run_command", "outcome_unknown"),
+        ("model", "provider_outcome_unknown"),
+    ],
+)
+def test_unknown_effects_do_not_repeat(workspace, crash, state):
+    turn = interrupted(workspace, crash)
+    if crash == "patch_file":
+        (workspace / "answer.py").write_text("operator edit\n")
+    before = {p: p.read_bytes() for p in workspace.iterdir() if p.is_file()}
+    code, payload, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 1 and payload["state"] == state
+    for path, content in before.items():
+        assert path.read_bytes() == content

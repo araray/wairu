@@ -30,6 +30,7 @@ from rich.console import Console
 from wairu import __version__
 from wairu.cli.commands.council import app as council_app
 from wairu.cli.commands.swarm import app as swarm_app
+from wairu.cli.commands.turn import app as turn_app
 from wairu.exceptions import WairuError
 
 
@@ -82,6 +83,7 @@ app = typer.Typer(
 
 app.add_typer(council_app, name="council")
 app.add_typer(swarm_app, name="swarm")
+app.add_typer(turn_app, name="turn")
 
 # Rich console for output
 console = Console()
@@ -294,6 +296,12 @@ def main_callback(
             "to a literal prompt."
         ),
     ),
+    record_turn: bool = typer.Option(
+        False, "--record-turn", help="Run a recoverable lite coding turn and print its ID on stderr."
+    ),
+    resume_turn: Optional[str] = typer.Option(
+        None, "--resume-turn", help="Continue a recorded coding turn by ID in the same workspace."
+    ),
     trace_file: Optional[Path] = typer.Option(
         None, "--trace-file", help="Record a private metadata trace for a headless lite run."
     ),
@@ -362,9 +370,13 @@ def main_callback(
     ctx.obj["early_config"] = _load_toml_config(config)
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
-    if trace_file and print_prompt is None:
+    if record_turn and print_prompt is None:
+        raise typer.BadParameter("--record-turn requires --print.")
+    if resume_turn is not None and print_prompt is not None:
+        raise typer.BadParameter("--resume-turn takes its prompt from the journal.")
+    if trace_file and print_prompt is None and resume_turn is None:
         raise typer.BadParameter("--trace-file requires --print.")
-    if print_prompt is not None:
+    if print_prompt is not None or resume_turn is not None:
         if ctx.invoked_subcommand is not None:
             console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
             raise typer.Exit(1)
@@ -373,7 +385,9 @@ def main_callback(
 
         raise typer.Exit(
             print_command(
-                prompt=print_prompt,
+                prompt=print_prompt or "",
+                **({"record_turn": True} if record_turn else {}),
+                **({"resume_turn": resume_turn} if resume_turn is not None else {}),
                 config=config,
                 provider=provider,
                 model=model,

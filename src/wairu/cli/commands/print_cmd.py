@@ -35,12 +35,14 @@ import json
 import logging
 import sys
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-from wairu.sessions.approval_policy import build_approval_callback
-from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
+from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, contract_digest
+from wairu.sessions.journal import default_journal
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
@@ -49,6 +51,7 @@ from wairu.sessions.tool_dispatch import (
     tool_outcome_ok,
     tool_role_mode_from_config,
 )
+from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +78,8 @@ def print_command(
     engine: Optional[str] = None,
     early_config: Optional[dict[str, Any]] = None,
     trace_file: Optional[Path] = None,
+    record_turn: bool = False,
+    resume_turn: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -119,8 +124,11 @@ def print_command(
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    resolved_prompt = _resolve_prompt(prompt)
-    if not resolved_prompt.strip():
+    if resume_turn is not None and (record_turn or prompt or image):
+        print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
+        return EXIT_FATAL
+    resolved_prompt = _resolve_prompt(prompt) if resume_turn is None else ""
+    if resume_turn is None and not resolved_prompt.strip():
         print("Error: empty prompt", file=sys.stderr)
         return EXIT_FATAL
 
@@ -213,9 +221,7 @@ def print_command(
     # W0: [wairu.grimoire] section for the shared control plane built inside
     # the turn (fail-loud: a broken user overlay aborts the run with a clear
     # startup error instead of silently degrading to hardcoded prompts).
-    grimoire_section = (
-        wairu_config.get("grimoire", {}) if isinstance(wairu_config, dict) else {}
-    )
+    grimoire_section = wairu_config.get("grimoire", {}) if isinstance(wairu_config, dict) else {}
     if not isinstance(grimoire_section, dict):
         grimoire_section = {}
 
@@ -224,6 +230,10 @@ def print_command(
     # a bad name warns and leaves no restriction, matching fly/REPL.
     persona_tool_allow = _resolve_persona_tool_allow(early_config)
 
+    journaled = record_turn or resume_turn is not None
+    if journaled and effective_engine != "lite":
+        print("Error: recorded coding turns require the lite engine", file=sys.stderr)
+        return EXIT_FATAL
     if trace_file and effective_engine != "lite":
         print("Error: --trace-file currently requires the lite engine.", file=sys.stderr)
         return EXIT_FATAL
@@ -232,29 +242,87 @@ def print_command(
     try:
         if trace_file:
             recorder = TraceRecorder(trace_file)
-        exit_code = asyncio.run(
-            _run_headless(
-                prompt=resolved_prompt,
-                config=config,
-                provider=effective_provider,
-                model=effective_model,
-                output_format=output_format,
-                approval_callback=approval_callback,
-                tool_role=tool_role,
-                coding_loop=coding_loop_from_config(protocol_section),
-                recorder=recorder,
-                plugin_config=plugin_config,
-                hooks=hook_runner,
-                moderation=moderation_guard,
-                attachments=attachments,
-                engine=effective_engine,
-                permission_mode=permission_mode,
-                darwin_config=darwin_section,
-                grimoire_config=grimoire_section,
-                persona_tool_allow=persona_tool_allow,
-            )
+        receipts = (
+            CodingReceipts(default_journal(), str(Path.cwd().resolve()), resume_turn)
+            if journaled
+            else None
         )
+        binding = (
+            contract_digest(
+                {
+                    "provider": effective_provider,
+                    "model": effective_model,
+                    "tool_role": tool_role,
+                    "hooks": wairu_config.get("hooks"),
+                    "moderation": wairu_config.get("moderation"),
+                    "plugins": plugin_config,
+                    "grimoire": grimoire_section,
+                    "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
+                    "permission_mode": permission_mode,
+                    "persona_allow": persona_tool_allow,
+                }
+            )
+            if receipts
+            else ""
+        )
+        with receipts.claim() if receipts else nullcontext():
+            if receipts:
+                if resume_turn is not None:
+                    receipts.load()
+                    if receipts.closed is not None:
+                        _emit_headless(receipts.closed, output_format)
+                        exit_code = EXIT_OK
+                        return exit_code
+                    if receipts.opened["binding"] != binding:
+                        raise UnsettledTurn(
+                            "contract_changed",
+                            "Resume with the original configuration, route and approval policy",
+                        )
+                    receipts.check_pending()
+                    resolved_prompt = receipts.opened["prompt"]
+                    attachments = receipts.opened["attachments"]
+                else:
+                    asyncio.run(
+                        receipts.add(
+                            "turn.opened",
+                            "",
+                            version=1,
+                            prompt=resolved_prompt,
+                            attachments=attachments,
+                            binding=binding,
+                        )
+                    )
+                    print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)
+            exit_code = asyncio.run(
+                _run_headless(
+                    prompt=resolved_prompt,
+                    config=config,
+                    provider=effective_provider,
+                    model=effective_model,
+                    output_format=output_format,
+                    approval_callback=approval_callback,
+                    tool_role=tool_role,
+                    coding_loop=journaled or coding_loop_from_config(protocol_section),
+                    **({"receipts": receipts} if receipts else {}),
+                    recorder=recorder,
+                    plugin_config=plugin_config,
+                    hooks=hook_runner,
+                    moderation=moderation_guard,
+                    attachments=attachments,
+                    engine=effective_engine,
+                    permission_mode=permission_mode,
+                    darwin_config=darwin_section,
+                    grimoire_config=grimoire_section,
+                    persona_tool_allow=persona_tool_allow,
+                )
+            )
         return exit_code
+    except UnsettledTurn as exc:
+        if output_format == "json":
+            print(json.dumps({"turn_id": receipts.id, "state": exc.state, "detail": str(exc)}))
+        else:
+            print(f"{exc.state}: {exc}", file=sys.stderr)
+        return EXIT_FATAL
     except KeyboardInterrupt:
         exit_code = 130
         print("Interrupted", file=sys.stderr)
@@ -287,9 +355,10 @@ async def _run_headless(
     persona_tool_allow: Optional[list[str]] = None,
     coding_loop: bool = False,
     recorder: Optional[TraceRecorder] = None,
+    receipts: CodingReceipts | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
-    session_id = f"headless-{uuid.uuid4().hex[:8]}"
+    session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
 
     # W0: build the shared Grimoire control plane FIRST (llmcore receives the
     # instance).  Deliberately outside the try below: a broken user overlay is
@@ -310,11 +379,14 @@ async def _run_headless(
 
     # F3: session_start fires once at init, matching the REPL/fly seams
     # (hook failures are logged inside the runner, never fatal).
-    if hooks is not None:
-        await asyncio.to_thread(hooks.run_session_start, session_id)
-
     registry: Optional[Any] = None
     try:
+        if hooks is not None and (receipts is None or receipts.session_hook is None):
+            if receipts:
+                await receipts.add("session_hook.started", "")
+            await asyncio.to_thread(hooks.run_session_start, session_id)
+            if receipts:
+                await receipts.add("session_hook.settled", "")
         registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
 
         # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
@@ -382,8 +454,11 @@ async def _run_headless(
 
         try:
             turn = await dispatcher.run_turn(
-                prompt, _build_system_prompt(runtime, tools), attachments=attachments
+                prompt, _build_system_prompt(runtime, tools), attachments=attachments,
+                **({"receipts": receipts} if receipts else {}),
             )
+        except UnsettledTurn:
+            raise
         except Exception as e:
             logger.exception("Headless turn failed")
             print(f"Error: {e}", file=sys.stderr)
@@ -396,7 +471,7 @@ async def _run_headless(
         from wairu.repl.session import clean_assistant_text
 
         response = clean_assistant_text(turn.response_text)
-        if output_format == "json":
+        if output_format == "json" or receipts:
             payload = {
                 "response": response,
                 "session_id": session_id,
@@ -405,7 +480,10 @@ async def _run_headless(
                 "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
                 "tool_calls": _summarize_tool_calls(turn),
             }
-            print(json.dumps(payload, ensure_ascii=False))
+            if receipts:
+                payload["turn_id"] = receipts.id
+                await receipts.add("turn.closed", "", **payload)
+            _emit_headless(payload, output_format)
         else:
             print(response)
         return EXIT_OK
@@ -420,6 +498,10 @@ async def _run_headless(
             await llmcore.close()
         except Exception as e:
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
+
+
+def _emit_headless(payload: dict[str, Any], output_format: str) -> None:
+    print(json.dumps(payload, ensure_ascii=False) if output_format == "json" else payload["response"])
 
 
 def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:

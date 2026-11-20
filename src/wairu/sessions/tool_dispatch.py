@@ -53,6 +53,13 @@ if TYPE_CHECKING:
     from wairu.sessions.undo import UndoManager
 
 from wairu.sessions import correlation
+from wairu.sessions.coding_receipts import (
+    CodingReceipts,
+    UnsettledTurn,
+    contract_digest,
+    local_edit,
+    reconcile_edit,
+)
 from wairu.sessions.context_window import (
     ContextWindowPolicy,
     HistoryTurn,
@@ -1223,6 +1230,7 @@ class ToolDispatcher:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
+        receipts: CodingReceipts | None = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -1252,6 +1260,8 @@ class ToolDispatcher:
         # zero cost — no chat(), no tools.  Disabled (the default) is a no-op.
         blocked = await self._moderate_input(message)
         if blocked is not None:
+            if receipts and receipts.steps:
+                raise UnsettledTurn("policy_blocked", "Current moderation blocks the saved turn")
             return ToolTurnResult(
                 response_text=f"Blocked by moderation: {blocked.reason}",
                 moderation=blocked,
@@ -1282,50 +1292,118 @@ class ToolDispatcher:
 
         if self.coding_loop and max_tool_rounds <= 0:
             llmcore_tools = None
-        response = await self._chat(
-            message,
-            system_prompt,
-            tools=llmcore_tools,
-            provider=provider,
-            model=model,
-            extra_messages=attachment_messages,
-        )
-        response_text = str(response) if response else ""
-
+        request_text = message
+        request_options: dict[str, Any] = {"extra_messages": attachment_messages}
         tools_executed: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
-
         seen_call_ids: set[str] = set()
-        catalog = {tool.name: tool.parameters for tool in llmcore_tools or []}
         exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
-        for _round in range(max_tool_rounds):
-            # F2: a streamed response was produced by a tools=None chat, so
-            # it cannot contain tool calls — and get_last_raw_response()
-            # still holds the PREVIOUS (tool-call) response, which must not
-            # be re-inspected or its tools would run again.
-            if self._last_response_streamed or (self.coding_loop and not llmcore_tools):
-                break
-            raw = await self._get_last_raw_response()
-            try:
-                strict = self.coding_loop or bool(exclusive)
-                tool_calls = extract_tool_calls(raw, strict=strict)
-                if strict:
-                    ids = [call["id"] for call in tool_calls]
-                    if len(set(ids)) != len(ids) or seen_call_ids.intersection(ids):
-                        raise ValueError("duplicate tool call ID")
-                    seen_call_ids.update(ids)
-                if len(tool_calls) > 1 and any(call["name"] in exclusive for call in tool_calls):
-                    raise ValueError("an exclusive tool must be the only call in its round")
-                if strict and tool_calls:
-                    _validate_coding_group(tool_calls, catalog)
+        runtime_digest = ""
+        start = 0
+        if receipts:
+            receipts.check_pending()
+            active_provider = self._llmcore.get_provider(provider or self._provider)
+            runtime_digest = contract_digest(
+                {
+                    "provider": active_provider.get_name(),
+                    "model": model or self._model or active_provider.default_model,
+                    "native_feedback": self._tool_role_supported(),
+                    "system": system_prompt,
+                    "continuation": self._continuation,
+                    "round_limit": max_tool_rounds,
+                    "exclusive": sorted(exclusive),
+                    "tools": sorted(
+                        [
+                            (td.name, td.parameters, str(td.risk_level), td.requires_approval)
+                            for td in advertised
+                        ],
+                        key=lambda t: t[0],
+                    ),
+                }
+            )
+            if receipts.steps:
+                start = max(receipts.steps)
+                cached = receipts.steps[start]
+                if cached["runtime"] != runtime_digest:
+                    raise UnsettledTurn(
+                        "contract_changed", "The coding tool catalog or prompt changed"
+                    )
+                if cached["calls"]:
+                    if await self._history_digest() != cached["history"]:
+                        raise UnsettledTurn("history_changed", "The saved llmcore history changed")
+                self._system_message_sent = True
+                for earlier in range(start):
+                    for call in receipts.steps[earlier]["calls"]:
+                        seen_call_ids.add(call["id"])
+                        settled = receipts.results[call["id"]]
+                        if settled["executed"]:
+                            tools_executed.append(settled["result"])
+                        if settled["pending"]:
+                            pending_approvals.append(settled["pending"])
 
-            except ValueError as exc:
-                if self._recorder:
-                    self._recorder.round_rejected()
-                response_text = f"Tool round rejected: {exc}."
-                break
+        for _round in range(start, max(0, max_tool_rounds) + 1):
+            cached = receipts.steps.get(_round) if receipts else None
+            if cached is None:
+                if receipts:
+                    await receipts.add("attempt.started", str(_round), step=_round)
+                response = await self._chat(
+                    request_text,
+                    system_prompt,
+                    tools=llmcore_tools,
+                    provider=provider,
+                    model=model,
+                    **request_options,
+                )
+                response_text = str(response) if response else ""
+            else:
+                response_text = cached["text"]
+            tool_calls = []
+            if (
+                _round < max_tool_rounds
+                and not self._last_response_streamed
+                and (not self.coding_loop or llmcore_tools)
+            ):
+                strict = self.coding_loop or bool(exclusive)
+                try:
+                    tool_calls = (
+                        cached["calls"]
+                        if cached
+                        else extract_tool_calls(await self._get_last_raw_response(), strict=strict)
+                    )
+                    if strict:
+                        ids = [call["id"] for call in tool_calls]
+                        if len(set(ids)) != len(ids) or seen_call_ids.intersection(ids):
+                            raise ValueError("duplicate tool call ID")
+                        seen_call_ids.update(ids)
+                    if len(tool_calls) > 1 and any(
+                        call["name"] in exclusive for call in tool_calls
+                    ):
+                        raise ValueError("an exclusive tool must be the only call in its round")
+                    if strict and tool_calls:
+                        _validate_coding_group(
+                            tool_calls, {t.name: t.parameters for t in llmcore_tools or []}
+                        )
+                except ValueError as exc:
+                    if cached:
+                        raise UnsettledTurn(
+                            "contract_changed", "Saved tool group failed preflight"
+                        ) from exc
+                    if self._recorder:
+                        self._recorder.round_rejected()
+                    response_text = f"Tool round rejected: {exc}."
+                    tool_calls = []
+            if receipts and not cached:
+                await receipts.add(
+                    "attempt.settled",
+                    str(_round),
+                    step=_round,
+                    text=response_text,
+                    calls=tool_calls,
+                    runtime=runtime_digest,
+                    history=await self._history_digest() if tool_calls else None,
+                )
             if not tool_calls:
-                break  # final text response
+                break
 
             # SF-1: post-flight moderation on the model output, BEFORE any
             # tool of this round runs.  A BLOCK replaces every tool result of
@@ -1334,15 +1412,29 @@ class ToolDispatcher:
             # the legacy and R-2 native tool-role paths identically.  Disabled
             # (the default) is a no-op.
             moderation_reason = await self._moderate_model_output(response_text, tool_calls)
-            if moderation_reason is not None:
+            round_options = {
+                "advertised_names": {tool.name for tool in llmcore_tools or []}
+                if self.coding_loop
+                else None,
+                "tools_executed": tools_executed,
+                "pending_approvals": pending_approvals,
+            }
+            if receipts:
+                round_results = []
+                for call in tool_calls:
+                    result = await self._recorded_call(
+                        receipts,
+                        call,
+                        tool_entries,
+                        moderation_reason,
+                        **round_options,
+                    )
+                    round_results.append(result)
+            elif moderation_reason is not None:
                 round_results = await self._moderation_blocked_round(tool_calls, moderation_reason)
             else:
                 round_results = await self._execute_tool_round(
-                    tool_calls,
-                    tool_entries,
-                    advertised_names={tool.name for tool in llmcore_tools or []} if self.coding_loop else None,
-                    tools_executed=tools_executed,
-                    pending_approvals=pending_approvals,
+                    tool_calls, tool_entries, **round_options
                 )
 
             # If every call this round was denied-pending and none executed,
@@ -1365,42 +1457,95 @@ class ToolDispatcher:
                 ] or None
             else:
                 llmcore_tools = None
-            catalog = {tool.name: tool.parameters for tool in llmcore_tools or []}
             feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
+            results_text = format_tool_results_as_message(
+                round_results, continuation=self._continuation
+            )
             if feedback_messages is not None:
-                response = await self._chat(
-                    self._continuation,
-                    system_prompt,
-                    tools=llmcore_tools,
-                    provider=provider,
-                    model=model,
-                    extra_messages=feedback_messages,
-                    # C-1: the bounded history replays the flattened text form
-                    # (never orphan tool-role messages), so tool output still
-                    # counts toward the window exactly as on the legacy path.
-                    window_record_text=format_tool_results_as_message(
-                        round_results, continuation=self._continuation
-                    ),
-                )
+                request_text = self._continuation
+                request_options = {
+                    "extra_messages": feedback_messages,
+                    "window_record_text": results_text,
+                }
             else:
-                # Legacy text path: the SAME resolved continuation as the
-                # native path above (risk register #4 — the formatter used to
-                # hard-append a fly-flavored constant here, overriding the
-                # caller's continuation whenever tool_role was "off" or
-                # unsupported).
-                results_msg = format_tool_results_as_message(
-                    round_results, continuation=self._continuation
-                )
-                response = await self._chat(
-                    results_msg, system_prompt, tools=llmcore_tools, provider=provider, model=model
-                )
-            response_text = str(response) if response else ""
+                request_text = results_text
+                request_options = {}
 
         return ToolTurnResult(
             response_text=response_text,
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
         )
+
+    async def _history_digest(self) -> str:
+        """Bind recovery to the exact messages that will prefix the next model request."""
+        try:
+            session = await self._llmcore.get_session(self._session_id)
+            messages = [m.model_dump(mode="json") for m in session.messages]
+            if not messages:
+                raise ValueError("Empty history")
+        except Exception as exc:
+            raise UnsettledTurn(
+                "history_unavailable", "Recorded turns require readable llmcore session history"
+            ) from exc
+        return contract_digest({"messages": messages})
+
+    async def _recorded_call(
+        self,
+        receipts: CodingReceipts,
+        call: dict[str, Any],
+        tool_entries: list,
+        moderation_reason: str | None,
+        *,
+        advertised_names: set[str] | None,
+        tools_executed: list,
+        pending_approvals: list,
+    ) -> dict[str, Any]:
+        call_id = call["id"]
+        if call_id in receipts.results:
+            saved = receipts.results[call_id]
+            if saved["executed"]:
+                tools_executed.append(saved["result"])
+            if saved["pending"]:
+                pending_approvals.append(saved["pending"])
+            return saved["result"]
+
+        executed: list[dict[str, Any]] = []
+        pending: list[dict[str, Any]] = []
+        if call_id in receipts.effects:
+            definition, source = self._resolve_tool(call["name"], tool_entries)
+            if (
+                moderation_reason
+                or source is not None
+                or not self._is_tool_allowed(call["name"])
+                or call["name"] not in (advertised_names or set())
+            ):
+                raise UnsettledTurn("outcome_unknown", "Current policy blocks reconciliation")
+            result = await asyncio.to_thread(
+                reconcile_edit, call, definition, receipts.effects[call_id].get("proof")
+            )
+            executed.append(result)
+        elif moderation_reason is not None:
+            (result,) = await self._moderation_blocked_round([call], moderation_reason)
+        else:
+            (result,) = await self._execute_tool_round(
+                [call],
+                tool_entries,
+                advertised_names=advertised_names,
+                tools_executed=executed,
+                pending_approvals=pending,
+                receipts=receipts,
+            )
+        await receipts.add(
+            "tool.result",
+            call_id,
+            result=result,
+            executed=bool(executed),
+            pending=pending[0] if pending else None,
+        )
+        tools_executed.extend(executed)
+        pending_approvals.extend(pending)
+        return result
 
     async def _execute_tool_round(
         self,
@@ -1410,6 +1555,7 @@ class ToolDispatcher:
         advertised_names: Optional[set[str]] = None,
         tools_executed: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
+        receipts: CodingReceipts | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -1519,6 +1665,15 @@ class ToolDispatcher:
             # F3: the pre_tool hook may veto this execution (its own
             # failures are non-fatal; only a deliberate non-zero exit
             # blocks — see wairu.sessions.hooks).
+            if receipts:
+                # A pre/post hook can have its own external effects. In that case
+                # file bytes alone cannot establish the outcome of the invocation.
+                proof = None
+                if (tool_source is None and expected_post and local_edit(tool_def)
+                        and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                    proof = {"path": execution_arguments["path"], "before": execution_arguments["expected_revision"],
+                             "after": expected_post}
+                await receipts.add("effect.started", call["id"], call_id=call["id"], proof=proof)
             if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
                 if recorder:
                     recorder.tool_event("call.blocked", ref)
