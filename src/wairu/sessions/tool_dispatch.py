@@ -118,6 +118,22 @@ def default_tool_results_continuation() -> str:
 TOOL_NOT_ALLOWED_ERROR = "Tool {name!r} is not permitted by the active persona"
 
 
+def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
+    """Interpret a completed invocation using Wairu's built-in tool result contracts."""
+    if not execution.get("success"):
+        return False
+    payload = execution.get("result")
+    if not isinstance(payload, dict):
+        return True
+    if payload.get("error") or payload.get("status") == "error":
+        return False
+    if tool_name == "run_command":
+        return payload.get("returncode", 0) == 0 and not payload.get("timed_out", False)
+    if tool_name == "edit_file":
+        return payload.get("failed", 0) == 0
+    return True
+
+
 def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
     """Whether a mutating tool execution actually changed its target file.
 
@@ -589,7 +605,8 @@ def format_tool_results_as_message(
         error = tr.get("error")
 
         if success:
-            parts.append(f"=== {tool_name} executed successfully ===")
+            status = "executed successfully" if tool_outcome_ok(tool_name, tr) else "FAILED"
+            parts.append(f"=== {tool_name} {status} ===")
             result_str = _format_result_value(tool_name, result)
             parts.append(result_str)
             parts.append(f"=== end of {tool_name} output ===")
@@ -1442,7 +1459,7 @@ class ToolDispatcher:
                 await asyncio.to_thread(self._undo_manager.discard_if_unchanged, undo_snapshot)
             # F3: post_tool hook gets a result summary; exit ignored.
             await self._run_post_tool_hook(tool_def, exec_result)
-            if exec_result.get("success"):
+            if tool_outcome_ok(call["name"], exec_result):
                 logger.info("Tool %s result:\n%s", call["name"], exec_result.get("result", ""))
                 await self._emit_tool_activity(call["name"], call["arguments"], "success")
             else:
@@ -2247,5 +2264,6 @@ __all__ = [
     "format_tool_result_content",
     "format_tool_results_as_message",
     "coding_loop_from_config",
+    "tool_outcome_ok",
     "tool_role_mode_from_config",
 ]

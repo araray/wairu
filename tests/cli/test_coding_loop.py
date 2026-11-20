@@ -126,5 +126,6 @@ def test_coding_feedback_can_read_edit_and_verify(coding_cli, protocol, expected
     )
     assert provider.calls == ["read_file_lines", "patch_file", "run_command"]
     assert [call["name"] for call in result["tool_calls"]] == provider.calls
+    assert [call["ok"] for call in result["tool_calls"]] == [True, True, expected_value == 2]
     assert result["response"] == answer
     assert Path("answer.py").read_text() == "value = 2\n"

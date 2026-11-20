@@ -45,6 +45,7 @@ from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     ToolTurnResult,
     coding_loop_from_config,
+    tool_outcome_ok,
     tool_role_mode_from_config,
 )
 
@@ -690,7 +691,7 @@ def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
         {
             "name": executed.get("tool_name"),
             "approved": True,
-            "ok": bool(executed.get("success")),
+            "ok": tool_outcome_ok(executed["tool_name"], executed),
         }
         for executed in turn.tools_executed
     ]
