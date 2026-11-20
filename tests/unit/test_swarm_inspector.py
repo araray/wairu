@@ -1,0 +1,62 @@
+"""Roster projection through the AVUI graph with full-sized batches and missed updates."""
+
+from copy import deepcopy
+
+import pytest
+
+pytest.importorskip("avui")
+
+from avui.backend import HeadlessBackend
+from avui.widgets import AgentTaskState
+
+from wairu.sessions.journal import SessionJournal
+from wairu.tui.swarm_inspector import SwarmInspector
+
+
+def test_full_batch_keeps_selected_worker_across_generation_change_and_history_rollover(tmp_path):
+    inspector = SwarmInspector(
+        SessionJournal(tmp_path), "workspace", "batch", backend=HeadlessBackend()
+    )
+    roster = {
+        "description": "Review modules",
+        "state": "open",
+        "generation": 1,
+        "member_control": 1,
+        "through_seq": 2,
+        "members": [
+            {"id": f"batch/{n}", "ordinal": n, "item": f"module {n}", "state": "queued"}
+            for n in range(1, 129)
+        ],
+    }
+    roster["generation"] = 2
+    roster["members"][0].update(
+        state="failed", generation=2, history=[{"generation": 1, "state": "started"}]
+    )
+    inspector.show(roster)
+    assert inspector.graph.tree_view.move_cursor(110)
+    assert inspector.graph.selected_node.task_id == "batch/110"
+
+    resumed = deepcopy(roster)
+    resumed.update(generation=7, through_seq=40)
+    resumed["members"][0].update(
+        generation=7,
+        state="completed",
+        result={"summary": "Verified 履歴"},
+        history=[{"generation": n, "state": "failed"} for n in range(1, 7)],
+    )
+    resumed["members"][109].update(generation=7, state="started")
+    inspector.show(resumed)
+    assert inspector.graph.selected_node.task_id == "batch/110"
+    assert inspector.eligible == {"batch/110": (110, 7)}
+    model = inspector.graph.model
+    assert model.node("batch/1").state == AgentTaskState.SUCCEEDED
+    assert "Verified 履歴" in model.node("batch/1").detail
+    assert model.node("batch/1/generation/1") is None
+    assert model.node("batch/1/generation/2") is not None
+    assert len(model) == 134
+
+    # The stop action accepts only a single visible target.
+    assert inspector.graph.tree_view.toggle_selection()
+    assert inspector.graph.tree_view.move_cursor(1)
+    assert inspector.graph.tree_view.toggle_selection()
+    assert not inspector.can_cancel(model.node("batch/110"), None)

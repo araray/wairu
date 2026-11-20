@@ -193,7 +193,7 @@ async def test_busy_composer_stops_one_selected_review_at_80_columns(tmp_path, m
         await mounted
 
 
-def run_terminal_case(command, env, actions, *, cwd=None):
+def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), line_input=True):
     """Typing on first focus must reach the composer and quitting must restore the PTY."""
     import os
     import select
@@ -208,7 +208,7 @@ def run_terminal_case(command, env, actions, *, cwd=None):
     master, slave = pty.openpty()
     process = None
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 105, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", *dimensions, 0, 0))
         before = termios.tcgetattr(slave)
         process = subprocess.Popen(
             command,
@@ -235,7 +235,7 @@ def run_terminal_case(command, env, actions, *, cwd=None):
         for marker, reply in actions:
             expect(marker)
             data.clear()
-            os.write(master, reply + b"\r")
+            os.write(master, reply + (b"\r" if line_input else b""))
         assert process.wait(timeout=5) == 0
         assert termios.tcgetattr(slave) == before
     finally:
@@ -318,6 +318,46 @@ def test_run_cli_avui_approves_edit_and_cancels_a_live_verifier(tmp_path):
 
     with (tmp_path / "verifier.lock").open("rb") as probe:
         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+async def test_separate_cli_graph_reattaches_and_stops_selected_worker_at_80_columns(tmp_path, monkeypatch):
+    import inspect
+    import os
+    import sys
+
+    from avui import Application
+
+    from tests.integration.test_swarm_recovery import make_swarm
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    if "agent_task_action_service" not in inspect.signature(Application).parameters:
+        pytest.skip("requires AVUI facade graph actions")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    entered = asyncio.Event()
+    swarm = await make_swarm(tmp_path, started=entered)
+    journal = default_journal()
+    swarm.journal = journal
+    task = asyncio.create_task(swarm.run("Review", "Review {{item}}", ["alpha", "beta", "gamma"]))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        batch = journal.streams(str(tmp_path), "swarm")[0]["id"]
+        cmd = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch]
+        env = {**os.environ, "TERM": "xterm-256color"}
+        async def terminal(actions):
+            await asyncio.to_thread(run_terminal_case, cmd, env, actions, cwd=tmp_path,
+                                    dimensions=(24, 80), line_input=False)
+        await terminal([(b"Stop selected member", b"\x11")])
+        assert not task.done()
+        await terminal([(b"Stop selected member", b"\x1bOB\x1bOBc"), (b"Stop requested for member 2", b"\x11")])
+        result = await asyncio.wait_for(task, 4)
+        assert not result["ok"]
+        roster = read_swarm(journal, str(tmp_path), batch)
+        assert [m["state"] for m in roster["members"]] == ["completed", "cancelled", "completed"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def run_cli_with_fixture_provider():

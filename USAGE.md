@@ -190,6 +190,15 @@ wairu swarm status BATCH_ID
 wairu swarm stop BATCH_ID --member 2 --generation 1
 ```
 
+To select the worker visually from a separate terminal, use
+`wairu swarm attach BATCH_ID`. The AVUI graph opens on the current journal
+snapshot. Move the cursor with the arrow keys, press Enter for details,
+Esc to return to the tree, and `c` to stop the selected eligible member.
+Ctrl+Q closes the inspector. Closing and reopening it leaves the coordinator
+running. The graph shows the current result and up to five earlier generations
+per member. The JSON roster retains the full history. Older AVUI builds can
+display the graph and use the separate `swarm stop` command for actions.
+
 Pass the generation from the roster to reject a stale selection. Omitting it
 targets the current generation. The command returns a durable stop request.
 Read the roster again for the outcome. A queued member can be stopped before

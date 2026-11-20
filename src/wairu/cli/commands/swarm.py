@@ -49,3 +49,21 @@ def stop(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
+
+
+@app.command("attach")
+def attach(batch_id: str) -> None:
+    """Open the live AVUI member graph in this terminal."""
+    import asyncio
+
+    try:
+        from wairu.tui.swarm_inspector import SwarmInspector
+    except ImportError as exc:
+        raise typer.BadParameter(
+            "Swarm attach requires AVUI with its Python agent widgets"
+        ) from exc
+    try:
+        inspector = SwarmInspector(default_journal(), str(Path.cwd().resolve()), batch_id)
+        asyncio.run(inspector.run())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
