@@ -8,6 +8,7 @@ from typing import Any
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import member_stops
+from wairu.sessions.swarm_inbox import enable_inbox, message_receipts
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.subagents import SubagentResult
@@ -32,11 +33,17 @@ class SwarmReceipts(JournalWriter):
                 sources=body["continuations"],
             )
 
+        def admit(db):
+            if kind == "batch.opened" and body.get("steering") == 1:
+                enable_inbox(db)
+            if claim:
+                claim(db)
+
         await super().record(
             f"{self.generation}:{command}",
             kind,
             {**body, "generation": self.generation},
-            before_insert=claim,
+            before_insert=admit if kind == "batch.opened" else None,
         )
 
     async def member_event(self, ordinal: int, result: SubagentResult | None) -> None:
@@ -132,7 +139,19 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                         member["state"] = "stop_unconfirmed"
                     else:
                         member["state"] = "cancelled"
+    if opened.get("steering") == 1:
+        messages = message_receipts(journal, workspace, batch)
+        for member in members:
+            receipts = messages.get(member["ordinal"], [])
+            if receipts:
+                member["messages"] = receipts
+                active = (state == "open" and member.get("generation", 1) == generation
+                          and member["state"] in {"queued", "started"})
+                for receipt in receipts:
+                    if receipt["state"] == "queued" and not active:
+                        receipt["state"] = "parked"
     return {
+        **({"steering": 1} if opened.get("steering") == 1 else {}),
         "batch_id": batch,
         "session_id": opened["session_id"],
         "description": opened["description"],

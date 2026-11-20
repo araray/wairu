@@ -1,0 +1,296 @@
+"""Local, generation-fenced steering for a read-only swarm worker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+import time
+from collections.abc import Callable
+
+from wairu.sessions.journal import SessionJournal, contract_digest
+from wairu.sessions.swarm_control import MEMBER_STOP, ensure_stop_table
+from wairu.sessions.swarm_history import content_digest, conversation, verify_review_prefix
+from wairu.sessions.swarm_routes import MemberRoute
+
+
+def enable_inbox(db: sqlite3.Connection) -> None:
+    ensure_stop_table(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_messages (
+        seq INTEGER PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL,
+        origin INTEGER NOT NULL, message_id TEXT NOT NULL, text TEXT NOT NULL, UNIQUE(batch,message_id))""")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS swarm_message_target ON swarm_messages(batch,member,seq)"
+    )
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_deliveries (
+        message INTEGER NOT NULL REFERENCES swarm_messages(seq), generation INTEGER NOT NULL,
+        checkpoint TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(message,generation))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_inbox_closed (
+        batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL, generation INTEGER NOT NULL,
+        PRIMARY KEY(batch,member,generation))""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_inbox BEFORE INSERT ON events
+        WHEN NEW.kind='batch.resumed' AND coalesce(json_extract(NEW.body,'$.steering'),0)!=1
+        AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream AND kind='batch.opened'
+          AND json_extract(body,'$.steering')=1)
+        BEGIN SELECT RAISE(ABORT,'This batch requires worker steering support'); END""")
+
+
+def _scope(db, workspace, parent, batch):
+    row = db.execute(
+        """SELECT e.kind,e.body FROM events e JOIN streams s ON s.id=e.stream
+        WHERE s.workspace=? AND s.parent=? AND s.category='swarm' AND s.id=?
+        AND e.kind IN ('batch.opened','batch.resumed') ORDER BY e.seq DESC LIMIT 1""",
+        (workspace, parent, batch),
+    ).fetchone()
+    if not row:
+        raise ValueError("Unknown swarm for this parent session and workspace")
+    admission = json.loads(row["body"])
+    if admission.get("steering") != 1:
+        raise ValueError("This swarm generation does not support steering")
+    return admission
+
+
+def _active(db, batch, member, generation, admission):
+    if admission["generation"] != generation:
+        raise ValueError(f"Stale generation. This swarm is on generation {admission['generation']}")
+    if member not in (
+        admission["ordinals"] if "ordinals" in admission else range(1, len(admission["items"]) + 1)
+    ):
+        raise ValueError("Member was not admitted in this generation")
+    if time.time() >= admission["generation_deadline"]:
+        raise ValueError("Swarm generation deadline elapsed")
+    if db.execute(
+        """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=? AND generation<=?
+        UNION ALL SELECT 1 FROM swarm_inbox_closed WHERE batch=? AND member=? AND generation=?
+        UNION ALL SELECT 1 FROM events WHERE stream=? AND command IN (?,?) LIMIT 1""",
+        (
+            batch,
+            member,
+            generation,
+            batch,
+            member,
+            generation,
+            batch,
+            f"{generation}:close",
+            f"{generation}:result-{member}",
+        ),
+    ).fetchone():
+        raise ValueError("Worker has stopped or closed its inbox")
+
+
+def submit_message(
+    journal: SessionJournal,
+    workspace: str,
+    parent: str,
+    batch: str,
+    member: int,
+    generation: int,
+    message_id: str,
+    text: str,
+) -> dict:
+    if not isinstance(text, str) or not text.strip() or len(text.encode()) > 16_384:
+        raise ValueError("A steering message must contain 1 to 16384 UTF-8 bytes")
+    if not isinstance(message_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", message_id):
+        raise ValueError("Invalid message ID")
+    if type(member) is not int or type(generation) is not int or min(member, generation) < 1:
+        raise ValueError("Member and generation must be positive integers")
+    with journal.transaction(write=True) as db:
+        admission = _scope(db, workspace, parent, batch)
+        prior = db.execute(
+            "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (batch, message_id)
+        ).fetchone()
+        if prior:
+            if (prior["member"], prior["origin"], prior["text"]) != (member, generation, text):
+                raise ValueError("Message ID already used for a different submission")
+            seq = prior["seq"]
+        else:
+            _active(db, batch, member, generation, admission)
+            seq = db.execute(
+                """INSERT INTO swarm_messages(batch,member,origin,message_id,text)
+                VALUES(?,?,?,?,?)""",
+                (batch, member, generation, message_id, text),
+            ).lastrowid
+    return dict(
+        batch_id=batch, member=member, generation=generation, message_id=message_id, sequence=seq
+    )
+
+
+def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dict[int, list[dict]]:
+    """Public projection omits input text and the provider-context checkpoint."""
+    with journal.transaction() as db:
+        rows = db.execute(
+            """SELECT m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered FROM swarm_messages m
+            JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
+            WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
+            (batch, workspace),
+        )
+        by_member = {}
+        for row in rows:
+            group = by_member.setdefault(row["member"], [])
+            if not group or group[-1]["sequence"] != row["seq"]:
+                group.append(
+                    dict(
+                        sequence=row["seq"],
+                        message_id=row["message_id"],
+                        generation=row["origin"],
+                        attempts=[],
+                        state="queued",
+                    )
+                )
+            if row["generation"] is not None:
+                state = "delivered" if row["delivered"] else "unconfirmed"
+                group[-1]["attempts"].append(dict(generation=row["generation"], state=state))
+                group[-1]["state"] = state
+        return by_member
+
+
+class SteeringError(ValueError):
+    """A worker cannot safely dispatch an accepted instruction."""
+
+
+class WorkerInbox:
+    def __init__(
+        self, journal, workspace, parent, batch, member, generation, check_route: Callable
+    ):
+        self.journal, self.workspace, self.parent = journal, workspace, parent
+        self.batch, self.member, self.generation = batch, member, generation
+        self.check_route = check_route
+        self.inflight = None
+        self.replay = None
+
+    def _next(self, db):
+        return db.execute(
+            """SELECT m.seq,m.text FROM swarm_messages m WHERE batch=? AND member=?
+            AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq) ORDER BY seq LIMIT 1""",
+            (self.batch, self.member),
+        ).fetchone()
+
+    def close_if_empty(self) -> bool:
+        with self.journal.transaction(write=True) as db:
+            if db.execute(
+                "SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=? AND generation<=?",
+                (self.batch, self.member, self.generation),
+            ).fetchone():
+                raise asyncio.CancelledError(MEMBER_STOP)
+            if self._next(db):
+                return False
+            db.execute(
+                "INSERT OR IGNORE INTO swarm_inbox_closed VALUES(?,?,?)",
+                (self.batch, self.member, self.generation),
+            )
+            return True
+
+    def _record_dispatch(self, sequence, checkpoint):
+        with self.journal.transaction(write=True) as db:
+            admission = _scope(db, self.workspace, self.parent, self.batch)
+            _active(db, self.batch, self.member, self.generation, admission)
+            db.execute(
+                "INSERT INTO swarm_deliveries(message,generation,checkpoint) VALUES(?,?,?)",
+                (
+                    sequence,
+                    self.generation,
+                    json.dumps(checkpoint, ensure_ascii=False, allow_nan=False),
+                ),
+            )
+        self.inflight = sequence
+
+    def confirm(self):
+        if self.inflight is None:
+            return
+        with self.journal.transaction(write=True) as db:
+            db.execute(
+                "UPDATE swarm_deliveries SET delivered=1 WHERE message=? AND generation=?",
+                (self.inflight, self.generation),
+            )
+        self.inflight = None
+
+    def previous(self):
+        with self.journal.transaction() as db:
+            row = db.execute(
+                """SELECT d.message,d.checkpoint FROM swarm_deliveries d
+                JOIN swarm_messages m ON m.seq=d.message WHERE m.batch=? AND m.member=?
+                AND d.generation<? ORDER BY d.generation DESC,m.seq DESC LIMIT 1""",
+                (self.batch, self.member, self.generation),
+            ).fetchone()
+            return (row["message"], json.loads(row["checkpoint"])) if row else None
+
+    async def recover(self, client):
+        previous = await asyncio.to_thread(self.previous)
+        if not previous:
+            return None
+        seq, checkpoint = previous
+        await verify_review_prefix(client, checkpoint["history"])
+        route = await asyncio.to_thread(self.check_route, checkpoint["service"])
+        if route.record() != checkpoint["route"]:
+            raise ValueError("Steered worker's configured route changed")
+        self.replay = (seq, checkpoint, route)
+        return checkpoint
+
+    async def prepare(
+        self,
+        client,
+        session_id: str,
+        system: str,
+        base: str,
+        extras,
+        service: dict,
+        tools: list[dict],
+        rounds: int,
+        iteration: int,
+    ) -> tuple[str, MemberRoute] | None:
+        if self.replay is not None:
+            seq, checkpoint, route = self.replay
+            if (
+                checkpoint["tools"] != tools
+                or checkpoint["rounds"] != rounds
+                or checkpoint["prompt"] != base
+            ):
+                raise ValueError("Worker retry differs from its saved request")
+            await asyncio.to_thread(self.check_route, checkpoint["service"])
+            await asyncio.to_thread(self._record_dispatch, seq, checkpoint)
+            self.replay = None
+            return base, route
+        if service is None:
+            return None
+
+        def pending():
+            with self.journal.transaction() as db:
+                return self._next(db)
+
+        row = await asyncio.to_thread(pending)
+        if not row:
+            return None
+        route = await asyncio.to_thread(self.check_route, service)
+        snapshot = await client.fork_session(
+            session_id,
+            new_name=f"steer-{self.batch}-{row['seq']}",
+            include_context_items=False,
+            system_message=system,
+            **({"feedback_messages": extras} if extras else {}),
+        )
+        try:
+            saved = await client.get_session(snapshot)
+            messages = conversation(saved)
+            history = dict(
+                session_id=snapshot,
+                messages=len(messages),
+                digest=content_digest(messages),
+                instruction_digest=contract_digest({"system": system}),
+            )
+            await verify_review_prefix(client, history)
+            prompt = f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]
+            checkpoint = dict(
+                history=history,
+                prompt=prompt,
+                service=service,
+                route=route.record(),
+                tools=tools,
+                rounds=rounds,
+                iteration=iteration,
+            )
+            await asyncio.to_thread(self._record_dispatch, row["seq"], checkpoint)
+        except Exception:
+            await client.delete_session(snapshot)
+            raise
+        return prompt, route

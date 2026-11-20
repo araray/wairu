@@ -64,6 +64,11 @@ def request_member_stop(
                 "SELECT kind FROM events WHERE stream=? AND command IN (?,?) LIMIT 1",
                 (batch, f"{current}:result-{member}", f"{current}:close"),
             ).fetchone()
+            if body.get("steering") == 1 and not terminal:
+                terminal = db.execute(
+                    "SELECT 1 FROM swarm_inbox_closed WHERE batch=? AND generation=? AND member=?",
+                    key,
+                ).fetchone()
             if terminal:
                 raise ValueError("This member or its batch already finished")
             when = time.time()
