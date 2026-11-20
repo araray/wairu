@@ -1,0 +1,116 @@
+"""Exercise coding turns through the headless CLI without a provider account."""
+
+import json
+import shlex
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import app
+from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.builtin.shell import ShellPlugin
+
+
+class CodingProvider:
+    """A provider that requests the next action only after seeing its prerequisite."""
+
+    def __init__(self):
+        self.calls = []
+        self.schemas = []
+        self.raw = None
+
+    async def chat(self, message, *, tools=None, extra_messages=None, **kwargs):
+        names = {tool.name for tool in tools or []}
+        self.schemas.append(names)
+        if extra_messages:
+            request, result = extra_messages
+            assert request.tool_calls[0]["id"] == result.tool_call_id == self.calls[-1]
+            evidence = result.content
+        else:
+            evidence = message
+        self.raw = None
+        if not self.calls:
+            name, args = "read_file_lines", {"path": "answer.py"}
+        elif self.calls[-1] == "read_file_lines" and "value = 1" in evidence:
+            name, args = (
+                "patch_file",
+                {
+                    "path": "answer.py",
+                    "old_string": "value = 1",
+                    "new_string": "value = 2",
+                },
+            )
+        elif self.calls[-1] == "patch_file" and '"replaced": 1' in evidence:
+            name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
+        elif self.calls[-1] == "run_command" and "Exit code:" in evidence:
+            return "Verified." if "Exit code: 0" in evidence else "Verification failed."
+        else:
+            return "Required tool evidence is missing."
+        if name not in names:
+            return f"Cannot continue without {name}."
+        self.calls.append(name)
+        self.raw = {
+            "message": {"tool_calls": [{"id": name, "function": {"name": name, "arguments": args}}]}
+        }
+        return ""
+
+    def get_last_raw_response(self, session_id):
+        return self.raw
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+def coding_cli(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "answer.py").write_text("value = 1\n")
+    provider = CodingProvider()
+
+    async def create(*args, **kwargs):
+        return provider
+
+    async def load(*args, **kwargs):
+        files = FilesPlugin(config={"allowed_dirs": [str(tmp_path)]})
+        shell = ShellPlugin(config={"allowed_dirs": [str(tmp_path)]})
+        await files.initialize()
+        await shell.initialize()
+        return None, files.get_tools() + shell.get_tools()
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    monkeypatch.setattr(print_cmd, "_load_tools", load)
+
+    def run(config, expected_value=2):
+        Path("fixture.toml").write_text(config)
+        Path("verify.py").write_text(
+            f"from answer import value\nassert value == {expected_value}\n"
+        )
+        result = CliRunner().invoke(
+            app,
+            [
+                "--config",
+                "fixture.toml",
+                "-p",
+                "Fix the value and run the verifier.",
+                "--allowed-tools",
+                "patch_file,run_command",
+                "--output-format",
+                "json",
+            ],
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        return json.loads(result.stdout)
+
+    return provider, run
+
+
+def test_legacy_feedback_closes_tool_catalog(coding_cli):
+    provider, run = coding_cli
+    output = run('[wairu.protocol]\ntool_role = "auto"\n')
+    assert provider.calls == ["read_file_lines"]
+    assert provider.schemas[-1] == set()
+    assert output["response"] == "Cannot continue without patch_file."
+    assert Path("answer.py").read_text() == "value = 1\n"
