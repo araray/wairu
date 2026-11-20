@@ -699,7 +699,7 @@ async def test_dispatch_logs_exclude_tool_payloads_and_exception_text(caplog, fa
     llm = ToolRoleLLMCore(
         chat_texts=["", "end"], raw_seq=[_openai_raw(("id", "read", {"text": marker}))],
     )
-    caplog.set_level("INFO")
+    caplog.set_level("INFO", logger="wairu.sessions.tool_dispatch")
     await ToolDispatcher(llm, "sid", tools=[tool]).run_turn("inspect", "SYS")
     handler.assert_awaited_once()
     assert "Executing tool read" in caplog.text
