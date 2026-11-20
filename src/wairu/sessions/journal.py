@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import sqlite3
+import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -154,3 +156,68 @@ class SessionJournal:
                     (stream, after, limit),
                 )
             ]
+
+    def replay(self, workspace: str, category: str, stream: str) -> Iterator[dict[str, Any]]:
+        """Read one ordered SQLite snapshot, also when the stream spans multiple pages."""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            if not db.execute(
+                "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
+                (workspace, category, stream),
+            ).fetchone():
+                raise ValueError("Unknown stream in this workspace")
+            for row in db.execute(
+                "SELECT seq, at, kind, body FROM events WHERE stream=? ORDER BY seq", (stream,)
+            ):
+                yield {
+                    "seq": row["seq"],
+                    "at": row["at"],
+                    "kind": row["kind"],
+                    "body": json.loads(row["body"]),
+                }
+
+
+def default_journal() -> SessionJournal:
+    return SessionJournal(Path.home() / ".local" / "share" / "wairu" / "journal")
+
+
+class JournalWriter:
+    """A per-stream async producer. Preserve the durable tail on cancellation."""
+
+    def __init__(
+        self,
+        journal: SessionJournal,
+        workspace: str,
+        parent: str,
+        category: str,
+        stream: str | None = None,
+    ) -> None:
+        self.journal = journal
+        self.workspace = workspace
+        self.parent = parent
+        self.category = category
+        self.id = uuid.uuid4().hex if stream is None else uuid.UUID(stream).hex
+        self.tail = 0
+        self._lock = asyncio.Lock()
+
+    async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
+        async with self._lock:
+            write = asyncio.create_task(
+                asyncio.to_thread(
+                    self.journal.append,
+                    stream=self.id,
+                    workspace=self.workspace,
+                    parent=self.parent,
+                    category=self.category,
+                    expected_tail=self.tail,
+                    command=command,
+                    kind=kind,
+                    body=body,
+                )
+            )
+            try:
+                self.tail = await asyncio.shield(write)
+            except asyncio.CancelledError:
+                # Allow a committed member to advance the cursor before cancellation closes the batch.
+                self.tail = await write
+                raise

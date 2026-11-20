@@ -6,7 +6,8 @@ from pathlib import Path
 
 import typer
 
-from wairu.sessions.swarm_receipts import default_journal, read_swarm
+from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_receipts import read_swarm
 
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
 

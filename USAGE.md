@@ -168,7 +168,18 @@ Each seat gets the same brief in an independent ephemeral conversation. The JSON
 memo retains every seat, rationale, objection, verification proposal and available
 token counts. A recommendation requires a majority of the whole roster and support
 from at least two distinct routes as resolved by llmcore. Ties remain unresolved.
-This command requests one advisory round. It can incur provider charges.
+The default requests one advisory round. `--max-rounds 2` or `3` gives every seat
+the same sealed ballots from the preceding round. Provider charges apply per call.
+
+To have the council consider an existing swarm, add `--swarm-evidence BATCH_ID`.
+Use `--member 1 --member 3` to send only those members' summaries and states
+to the selected routes. The memo identifies the receipt sequence and packet
+digest. Worker findings retain their status as unverified source claims.
+
+Add `--record` to retain the brief, seat responses, round cutoffs and final memo
+in the private local journal. From the same working directory, `wairu council list`
+finds prior requests and `wairu council show COUNCIL_ID` reopens a memo or shows
+the partial seat receipts if the process stopped.
 
 ## Global Options
 

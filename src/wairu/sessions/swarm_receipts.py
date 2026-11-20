@@ -2,34 +2,22 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import sqlite3
-import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from pathlib import Path
 from typing import Any
 
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.subagents import SubagentResult
 
 
-def default_journal() -> SessionJournal:
-    return SessionJournal(Path.home() / ".local" / "share" / "wairu" / "journal")
-
-
-class SwarmReceipts:
+class SwarmReceipts(JournalWriter):
     def __init__(
         self, journal: SessionJournal, workspace: str, parent: str, batch: str | None = None
     ) -> None:
-        self.journal = journal
-        self.workspace = workspace
-        self.parent = parent
-        self.id = uuid.uuid4().hex if batch is None else uuid.UUID(batch).hex
+        super().__init__(journal, workspace, parent, "swarm", batch)
         self.generation = 1
-        self.tail = 0
-        self._lock = asyncio.Lock()
 
     @contextmanager
     def claim(self) -> Iterator[None]:
@@ -49,26 +37,9 @@ class SwarmReceipts:
             yield
 
     async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
-        async with self._lock:
-            write = asyncio.create_task(
-                asyncio.to_thread(
-                    self.journal.append,
-                    stream=self.id,
-                    workspace=self.workspace,
-                    parent=self.parent,
-                    category="swarm",
-                    expected_tail=self.tail,
-                    command=f"{self.generation}:{command}",
-                    kind=kind,
-                    body={**body, "generation": self.generation},
-                )
-            )
-            try:
-                self.tail = await asyncio.shield(write)
-            except asyncio.CancelledError:
-                # Allow a committed member to advance the cursor before cancellation closes the batch.
-                self.tail = await write
-                raise
+        await super().record(
+            f"{self.generation}:{command}", kind, {**body, "generation": self.generation}
+        )
 
     async def member_event(self, ordinal: int, result: SubagentResult | None) -> None:
         if result is None:
@@ -83,13 +54,7 @@ class SwarmReceipts:
 
 def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str, Any]:
     """Project persisted evidence. A started member can still have an unknown outcome."""
-    events = journal.events(workspace, "swarm", batch)
-    # Batches initially use at most 258 events. Recovery can add generations.
-    while len(events) and len(events) % 500 == 0:
-        page = journal.events(workspace, "swarm", batch, after=events[-1]["seq"])
-        if not page:
-            break
-        events.extend(page)
+    events = list(journal.replay(workspace, "swarm", batch))
     if not events or events[0]["kind"] != "batch.opened":
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]

@@ -44,7 +44,7 @@ class Provider:
         self.closed = True
 
 
-def run_council(tmp_path, monkeypatch, specs, outcomes):
+def run_council(tmp_path, monkeypatch, specs, outcomes, *flags):
     brief = tmp_path / "question.md"
     brief.write_text("Which migration?")
     provider = Provider(outcomes)
@@ -56,7 +56,7 @@ def run_council(tmp_path, monkeypatch, specs, outcomes):
     args = ["council", "run", "--question-file", str(brief), "--option", "A", "--option", "B"]
     for spec in specs:
         args += ["--seat", spec]
-    result = CliRunner().invoke(app, args)
+    result = CliRunner().invoke(app, args + list(flags))
     return result, provider
 
 
@@ -101,3 +101,73 @@ def test_repeated_route_cannot_supply_two_distinct_supporters(tmp_path, monkeypa
 def test_invalid_roster_makes_no_calls(tmp_path, monkeypatch):
     result, provider = run_council(tmp_path, monkeypatch, ["one=p/a", "one=p/b"], {})
     assert result.exit_code != 0 and not provider.calls
+
+
+def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+    batch = "a" * 32
+    scope = {"stream": batch, "workspace": str(tmp_path), "parent": "parent", "category": "swarm"}
+    rows = [
+        (
+            "batch.opened",
+            {
+                "version": 1,
+                "description": "review",
+                "session_id": "parent",
+                "items": ["parser", "private appendix"],
+                "prompt_template": "Check {{item}}",
+            },
+        ),
+        ("member.started", {"ordinal": 1}),
+        (
+            "member.result",
+            {"ordinal": 1, "result": {"ok": True, "summary": "Parser rejected a record."}},
+        ),
+        ("batch.closed", {"state": "partial"}),
+    ]
+    for i, (kind, body) in enumerate(rows):
+        journal.append(**scope, expected_tail=i, command=str(i), kind=kind, body=body)
+
+    result, provider = run_council(
+        tmp_path,
+        monkeypatch,
+        ["one=p/a", "two=q/b"],
+        {"p:a": ("A", "a"), "q:b": ("B", "b")},
+        "--swarm-evidence",
+        batch,
+        "--member",
+        "1",
+        "--max-rounds",
+        "2",
+        "--record",
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    report = json.loads(result.stdout)
+    assert report["recommendation"] is None
+    assert [r["publication"] for r in report["rounds"]] == ["independent", "previous-round"]
+    briefs = [json.loads(call[0]) for call in provider.calls]
+    assert len(briefs) == 4
+    assert briefs[0] == briefs[1] and briefs[2] == briefs[3]
+    assert "previous_round" not in briefs[0] and len(briefs[2]["previous_round"]) == 2
+    evidence = report["review_evidence"]
+    assert evidence == briefs[0]["review_evidence"] == briefs[2]["review_evidence"]
+    assert evidence["through_seq"] == 4 and len(evidence["sha256"]) == 64
+    assert "Parser rejected a record." in provider.calls[0][0]
+    assert all("private appendix" not in call[0] for call in provider.calls)
+
+    async def no_provider(*args):
+        raise AssertionError("Memo inspection must be offline")
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", no_provider)
+    cli = CliRunner()
+    assert json.loads(cli.invoke(app, ["council", "list"]).stdout)[0]["id"] == report["council_id"]
+    reopened = cli.invoke(app, ["council", "show", report["council_id"]])
+    assert json.loads(reopened.stdout) == report
+    elsewhere = tmp_path / "other"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert cli.invoke(app, ["council", "show", report["council_id"]]).exit_code != 0

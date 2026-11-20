@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import re
+import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +16,8 @@ from typing import Any
 import typer
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+from wairu.sessions.journal import JournalWriter, default_journal
+from wairu.sessions.swarm_receipts import read_swarm
 
 app = typer.Typer(help="Consult an operator-selected council of model routes.")
 
@@ -60,7 +64,7 @@ def _ballot(text: str, options: list[str]) -> dict[str, Any]:
 
 
 async def _consult(
-    llm: Any, seat: Seat, brief: str, system: str, options: list[str], timeout: int
+    llm: Any, seat: Seat, brief: str, system: str, options: list[str], seat_seconds: int
 ) -> dict:
     record = {"seat": seat.name, "requested": seat.target, "resolved": None, "usage": None}
     try:
@@ -74,7 +78,7 @@ async def _consult(
                 tools=None,
                 max_tokens=1200,
             ),
-            timeout=timeout,
+            timeout=seat_seconds,
         )
     except asyncio.TimeoutError:
         return {**record, "status": "timed_out"}
@@ -111,14 +115,32 @@ async def _round(
     seats: list[Seat],
     question: str,
     options: list[str],
-    timeout: int,
+    seat_seconds: int,
+    rounds: int,
+    evidence: dict | None,
+    writer: JournalWriter | None,
 ) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     runtime = build_grimoire_runtime(grimoire)
     system = runtime.render_system("wairu/council/independent_review")
-    brief = json.dumps({"question": question, "options": options}, ensure_ascii=False)
+    material = {"question": question, "options": options}
+    if evidence is not None:
+        material["review_evidence"] = evidence
+    if writer:
+        await writer.record(
+            "open",
+            "council.opened",
+            {
+                "version": 1,
+                **material,
+                "round_limit": rounds,
+                "roster": [{"seat": seat.name, "target": seat.target} for seat in seats],
+                "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
+            },
+        )
     llm = await _create_llmcore(config, seats[0].provider, seats[0].model, runtime.grimoire)
+    history = []
     try:
         if "target" not in inspect.signature(llm.chat).parameters or not callable(
             getattr(llm, "chat_with_usage", None)
@@ -126,13 +148,51 @@ async def _round(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         limit = asyncio.Semaphore(3)
 
-        async def consult(seat: Seat) -> dict:
+        async def consult(seat: Seat, brief: str, number: int) -> dict:
             async with limit:
-                return await _consult(llm, seat, brief, system, options, timeout)
+                record = await _consult(llm, seat, brief, system, options, seat_seconds)
+                if writer:
+                    await writer.record(
+                        f"{number}:{seat.name}",
+                        "seat.returned",
+                        {"round": number, "record": record},
+                    )
+                return record
 
-        records = await asyncio.gather(*(consult(seat) for seat in seats))
+        for number in range(1, rounds + 1):
+            brief = json.dumps(material, ensure_ascii=False)
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(consult(seat, brief, number)) for seat in seats]
+            records = [task.result() for task in tasks]
+            decision = summarize_round(question, options, seats, records)
+            decision["publication"] = "independent" if number == 1 else "previous-round"
+            if writer:
+                await writer.record(
+                    f"seal-{number}",
+                    "round.sealed",
+                    {"round": number, "brief_sha256": hashlib.sha256(brief.encode()).hexdigest()},
+                )
+            history.append(decision)
+            material["previous_round"] = [
+                {"seat": r["seat"], "status": r["status"], "ballot": r.get("ballot")}
+                for r in records
+            ]
     finally:
         await llm.close()
+    report = dict(history[-1])
+    if len(history) > 1:
+        report["rounds"] = history
+    if evidence:
+        report["review_evidence"] = evidence
+    if writer:
+        report["council_id"] = writer.id
+        await writer.record("memo", "council.closed", report)
+    return report
+
+
+def summarize_round(
+    question: str, options: list[str], seats: list[Seat], records: list[dict]
+) -> dict:
     votes = Counter(r["ballot"]["choice"] for r in records if r["status"] == "voted")
     recommendation = None
     for option, count in votes.items():
@@ -151,15 +211,90 @@ async def _round(
     }
 
 
+def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
+    roster = read_swarm(default_journal(), str(Path.cwd().resolve()), batch)
+    known = {member["ordinal"] for member in roster["members"]}
+    if len(set(ordinals)) != len(ordinals) or set(ordinals) - known:
+        raise ValueError("Select each existing swarm ordinal at most once.")
+    members = []
+    for member in roster["members"]:
+        if ordinals and member["ordinal"] not in ordinals:
+            continue
+        result = member.get("result") or {}
+        members.append(
+            {
+                "id": member["id"],
+                "item": member["item"],
+                "state": member["state"],
+                "generation": member.get("generation", 1),
+                "summary": result.get("summary"),
+            }
+        )
+    packet = {
+        "batch_id": batch,
+        "through_seq": roster["through_seq"],
+        "members": members,
+        "provenance": "worker-reported; source freshness unverified",
+    }
+    encoded = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(encoded) > 65_536:
+        raise ValueError("Review evidence exceeds 64 KiB. Select fewer ordinals with --member.")
+    return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+@app.command("list")
+def list_councils() -> None:
+    """List locally recorded councils for this working directory."""
+    try:
+        rows = default_journal().streams(str(Path.cwd().resolve()), "council")
+    except FileNotFoundError:
+        rows = []
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(rows))
+
+
+@app.command("show")
+def show(council_id: str) -> None:
+    """Read a completed memo or partial seat receipts without consulting a model."""
+    try:
+        events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if events and events[-1]["kind"] == "council.closed":
+        report = events[-1]["body"]
+    else:
+        report = {"council_id": council_id, "status": "incomplete", "events": events}
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 @app.command("run")
 def run(
     ctx: typer.Context,
     question_file: Path = typer.Option(..., "--question-file", exists=True, dir_okay=False),
     seat: list[str] = typer.Option(..., "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
-    timeout: int = typer.Option(120, "--seat-timeout", min=1, help="Seconds per seat."),
+    timeout: int = typer.Option(120, "--seat-timeout", min=1, help="Seconds per seat per round."),
+    rounds: int = typer.Option(
+        1,
+        "--max-rounds",
+        min=1,
+        max=3,
+        help="Later rounds see the preceding round's sealed ballots.",
+    ),
+    record: bool = typer.Option(
+        False,
+        "--record",
+        help="Save the brief, seat replies and memo in the private local journal.",
+    ),
+    swarm: str | None = typer.Option(
+        None, "--swarm-evidence", help="Send the selected local swarm summaries to every seat."
+    ),
+    member: list[int] = typer.Option(
+        [], "--member", help="Include this swarm ordinal. Repeat to select a subset."
+    ),
 ) -> None:
-    """Run one blind round and print its JSON decision memo, including dissent."""
+    """Consult the selected seats and print the decision memo, including dissent."""
     try:
         seats = parse_seats(seat)
         question = question_file.read_text(encoding="utf-8").strip()
@@ -171,6 +306,14 @@ def run(
             or len(set(options)) != len(options)
         ):
             raise ValueError("Provide a nonempty brief and at least two distinct nonempty options.")
+        if member and not swarm:
+            raise ValueError("--member requires --swarm-evidence")
+        evidence = swarm_evidence(swarm, member) if swarm else None
+        writer = (
+            JournalWriter(default_journal(), str(Path.cwd().resolve()), "operator", "council")
+            if record
+            else None
+        )
         cfg = ctx.obj or {}
         report = asyncio.run(
             _round(
@@ -180,9 +323,12 @@ def run(
                 question,
                 options,
                 timeout,
+                rounds,
+                evidence,
+                writer,
             )
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
     if not any(r["status"] in {"voted", "abstained"} for r in report["seats"]):
