@@ -1075,7 +1075,10 @@ async def test_steered_call_denied_before_transport_retries_from_its_saved_file(
         await client.close()
 
 
-async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(pinned_routes):
+@pytest.mark.parametrize("sender_interrupted", [False, True], ids=["settled", "sender-interrupted"])
+async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
+    pinned_routes, monkeypatch, sender_interrupted
+):
     from llmcore.api import LLMCore
 
     if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:
@@ -1118,6 +1121,16 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(pinned_
         return default
 
     calls.scripted_reply = respond
+    if sender_interrupted:
+        run_turn = ToolDispatcher.run_turn
+
+        async def interrupt_after_send(dispatcher, *args, **kwargs):
+            turn = await run_turn(dispatcher, *args, **kwargs)
+            if any(call["tool_name"] == "send_peer_message" for call in turn.tools_executed):
+                raise ConnectionError("fixture lost the sender after its observation was queued")
+            return turn
+
+        monkeypatch.setattr(ToolDispatcher, "run_turn", interrupt_after_send)
     task = asyncio.create_task(swarm.run("review", "Check {{item}}", ["consumer", "producer"], member_models=[DEEP,KIMI]))
     try:
         async with asyncio.timeout(20):
@@ -1127,8 +1140,15 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(pinned_
             assert revoked["peer_messages"] == "revoked"
             release.set()
             result = await task
-        assert result["ok"], result
+        assert result["ok"] is (not sender_interrupted), result
         roster = read_swarm(journal, str(config.parent), result["batch_id"])
+        if sender_interrupted:
+            sender = roster["members"][1]
+            assert sender["state"] == "failed" and len(sender["sent_messages"]) == 1
+            assert "after sending peer message" in sender["result"]["error"]
+            denied = await swarm.resume(result["batch_id"], members=[2], generation=1)
+            assert not denied["ok"] and "Ineligible swarm members" in denied["error"]
+            assert read_swarm(journal, str(config.parent), result["batch_id"])["generation"] == 1
         peer, owner = roster["members"][0]["messages"]
         assert peer["source"]["member"] == 2 and peer["source"]["kind"] == "peer"
         assert peer["sequence"] < owner_receipt["sequence"] == owner["sequence"]

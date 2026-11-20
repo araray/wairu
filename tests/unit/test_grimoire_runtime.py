@@ -107,6 +107,8 @@ class TestBundledComposition:
             "wairu/turn/continuation_direct_answer",
             "wairu/subagents/worker_system",
             "wairu/subagents/continuation",
+            "wairu/subagents/peer_assignment",
+            "wairu/subagents/peer_observation",
             "wairu/solvers/premature_complete",
             "wairu/solvers/plan_exhausted",
             "research/goal",

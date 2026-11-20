@@ -513,6 +513,8 @@ class SubagentRunner:
                 result.error = result.error or "subagent exceeded hard iteration cap"
                 break
 
+            peers = self._inbox.peers if self._inbox else None
+            last_peer_sequence = peers.last_sequence if peers else 0
             try:
                 turn = await dispatcher.run_turn(
                     message,
@@ -531,6 +533,9 @@ class SubagentRunner:
                 result.error = str(e)
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
                     result.error = f"{status}: {e}"
+                    break
+                if peers and peers.last_sequence > last_peer_sequence:
+                    result.error = f"Turn failed after sending peer message {peers.last_sequence}: {e}"
                     break
                 if self._inbox and (self._inbox.inflight is not None or self._inbox.checkpoint
                                     or isinstance(e, SteeringError)):

@@ -73,6 +73,7 @@ class PeerMessenger:
         self.inbox = inbox
         self.grant = grant
         self.enabled = enabled
+        self.last_sequence = 0
         self.tool = ToolDefinition(
             name="send_peer_message",
             description="Share a file observation with a running reviewer in this batch. A receipt means queued.",
@@ -120,7 +121,9 @@ class PeerMessenger:
         decoded = json.loads(original) if isinstance(original, str) else original
         if contract_digest(decoded) != contract_digest(arguments):
             raise ValueError("Peer invocation differs from the saved request")
-        return await asyncio.to_thread(self.admit, request.id, wire_id, member, generation, text)
+        receipt = await asyncio.to_thread(self.admit, request.id, wire_id, member, generation, text)
+        self.last_sequence = max(self.last_sequence, receipt["sequence"])
+        return receipt
 
     def admit(self, request_id, wire_id, member, generation, text):
         sender = self.inbox

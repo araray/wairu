@@ -199,3 +199,49 @@ async def test_peer_generation_cap_counts_acknowledged_messages(tmp_path):
     with pytest.raises(ValueError, match="quota"):
         source.admit("new-response", "same-wire-id", 1, 1, "repeatable observation")
     assert len(read_swarm(batch.journal, "workspace", batch.id)["members"][0]["messages"]) == 128
+
+
+async def test_operator_records_survive_peer_schema_migration(tmp_path):
+    journal = SessionJournal(tmp_path)
+    legacy = SwarmReceipts(journal, "workspace", "owner")
+    await legacy.record("open", "batch.opened", {
+        "version": 1, "steering": 1, "description": "old reviews", "session_id": "owner",
+        "items": ["check old", "check new"], "generation_deadline": time.time() + 300,
+    })
+    receipt = submit_message(journal, "workspace", "owner", legacy.id, 1, 1, "owner-note", "details")
+    before = read_message(journal, "workspace", "owner", legacy.id, "owner-note")
+    with journal.transaction() as db:
+        assert "peer_sender" not in {row["name"] for row in db.execute("PRAGMA table_info(swarm_messages)")}
+    await open_batch(tmp_path)
+    assert read_message(journal, "workspace", "owner", legacy.id, "owner-note") == before
+    assert submit_message(journal, "workspace", "owner", legacy.id, 1, 1, "owner-note", "details") == receipt
+    roster = read_swarm(journal, "workspace", legacy.id)
+    assert "peer_messages" not in roster and "source" not in roster["members"][0]["messages"][0]
+    assert messenger(legacy, peer_grant([1, 2]), parent="owner").get_tool_definitions() == []
+
+
+async def test_peer_admission_serializes_with_recipient_completion(tmp_path):
+    batch, grant = await open_batch(tmp_path)
+    peer = messenger(batch, grant)
+    target = messenger(batch, grant, 1).inbox
+    barrier = Barrier(2)
+
+    def admit():
+        barrier.wait()
+        try:
+            return peer.admit("req", "id", 1, 1, "found a mismatch")
+        except ValueError as exc:
+            assert "closed its inbox" in str(exc)
+
+    def finish():
+        barrier.wait()
+        return target.close_if_empty()
+
+    accepted, closed = await asyncio.gather(asyncio.to_thread(admit), asyncio.to_thread(finish))
+    assert (accepted is None) == closed
+    if accepted:
+        target._record_dispatch(accepted["sequence"], {})
+        target.confirm()
+        assert target.close_if_empty()
+    with pytest.raises(ValueError, match="closed its inbox"):
+        peer.admit("late", "id", 1, 1, "too late")
