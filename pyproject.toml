@@ -39,7 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 rag = [
-    "semantiscan>=0.13.0",
+    "semantiscan>=0.39.35",
 ]
 rpi = [
     "psutil>=5.9.0",

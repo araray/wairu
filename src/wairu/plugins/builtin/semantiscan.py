@@ -175,14 +175,14 @@ class SemantiscanPlugin(WairuPlugin):
 
     def _get_api(self) -> Any:
         if self._api is None:
+            if self._llmcore is None:
+                raise RuntimeError("Semantiscan requires Wairu's initialized LLMCore instance.")
             try:
                 from semantiscan.api import SemantiscanAPI
             except ImportError as exc:
                 raise RuntimeError(
                     "SemantiscanAPI unavailable. Install semantiscan with its runtime dependencies."
                 ) from exc
-            if self._llmcore is None:
-                raise RuntimeError("Semantiscan requires Wairu's initialized LLMCore instance.")
             # These three tools borrow llmcore adapters. None use personal memory.
             self._api = SemantiscanAPI.from_llmcore(
                 self._llmcore, config=self._get_config_dict(), auto_memory=False

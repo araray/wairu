@@ -224,6 +224,7 @@ class TestLLMCoreInjection:
 
 
 async def test_missing_semantiscan(initialized_plugin, monkeypatch):
+    initialized_plugin.set_llmcore(object())
     monkeypatch.setitem(sys.modules, "semantiscan.api", None)
     result = await initialized_plugin.search_code("hello")
     assert result["status"] == "error"
@@ -249,7 +250,7 @@ async def test_directory_not_found(initialized_plugin, tmp_path):
 
 
 async def test_context_parameters_reach_facade(initialized_plugin):
-    from semantiscan.models.queries import QueryResult
+    QueryResult = pytest.importorskip("semantiscan.models.queries").QueryResult
 
     api = AsyncMock()
     sources = [{"source_file": "example.py", "citation": {"start_line": 7}}]
@@ -269,7 +270,7 @@ async def test_context_parameters_reach_facade(initialized_plugin):
 
 
 async def test_index_failure_preserves_partial_stats(initialized_plugin, tmp_path):
-    from semantiscan.models.collections import IndexStats
+    IndexStats = pytest.importorskip("semantiscan.models.collections").IndexStats
 
     initialized_plugin._api = AsyncMock()
     initialized_plugin._api.index_codebase.return_value = IndexStats(
@@ -283,7 +284,7 @@ async def test_index_failure_preserves_partial_stats(initialized_plugin, tmp_pat
 
 
 async def test_index_and_retrieve_with_bound_facade(tmp_path, monkeypatch):
-    from semantiscan.api import SemantiscanAPI
+    SemantiscanAPI = pytest.importorskip("semantiscan.api").SemantiscanAPI
     from semantiscan.adapters.standalone import InMemoryVectorStore, SimpleEmbedder
 
     api = SemantiscanAPI(storage=InMemoryVectorStore(), embedder=SimpleEmbedder(dim=16))
