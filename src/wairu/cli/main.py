@@ -292,6 +292,9 @@ def main_callback(
             "to a literal prompt."
         ),
     ),
+    trace_file: Optional[Path] = typer.Option(
+        None, "--trace-file", help="Record a private metadata trace for a headless lite run."
+    ),
     output_format: str = typer.Option(
         "text",
         "--output-format",
@@ -357,6 +360,8 @@ def main_callback(
     ctx.obj["early_config"] = _load_toml_config(config)
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
+    if trace_file and print_prompt is None:
+        raise typer.BadParameter("--trace-file requires --print.")
     if print_prompt is not None:
         if ctx.invoked_subcommand is not None:
             console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
@@ -376,6 +381,7 @@ def main_callback(
                 image=image,
                 engine=engine,
                 early_config=ctx.obj["early_config"],
+                **({"trace_file": trace_file} if trace_file else {}),
             )
         )
 
@@ -396,6 +402,20 @@ def main_callback(
 
 # Import and register command groups
 # Note: Commands are registered via add_typer or @app.command()
+
+
+@app.command(name="trace")
+def trace(action: str, path: Path = typer.Argument(..., exists=True, dir_okay=False)) -> None:
+    """Show local trace health and event counts with wairu trace show FILE."""
+    import json
+    from wairu.sessions.trace import inspect_trace
+
+    if action != "show":
+        raise typer.BadParameter("Use wairu trace show FILE.")
+    try:
+        typer.echo(json.dumps(inspect_trace(path), indent=2))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command(name="run")

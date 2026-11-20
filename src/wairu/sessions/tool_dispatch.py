@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from wairu.plugins.sources import ToolSource
     from wairu.sessions.hooks import HookRunner
     from wairu.sessions.moderation import ModerationGuard
+    from wairu.sessions.trace import TraceRecorder
     from wairu.sessions.undo import UndoManager
 
 from wairu.sessions import correlation
@@ -898,12 +899,14 @@ class ToolDispatcher:
         hooks: Optional["HookRunner"] = None,
         tool_role: str = "auto",
         coding_loop: bool = False,
+        recorder: Optional["TraceRecorder"] = None,
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
         continuation_instruction: Optional[str] = None,
         rune_catalog: Optional[Any] = None,
     ) -> None:
         self.coding_loop = coding_loop
+        self._recorder = recorder
         self._llmcore = llmcore
         # W3: optional RuneCatalog — the single tool-registration path.
         # When set, _aggregate_tools stamps catalog policy (rune_id +
@@ -1378,9 +1381,13 @@ class ToolDispatcher:
         moderation seam can skip it wholesale on a BLOCK.
         """
         round_results: list[dict[str, Any]] = []
+        recorder = self._recorder
         for call in tool_calls:
+            ref = recorder.propose(call["name"]) if recorder else 0
             tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
             if tool_def is None:
+                if recorder:
+                    recorder.tool_event("call.unknown", ref)
                 logger.warning("LLM requested an unknown tool")
                 round_results.append(
                     {
@@ -1404,6 +1411,8 @@ class ToolDispatcher:
                     "Blocked disallowed tool call %r (not in active persona allowlist)",
                     call["name"],
                 )
+                if recorder:
+                    recorder.tool_event("call.denied", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                 round_results.append(
                     {
@@ -1418,7 +1427,11 @@ class ToolDispatcher:
 
             if getattr(tool_def, "requires_approval", False):
                 context = await self._build_approval_context(tool_def, call["arguments"])
+                if recorder:
+                    recorder.tool_event("approval.requested", ref)
                 approved = await self._request_approval(tool_def, call["arguments"], context)
+                if recorder:
+                    recorder.tool_event("approval.granted" if approved else "approval.denied", ref)
                 if not approved:
                     await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                     pending = {
@@ -1448,6 +1461,8 @@ class ToolDispatcher:
             # failures are non-fatal; only a deliberate non-zero exit
             # blocks — see wairu.sessions.hooks).
             if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
+                if recorder:
+                    recorder.tool_event("call.blocked", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 round_results.append(
                     {
@@ -1460,6 +1475,8 @@ class ToolDispatcher:
                 )
                 continue
 
+            if recorder:
+                recorder.tool_event("effect.started", ref)
             logger.info("Executing tool %s", tool_def.name)
             await self._emit_tool_activity(call["name"], call["arguments"], "start")
             # R-1: only tools that declare themselves idempotent may be
@@ -1496,6 +1513,8 @@ class ToolDispatcher:
                 await asyncio.to_thread(self._undo_manager.discard_if_unchanged, undo_snapshot)
             # F3: post_tool hook gets a result summary; exit ignored.
             await self._run_post_tool_hook(tool_def, exec_result)
+            if recorder:
+                recorder.tool_event("effect.succeeded" if tool_outcome_ok(call["name"], exec_result) else "effect.failed", ref)
             if tool_outcome_ok(call["name"], exec_result):
                 logger.info("Tool %s succeeded", tool_def.name)
                 await self._emit_tool_activity(call["name"], call["arguments"], "success")
@@ -1959,8 +1978,14 @@ class ToolDispatcher:
         if extra_messages is not None:
             kwargs["extra_messages"] = extra_messages
 
+        if self._recorder is not None:
+            with self._recorder.attempt(len(tools or []), len(extra_messages or []), len(staged or [])):
+                return await self._send_chat_request(kwargs)
+        return await self._send_chat_request(kwargs)
+
+    async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
         self._last_response_streamed = False
-        if self._on_token is not None and tools is None and not self._stream_unsupported:
+        if self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported:
             try:
                 response = await self._llmcore.chat(stream=True, **kwargs)
             except TypeError as e:
@@ -2024,6 +2049,8 @@ class ToolDispatcher:
         """
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
+        if self._recorder is not None:
+            self._recorder.usage(prompt, completion)
         if prompt is None and completion is None:
             self._usage_tally.record_unmetered()
             return

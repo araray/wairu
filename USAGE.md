@@ -91,6 +91,20 @@ the member's actual tool usage and completion status. Use `/swarm status` and
 to another session clears the setting. This first release supports new local
 reviews. Restart recovery, member resume and forked history are planned.
 
+### Inspect a lite run offline
+
+```sh
+wairu -p "Fix the test and verify it" --engine lite --trace-file run.jsonl
+wairu trace show run.jsonl
+```
+
+The recorder exclusively creates a private file. Numbered records correlate each
+model call observed at the Wairu boundary with tool proposals, decisions and
+outcomes. They omit prompts, tool arguments, file contents and provider responses.
+The final record reports queue losses. A capture interrupted before closure can
+still be inspected. The counter for model calls describes Wairu's calls into
+llmcore. Provider-internal retries and wire traffic require a separate observer.
+
 ### Run the AVUI terminal preview
 
 Install the wheel built from the local AVUI checkout into the Python environment

@@ -85,7 +85,7 @@ def coding_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(print_cmd, "_create_llmcore", create)
     monkeypatch.setattr(PluginRegistry, "discover_and_load", discover)
 
-    def run(config, expected_value=2):
+    def run(config, expected_value=2, trace_file=None):
         Path("fixture.toml").write_text(
             config + '\n[wairu.plugins.files]\nallowed_dirs = ["."]\n'
             + '[wairu.plugins.shell]\nallowed_dirs = ["."]\n'
@@ -98,6 +98,7 @@ def coding_cli(tmp_path, monkeypatch):
             [
                 "--config",
                 "fixture.toml",
+                *(["--trace-file", str(trace_file)] if trace_file else []),
                 "-p",
                 "Fix the value and run the verifier.",
                 "--allowed-tools",
@@ -134,3 +135,20 @@ def test_coding_feedback_can_read_edit_and_verify(coding_cli, protocol, expected
     assert [call["ok"] for call in result["tool_calls"]] == [True, True, expected_value == 2]
     assert result["response"] == answer
     assert Path("answer.py").read_text() == "value = 2\n"
+
+
+def test_metadata_trace_links_the_failing_verifier_without_tool_content(coding_cli, tmp_path):
+    _, run = coding_cli
+    trace = tmp_path / "run.jsonl"
+    run('[wairu.protocol]\ntool_loop="coding"\n', expected_value=3, trace_file=trace)
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert trace.stat().st_mode & 0o777 == 0o600
+    assert not any(secret in trace.read_text() for secret in
+                   ["answer.py", "verify.py", "Verification failed", "value =", "old_string"])
+    verifier = next(r for r in rows if r.get("tool") == "run_command")
+    effect = next(r for r in rows if r["kind"] == "effect.failed")
+    assert (effect["call"], effect["attempt"]) == (verifier["call"], verifier["attempt"])
+    result = CliRunner().invoke(app, ["trace", "show", str(trace)])
+    summary = json.loads(result.stdout)
+    assert summary["closed"] and summary["missing_events"] == 0
+    assert summary["counts"]["attempt.started"] == 4

@@ -40,6 +40,7 @@ from typing import Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback
+from wairu.sessions.trace import TraceRecorder
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
@@ -73,6 +74,7 @@ def print_command(
     image: Optional[str] = None,
     engine: Optional[str] = None,
     early_config: Optional[dict[str, Any]] = None,
+    trace_file: Optional[Path] = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -222,8 +224,15 @@ def print_command(
     # a bad name warns and leaves no restriction, matching fly/REPL.
     persona_tool_allow = _resolve_persona_tool_allow(early_config)
 
+    if trace_file and effective_engine != "lite":
+        print("Error: --trace-file currently requires the lite engine.", file=sys.stderr)
+        return EXIT_FATAL
+    recorder = None
+    exit_code = EXIT_FATAL
     try:
-        return asyncio.run(
+        if trace_file:
+            recorder = TraceRecorder(trace_file)
+        exit_code = asyncio.run(
             _run_headless(
                 prompt=resolved_prompt,
                 config=config,
@@ -233,6 +242,7 @@ def print_command(
                 approval_callback=approval_callback,
                 tool_role=tool_role,
                 coding_loop=coding_loop_from_config(protocol_section),
+                recorder=recorder,
                 plugin_config=plugin_config,
                 hooks=hook_runner,
                 moderation=moderation_guard,
@@ -244,13 +254,18 @@ def print_command(
                 persona_tool_allow=persona_tool_allow,
             )
         )
+        return exit_code
     except KeyboardInterrupt:
+        exit_code = 130
         print("Interrupted", file=sys.stderr)
-        return 130
+        return exit_code
     except Exception as e:
         logger.exception("Headless run failed")
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
+    finally:
+        if recorder:
+            recorder.close(exit_code)
 
 
 async def _run_headless(
@@ -271,6 +286,7 @@ async def _run_headless(
     grimoire_config: Optional[dict[str, Any]] = None,
     persona_tool_allow: Optional[list[str]] = None,
     coding_loop: bool = False,
+    recorder: Optional[TraceRecorder] = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{uuid.uuid4().hex[:8]}"
@@ -347,6 +363,7 @@ async def _run_headless(
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
             coding_loop=coding_loop,
+            recorder=recorder,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=moderation,
             # Answer the user directly with the tool results — the default
