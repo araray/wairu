@@ -8,9 +8,7 @@ Provides the agent with the ability to:
 * **Search** the indexed codebase for relevant code chunks.
 * **Get context** by performing a full RAG query (retrieve + LLM answer).
 
-These tools wrap the ``semantiscan`` library's ``IngestionPipeline``
-and ``QueryPipeline``, allowing the agent to reason about codebases
-without needing to read every file.
+These tools use the async SemantiscanAPI bound to Wairu's shared LLMCore instance.
 
 Configuration (via ``[wairu.plugins.semantiscan]``)::
 
@@ -31,7 +29,6 @@ References:
 
 from __future__ import annotations
 
-import inspect
 import logging
 from pathlib import Path
 from typing import Any, ClassVar
@@ -112,11 +109,8 @@ class SemantiscanPlugin(WairuPlugin):
             self.config.get("max_context_tokens", _DEFAULT_MAX_CONTEXT_TOKENS)
         )
 
-        # Lazy-loaded pipeline references
-        self._ingest_pipeline: Any = None
-        self._query_pipeline: Any = None
+        self._api: Any = None
         self._llmcore: Any = None
-        self._semantiscan_available: bool | None = None
 
         self._initialized = True
         # Log the effective retrieval strategy once per session.
@@ -128,30 +122,11 @@ class SemantiscanPlugin(WairuPlugin):
         )
 
     async def shutdown(self) -> None:
-        """Cleanup pipeline references."""
-        self._ingest_pipeline = None
-        self._query_pipeline = None
+        """Release the facade. Wairu owns the shared LLMCore client."""
+        api, self._api = self._api, None
         self._llmcore = None
-
-    # ------------------------------------------------------------------
-    # Lazy initialization
-    # ------------------------------------------------------------------
-
-    def _check_available(self) -> bool:
-        """Check whether semantiscan is importable."""
-        if self._semantiscan_available is not None:
-            return self._semantiscan_available
-        try:
-            import semantiscan  # noqa: F401
-
-            self._semantiscan_available = True
-        except ImportError:
-            self._semantiscan_available = False
-            logger.warning(
-                "semantiscan package not found — RAG tools will be unavailable. "
-                "Install with: pip install semantiscan"
-            )
-        return self._semantiscan_available
+        if api is not None:
+            await api.close()
 
     def _resolve_strategy(self) -> str:
         """Resolve the effective retrieval strategy from plugin config.
@@ -198,55 +173,27 @@ class SemantiscanPlugin(WairuPlugin):
             )
         return base
 
-    def _ensure_ingest_pipeline(self) -> Any:
-        """Lazily create the IngestionPipeline."""
-        if self._ingest_pipeline is not None:
-            return self._ingest_pipeline
-
-        if not self._check_available():
-            return None
-
-        from semantiscan.pipelines.ingest import IngestionPipeline
-
-        config_dict = self._get_config_dict()
-        self._ingest_pipeline = IngestionPipeline(
-            config_dict,
-            self._llmcore,
-        )
-        return self._ingest_pipeline
-
-    def _ensure_query_pipeline(self) -> Any:
-        """Lazily create the QueryPipeline."""
-        if self._query_pipeline is not None:
-            return self._query_pipeline
-
-        if not self._check_available():
-            return None
-
-        from semantiscan.pipelines.query import QueryPipeline
-
-        config_dict = self._get_config_dict()
-        self._query_pipeline = QueryPipeline(
-            config_dict,
-            self._llmcore,
-        )
-        return self._query_pipeline
+    def _get_api(self) -> Any:
+        if self._api is None:
+            try:
+                from semantiscan.api import SemantiscanAPI
+            except ImportError as exc:
+                raise RuntimeError(
+                    "SemantiscanAPI unavailable. Install semantiscan with its runtime dependencies."
+                ) from exc
+            if self._llmcore is None:
+                raise RuntimeError("Semantiscan requires Wairu's initialized LLMCore instance.")
+            # These three tools borrow llmcore adapters. None use personal memory.
+            self._api = SemantiscanAPI.from_llmcore(
+                self._llmcore, config=self._get_config_dict(), auto_memory=False
+            )
+        return self._api
 
     def set_llmcore(self, llmcore: Any) -> None:
-        """Inject the llmcore instance for LLM operations.
-
-        Called by the plugin loader or agent setup to provide the shared
-        llmcore instance.  Must be called before using tools that
-        require LLM operations (``index_code`` with commit analysis,
-        ``get_context``).
-
-        Args:
-            llmcore: The ``LLMCore`` or ``LLMCoreProtocol`` instance.
-        """
-        self._llmcore = llmcore
-        # Invalidate cached pipelines so they pick up the new instance
-        self._ingest_pipeline = None
-        self._query_pipeline = None
+        """Bind to the session client and rebuild adapters if the client changes."""
+        if llmcore is not self._llmcore:
+            self._llmcore = llmcore
+            self._api = None
 
     # ------------------------------------------------------------------
     # Tools
@@ -279,13 +226,6 @@ class SemantiscanPlugin(WairuPlugin):
             Dict with ``status``, ``files_processed``, ``chunks_stored``,
             and ``errors``.
         """
-        pipeline = self._ensure_ingest_pipeline()
-        if pipeline is None:
-            return {
-                "status": "error",
-                "error": "semantiscan is not installed",
-            }
-
         path = target_path or self.target_path
         resolved = Path(path).resolve()  # noqa: ASYNC240
 
@@ -297,25 +237,20 @@ class SemantiscanPlugin(WairuPlugin):
 
         try:
             logger.info("Indexing codebase: %s", resolved)
-            result = pipeline.run(target_path=str(resolved))
-
-            # Extract stats from the pipeline result
-            stats = {}
-            if hasattr(result, "to_dict"):
-                stats = result.to_dict()
-            elif isinstance(result, dict):
-                stats = result
-            else:
-                stats = {"raw_result": str(result)}
-
+            target = collection or self.collection
+            result = await self._get_api().index_codebase(
+                str(resolved), collection=target, config=self._get_config_dict()
+            )
+            stats = result.to_dict()
             return {
-                "status": "success",
-                "path": str(resolved),
-                "collection": collection or self.collection,
                 **stats,
+                "status": "error" if result.has_errors else "success",
+                "path": str(resolved),
+                "collection": target,
+                "chunks_stored": result.chunks_embedded,
             }
         except Exception as exc:
-            logger.error("Indexing failed: %s", exc, exc_info=True)
+            logger.error("Indexing failed: %s", type(exc).__name__)
             return {
                 "status": "error",
                 "error": str(exc),
@@ -335,6 +270,7 @@ class SemantiscanPlugin(WairuPlugin):
         self,
         query: str,
         top_k: int = 0,
+        collection: str = "",
     ) -> dict[str, Any]:
         """Search indexed code for relevant chunks.
 
@@ -344,32 +280,31 @@ class SemantiscanPlugin(WairuPlugin):
         Args:
             query: Natural language search query.
             top_k: Number of results to return (0 = use default).
+            collection: Collection name (default: configured collection).
 
         Returns:
             Dict with ``status``, ``query``, ``results`` list, and
             ``count``.  Each result has ``content``, ``file_path``,
             ``score``, ``start_line``, ``end_line``.
         """
-        pipeline = self._ensure_query_pipeline()
-        if pipeline is None:
-            return {
-                "status": "error",
-                "error": "semantiscan is not installed",
-            }
-
-        k = top_k if top_k > 0 else self.top_k
-
+        target = collection or self.collection
         try:
-            chunks = _retrieve_chunks(pipeline, query=query, top_k=k, strategy=self.strategy)
+            batch = await self._get_api().retrieve(
+                query,
+                collection=target,
+                top_k=top_k if top_k > 0 else self.top_k,
+                strategy=self.strategy,
+                retrieval_config=self._get_config_dict().get("retrieval"),
+            )
 
             results = []
-            for chunk in chunks:
+            for chunk in batch.results:
                 result_item: dict[str, Any] = {
-                    "content": getattr(chunk, "content", str(chunk)),
-                    "file_path": getattr(chunk, "file_path", "unknown"),
-                    "score": getattr(chunk, "score", 0.0),
-                    "start_line": getattr(chunk, "start_line", 0),
-                    "end_line": getattr(chunk, "end_line", 0),
+                    "content": chunk.content,
+                    "file_path": chunk.source_file,
+                    "score": chunk.score,
+                    "start_line": chunk.start_line,
+                    "end_line": chunk.end_line,
                 }
                 chunk_type = getattr(chunk, "chunk_type", None)
                 if chunk_type:
@@ -377,19 +312,20 @@ class SemantiscanPlugin(WairuPlugin):
                 language = getattr(chunk, "language", None)
                 if language:
                     result_item["language"] = language
-                citation = _citation_from_chunk(chunk)
+                citation = chunk.to_citation()
                 if citation:
-                    result_item["citation"] = citation
+                    result_item["citation"] = citation.to_dict()
                 results.append(result_item)
 
             return {
                 "status": "success",
                 "query": query,
                 "count": len(results),
+                "collection": target,
                 "results": results,
             }
         except Exception as exc:
-            logger.error("Search failed: %s", exc, exc_info=True)
+            logger.error("Search failed: %s", type(exc).__name__)
             return {
                 "status": "error",
                 "error": str(exc),
@@ -410,6 +346,7 @@ class SemantiscanPlugin(WairuPlugin):
         self,
         query: str,
         top_k: int = 0,
+        collection: str = "",
     ) -> dict[str, Any]:
         """Full RAG query — retrieve + LLM-generated answer.
 
@@ -419,136 +356,37 @@ class SemantiscanPlugin(WairuPlugin):
         Args:
             query: Natural language question about the codebase.
             top_k: Number of chunks to retrieve (0 = use default).
+            collection: Collection name (default: configured collection).
 
         Returns:
             Dict with ``status``, ``query``, ``answer``, ``sources``,
             and ``chunks_used``.
         """
-        pipeline = self._ensure_query_pipeline()
-        if pipeline is None:
-            return {
-                "status": "error",
-                "error": "semantiscan is not installed",
-            }
-
-        if self._llmcore is None:
-            return {
-                "status": "error",
-                "error": (
-                    "LLMCore instance not configured — call set_llmcore() "
-                    "first or configure the plugin with an llmcore reference"
-                ),
-            }
-
-        k = top_k if top_k > 0 else self.top_k
-
+        target = collection or self.collection
         try:
-            result = _run_query_pipeline(pipeline, query=query, top_k=k)
-
-            # Parse the pipeline result
-            if isinstance(result, dict):
-                return {
-                    "status": "success",
-                    "query": query,
-                    **result,
-                }
-            result_dict = _plain_dict(result)
-            if result_dict:
-                return {
-                    "status": "success",
-                    "query": query,
-                    **result_dict,
-                }
-            elif isinstance(result, str):
-                return {
-                    "status": "success",
-                    "query": query,
-                    "answer": result,
-                }
-            else:
-                return {
-                    "status": "success",
-                    "query": query,
-                    "answer": str(result),
-                }
+            result = await self._get_api().ask(
+                query,
+                collection=target,
+                top_k=top_k if top_k > 0 else self.top_k,
+                strategy=self.strategy,
+                retrieval_config=self._get_config_dict().get("retrieval"),
+                rewrite_query=self.rewrite_queries,
+                max_context_tokens=self.max_context_tokens,
+            )
+            return {
+                **result.to_dict(),
+                "status": "success",
+                "query": query,
+                "collection": target,
+                "chunks_used": len(result.sources),
+            }
         except Exception as exc:
-            logger.error("RAG query failed: %s", exc, exc_info=True)
+            logger.error("RAG query failed: %s", type(exc).__name__)
             return {
                 "status": "error",
                 "error": str(exc),
                 "query": query,
             }
-
-
-def _citation_from_chunk(chunk: Any) -> dict[str, Any] | None:
-    """Return a plain citation dictionary from old or new semantiscan chunks."""
-    to_citation = getattr(chunk, "to_citation", None)
-    citation = to_citation() if callable(to_citation) else None
-    if citation is None:
-        citation = getattr(chunk, "citation", None)
-    return _plain_dict(citation)
-
-
-def _retrieve_chunks(pipeline: Any, *, query: str, top_k: int, strategy: str) -> Any:
-    """Call ``pipeline.retrieve`` passing ``strategy`` explicitly when supported.
-
-    Older semantiscan releases lack the ``strategy`` kwarg; for those the
-    pipeline falls back to its own configured strategy (which
-    :meth:`SemantiscanPlugin._get_config_dict` also sets explicitly).
-    """
-    retrieve = pipeline.retrieve
-    kwargs: dict[str, Any] = {"query": query, "top_k": top_k}
-    try:
-        parameters = inspect.signature(retrieve).parameters
-    except (TypeError, ValueError):
-        parameters = {}
-    if strategy and "strategy" in parameters:
-        kwargs["strategy"] = strategy
-    return retrieve(**kwargs)
-
-
-def _run_query_pipeline(pipeline: Any, *, query: str, top_k: int) -> Any:
-    """Call old and new semantiscan query pipelines without assuming kwargs."""
-    run = pipeline.run
-    kwargs: dict[str, Any] = {"query": query}
-    try:
-        parameters = inspect.signature(run).parameters
-    except (TypeError, ValueError):
-        parameters = {}
-    if "top_k" in parameters:
-        kwargs["top_k"] = top_k
-    return run(**kwargs)
-
-
-def _plain_dict(value: Any) -> dict[str, Any] | None:
-    """Serialize optional semantiscan models without importing their classes."""
-    if not value:
-        return None
-    if isinstance(value, dict):
-        return dict(value)
-
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        for kwargs in ({"mode": "json"}, {}):
-            try:
-                data = model_dump(**kwargs)
-            except TypeError:
-                continue
-            if isinstance(data, dict):
-                return dict(data)
-
-    to_dict = getattr(value, "to_dict", None)
-    if callable(to_dict):
-        data = to_dict()
-        if isinstance(data, dict):
-            return dict(data)
-
-    dict_method = getattr(value, "dict", None)
-    if callable(dict_method):
-        data = dict_method()
-        if isinstance(data, dict):
-            return dict(data)
-    return None
 
 
 __all__ = ["SemantiscanPlugin"]

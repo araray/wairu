@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -106,11 +107,12 @@ class TestInitialization:
     async def test_shutdown(self, initialized_plugin):
         """Shutdown clears pipeline references."""
         p = initialized_plugin
-        p._ingest_pipeline = MagicMock()
-        p._query_pipeline = MagicMock()
+        api = AsyncMock()
+        p._api = api
         await p.shutdown()
-        assert p._ingest_pipeline is None
-        assert p._query_pipeline is None
+        await p.shutdown()
+        api.close.assert_awaited_once()
+        assert p._api is None
 
 
 # =============================================================================
@@ -215,227 +217,92 @@ class TestLLMCoreInjection:
     async def test_set_llmcore(self, initialized_plugin):
         """set_llmcore() stores and invalidates cached pipelines."""
         mock_llmcore = MagicMock()
-        initialized_plugin._query_pipeline = MagicMock()
-
+        initialized_plugin._api = MagicMock()
         initialized_plugin.set_llmcore(mock_llmcore)
         assert initialized_plugin._llmcore is mock_llmcore
-        assert initialized_plugin._query_pipeline is None  # Invalidated
+        assert initialized_plugin._api is None
 
 
-# =============================================================================
-# search_code Tool
-# =============================================================================
+async def test_missing_semantiscan(initialized_plugin, monkeypatch):
+    monkeypatch.setitem(sys.modules, "semantiscan.api", None)
+    result = await initialized_plugin.search_code("hello")
+    assert result["status"] == "error"
+    assert "Install semantiscan" in result["error"]
 
 
-class TestSearchCode:
-    """Tests for the search_code tool."""
-
-    @pytest.mark.asyncio
-    async def test_semantiscan_not_installed(self, initialized_plugin):
-        """Returns error when semantiscan is not importable."""
-        initialized_plugin._semantiscan_available = False
-        result = await initialized_plugin.search_code(query="hello")
-        assert result["status"] == "error"
-        assert "not installed" in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_search_returns_results(self, initialized_plugin):
-        """search_code returns formatted results from pipeline."""
-        mock_chunk = MagicMock()
-        mock_chunk.content = "def hello(): pass"
-        mock_chunk.file_path = "src/main.py"
-        mock_chunk.score = 0.95
-        mock_chunk.start_line = 10
-        mock_chunk.end_line = 12
-        mock_chunk.chunk_type = "function"
-        mock_chunk.language = "python"
-
-        mock_pipeline = MagicMock()
-        mock_pipeline.retrieve.return_value = [mock_chunk]
-
-        initialized_plugin._query_pipeline = mock_pipeline
-        initialized_plugin._semantiscan_available = True
-
-        result = await initialized_plugin.search_code(query="hello function")
-        assert result["status"] == "success"
-        assert result["count"] == 1
-        assert result["results"][0]["file_path"] == "src/main.py"
-        assert result["results"][0]["score"] == 0.95
-        assert result["results"][0]["language"] == "python"
-
-    @pytest.mark.asyncio
-    async def test_search_preserves_citations(self, initialized_plugin):
-        """search_code surfaces semantiscan typed citation payloads."""
-        citation = {
-            "source": "src/auth.py",
-            "source_file": "src/auth.py",
-            "start_line": 7,
-            "end_line": 11,
-            "chunk_pid": "pid:chunk-auth",
-            "chunk_entity_id": "entity-auth",
-        }
-
-        class Chunk:
-            content = "def authenticate(): pass"
-            file_path = "src/auth.py"
-            score = 0.91
-            start_line = 7
-            end_line = 11
-
-            def __init__(self):
-                self.citation = citation
-
-        mock_pipeline = MagicMock()
-        mock_pipeline.retrieve.return_value = [Chunk()]
-
-        initialized_plugin._query_pipeline = mock_pipeline
-        initialized_plugin._semantiscan_available = True
-
-        result = await initialized_plugin.search_code(query="auth")
-
-        assert result["status"] == "success"
-        assert result["results"][0]["citation"] == citation
-
-    @pytest.mark.asyncio
-    async def test_search_exception_handled(self, initialized_plugin):
-        """Pipeline exceptions produce error dict, not crash."""
-        mock_pipeline = MagicMock()
-        mock_pipeline.retrieve.side_effect = RuntimeError("DB offline")
-
-        initialized_plugin._query_pipeline = mock_pipeline
-        initialized_plugin._semantiscan_available = True
-
-        result = await initialized_plugin.search_code(query="test")
-        assert result["status"] == "error"
-        assert "DB offline" in result["error"]
+async def test_missing_shared_client(initialized_plugin):
+    result = await initialized_plugin.get_context("question")
+    assert result["status"] == "error"
+    assert "LLMCore" in result["error"]
 
 
-# =============================================================================
-# get_context Tool
-# =============================================================================
+async def test_backend_error(initialized_plugin):
+    initialized_plugin._api = AsyncMock()
+    initialized_plugin._api.retrieve.side_effect = RuntimeError("DB offline")
+    assert (await initialized_plugin.search_code("query"))["error"] == "DB offline"
 
 
-class TestGetContext:
-    """Tests for the get_context tool."""
-
-    @pytest.mark.asyncio
-    async def test_no_llmcore(self, initialized_plugin):
-        """Returns error when llmcore is not configured."""
-        initialized_plugin._llmcore = None
-        initialized_plugin._semantiscan_available = True
-        initialized_plugin._query_pipeline = MagicMock()
-
-        result = await initialized_plugin.get_context(query="how does auth work?")
-        assert result["status"] == "error"
-        assert "LLMCore" in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_get_context_success(self, initialized_plugin):
-        """get_context returns LLM-generated answer."""
-        mock_pipeline = MagicMock()
-        mock_pipeline.run.return_value = {
-            "answer": "Auth uses JWT tokens.",
-            "sources": ["auth.py"],
-        }
-
-        initialized_plugin._query_pipeline = mock_pipeline
-        initialized_plugin._semantiscan_available = True
-        initialized_plugin._llmcore = MagicMock()
-
-        result = await initialized_plugin.get_context(query="how does auth work?")
-        assert result["status"] == "success"
-        assert result["answer"] == "Auth uses JWT tokens."
-
-    @pytest.mark.asyncio
-    async def test_get_context_serializes_object_result(self, initialized_plugin):
-        """get_context accepts object-style semantiscan QueryResult responses."""
-
-        class QueryResult:
-            def to_dict(self):
-                return {
-                    "answer": "Auth uses JWT tokens.",
-                    "sources": [
-                        {
-                            "source_file": "src/auth.py",
-                            "citation": {
-                                "source": "src/auth.py",
-                                "start_line": 7,
-                                "end_line": 11,
-                            },
-                        }
-                    ],
-                }
-
-        mock_pipeline = MagicMock()
-        mock_pipeline.run.return_value = QueryResult()
-
-        initialized_plugin._query_pipeline = mock_pipeline
-        initialized_plugin._semantiscan_available = True
-        initialized_plugin._llmcore = MagicMock()
-
-        result = await initialized_plugin.get_context(query="how does auth work?")
-
-        assert result["status"] == "success"
-        assert result["sources"][0]["citation"] == {
-            "source": "src/auth.py",
-            "start_line": 7,
-            "end_line": 11,
-        }
-
-    @pytest.mark.asyncio
-    async def test_get_context_omits_top_k_for_legacy_query_pipeline(self, initialized_plugin):
-        """Current semantiscan QueryPipeline.run() does not accept top_k."""
-
-        class LegacyPipeline:
-            def __init__(self):
-                self.calls = []
-
-            def run(self, query):
-                self.calls.append({"query": query})
-                return {"answer": "legacy answer"}
-
-        pipeline = LegacyPipeline()
-        initialized_plugin._query_pipeline = pipeline
-        initialized_plugin._semantiscan_available = True
-        initialized_plugin._llmcore = MagicMock()
-
-        result = await initialized_plugin.get_context(query="how does auth work?", top_k=3)
-
-        assert result["status"] == "success"
-        assert result["answer"] == "legacy answer"
-        assert pipeline.calls == [{"query": "how does auth work?"}]
+async def test_directory_not_found(initialized_plugin, tmp_path):
+    result = await initialized_plugin.index_code(str(tmp_path / "absent"))
+    assert result["status"] == "error"
+    assert "not found" in result["error"].lower()
 
 
-# =============================================================================
-# index_code Tool
-# =============================================================================
+async def test_context_parameters_reach_facade(initialized_plugin):
+    from semantiscan.models.queries import QueryResult
+
+    api = AsyncMock()
+    sources = [{"source_file": "example.py", "citation": {"start_line": 7}}]
+    api.ask.return_value = QueryResult(answer="answer", sources=sources)
+    initialized_plugin._api = api
+    result = await initialized_plugin.get_context("question", top_k=3, collection="review")
+    assert (result["answer"], result["sources"], result["chunks_used"]) == ("answer", sources, 1)
+    api.ask.assert_awaited_once_with(
+        "question",
+        collection="review",
+        top_k=3,
+        strategy="hybrid",
+        retrieval_config={"strategy": "hybrid"},
+        rewrite_query=True,
+        max_context_tokens=8000,
+    )
 
 
-class TestIndexCode:
-    """Tests for the index_code tool."""
+async def test_index_failure_preserves_partial_stats(initialized_plugin, tmp_path):
+    from semantiscan.models.collections import IndexStats
 
-    @pytest.mark.asyncio
-    async def test_directory_not_found(self, initialized_plugin):
-        """Returns error for non-existent directory."""
-        initialized_plugin._semantiscan_available = True
-        initialized_plugin._ingest_pipeline = MagicMock()
+    initialized_plugin._api = AsyncMock()
+    initialized_plugin._api.index_codebase.return_value = IndexStats(
+        files_processed=2, chunks_embedded=3, files_errored=1, errors=["encoding error"]
+    )
+    result = await initialized_plugin.index_code(str(tmp_path))
+    assert result["status"] == "error"
+    assert result["collection"] == "test-collection"
+    assert (result["chunks_stored"], result["files_processed"]) == (3, 2)
+    assert result["errors"] == ["encoding error"]
 
-        result = await initialized_plugin.index_code(target_path="/nonexistent/path/12345")
-        assert result["status"] == "error"
-        assert "not found" in result["error"].lower()
 
-    @pytest.mark.asyncio
-    async def test_index_success(self, initialized_plugin, tmp_path):
-        """Successful indexing returns stats."""
-        mock_pipeline = MagicMock()
-        mock_pipeline.run.return_value = {
-            "files_processed": 42,
-            "chunks_stored": 128,
-        }
+async def test_index_and_retrieve_with_bound_facade(tmp_path, monkeypatch):
+    from semantiscan.api import SemantiscanAPI
+    from semantiscan.adapters.standalone import InMemoryVectorStore, SimpleEmbedder
 
-        initialized_plugin._ingest_pipeline = mock_pipeline
-        initialized_plugin._semantiscan_available = True
-
-        result = await initialized_plugin.index_code(target_path=str(tmp_path))
-        assert result["status"] == "success"
-        assert result["files_processed"] == 42
+    api = SemantiscanAPI(storage=InMemoryVectorStore(), embedder=SimpleEmbedder(dim=16))
+    factory = MagicMock(return_value=api)
+    monkeypatch.setattr(SemantiscanAPI, "from_llmcore", factory)
+    plugin = SemantiscanPlugin(config={"strategy": "vector", "collection": "default"})
+    await plugin.initialize()
+    client = SimpleNamespace()
+    plugin.set_llmcore(client)
+    factory.assert_not_called()
+    (tmp_path / "sample.py").write_text("def double(value):\n    return 2 * value\n")
+    indexed = await plugin.index_code(str(tmp_path), collection="review")
+    assert indexed["status"] == "success", indexed
+    assert indexed["files_processed"] == 1 and indexed["chunks_stored"] > 0, indexed
+    result = await plugin.search_code("double", top_k=1, collection="review")
+    assert result["status"] == "success" and result["count"] == 1, result
+    chunk = result["results"][0]
+    assert chunk["file_path"].endswith("sample.py")
+    assert "double" in chunk["content"]
+    assert chunk["citation"]["source"].endswith("sample.py")
+    factory.assert_called_once_with(client, auto_memory=False, config=plugin._get_config_dict())
+    await plugin.shutdown()
