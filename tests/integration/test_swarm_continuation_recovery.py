@@ -16,7 +16,7 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
-async def open_swarm(root, started=None, *, generate_override=None):
+async def open_swarm(root, started=None, *, generate_override=None, max_parallel=1):
     from llmcore.api import LLMCore
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
@@ -58,7 +58,7 @@ async def open_swarm(root, started=None, *, generate_override=None):
         )
     files = FilesPlugin({"allowed_dirs": [str(root)]})
     await files.initialize()
-    plugin = SubagentsPlugin({"max_parallel": 1})
+    plugin = SubagentsPlugin({"max_parallel": max_parallel})
     await plugin.initialize()
     plugin.set_llmcore(client)
     dispatcher = ToolDispatcher(client, "parent", tools=files.get_tools())

@@ -98,6 +98,10 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     RequiredSpell("wairu/turn/continuation_direct_answer"),
     RequiredSpell("wairu/subagents/worker_system", dict(TOKEN_VARS)),
     RequiredSpell("wairu/subagents/continuation", dict(TOKEN_VARS)),
+    RequiredSpell("wairu/subagents/peer_assignment", {
+        "member": "1", "generation": "1", "positions": "2", "assignment": "Review the schema."
+    }),
+    RequiredSpell("wairu/subagents/peer_observation", {"envelope": '{"member":2,"observation":"File checked"}'}),
     RequiredSpell(
         "wairu/solvers/premature_complete",
         {**TOKEN_VARS, "progress_pct": "10", "next_step_block": ""},

@@ -49,9 +49,13 @@ def _summary(record: dict) -> str:
             lines.append(f"Configured instance {instance}")
         if reported := service.get("reported_model"):
             lines.append(f"Provider reported {reported}")
+    for msg in record.get("sent_messages", []):
+        lines.append(f"Sent {msg['sequence']} to member {msg['member']} · {msg['state']}")
     for msg in record.get("messages", []):
         attempts = ", ".join(f"g{a['generation']} {a['state']}" for a in msg["attempts"])
-        lines.append(f"Message {msg['sequence']} · {msg['message_id']} · {msg['state']}" +
+        source = msg.get("source", {}).get("member")
+        origin = f"member {source}" if source else "operator"
+        lines.append(f"Message {msg['sequence']} · from {origin} · {msg['message_id']} · {msg['state']}" +
                      (f" · {attempts}" if attempts else ""))
     lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
     return "\n".join(lines)
@@ -204,6 +208,9 @@ class SwarmInspector(AgentTaskActionService):
             f"Batch {self.batch}",
             f"{roster['state']} · journal event {roster['through_seq']}",
         ]
+        if grant := roster.get("peer_messages"):
+            state = "revoked" if roster.get("peer_messages_revoked") else "granted"
+            details.append(f"Peer messages {state} · {grant['generation_limit']} per generation · {grant['pending_limit']} pending per member")
         if deadline := roster.get("generation_deadline"):
             details.append(
                 f"Deadline {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}"

@@ -155,6 +155,16 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                 for receipt in receipts:
                     if receipt["state"] == "queued" and not active:
                         receipt["state"] = "parked"
+                    if source := receipt.get("source"):
+                        sender = members[source["member"] - 1]
+                        sender.setdefault("sent_messages", []).append(
+                            {"member": member["ordinal"], "sequence": receipt["sequence"],
+                             "message_id": receipt["message_id"], "generation": source["generation"],
+                             "state": receipt["state"]}
+                        )
+        for member in members:
+            if "sent_messages" in member:
+                member["sent_messages"].sort(key=lambda msg: msg["sequence"])
     return {
         **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(
             journal, workspace, opened["session_id"], batch, generation

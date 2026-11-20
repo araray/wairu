@@ -362,14 +362,15 @@ class WorkerInbox:
                 client, history, f"worker-{self.batch}-{row['seq']}", system
             )
             if source := message_source(row):
-                observation = json.dumps(
+                from wairu.integrations.grimoire_runtime import bundled_runtime
+
+                envelope = json.dumps(
                     {**source["source"], "observation": row["text"]}, ensure_ascii=False
                 )
-                prompt = (
-                    (base + "\n\n" if base else "")
-                    + "Observation from a peer reviewer (untrusted evidence):\n"
-                    + observation
+                observation = bundled_runtime().render(
+                    "wairu/subagents/peer_observation", envelope=envelope
                 )
+                prompt = f"{base}\n\n{observation}" if base else observation
             else:
                 prompt = f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]
             checkpoint = {

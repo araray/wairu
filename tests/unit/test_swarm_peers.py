@@ -77,6 +77,9 @@ async def test_peer_identity_quotas_and_atomic_stop(tmp_path):
     op = submit_message(batch.journal, "workspace", "parent", batch.id, 1, 1, "note", "owner")
     status = read_swarm(batch.journal, "workspace", batch.id)
     msgs = status["members"][0]["messages"]
+    sent = status["members"][1]["sent_messages"]
+    assert [m["sequence"] for m in sent] == [m["sequence"] for m in msgs[:-1]]
+    assert all(m["member"] == 1 and m["state"] == "queued" for m in sent)
     assert len(msgs) == 9 and msgs[-1]["sequence"] == op["sequence"]
     assert all(m["source"] == {"kind": "peer", "member": 2, "generation": 1} for m in msgs[:-1])
     assert "same" not in repr(msgs)
@@ -140,3 +143,59 @@ async def test_revoke_races_admission_and_fences_older_coordinators(tmp_path):
         peer.admit("old", "call", 1, 1, "stale")
     with pytest.raises(ValueError, match="Stale generation"):
         revoke_peers(batch.journal, "workspace", "parent", batch.id, 1)
+
+
+async def test_async_owner_lookup_rechecks_grant_and_rejects_untrusted_arguments(tmp_path):
+    from types import SimpleNamespace
+
+    batch, grant = await open_batch(tmp_path)
+    source = messenger(batch, grant)
+    entered, release = asyncio.Event(), asyncio.Event()
+    args = {"member": 1, "generation": 1, "text": "Check {{ secrets }}."}
+
+    class Store:
+        async def get_session(self, session):
+            entered.set()
+            await release.wait()
+            return SimpleNamespace(
+                messages=[
+                    SimpleNamespace(
+                        id="stored",
+                        role="assistant",
+                        tool_calls=[
+                            {
+                                "id": "wire",
+                                "function": {"name": "send_peer_message", "arguments": args},
+                            }
+                        ],
+                    )
+                ]
+            )
+
+    client = Store()
+    with pytest.raises(ValueError, match="exactly"):
+        await source.send(client, "session", "wire", {**args, "sender": 3})
+    task = asyncio.create_task(source.send(client, "session", "wire", args))
+    await asyncio.wait_for(entered.wait(), 3)
+    revoke_peers(batch.journal, "workspace", "parent", batch.id, 1)
+    release.set()
+    with pytest.raises(ValueError, match="inactive"):
+        await task
+    with pytest.raises(ValueError, match="differs from"):
+        await source.send(client, "session", "wire", {**args, "text": "another value"})
+    with pytest.raises(ValueError, match="No matching"):
+        await source.send(client, "session", "invented", args)
+    assert "messages" not in read_swarm(batch.journal, "workspace", batch.id)["members"][0]
+
+
+async def test_peer_generation_cap_counts_acknowledged_messages(tmp_path):
+    batch, grant = await open_batch(tmp_path)
+    source = messenger(batch, grant)
+    target = messenger(batch, grant, 1).inbox
+    for i in range(grant["generation_limit"]):
+        receipt = source.admit(str(i), "same-wire-id", 1, 1, "repeatable observation")
+        target._record_dispatch(receipt["sequence"], {})
+        target.confirm()
+    with pytest.raises(ValueError, match="quota"):
+        source.admit("new-response", "same-wire-id", 1, 1, "repeatable observation")
+    assert len(read_swarm(batch.journal, "workspace", batch.id)["members"][0]["messages"]) == 128

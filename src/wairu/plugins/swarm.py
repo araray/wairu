@@ -22,6 +22,7 @@ from wairu.sessions.swarm_continuations import continuation_records, current_mem
 from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
+from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -101,6 +102,8 @@ class LocalSwarm:
         self.journal = journal or default_journal()
         self._enabled_for: str | None = None
         self.allow_fork = False
+        self.allow_peers = False
+        self._active_peers = False
         self.route_grants: tuple[str, ...] = ()
         self.budget_id: str | None = None
         self._history: ParentHistory | None = None
@@ -144,6 +147,7 @@ class LocalSwarm:
         enabled: bool,
         *,
         allow_fork: bool = False,
+        allow_peers: bool = False,
         budget_id: str | None = None,
         routes: list[str] | None = None,
     ) -> None:
@@ -151,6 +155,12 @@ class LocalSwarm:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
         for grant in routes or []:
             split_route(grant)
+        if enabled and allow_peers and not self._can_steer():
+            raise ValueError("Peer messaging requires native steering support")
+        if self._active_peers and self._active_batch and not (allow_peers and enabled):
+            receipt, _ = self._active_batch
+            revoke_peers(self.journal, receipt.workspace, receipt.parent, receipt.id, receipt.generation)
+        self.allow_peers = enabled and allow_peers
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
         self.budget_id = budget_id if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
@@ -200,6 +210,8 @@ class LocalSwarm:
         if not self.enabled:
             return "Local swarm off."
         lines = ["Local swarm on."]
+        if self.allow_peers:
+            lines.append("New batches can exchange peer observations.")
         if self.route_grants:
             lines.append("Granted routes: " + ", ".join(self.route_grants))
         if self.allow_fork:
@@ -210,6 +222,8 @@ class LocalSwarm:
             receipt, budget_id = self._active_batch
             workspace = receipt.workspace
             roster = await asyncio.to_thread(read_swarm, self.journal, workspace, receipt.id)
+            if roster.get("peer_messages_revoked"):
+                lines.append("Peer messaging revoked for this generation.")
             counts = Counter(member["state"] for member in roster["members"])
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
@@ -229,8 +243,12 @@ class LocalSwarm:
                     f"See all {len(pending)} pending members with wairu swarm status {receipt.id}."
                 )
             for member in roster["members"]:
+                for msg in member.get("sent_messages", [])[-3:]:
+                    lines.append(f"Member {member['ordinal']} · sent {msg['sequence']} to member {msg['member']} · {msg['state']}")
                 for msg in member.get("messages", [])[-3:]:
-                    lines.append(f"Member {member['ordinal']} · message {msg['sequence']} · {msg['state']}")
+                    sender = msg.get("source", {}).get("member")
+                    origin = f"from member {sender}" if sender else "from operator"
+                    lines.append(f"Member {member['ordinal']} · message {msg['sequence']} {origin} · {msg['state']}")
             for route in roster.get("routes", []):
                 wait = max(0, math.ceil(route["blocked_until"] - time.time()))
                 detail = f" · retry in {wait}s" if wait else ""
@@ -515,7 +533,8 @@ class LocalSwarm:
                 controls = self._can_stop_members()
                 steering = self._can_steer()
                 ordinals = list(range(1, len(items) + 1))
-                inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, sources, history, budget_id) if steering else None
+                peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
+                inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, sources, history, budget_id, peers) if steering else None
                 await receipt.record(
                     "open",
                     "batch.opened",
@@ -531,6 +550,7 @@ class LocalSwarm:
                         ),
                         "generation_deadline": deadline,
                         **({"steering": 1} if steering else {}),
+                        **({"peer_messages": peers} if peers else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         "session_id": receipt.parent,
@@ -618,6 +638,9 @@ class LocalSwarm:
                     raise ValueError("This batch requires compatible worker steering support")
                 eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
                 def needs_replay_authority(member):
+                    # A failed sender may have already influenced another reviewer.
+                    if member.get("sent_messages"):
+                        return True
                     # Retry restores the latest checkpoint. Older messages in its prefix
                     # will not be dispatched again.
                     latest = max(
@@ -709,10 +732,16 @@ class LocalSwarm:
                 version = roster.get("member_control")
                 if version is not None and (version != 1 or not controls):
                     raise ValueError("This batch requires selected-member stop support to resume")
+                peers = manifest.get("peer_messages")
+                if peers is not None:
+                    if peers != peer_grant(range(1, len(manifest["items"]) + 1)) or not steering:
+                        raise ValueError("Unsupported peer messaging grant")
+                    if not self.allow_peers:
+                        raise ValueError("Resume this peer-enabled batch with /swarm on --peer-messages")
                 inboxes = None
                 if steering:
                     inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
-                                                  manifest.get("fork"), budget_id)
+                                                  manifest.get("fork"), budget_id, peers)
                     for inbox in inboxes:
                         await self.plugin.prepare_steering_retry(inbox)
                 await receipt.record(
@@ -723,6 +752,7 @@ class LocalSwarm:
                         "retry_unknown": retry_unknown,
                         "generation_deadline": deadline,
                         **({"steering": 1} if steering else {}),
+                        **({"peer_messages": peers} if peers else {}),
                         **({"member_control": 1} if controls else {}),
                     },
                 )
@@ -758,7 +788,7 @@ class LocalSwarm:
     def _can_stop_members(self) -> bool:
         return "requested_stops" in inspect.signature(self.plugin.review_items).parameters
 
-    def _worker_inboxes(self, receipt, ordinals, policy, routes, sources, history, budget_id):
+    def _worker_inboxes(self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None):
         inboxes = []
         for i, ordinal in enumerate(ordinals):
             source = sources[i] if sources and i < len(sources) else None
@@ -770,8 +800,14 @@ class LocalSwarm:
             else:
                 authority = "grant" if route else "session"
             check = partial(self._steering_route, policy, authority, route, budget_id, self.budget_id)
-            inboxes.append(WorkerInbox(self.journal, receipt.workspace, receipt.parent,
-                                       receipt.id, ordinal, receipt.generation, check))
+            inbox = WorkerInbox(self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
+                                receipt.generation, check)
+            if peers:
+                def enabled():
+                    return (self.enabled and self.allow_peers and self.dispatcher.session_id == receipt.parent
+                            and self._active_batch is not None and self._active_batch[0] is receipt)
+                inbox.peers = PeerMessenger(inbox, peers, enabled)
+            inboxes.append(inbox)
         return inboxes
 
     def _can_steer(self) -> bool:
@@ -821,6 +857,7 @@ class LocalSwarm:
     ) -> dict[str, Any]:
         state = "failed"
         self._active_batch = (receipt, budget_id)
+        self._active_peers = bool(inboxes and inboxes[0].peers)
 
         async def member_event(position, result):
             if (
@@ -937,4 +974,5 @@ class LocalSwarm:
             try:
                 await receipt.record("close", "batch.closed", {"state": state})
             finally:
+                self._active_peers = False
                 self._active_batch = None

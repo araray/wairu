@@ -77,6 +77,7 @@ from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
+from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.usage import UsageTally
@@ -1310,8 +1311,12 @@ class ToolDispatcher:
 
         if self.coding_loop and max_tool_rounds <= 0:
             llmcore_tools = None
-        if worker_inbox and worker_inbox.checkpoint and not worker_inbox.checkpoint["tools"]:
-            llmcore_tools = None
+        if worker_inbox and worker_inbox.checkpoint:
+            # Recovery may regrant a peer capability revoked before the saved request.
+            # Re-advertise only the original schemas, in their original order.
+            current = {t.name: t for t in llmcore_tools or []}
+            saved_names = [t["name"] for t in worker_inbox.checkpoint["tools"]]
+            llmcore_tools = [current[name] for name in saved_names if name in current] or None
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
         tools_executed: list[dict[str, Any]] = []
@@ -1363,7 +1368,10 @@ class ToolDispatcher:
                         if settled["pending"]:
                             pending_approvals.append(settled["pending"])
 
+        peers = worker_inbox.peers if worker_inbox else None
         for _round in range(start, max(0, max_tool_rounds) + 1):
+            if peers and llmcore_tools and not await asyncio.to_thread(peers.get_tool_definitions):
+                llmcore_tools = [tool for tool in llmcore_tools if tool.name != peers.tool.name] or None
             cached = receipts.steps.get(_round) if receipts else None
             if cached is None:
                 if receipts:
@@ -1413,7 +1421,7 @@ class ToolDispatcher:
                 and not self._last_response_streamed
                 and (not self.coding_loop or llmcore_tools)
             ):
-                strict = self.coding_loop or bool(exclusive)
+                strict = self.coding_loop or bool(exclusive) or peers is not None
                 try:
                     tool_calls = (
                         cached["calls"]
@@ -1464,7 +1472,7 @@ class ToolDispatcher:
             moderation_reason = await self._moderate_model_output(response_text, tool_calls)
             round_options = {
                 "advertised_names": {tool.name for tool in llmcore_tools or []}
-                if self.coding_loop
+                if self.coding_loop or peers
                 else None,
                 "tools_executed": tools_executed,
                 "pending_approvals": pending_approvals,
@@ -1779,6 +1787,12 @@ class ToolDispatcher:
                     execution_arguments,
                     retry_policy=tool_retry,
                 )
+            elif isinstance(tool_source, PeerMessenger):
+                # Bind the caller to the original provider message and wire call at dispatch.
+                from functools import partial
+
+                send_peer = partial(tool_source.send, self._llmcore, self._session_id, call["id"], execution_arguments)
+                exec_result = await _run_tool_invocation(send_peer, call["name"], execution_arguments)
             else:
                 exec_result = await execute_source_tool(
                     tool_source,

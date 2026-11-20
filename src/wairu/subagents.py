@@ -466,7 +466,7 @@ class SubagentRunner:
             coding_loop=self._coding_loop,
             provider=self._provider,
             model=self._model,
-            sources=[source],
+            sources=[source, self._inbox.peers] if self._inbox and self._inbox.peers else [source],
             spend_guard=self._spend_guard,
             request_schedule=self._request_schedule,
             member_route=self._member_route,
@@ -479,6 +479,15 @@ class SubagentRunner:
 
         breaker = _make_circuit_breaker(self._max_iterations, self._max_cost)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
+        if self._inbox and self._inbox.peers and not checkpoint:
+            from wairu.integrations.grimoire_runtime import bundled_runtime
+
+            positions = (str(n) for n in self._inbox.peers.grant["members"] if n != self._inbox.member)
+            message = bundled_runtime().render(
+                "wairu/subagents/peer_assignment", member=str(self._inbox.member),
+                generation=str(self._inbox.generation), positions=", ".join(positions),
+                assignment=message,
+            )
         hard_cap = self._max_iterations + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
