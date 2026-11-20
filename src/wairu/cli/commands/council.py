@@ -8,15 +8,20 @@ import json
 import sqlite3
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
+from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
+
+if TYPE_CHECKING:
+    from wairu.repl.session import REPLSession
+
 
 app = typer.Typer(help="Consult an operator-selected council of model routes.")
 
@@ -112,31 +117,31 @@ def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None
 
 async def consult_options(
     *,
-    question_file,
-    question,
-    seat,
-    option,
-    timeout,
-    rounds,
-    record,
-    facilitator,
-    budget,
-    swarm,
-    member,
-    config=None,
-    grimoire=None,
-    session=None,
-    preset=None,
-    council_config=None,
-    trace_file=None,
-):
+    question_file: Path | None,
+    question: str | None,
+    seat: list[str],
+    option: list[str],
+    seat_seconds: int,
+    rounds: int | None,
+    record: bool,
+    facilitator: str | None,
+    budget: str | None,
+    swarm: str | None,
+    member: list[int],
+    config: Path | None = None,
+    grimoire: dict | None = None,
+    session: REPLSession | None = None,
+    preset: str | None = None,
+    council_config: dict | None = None,
+    trace_file: Path | None = None,
+) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
-    brief = (
-        Path(question_file).read_text(encoding="utf-8") if question_file is not None else question
-    ).strip()
+    if question_file is not None:
+        question = await asyncio.to_thread(question_file.read_text, encoding="utf-8")
+    brief = (question or "").strip()
     options = [value.strip() for value in option]
     if not brief or len(options) < 2 or not all(options) or len(set(options)) != len(options):
         raise ValueError("Provide a nonempty brief and at least two distinct nonempty options.")
@@ -156,7 +161,7 @@ async def consult_options(
             if rounds < 2:
                 raise ValueError("--facilitator requires --max-rounds 2 or 3")
             moderator = Seat.from_spec("facilitator=" + facilitator)
-    evidence = swarm_evidence(swarm, member) if swarm else None
+    evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     parent = getattr(session, "llmcore_session_id", None) or "operator"
     writer = (
         JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
@@ -182,7 +187,7 @@ async def consult_options(
             seats,
             brief,
             options,
-            timeout,
+            seat_seconds,
             rounds,
             evidence,
             writer,
@@ -219,7 +224,9 @@ def run(
     ),
     seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
-    timeout: int = typer.Option(120, "--seat-timeout", min=1, help="Seconds per seat per round."),
+    seat_seconds: int = typer.Option(
+        120, "--seat-timeout", min=1, help="Seconds per seat per round."
+    ),
     budget: str | None = typer.Option(
         None,
         "--budget",
@@ -320,9 +327,10 @@ def format_memo(report: dict) -> str:
     return "\n".join(lines)
 
 
-async def council_command(session, args: str) -> str:
+async def council_command(session: REPLSession, args: str) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
     import shlex
+
     from typer.main import get_command
 
     tokens = shlex.split(args)

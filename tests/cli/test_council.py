@@ -457,3 +457,42 @@ def test_council_trace_discloses_only_host_metadata_and_optional_journal_cursors
         assert json.loads(cli.invoke(app, ["council", "list"]).stdout) == []
     again, other = run_council(tmp_path, monkeypatch, attendees, outcomes, *flags)
     assert again.exit_code != 0 and not other.calls and path.read_text() == capture
+
+
+async def test_parent_event_loop_remains_responsive_while_loading_council_inputs(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from pathlib import Path
+
+    from wairu.cli.commands import council
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+
+    question = tmp_path / "input.md"
+    question.write_text("Check the staged changes?")
+    read_text = Path.read_text
+    loop = asyncio.get_running_loop()
+    callbacks = []
+
+    def await_ui(label):
+        ready = threading.Event()
+        loop.call_soon_threadsafe(ready.set)
+        assert ready.wait(2), f"{label} blocked the parent UI"
+        callbacks.append(label)
+
+    def read(path, *args, **kwargs):
+        if path == question:
+            await_ui("brief")
+        return read_text(path, *args, **kwargs)
+
+    def evidence(*args):
+        await_ui("swarm")
+        return {"members": [], "through_seq": 4}
+
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(council, "swarm_evidence", evidence)
+    provider = Provider({"p:a": ("A", "a"), "q:b": ("B", "b")})
+    session = SimpleNamespace(_llmcore=provider, _require_grimoire_runtime=bundled_runtime)
+    text = await council.council_command(session, f'run --question-file "{question}" --swarm-evidence batch '
+                                        '--option A --option B --seat first=p/a --seat second=q/b')
+    assert callbacks == ["brief", "swarm"] and "Recommendation · unresolved" in text
+    assert len(provider.calls) == 2 and not provider.closed

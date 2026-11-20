@@ -190,7 +190,9 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
     return list(challenges.values())
 
 
-async def _facilitate(llm, facilitator, material, system, number, timeout, guard, publish) -> dict:
+async def _facilitate(
+    llm, facilitator, material, system, number, seat_seconds, guard, publish
+) -> dict:
     prior = material["previous_round"]
     brief = json.dumps({**material, "source_round": number - 1}, ensure_ascii=False)
     receipt = {
@@ -202,7 +204,7 @@ async def _facilitate(llm, facilitator, material, system, number, timeout, guard
     if not any(r["status"] in {"voted", "abstained"} for r in prior):
         return {**receipt, "status": "no_source_ballots", "challenges": []}
     await publish(f"facilitator-start-{number}", "facilitator.started", receipt)
-    reply = await _ask(llm, facilitator, brief, system, timeout, guard)
+    reply = await _ask(llm, facilitator, brief, system, seat_seconds, guard)
     receipt.update(reply)
     receipt["challenges"] = []
     if reply["status"] == "returned":
