@@ -704,3 +704,39 @@ async def test_dispatch_logs_exclude_tool_payloads_and_exception_text(caplog, fa
     handler.assert_awaited_once()
     assert "Executing tool read" in caplog.text
     assert marker not in caplog.text
+
+
+@pytest.mark.parametrize("invalid", ["[1]", "{bad", '{"x":1,"x":2}'])
+async def test_invalid_coding_batch_runs_no_handlers(invalid):
+    handler = AsyncMock()
+    raw = _openai_raw(("first", "read", {}), ("second", "read", {}))
+    raw["choices"][0]["message"]["tool_calls"][1]["function"]["arguments"] = invalid
+    llm = ToolRoleLLMCore([""], [raw])
+    result = await ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)],
+                                  coding_loop=True).run_turn("inspect", "system")
+    assert "round rejected" in result.response_text
+    handler.assert_not_awaited()
+
+
+async def test_exclusive_tool_rejects_every_call_before_approval():
+    handler = AsyncMock()
+    exclusive = _make_tool("batch", handler)
+    exclusive.exclusive = True
+    approve = AsyncMock(return_value=True)
+    llm = ToolRoleLLMCore([""], [_openai_raw(("1", "read", {}), ("2", "batch", {}))])
+    host = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler), exclusive],
+                          approval_callback=approve)
+    result = await host.run_turn("inspect", "system")
+    assert "exclusive tool" in result.response_text
+    handler.assert_not_awaited()
+    approve.assert_not_awaited()
+
+
+async def test_replayed_id_across_coding_steps_cannot_repeat_effect():
+    handler = AsyncMock(return_value="ok")
+    raw = _openai_raw(("id", "read", {}))
+    llm = ToolRoleLLMCore(["", ""], [raw, raw])
+    host = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)], coding_loop=True)
+    result = await host.run_turn("inspect", "system")
+    assert "duplicate tool call ID" in result.response_text
+    handler.assert_awaited_once()

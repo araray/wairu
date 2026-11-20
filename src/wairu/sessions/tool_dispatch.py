@@ -335,7 +335,16 @@ def _normalize_schema_properties(
     return properties, list(dict.fromkeys(required))
 
 
-def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, Any]]:
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate tool argument fields")
+    return fields
+
+
+def extract_tool_calls(
+    raw_response: dict[str, Any] | None, *, strict: bool = False
+) -> list[dict[str, Any]]:
     """Extract tool-call requests from a raw LLM provider response.
 
     Supports the Ollama response format::
@@ -384,7 +393,7 @@ def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, An
         List of normalised tool-call dicts, each with keys:
         ``name``, ``arguments`` (dict), ``id`` (str or generated).
     """
-    if raw_response is None:
+    if not isinstance(raw_response, dict):
         return []
 
     # Ollama / flat format: tool_calls in top-level "message"
@@ -404,10 +413,18 @@ def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, An
     if not tool_calls_raw:
         return []
 
+    if not isinstance(tool_calls_raw, list):
+        if strict:
+            raise ValueError("tool_calls must be an array")
+        return []
     calls: list[dict[str, Any]] = []
     for i, tc in enumerate(tool_calls_raw):
         # Normalise from different formats
-        func = tc.get("function", tc)
+        func = tc.get("function", tc) if isinstance(tc, dict) else None
+        if not isinstance(func, dict):
+            if strict:
+                raise ValueError("invalid tool call envelope")
+            continue
 
         name = func.get("name", "")
         arguments = func.get("arguments", {})
@@ -415,8 +432,12 @@ def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, An
         # OpenAI sometimes returns arguments as a JSON string
         if isinstance(arguments, str):
             try:
-                arguments = json.loads(arguments)
+                arguments = json.loads(
+                    arguments, object_pairs_hook=_unique_json_fields if strict else None
+                )
             except (json.JSONDecodeError, TypeError):
+                if strict:
+                    raise ValueError("invalid tool argument JSON") from None
                 arguments = {"raw": arguments}
 
         # Providers that omit ids (Ollama) get a GENERATED id that is unique
@@ -427,6 +448,11 @@ def extract_tool_calls(raw_response: dict[str, Any] | None) -> list[dict[str, An
         # every later tool result from the model's context.
         call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}_{i}"
 
+        if strict and (
+            not isinstance(name, str) or not name.strip() or not isinstance(arguments, dict)
+            or not isinstance(call_id, str) or not call_id.strip()
+        ):
+            raise ValueError("a tool call requires a name, a string ID and an argument object")
         if name:
             calls.append(
                 {
@@ -1233,6 +1259,8 @@ class ToolDispatcher:
         tools_executed: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
 
+        seen_call_ids: set[str] = set()
+        exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
         for _round in range(max_tool_rounds):
             # F2: a streamed response was produced by a tools=None chat, so
             # it cannot contain tool calls — and get_last_raw_response()
@@ -1241,7 +1269,19 @@ class ToolDispatcher:
             if self._last_response_streamed or (self.coding_loop and not llmcore_tools):
                 break
             raw = await self._get_last_raw_response()
-            tool_calls = extract_tool_calls(raw)
+            try:
+                strict = self.coding_loop or bool(exclusive)
+                tool_calls = extract_tool_calls(raw, strict=strict)
+                if strict:
+                    ids = [call["id"] for call in tool_calls]
+                    if len(set(ids)) != len(ids) or seen_call_ids.intersection(ids):
+                        raise ValueError("duplicate tool call ID")
+                    seen_call_ids.update(ids)
+                if len(tool_calls) > 1 and any(call["name"] in exclusive for call in tool_calls):
+                    raise ValueError("an exclusive tool must be the only call in its round")
+            except ValueError as exc:
+                response_text = f"Tool round rejected: {exc}."
+                break
             if not tool_calls:
                 break  # final text response
 
@@ -1258,6 +1298,7 @@ class ToolDispatcher:
                 round_results = await self._execute_tool_round(
                     tool_calls,
                     tool_entries,
+                    advertised_names={tool.name for tool in llmcore_tools or []} if self.coding_loop else None,
                     tools_executed=tools_executed,
                     pending_approvals=pending_approvals,
                 )
@@ -1323,6 +1364,7 @@ class ToolDispatcher:
         tool_calls: list[dict[str, Any]],
         tool_entries: list[tuple[Any, Optional["ToolSource"]]],
         *,
+        advertised_names: Optional[set[str]] = None,
         tools_executed: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
@@ -1355,7 +1397,9 @@ class ToolDispatcher:
             # EXECUTION.  The tool is hidden from advertisement, but a model
             # that calls it anyway (hallucination, replayed history) is
             # stopped here — before approval, hooks, or the handler run.
-            if not self._is_tool_allowed(call["name"]):
+            if not self._is_tool_allowed(call["name"]) or (
+                advertised_names is not None and call["name"] not in advertised_names
+            ):
                 logger.warning(
                     "Blocked disallowed tool call %r (not in active persona allowlist)",
                     call["name"],

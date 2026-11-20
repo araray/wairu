@@ -79,6 +79,7 @@ class ToolDefinition:
     execution_target: str | None = None
     tags: list[str] = field(default_factory=list)
     rune_id: str | None = None
+    exclusive: bool = False  # Must occupy its entire provider tool-call round.
 
 
 @dataclass
