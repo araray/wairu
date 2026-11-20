@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -163,16 +163,7 @@ class ShellPlugin(WairuPlugin):
             Dict with ``content`` (str) and ``size`` (int), or ``error``.
         """
         try:
-            file_path = Path(path).expanduser().resolve()  # noqa: ASYNC240
-
-            # Directory restriction check
-            if self.allowed_dirs:
-                allowed = any(
-                    str(file_path).startswith(str(Path(d).expanduser().resolve()))  # noqa: ASYNC240
-                    for d in self.allowed_dirs
-                )
-                if not allowed:
-                    return {"error": f"Path {path} is outside allowed directories"}
+            file_path = resolve_workspace_path(path, self.allowed_dirs)
 
             if not file_path.exists():
                 return {"error": f"File not found: {path}"}
@@ -217,16 +208,7 @@ class ShellPlugin(WairuPlugin):
             Dict with ``written`` (bool) and ``size`` (int), or ``error``.
         """
         try:
-            file_path = Path(path).expanduser().resolve()  # noqa: ASYNC240
-
-            # Directory restriction check
-            if self.allowed_dirs:
-                allowed = any(
-                    str(file_path).startswith(str(Path(d).expanduser().resolve()))  # noqa: ASYNC240
-                    for d in self.allowed_dirs
-                )
-                if not allowed:
-                    return {"error": f"Path {path} is outside allowed directories"}
+            file_path = resolve_workspace_path(path, self.allowed_dirs)
 
             # Create parent directories
             file_path.parent.mkdir(parents=True, exist_ok=True)

@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -78,29 +79,16 @@ class FilesPlugin(WairuPlugin):
 
     def _resolve(self, path: str) -> Path:
         """Resolve and validate a path against allowed_dirs."""
-        file_path = Path(path).expanduser().resolve()
-        if self.allowed_dirs and not self._is_allowed(file_path):
-            raise PermissionError(f"Path {path} is outside allowed directories")
-        return file_path
-
-    def _is_allowed(self, resolved: Path) -> bool:
-        for allowed in self.allowed_dirs:
-            allowed_resolved = Path(allowed).expanduser().resolve()
-            try:
-                resolved.relative_to(allowed_resolved)
-                return True
-            except ValueError:
-                continue
-        return False
+        return resolve_workspace_path(path, self.allowed_dirs)
 
     @staticmethod
     def _entry_info(entry: Path) -> dict[str, Any]:
         """Build a compact stat dict for a directory entry."""
         try:
-            stat = entry.stat()
+            stat = entry.lstat()
             return {
                 "name": entry.name,
-                "type": "dir" if entry.is_dir() else ("link" if entry.is_symlink() else "file"),
+                "type": "link" if entry.is_symlink() else ("dir" if entry.is_dir() else "file"),
                 "size": stat.st_size if entry.is_file() else 0,
                 "modified": int(stat.st_mtime),
             }
@@ -190,7 +178,14 @@ class FilesPlugin(WairuPlugin):
 
         matches: list[str] = []
         seen: set[str] = set()
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            return {"error": "Glob pattern must be relative and stay under the search directory"}
         for found in resolved.glob(pattern):
+            if self.allowed_dirs:
+                try:
+                    self._resolve(str(found))
+                except (OSError, RuntimeError):
+                    continue
             try:
                 rel = str(found.relative_to(resolved)) if found != resolved else found.name
             except ValueError:
@@ -255,6 +250,8 @@ class FilesPlugin(WairuPlugin):
         except re.error as exc:
             return {"error": f"Invalid regex: {exc}"}
 
+        if Path(include).is_absolute() or ".." in Path(include).parts:
+            return {"error": "Include pattern must be relative and stay under the search directory"}
         cap = max_results if max_results > 0 else self.max_grep_results
 
         # Build the list of files to scan
@@ -273,11 +270,13 @@ class FilesPlugin(WairuPlugin):
         files_searched = 0
         for file_path in files:
             try:
+                if self.allowed_dirs:
+                    file_path = self._resolve(str(file_path))
                 if file_path.stat().st_size > _DEFAULT_MAX_GREP_FILE_BYTES:
                     continue
                 files_searched += 1
                 text = file_path.read_text(encoding="utf-8", errors="replace")
-            except (OSError, UnicodeDecodeError):
+            except (OSError, RuntimeError, UnicodeDecodeError):
                 continue
 
             for lineno, line in enumerate(text.splitlines(), start=1):

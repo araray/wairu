@@ -263,3 +263,28 @@ class TestEditFile:
             edits=[{"old": "a", "new": "b"}],
         )
         assert "error" in result
+
+
+async def test_workspace_roots_apply_to_both_file_plugins(tmp_path):
+    from wairu.plugins.builtin.shell import ShellPlugin
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    sibling = tmp_path / "workspace-copy"
+    sibling.mkdir()
+    outside = sibling / "example.txt"
+    outside.write_text("original")
+    (root / "linked").symlink_to(sibling, target_is_directory=True)
+    cfg = {"allowed_dirs": [str(root)]}
+    files, shell = FilesPlugin(cfg), ShellPlugin(cfg)
+    await files.initialize()
+    await shell.initialize()
+    for path in (str(outside), str(root / "linked" / outside.name)):
+        assert "error" in await files.read_file_lines(path)
+        assert "error" in await shell.read_file(path)
+        assert "error" in await shell.write_file(path, "changed")
+    assert outside.read_text() == "original"
+    assert "error" in await files.glob("../*/*", str(root))
+    assert "error" in await files.grep("original", str(root), include="../*/*")
+    assert (await files.glob("linked/*", str(root)))["matches"] == []
+    assert (await shell.write_file(str(root / "ok"), "in scope"))["written"]
