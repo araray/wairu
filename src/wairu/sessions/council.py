@@ -1,0 +1,374 @@
+"""Independent council ballots and sealed, facilitator-directed review rounds."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import re
+import uuid
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
+from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
+
+
+@dataclass(frozen=True)
+class Seat:
+    name: str
+    provider: str
+    model: str
+
+    @property
+    def target(self) -> str:
+        return f"{self.provider}:{self.model}"
+
+    @classmethod
+    def from_spec(cls, spec: str) -> Seat:
+        match = re.fullmatch(r"([\w.-]+)=([\w.-]+)/([^?#\s]+)", spec)
+        if not match:
+            raise ValueError("Use NAME=PROVIDER/MODEL for each council seat.")
+        return cls(*match.groups())
+
+
+def parse_seats(specs: list[str]) -> list[Seat]:
+    seats = [Seat.from_spec(spec) for spec in specs]
+    if len(seats) < 2 or len({s.name for s in seats}) != len(seats):
+        raise ValueError("Choose at least two uniquely named seats.")
+    return seats
+
+
+def _read_object(text: str) -> dict:
+    def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate response fields")
+        return result
+
+    obj = json.loads(text, object_pairs_hook=fields)
+    if not isinstance(obj, dict):
+        raise ValueError("Expected a JSON object")
+    return obj
+
+
+def _ballot(text: str, options: list[str]) -> dict[str, Any]:
+    ballot = _read_object(text)
+    required = ("rationale", "strongest_objection", "verification")
+    if set(ballot) != {"choice", *required}:
+        raise ValueError("invalid ballot fields")
+    if ballot["choice"] is not None and ballot["choice"] not in options:
+        raise ValueError("choice outside the supplied options")
+    if any(not isinstance(ballot[k], str) or not ballot[k].strip() for k in required):
+        raise ValueError("missing ballot explanation")
+    for field in required:
+        ballot[field].encode("utf-8")
+    return ballot
+
+
+async def _ask(
+    llm: Any,
+    seat: Seat,
+    brief: str,
+    system: str,
+    seat_seconds: int,
+    guard: BudgetGuard | None = None,
+) -> dict:
+    record = {"requested": seat.target, "resolved": None, "usage": None}
+    try:
+        text, usage = await asyncio.wait_for(
+            llm.chat_with_usage(
+                brief,
+                system_message=system,
+                target=seat.target,
+                save_session=False,
+                enable_rag=False,
+                tools=None,
+                max_tokens=1200,
+                **({"spend_guard": guard} if guard else {}),
+            ),
+            timeout=seat_seconds,
+        )
+    except asyncio.TimeoutError:
+        return {**record, "status": "timed_out"}
+    except Exception as exc:
+        if guard and (status := guard.failure_status(exc)):
+            return {**record, "status": status, "error": str(exc)}
+        return {**record, "status": "failed", "error_type": type(exc).__name__}
+
+    provider, model = usage.provider, usage.model
+    record["resolved"] = f"{provider}:{model}" if provider and model else None
+    reported = getattr(usage, "reported_model", None)
+    if isinstance(reported, str) and reported.strip():
+        record["reported_model"] = reported
+    record["usage"] = {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    }
+    # Keep the contribution even when its identity or ballot cannot qualify.
+    record["response"] = text
+    if record["resolved"] is None:
+        return {**record, "status": "identity_unknown"}
+    instance = getattr(usage, "configured_instance", None)
+    if isinstance(instance, str) and instance:
+        record["configured_instance"] = instance
+    if (record.get("configured_instance", provider), model) != (seat.provider, seat.model):
+        return {**record, "status": "route_mismatch"}
+    return {**record, "status": "returned"}
+
+
+def _vote(record: dict, options: list[str]) -> dict:
+    if record["status"] != "returned":
+        return record
+    try:
+        ballot = _ballot(record["response"], options)
+    except (TypeError, ValueError, RecursionError):
+        return {**record, "status": "invalid_ballot"}
+    return {
+        **record,
+        "status": "abstained" if ballot["choice"] is None else "voted",
+        "ballot": ballot,
+    }
+
+
+def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
+    proposal = _read_object(text)
+    items = proposal.get("challenges")
+    if set(proposal) != {"challenges"} or not isinstance(items, list) or len(items) > len(prior):
+        raise ValueError("Expected at most one challenge per council seat")
+    roster = {record["seat"]: record for record in prior}
+    challenges = {}
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"source", "target", "field", "question"}:
+            raise ValueError("Invalid challenge fields")
+        if not all(isinstance(value, str) for value in item.values()):
+            raise ValueError("Challenge fields must be strings")
+        source = roster.get(item["source"])
+        target, field, question = item["target"], item["field"], item["question"]
+        if not source or source["status"] not in {"voted", "abstained"}:
+            raise ValueError("Challenge source has no sealed ballot")
+        if target not in roster or target in challenges:
+            raise ValueError("Unknown or repeated challenge recipient")
+        if field not in {"rationale", "strongest_objection", "verification"}:
+            raise ValueError("Challenge must refer to a ballot explanation")
+        if not question.strip() or len(question.encode()) > 2048:
+            raise ValueError("A challenge needs a question within 2048 UTF-8 bytes")
+        challenges[target] = {
+            **item,
+            "source_round": round_number,
+            "source_text": source["ballot"][field],
+            "source_sha256": contract_digest({"round": round_number, **source}),
+        }
+    return list(challenges.values())
+
+
+async def _facilitate(llm, facilitator, material, system, number, timeout, guard, writer) -> dict:
+    prior = material["previous_round"]
+    brief = json.dumps({**material, "source_round": number - 1}, ensure_ascii=False)
+    receipt = {
+        "source_round": number - 1,
+        "for_round": number,
+        "requested": facilitator.target,
+        "brief_sha256": hashlib.sha256(brief.encode()).hexdigest(),
+    }
+    if not any(r["status"] in {"voted", "abstained"} for r in prior):
+        return {**receipt, "status": "no_source_ballots", "challenges": []}
+    if writer:
+        await writer.record(f"facilitator-start-{number}", "facilitator.started", receipt)
+    reply = await _ask(llm, facilitator, brief, system, timeout, guard)
+    receipt.update(reply)
+    receipt["challenges"] = []
+    if reply["status"] == "returned":
+        try:
+            receipt["challenges"] = _challenges(reply["response"], prior, number - 1)
+        except (ValueError, TypeError, RecursionError) as exc:
+            receipt.update(status="invalid_challenges", error=str(exc))
+        else:
+            receipt["status"] = "published"
+    return receipt
+
+
+async def deliberate(
+    llm: Any,
+    runtime: Any,
+    seats: list[Seat],
+    question: str,
+    options: list[str],
+    seat_seconds: int,
+    rounds: int,
+    evidence: dict | None,
+    writer: JournalWriter | None,
+    budget_id: str | None = None,
+    facilitator: Seat | None = None,
+) -> dict:
+    system = runtime.render_system("wairu/council/independent_review")
+    if facilitator and rounds < 2:
+        raise ValueError("A facilitator needs at least two council rounds")
+    facilitator_system = runtime.render_system("wairu/council/facilitate") if facilitator else None
+    material = {"question": question, "options": options}
+    if evidence is not None:
+        material["review_evidence"] = evidence
+    if budget_id:
+        ledger = BudgetLedger(
+            writer.journal if writer else default_journal(), str(Path.cwd().resolve())
+        )
+        await asyncio.to_thread(ledger.status, budget_id)
+        council_id = writer.id if writer else uuid.uuid4().hex
+    if "target" not in inspect.signature(llm.chat).parameters or not callable(
+        getattr(llm, "chat_with_usage", None)
+    ):
+        raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
+    if budget_id:
+        require_guarded_chat(llm)
+    if writer:
+        await writer.record(
+            "open",
+            "council.opened",
+            {
+                "version": 2 if facilitator else 1,
+                **(
+                    {
+                        "facilitator": facilitator.target,
+                        "facilitator_system_sha256": hashlib.sha256(
+                            facilitator_system.encode()
+                        ).hexdigest(),
+                    }
+                    if facilitator
+                    else {}
+                ),
+                **({"budget_id": budget_id} if budget_id else {}),
+                **material,
+                "round_limit": rounds,
+                "roster": [{"seat": seat.name, "target": seat.target} for seat in seats],
+                "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
+            },
+        )
+    history = []
+    limit = asyncio.Semaphore(3)
+
+    async def guard_for(owner: str) -> BudgetGuard | None:
+        if budget_id:
+            return await asyncio.to_thread(ledger.bind, budget_id, f"council/{council_id}/{owner}")
+        return None
+
+    async def consult(seat: Seat, brief: str, number: int) -> dict:
+        async with limit:
+            guard = await guard_for(f"round/{number}/seat/{seat.name}")
+            if writer and facilitator:
+                await writer.record(
+                    f"start:{number}:{seat.name}",
+                    "seat.started",
+                    {
+                        "round": number,
+                        "seat": seat.name,
+                        "requested": seat.target,
+                        "brief_sha256": hashlib.sha256(brief.encode()).hexdigest(),
+                    },
+                )
+            reply = await _ask(llm, seat, brief, system, seat_seconds, guard)
+            record = {"seat": seat.name, **_vote(reply, options)}
+            if writer:
+                await writer.record(
+                    f"{number}:{seat.name}",
+                    "seat.returned",
+                    {"round": number, "record": record},
+                )
+            return record
+
+    for number in range(1, rounds + 1):
+        brief = json.dumps(material, ensure_ascii=False)
+        briefs = dict.fromkeys((seat.name for seat in seats), brief)
+        agenda = None
+        if number > 1 and facilitator:
+            agenda = await _facilitate(
+                llm,
+                facilitator,
+                material,
+                facilitator_system,
+                number,
+                seat_seconds,
+                await guard_for(f"round/{number}/facilitator"),
+                writer,
+            )
+            if writer:
+                await writer.record(f"facilitator-{number}", "facilitator.returned", agenda)
+            for challenge in agenda["challenges"]:
+                briefs[challenge["target"]] = json.dumps(
+                    {**material, "facilitator_question": challenge}, ensure_ascii=False
+                )
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
+        records = [task.result() for task in tasks]
+        decision = summarize_round(question, options, seats, records)
+        decision["publication"] = "independent" if number == 1 else "previous-round"
+        seal = {"round": number, "brief_sha256": hashlib.sha256(brief.encode()).hexdigest()}
+        if agenda:
+            decision["facilitation"] = agenda
+            decision["seat_brief_sha256"] = {
+                name: hashlib.sha256(value.encode()).hexdigest() for name, value in briefs.items()
+            }
+            seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
+        if writer:
+            await writer.record(
+                f"seal-{number}",
+                "round.sealed",
+                seal,
+            )
+        history.append(decision)
+        material["previous_round"] = [
+            {"seat": r["seat"], "status": r["status"], "ballot": r.get("ballot")} for r in records
+        ]
+    report = dict(history[-1])
+    if len(history) > 1:
+        report["rounds"] = history
+    if budget_id:
+        report["budget"] = await asyncio.to_thread(ledger.status, budget_id)
+        report["council_id"] = council_id
+    if evidence:
+        report["review_evidence"] = evidence
+    if writer:
+        report["council_id"] = writer.id
+        await writer.record("memo", "council.closed", report)
+    return report
+
+
+def summarize_round(
+    question: str, options: list[str], seats: list[Seat], records: list[dict]
+) -> dict:
+    votes = Counter(r["ballot"]["choice"] for r in records if r["status"] == "voted")
+    recommendation = None
+    support = {}
+    for option in options:
+        agreeing = [
+            r for r in records if r["status"] == "voted" and r["ballot"]["choice"] == option
+        ]
+        resolved = {r["resolved"] for r in agreeing}
+        model_ids = {
+            (
+                r["resolved"].partition(":")[0],
+                r.get("reported_model") or r["resolved"].partition(":")[2],
+            )
+            for r in agreeing
+        }
+        support[option] = {
+            "distinct_routes": len(resolved),
+            "distinct_model_identities": len(model_ids),
+            "route_only_seats": [r["seat"] for r in agreeing if not r.get("reported_model")],
+        }
+        if votes[option] > len(seats) // 2 and len(resolved) >= 2 and len(model_ids) >= 2:
+            recommendation = option
+    return {
+        "schema": "wairu.council.round.v1",
+        "question": question,
+        "options": options,
+        "publication": "independent",
+        "seats": records,
+        "votes": {k: votes[k] for k in options},
+        "support": support,
+        "recommendation": recommendation,
+        "status": "advisory" if recommendation is not None else "unresolved",
+    }

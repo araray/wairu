@@ -197,7 +197,7 @@ def create(limit):
     return cli(["budget", "create", "--usd", limit, "--max-output-tokens", "25"])["budget_id"]
 
 
-def council(config, budget, expected=0, question="Which change?"):
+def council(config, budget, expected=0, question="Which change?", *, facilitator=None):
     brief = config.parent / "question.md"
     brief.write_text(question)
     return cli(
@@ -221,6 +221,7 @@ def council(config, budget, expected=0, question="Which change?"):
             "--max-rounds",
             "2",
             "--record",
+            *(["--facilitator", facilitator] if facilitator else []),
         ],
         expected,
     )
@@ -1191,3 +1192,66 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await client.close()
+
+
+def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_routes):
+    import hashlib
+
+    from wairu.sessions.journal import contract_digest
+
+    config, calls = pinned_routes
+    challenge = dict(source="reviewer", target="reader", field="strongest_objection",
+                     question="Which check would catch a partial cutover?")
+
+    async def respond(payload, default):
+        material = json.loads(payload["messages"][-1]["content"])
+        if "source_round" in material:
+            body = {"challenges": [challenge]}
+        else:
+            body = json.loads(default["content"])
+            if payload["model"] == "deepseek-fixture":
+                body.update(choice="B", strongest_objection="Concurrent writers lose rows.")
+            elif "facilitator_question" in material:
+                body.update(choice="B", rationale="I changed after checking the replay window.")
+        return {"role": "assistant", "content": json.dumps(body)}
+
+    calls.scripted_reply = respond
+    budget = create("0.0001")
+    memo = council(config, budget, facilitator=DEEP)
+    blind, second = memo["rounds"]
+    assert blind["votes"] == {"A": 1, "B": 1} and blind["status"] == "unresolved"
+    assert second["votes"] == {"A": 0, "B": 2} and memo["recommendation"] == "B"
+    assert len(calls) == 5
+    briefs = [p["messages"][-1]["content"] for _, p in calls]
+    assert briefs[0] == briefs[1] and "previous_round" not in json.loads(briefs[0])
+    moderator = json.loads(briefs[2])
+    assert moderator["source_round"] == 1
+    receipts = second["facilitation"]
+    assert receipts["status"] == "published" and receipts["usage"]["total_tokens"] == 11
+    source = next(r for r in moderator["previous_round"] if r["seat"] == "reviewer")
+    [sent] = receipts["challenges"]
+    assert sent == {**challenge, "source_round": 1, "source_text": "Concurrent writers lose rows.",
+                    "source_sha256": contract_digest({"round": 1, **source})}
+    for (_, payload), brief in zip(calls[3:], briefs[3:], strict=True):
+        material = json.loads(brief)
+        recipient = "reader" if payload["model"] == "kimi-fixture" else "reviewer"
+        assert material["previous_round"] == moderator["previous_round"]
+        assert material.get("facilitator_question") == (sent if recipient == "reader" else None)
+        assert second["seat_brief_sha256"][recipient] == hashlib.sha256(brief.encode()).hexdigest()
+    events = list(default_journal().replay(str(config.parent), "council", memo["council_id"]))
+    kinds = [e["kind"] for e in events]
+    assert kinds[0] == "council.opened" and events[0]["body"]["version"] == 2
+    assert sorted(kinds[1:5]) == ["seat.returned"] * 2 + ["seat.started"] * 2
+    assert kinds[5:8] == ["round.sealed", "facilitator.started", "facilitator.returned"]
+    assert sorted(kinds[8:12]) == sorted(kinds[1:5])
+    assert kinds[12:] == ["round.sealed", "council.closed"]
+    assert events[-2]["body"]["seat_brief_sha256"] == second["seat_brief_sha256"]
+    balance = cli(["budget", "show", budget, "--attempts"])
+    assert balance["settled"] == 55 and balance["held"] == 0
+    assert {a["owner"] for a in balance["attempts"]} == {
+        f"council/{memo['council_id']}/{path}" for path in (
+            "round/1/seat/reader", "round/1/seat/reviewer", "round/2/facilitator",
+            "round/2/seat/reader", "round/2/seat/reviewer",
+        )
+    }
+    assert cli(["council", "show", memo["council_id"]]) == memo and len(calls) == 5

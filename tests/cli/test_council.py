@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 from typer.testing import CliRunner
 
 from wairu.cli.commands import print_cmd
@@ -23,6 +24,8 @@ class Provider:
         value = self.outcomes[target]
         if isinstance(value, Exception):
             raise value
+        if callable(value):
+            return value(json.loads(brief), target)
         choice, model, *wire = value
         text = json.dumps(
             {
@@ -200,3 +203,83 @@ def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, 
     memo = json.loads(run.stdout)
     assert memo["recommendation"] == "A"
     assert memo["support"]["A"] == {"distinct_routes": 3, "distinct_model_identities": 2, "route_only_seats": ["third"]}
+
+
+def moderator_reply(material, target, challenges, *, provider="p", instance="p"):
+    model = target.partition(":")[2]
+    usage = SimpleNamespace(provider=provider, model=model, configured_instance=instance,
+                            prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    return json.dumps({"challenges": challenges}), usage
+
+
+CHALLENGE = {"source": "first", "target": "second", "field": "verification",
+             "question": "Which fixture covers the rollback?"}
+SEATS = ["first=p/a", "second=q/b"]
+
+
+@pytest.mark.parametrize("invalid", [
+    {**CHALLENGE, "target": "absent"}, {**CHALLENGE, "source": "missing"},
+    {**CHALLENGE, "field": "choice"}, {**CHALLENGE, "question": " "},
+    {**CHALLENGE, "question": "é" * 1025}, {**CHALLENGE, "extra": "field"},
+    {**CHALLENGE}, {"target": ["second"]},
+])
+def test_invalid_moderation_discards_the_entire_agenda(tmp_path, monkeypatch, invalid):
+    provider_reply = lambda material, target: moderator_reply(material, target, [CHALLENGE, invalid])
+    run, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a": ("A", "a"), "q:b": ("B", "b"), "p:mod": provider_reply},
+        "--max-rounds", "2", "--facilitator", "p/mod",
+    )
+    assert run.exit_code == 0, (run.output, run.exception)
+    report = json.loads(run.stdout)
+    assert report["votes"] == {"A": 1, "B": 1} and report["recommendation"] is None
+    assert report["facilitation"]["status"] == "invalid_challenges"
+    assert report["facilitation"]["challenges"] == []
+    assert provider.calls[3][0] == provider.calls[4][0]
+    assert "facilitator_question" not in json.loads(provider.calls[3][0])
+
+
+@pytest.mark.parametrize("flags", [
+    ["--facilitator", "p/mod"], ["--max-rounds", "2", "--facilitator", "missing-model"],
+    ["--question", "another question"], ["--max-rounds", "4", "--facilitator", "p/mod"],
+])
+def test_moderation_preflight_makes_no_request(tmp_path, monkeypatch, flags):
+    run, provider = run_council(tmp_path, monkeypatch, SEATS, {}, *flags)
+    assert run.exit_code != 0 and provider.calls == []
+
+
+def test_empty_round_skips_nonvoting_call(tmp_path, monkeypatch):
+    run, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a": RuntimeError(), "q:b": ("wrong option", "b")},
+        "--max-rounds", "2", "--facilitator", "p/mod",
+    )
+    assert run.exit_code == 1 and len(provider.calls) == 4
+    report = json.loads(run.stdout)
+    assert report["facilitation"]["status"] == "no_source_ballots"
+    assert report["facilitation"]["challenges"] == []
+
+
+@pytest.mark.parametrize("route,status", [("actual", "published"), ("unexpected", "route_mismatch")])
+def test_configured_moderator_instance_and_prior_round_cutoff(tmp_path, monkeypatch, route, status):
+    def reply(material, target):
+        agenda = [CHALLENGE] if material["source_round"] == 1 else []
+        return moderator_reply(material, target, agenda, provider="native", instance=route)
+
+    run, provider = run_council(
+        tmp_path, monkeypatch, SEATS, {"p:a": (None, "a"), "q:b": ("B", "b"), "actual:mod": reply},
+        "--max-rounds", "3", "--facilitator", "actual/mod",
+    )
+    assert run.exit_code == 0, (run.exception, run.output)
+    memo = json.loads(run.stdout)
+    assert len(provider.calls) == 8
+    blind, middle, final = memo["rounds"]
+    assert all(r["recommendation"] is None for r in [blind, middle, final])
+    assert middle["facilitation"]["status"] == final["facilitation"]["status"] == status
+    assert middle["facilitation"]["configured_instance"] == route
+    assert final["facilitation"]["challenges"] == []
+    for brief, _, _ in provider.calls[-3:]:
+        assert "facilitator_question" not in json.loads(brief)
+        assert [r["status"] for r in json.loads(brief)["previous_round"]] == ["abstained", "voted"]
+    if status == "published":
+        assert middle["facilitation"]["challenges"][0]["source_text"] == "Run the migration fixture."
+    else:
+        assert middle["facilitation"]["challenges"] == []
