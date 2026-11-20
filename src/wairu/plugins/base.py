@@ -29,6 +29,7 @@ import functools
 import inspect
 import logging
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar
 
@@ -395,8 +396,9 @@ class WairuPlugin(ABC):
             except Exception:
                 continue
             if hasattr(method, "_tool_definition"):
-                definition: ToolDefinition = method._tool_definition
-                # Rebind handler to the bound method on this instance
+                # The decorator lives on the class. A session owns its handler,
+                # mutable schema, and Grimoire policy stamps.
+                definition: ToolDefinition = deepcopy(method._tool_definition)
                 definition.handler = method
                 tools.append(definition)
 

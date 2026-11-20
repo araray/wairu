@@ -309,6 +309,17 @@ class TestWairuPlugin:
         names = {t.name for t in tools}
         assert names == {"greet", "add", "danger"}
 
+    def test_handler_and_policy_are_local_to_each_plugin_instance(self):
+        first, second = SamplePlugin(), SamplePlugin()
+        left = next(t for t in first.get_tools() if t.name == "greet")
+        left.requires_approval = True
+        left.tags.append("private-role")
+        right = next(t for t in second.get_tools() if t.name == "greet")
+        assert left.handler.__self__ is first
+        assert right.handler.__self__ is second
+        assert not right.requires_approval
+        assert "private-role" not in right.tags
+
     @pytest.mark.asyncio
     async def test_tool_discovery_caching(self):
         plugin = SamplePlugin()
