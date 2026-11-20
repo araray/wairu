@@ -55,8 +55,14 @@ class _FakeModels:
     Tool = StubTool
 
 
-sys.modules.setdefault("llmcore", type(sys)("llmcore"))
-sys.modules.setdefault("llmcore.models", _FakeModels)
+@pytest.fixture(autouse=True)
+def standalone_llmcore(monkeypatch):
+    """Keep the protocol stub local to this module's tests."""
+    if "llmcore" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "llmcore", type(sys)("llmcore"))
+    if "llmcore.models" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "llmcore.models", _FakeModels)
+
 
 # Now safe to import
 from wairu.sessions.tool_dispatch import (  # noqa: E402
