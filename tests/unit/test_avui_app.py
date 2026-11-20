@@ -372,9 +372,11 @@ async def test_attached_composer_queues_a_generation_bound_message_from_a_real_t
     monkeypatch.chdir(tmp_path)
     db = default_journal()
     batch = SwarmReceipts(db, str(tmp_path), "owner")
-    await batch.record("open", "batch.opened", dict(version=1, session_id="owner",
-        description="inspect files", items=["alpha", "beta"], member_control=1,
-        steering=1, generation_deadline=time.time() + 300))
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "inspect files",
+        "items": ["alpha", "beta"], "member_control": 1, "steering": 1,
+        "generation_deadline": time.time() + 300,
+    })
     cmd = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch.id]
     await asyncio.to_thread(run_terminal_case, cmd, {**os.environ, "TERM": "xterm-256color"},
                             [(b"Tab to steer", b"\t1 2 Read the changelog\r"),
@@ -393,7 +395,7 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
             await admitted.wait()
             if member != 2:
                 raise ValueError("Member already closed")
-            return dict(member=member, generation=3, sequence=5)
+            return {"member": member, "generation": 3, "sequence": 5}
 
     session = ReviewSession()
     session._swarm = Swarm()

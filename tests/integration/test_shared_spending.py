@@ -42,6 +42,7 @@ def routes(tmp_path, monkeypatch, request):
         pause_on = None
 
     calls = Calls()
+    calls.waiting_for_operator = asyncio.Event()
     budgeted = getattr(request, "param", "budgeted") == "budgeted"
 
     async def transport(_transport, request):
@@ -68,6 +69,7 @@ def routes(tmp_path, monkeypatch, request):
                 json={"error": {"message": "requests per minute exceeded"}},
             )
         if text.endswith("wait for operator"):
+            calls.waiting_for_operator.set()
             await asyncio.Event().wait()
         if text in {"redirect", "temporarily offline"}:
             response = response_types[type(request)]
@@ -997,8 +999,7 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
                 swarm.set_enabled(True, routes=[DEEP], budget_id=budget)
             release.set()
             if not revoke:
-                while not any(p["messages"][-1]["content"].endswith("wait for operator") for _, p in calls):
-                    await asyncio.sleep(0.01)
+                await calls.waiting_for_operator.wait()
                 await swarm.stop_active_member(1)
             result = await task
         assert [m["ok"] for m in result["members"]] == [False, True]
@@ -1027,6 +1028,7 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
 
 async def test_steered_call_denied_before_transport_retries_from_its_saved_file(pinned_routes):
     from llmcore.api import LLMCore
+
     from wairu.sessions.spending import BudgetLedger
 
     if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:

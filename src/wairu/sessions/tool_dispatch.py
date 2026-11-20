@@ -1383,7 +1383,7 @@ class ToolDispatcher:
                         raise SteeringError(f"Cannot deliver worker instruction: {exc}") from exc
                     if steered:
                         request_text, self._member_route, self._session_id = steered
-                        # The working fork already contains this round’s complete tool group.
+                        # The working fork already contains this round's complete tool group.
                         request_options = {}
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None

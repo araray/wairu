@@ -119,9 +119,13 @@ def submit_message(
                 VALUES(?,?,?,?,?)""",
                 (batch, member, generation, message_id, text),
             ).lastrowid
-    return dict(
-        batch_id=batch, member=member, generation=generation, message_id=message_id, sequence=seq
-    )
+    return {
+        "batch_id": batch,
+        "member": member,
+        "generation": generation,
+        "message_id": message_id,
+        "sequence": seq,
+    }
 
 
 def read_message(
@@ -154,19 +158,19 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
             group = by_member.setdefault(row["member"], [])
             if not group or group[-1]["sequence"] != row["seq"]:
                 group.append(
-                    dict(
-                        sequence=row["seq"],
-                        message_id=row["message_id"],
-                        generation=row["origin"],
-                        attempts=[],
-                        state="queued",
-                    )
+                    {
+                        "sequence": row["seq"],
+                        "message_id": row["message_id"],
+                        "generation": row["origin"],
+                        "attempts": [],
+                        "state": "queued",
+                    }
                 )
             if row["generation"] is not None:
                 state = "delivered" if row["delivered"] else "unconfirmed"
                 if row["budget_denied"]:
                     state = "budget_denied"
-                group[-1]["attempts"].append(dict(generation=row["generation"], state=state))
+                group[-1]["attempts"].append({"generation": row["generation"], "state": state})
                 if group[-1]["state"] != "delivered":
                     group[-1]["state"] = state
         return by_member
@@ -322,26 +326,26 @@ class WorkerInbox:
             messages = conversation(saved)
             if sanitize_tool_message_pairs(messages) != messages:
                 raise ValueError("Worker steering requires a complete native tool group")
-            history = dict(
-                session_id=snapshot,
-                messages=len(messages),
-                digest=content_digest(messages),
-                instruction_digest=contract_digest({"system": system}),
-            )
+            history = {
+                "session_id": snapshot,
+                "messages": len(messages),
+                "digest": content_digest(messages),
+                "instruction_digest": contract_digest({"system": system}),
+            }
             await verify_review_prefix(client, history)
             working_copy = await fork_worker(
                 client, history, f"worker-{self.batch}-{row['seq']}", system
             )
             prompt = f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]
-            checkpoint = dict(
-                history=history,
-                prompt=prompt,
-                service=service,
-                route=route.record(),
-                tools=tools,
-                rounds=rounds,
-                iteration=iteration,
-            )
+            checkpoint = {
+                "history": history,
+                "prompt": prompt,
+                "service": service,
+                "route": route.record(),
+                "tools": tools,
+                "rounds": rounds,
+                "iteration": iteration,
+            }
             if await asyncio.to_thread(self.check_route, service) != route:
                 raise ValueError("Worker route changed while capturing its checkpoint")
             await asyncio.to_thread(self._record_dispatch, row["seq"], checkpoint)

@@ -182,7 +182,7 @@ async def test_cli_steering_across_coordinator_death(tmp_path, monkeypatch, cut)
         receipts = final["members"][0]["messages"]
         assert [r["state"] for r in receipts] == ["delivered", "delivered"]
         expected = [{"generation": 1, "state": "unconfirmed"}] if cut != "before_send" else []
-        assert receipts[0]["attempts"] == expected + [{"generation": 3, "state": "delivered"}]
+        assert receipts[0]["attempts"] == [*expected, {"generation": 3, "state": "delivered"}]
         assert receipts[1]["attempts"] == [{"generation": 3, "state": "delivered"}]
         sends = [json.loads(line) for line in (tmp_path / "wire.jsonl").read_text().splitlines()]
         targeted = [s for s in sends if s["messages"][-1]["content"].endswith("First instruction")]
