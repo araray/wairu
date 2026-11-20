@@ -180,13 +180,20 @@ class RouteScheduler:
                 """SELECT s.provider,s.model,r.capacity,r.blocked_until,
                 SUM(s.state='active') AS active,SUM(s.state='queued') AS queued,
                 SUM(s.state='throttled') AS throttled,SUM(s.state='abandoned') AS abandoned,
-                COUNT(*) AS attempts
+                COUNT(*) AS requests,
+                GROUP_CONCAT(CASE WHEN s.state='active' THEN s.member END) AS active_members,
+                GROUP_CONCAT(CASE WHEN s.state='queued' THEN s.member END) AS queued_members
                 FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
                 WHERE s.workspace=? AND s.batch=? AND s.generation=?
                 GROUP BY s.provider,s.model ORDER BY s.provider,s.model""",
                 (self.workspace, batch, generation),
             ).fetchall()
-            return [dict(row) for row in rows]
+            result = [dict(row) for row in rows]
+            for route in result:
+                for field in ("active_members", "queued_members"):
+                    csv = route[field]
+                    route[field] = sorted(map(int, csv.split(","))) if csv else []
+            return result
 
 
 async def _write(operation, *args):

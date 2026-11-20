@@ -46,11 +46,13 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     ]
     state = "open"
     generation = 1
+    deadline = opened.get("generation_deadline")
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
             state = "open"
             generation = body["generation"]
+            deadline = body.get("generation_deadline")
             for ordinal in body["ordinals"]:
                 member = members[ordinal - 1]
                 prior = {"generation": member.get("generation", 1), "state": member["state"]}
@@ -82,6 +84,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         ),
         "state": state,
         "generation": generation,
+        **({"generation_deadline": deadline} if deadline is not None else {}),
         "through_seq": events[-1]["seq"],
         "members": members,
     }

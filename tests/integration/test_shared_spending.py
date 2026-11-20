@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import inspect
 import socket
+import time
 import json
 from types import SimpleNamespace
 
@@ -48,6 +49,15 @@ def routes(tmp_path, monkeypatch):
         text = payload["messages"][-1]["content"]
         message = {"role": "assistant", "content": "Checked. GOAL_COMPLETE"}
         usage = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+        if (
+            text.endswith("pressure-first")
+            and sum(p.get("messages", [{}])[-1].get("content") == text for _, p in calls) == 1
+        ):
+            return response_types[type(request)](
+                429,
+                headers={"Retry-After": "4"},
+                json={"error": {"message": "requests per minute exceeded"}},
+            )
         if text in {"redirect", "temporarily offline"}:
             response = response_types[type(request)]
             if text == "redirect":
@@ -341,3 +351,135 @@ def test_uncertain_counts_stay_unknown_in_the_published_vote(routes):
             "completion_tokens": None,
             "total_tokens": None,
         }
+
+
+async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_completes(routes):
+    from llmcore.api import LLMCore
+
+    if "request_schedule" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore per-route scheduling")
+    config, calls = routes
+    budget = create("0.0001")
+    journal = default_journal()
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+
+    async def swarm(parent, provider):
+        files = FilesPlugin({"allowed_dirs": [str(config.parent)]})
+        await files.initialize()
+        plugin = SubagentsPlugin({"max_parallel": 1})
+        await plugin.initialize()
+        plugin.set_llmcore(client)
+        dispatcher = ToolDispatcher(client, parent, tools=files.get_tools())
+        plugin.configure_parent(
+            dispatcher=dispatcher, provider=provider, model=provider + "-fixture"
+        )
+        result = LocalSwarm(dispatcher, plugin, journal=journal)
+        result.set_enabled(True, budget_id=budget)
+        return result
+
+    async def waiting(parent):
+        async with asyncio.timeout(6):
+            while True:
+                for stream in journal.streams(str(config.parent), "swarm"):
+                    if stream["parent"] == parent:
+                        roster = read_swarm(journal, str(config.parent), stream["id"])
+                        if roster.get("routes") and roster["routes"][0]["queued"]:
+                            return roster
+                await asyncio.sleep(0.01)
+
+    tasks = []
+    try:
+        slow = await swarm("original", "deepseek")
+        competitor = await swarm("competitor", "deepseek")
+        healthy = await swarm("healthy", "kimi")
+        recovered = await swarm("original", "deepseek")
+        original = asyncio.create_task(
+            slow.run("review", "Check {{item}}", ["pressure-first", "remaining"])
+        )
+        tasks.append(original)
+        before = await waiting("original")
+        limit = before["routes"][0]
+        assert limit["throttled"] == 1 and limit["capacity"] == 1 and limit["active"] == 0
+        assert "retry in" in await slow.status_text()
+        assert limit["queued_members"] == [1]
+        peer = asyncio.create_task(
+            competitor.run("review", "Check {{item}}", ["peer-one", "peer-two"])
+        )
+        tasks.append(peer)
+        await waiting("competitor")
+        original.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await original
+        retry = asyncio.create_task(recovered.resume(before["batch_id"], retry_unknown=True))
+        tasks.append(retry)
+        assert (await healthy.run("review", "Check {{item}}", ["healthy-one", "healthy-two"]))["ok"]
+        assert time.time() < limit["blocked_until"]
+        assert [body["model"] for _, body in calls] == [
+            "deepseek-fixture",
+            "kimi-fixture",
+            "kimi-fixture",
+        ]
+        assert (await peer)["ok"] and (await retry)["ok"]
+        roster = cli(["swarm", "status", before["batch_id"]])
+        assert roster["generation"] == 2 and roster["state"] == "completed"
+        assert before["generation_deadline"] < roster["generation_deadline"]
+        assert roster["routes"][0]["blocked_until"] == limit["blocked_until"]
+        with journal.transaction() as db:
+            next_sends = db.execute("""SELECT batch,started_at FROM swarm_slots
+                WHERE provider='deepseek' AND state='completed' ORDER BY started_at""").fetchall()
+        assert len(next_sends) == 4 and next_sends[0]["started_at"] >= limit["blocked_until"]
+        peer_roster = next(
+            r for r in journal.streams(str(config.parent), "swarm") if r["parent"] == "competitor"
+        )
+        assert next_sends[0]["batch"] == peer_roster["id"]
+        balance = cli(["budget", "show", budget, "--attempts"])
+        assert len(calls) == len(balance["attempts"]) == 7
+        assert balance["held"] == 8217 and balance["settled"] == 66
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.close()
+
+
+async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer(
+    routes, monkeypatch
+):
+    from unittest.mock import AsyncMock
+    from llmcore.api import LLMCore
+
+    if "request_schedule" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore resolved-route scheduling")
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.kimi_provider import KimiProvider
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    config, calls = routes
+    with config.open("a") as f:
+        f.write(
+            '\n[routing.pools.review]\ntargets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\nstrategy="priority"\n'
+        )
+    # Keep ordinary context introspection offline. Generation uses the real SDKs.
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    journal = default_journal()
+    writer = JournalWriter(journal, str(config.parent), "parent", "swarm")
+    scheduler = RouteScheduler(journal, str(config.parent))
+    try:
+        with writer.claim():
+            scheduler.start_generation(writer.id, 1)
+            text, usage = await client.chat_with_usage(
+                "pressure-first",
+                pool="review",
+                request_schedule=scheduler.bind(writer.id, 1, 1, time.time() + 20),
+                max_tokens=25,
+            )
+        assert "GOAL_COMPLETE" in text and usage.provider == "kimi"
+        assert [body["model"] for _, body in calls] == ["deepseek-fixture", "kimi-fixture"]
+        slow, healthy = scheduler.snapshot(writer.id, 1)
+        assert slow["throttled"] == 1 and slow["blocked_until"] > time.time()
+        assert healthy["throttled"] == 0 and healthy["active"] == 0
+    finally:
+        await client.close()

@@ -156,6 +156,29 @@ from the pinned parent snapshot. Their earlier failed attempts remain in the ros
 This option requires persisted llmcore history and a build supporting
 `fork_session(system_message=...)`.
 
+### See which swarm workers are waiting for a provider
+
+Run `wairu swarm status BATCH_ID` in another terminal in the same workspace,
+or enter `/swarm status` in the AVUI composer during a review. Each route
+reports this generation's active and waiting members, the shared concurrency
+limit and the earliest eligible retry. The JSON roster also reports the
+generation deadline as a Unix timestamp. Member numbers refer to the original
+item order, including after a selective resume.
+
+With a scheduling-capable llmcore, swarms sharing a journal and workspace queue
+calls in arrival order for each provider instance and model. The initial limit
+is three. A retryable rate limit reduces the limit and pauses only that route.
+Wairu honors the provider's full retry delay. A resumed worker joins the back
+of the queue. Local tool work and other routes can continue. After a quiet
+period, successful calls gradually reopen capacity. An operator-authorized
+resume starts a new two-hour generation. An outstanding cooldown survives it.
+
+Kimi and DeepSeek expose rate limits to the scheduler on non-streaming chat
+and Responses calls. Other adapters may retry internally. A concurrency slot
+can be recovered after process death. Any uncertain provider charge remains
+held under the separate spending ledger. Existing batches admitted without
+route scheduling retain their original concurrency policy.
+
 ### Share one spending limit across workers and council seats
 
 From the working directory where you intend to run the review, create a budget

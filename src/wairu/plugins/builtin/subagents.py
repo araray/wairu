@@ -384,7 +384,10 @@ class SubagentsPlugin(WairuPlugin):
         runners = [
             self._runner_from_scope(scoped, self._max_iterations, history, guard, schedule)
             for _, guard, schedule in zip(
-                items, spend_guards or [None] * len(items), request_schedules or [None] * len(items), strict=True
+                items,
+                spend_guards if spend_guards is not None else [None] * len(items),
+                request_schedules if request_schedules is not None else [None] * len(items),
+                strict=True,
             )
         ]
         results = await run_subagents_parallel(

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 
 MAX_MEMBERS = 128
+GENERATION_SECONDS = 2 * 60 * 60
 ITEM = "{{item}}"
 
 
@@ -132,6 +133,11 @@ class LocalSwarm:
             for route in roster.get("routes", []):
                 wait = max(0, math.ceil(route["blocked_until"] - time.time()))
                 detail = f" · retry in {wait}s" if wait else ""
+                waiting = route["queued_members"]
+                if waiting:
+                    detail += " · waiting members " + ", ".join(map(str, waiting[:5]))
+                    if len(waiting) > 5:
+                        detail += f" (+{len(waiting) - 5})"
                 lines.append(
                     f"{route['provider']}/{route['model']} · {route['active']} active, "
                     f"{route['queued']} waiting · route limit {route['capacity']}{detail}"
@@ -203,11 +209,13 @@ class LocalSwarm:
                         history = await self.plugin.freeze_parent_history(self._history, receipt.id)
                     except Exception as exc:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
+                deadline = time.time() + GENERATION_SECONDS
                 await receipt.record(
                     "open",
                     "batch.opened",
                     {
                         "version": 1,
+                        "generation_deadline": deadline,
                         **({"route_schedule": 1} if schedule else {}),
                         "session_id": receipt.parent,
                         "description": description,
@@ -226,6 +234,7 @@ class LocalSwarm:
                     scoped,
                     list(range(1, len(items) + 1)),
                     history=history,
+                    deadline=deadline,
                     schedule=schedule,
                     budget_id=budget_id,
                 )
@@ -283,10 +292,11 @@ class LocalSwarm:
                 prompts = [manifest["prompt_template"].replace(ITEM, item) for item in items]
                 receipt.tail = roster["through_seq"]
                 receipt.generation = roster["generation"] + 1
+                deadline = time.time() + GENERATION_SECONDS
                 await receipt.record(
                     "resume",
                     "batch.resumed",
-                    {"ordinals": ordinals, "retry_unknown": retry_unknown},
+                    {"ordinals": ordinals, "retry_unknown": retry_unknown, "generation_deadline": deadline},
                 )
                 return await self._launch(
                     receipt,
@@ -296,6 +306,7 @@ class LocalSwarm:
                     scoped,
                     ordinals,
                     has_unknown=has_unknown,
+                    deadline=deadline,
                     history=manifest.get("fork"),
                     schedule=schedule == 1,
                     budget_id=budget_id,
@@ -318,6 +329,7 @@ class LocalSwarm:
         scoped: list,
         ordinals: list[int],
         *,
+        deadline: float,
         has_unknown: bool = False,
         schedule: bool = False,
         history: dict[str, Any] | None = None,
@@ -334,7 +346,6 @@ class LocalSwarm:
             if schedule:
                 scheduler = RouteScheduler(self.journal, receipt.workspace)
                 await asyncio.to_thread(scheduler.start_generation, receipt.id, receipt.generation)
-                deadline = time.time() + 7200
                 schedules = [
                     scheduler.bind(receipt.id, receipt.generation, ordinal, deadline)
                     for ordinal in ordinals
@@ -361,7 +372,7 @@ class LocalSwarm:
                     **({"spend_guards": guards} if guards else {}),
                     **({"history": history} if history else {}),
                 ),
-                timeout=7200,
+                timeout=max(0, deadline - time.time()),
             )
             if has_unknown:
                 result["ok"] = False
@@ -380,7 +391,7 @@ class LocalSwarm:
             return {
                 "batch_id": receipt.id,
                 "ok": False,
-                "error": "Swarm reached its two-hour deadline.",
+                "error": "Swarm reached its generation deadline.",
             }
         except asyncio.CancelledError:
             state = "cancelled"
