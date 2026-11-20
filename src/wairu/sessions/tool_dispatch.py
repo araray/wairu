@@ -955,6 +955,7 @@ class ToolDispatcher:
         self._request_schedule = request_schedule
         self._member_route = member_route
         self.last_service: dict | None = None
+        self._assistant_message_id: str | None = None
         if spend_guard is not None:
             require_guarded_chat(llmcore)
         self.coding_loop = coding_loop
@@ -1321,7 +1322,8 @@ class ToolDispatcher:
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
         tools_executed: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
-        seen_call_ids: set[str] = set()
+        call_owners: dict[str, set[str | None]] = {}
+        verify_owner = (not receipts or receipts.step_scoped) and self._retains_tool_requests()
         exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
         runtime_digest = ""
         start = 0
@@ -1361,8 +1363,10 @@ class ToolDispatcher:
                 self._system_message_sent = True
                 for earlier in range(start):
                     for call in receipts.steps[earlier]["calls"]:
-                        seen_call_ids.add(call["id"])
-                        settled = receipts.results[call["id"]]
+                        call_owners.setdefault(call["id"], set()).add(
+                            receipts.steps[earlier].get("request_id")
+                        )
+                        settled = receipts.results[receipts.call_key(earlier, call["id"])]
                         if settled["executed"]:
                             tools_executed.append(settled["result"])
                         if settled["pending"]:
@@ -1416,6 +1420,7 @@ class ToolDispatcher:
             else:
                 response_text = cached["text"]
             tool_calls = []
+            request_id = None
             if (
                 _round < max_tool_rounds
                 and not self._last_response_streamed
@@ -1423,16 +1428,21 @@ class ToolDispatcher:
             ):
                 strict = self.coding_loop or bool(exclusive) or peers is not None
                 try:
-                    tool_calls = (
-                        cached["calls"]
-                        if cached
-                        else extract_tool_calls(await self._get_last_raw_response(), strict=strict)
-                    )
-                    if strict:
+                    raw_response = None if cached else await self._get_last_raw_response()
+                    tool_calls = cached["calls"] if cached else extract_tool_calls(raw_response, strict=strict)
+                    if strict and tool_calls:
                         ids = [call["id"] for call in tool_calls]
-                        if len(set(ids)) != len(ids) or seen_call_ids.intersection(ids):
+                        if len(set(ids)) != len(ids):
                             raise ValueError("duplicate tool call ID")
-                        seen_call_ids.update(ids)
+                        if verify_owner:
+                            request_id = (cached.get("request_id") if cached
+                                          else await self._native_request_id(tool_calls, raw_response))
+                        for wire_id in ids:
+                            prior = call_owners.get(wire_id)
+                            if prior and (not request_id or None in prior or request_id in prior):
+                                raise ValueError("duplicate tool call ID without a distinct assistant request")
+                        for wire_id in ids:
+                            call_owners.setdefault(wire_id, set()).add(request_id)
                     if len(tool_calls) > 1 and any(
                         call["name"] in exclusive for call in tool_calls
                     ):
@@ -1457,6 +1467,7 @@ class ToolDispatcher:
                     step=_round,
                     text=response_text,
                     calls=tool_calls,
+                    **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
                     runtime=runtime_digest,
                     history=await self._history_digest() if tool_calls else None,
                 )
@@ -1482,6 +1493,7 @@ class ToolDispatcher:
                 for call in tool_calls:
                     result = await self._recorded_call(
                         receipts,
+                        _round,
                         call,
                         tool_entries,
                         moderation_reason,
@@ -1551,6 +1563,7 @@ class ToolDispatcher:
     async def _recorded_call(
         self,
         receipts: CodingReceipts,
+        step: int,
         call: dict[str, Any],
         tool_entries: list,
         moderation_reason: str | None,
@@ -1560,8 +1573,9 @@ class ToolDispatcher:
         pending_approvals: list,
     ) -> dict[str, Any]:
         call_id = call["id"]
-        if call_id in receipts.results:
-            saved = receipts.results[call_id]
+        key = receipts.call_key(step, call_id)
+        if key in receipts.results:
+            saved = receipts.results[key]
             if saved["executed"]:
                 tools_executed.append(saved["result"])
             if saved["pending"]:
@@ -1570,7 +1584,7 @@ class ToolDispatcher:
 
         executed: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
-        if call_id in receipts.effects:
+        if key in receipts.effects:
             definition, source = self._resolve_tool(call["name"], tool_entries)
             if (
                 moderation_reason
@@ -1580,7 +1594,7 @@ class ToolDispatcher:
             ):
                 raise UnsettledTurn("outcome_unknown", "Current policy blocks reconciliation")
             result = await asyncio.to_thread(
-                reconcile_edit, call, definition, receipts.effects[call_id].get("proof")
+                reconcile_edit, call, definition, receipts.effects[key].get("proof")
             )
             executed.append(result)
         elif moderation_reason is not None:
@@ -1593,9 +1607,11 @@ class ToolDispatcher:
                 tools_executed=executed,
                 pending_approvals=pending,
                 receipts=receipts,
+                step=step,
             )
-        await receipts.add(
+        await receipts.add_call(
             "tool.result",
+            step,
             call_id,
             result=result,
             executed=bool(executed),
@@ -1616,6 +1632,7 @@ class ToolDispatcher:
         tools_executed: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
         receipts: CodingReceipts | None = None,
+        step: int = 0,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -1697,7 +1714,7 @@ class ToolDispatcher:
                     recorder.tool_event("approval.requested", ref)
                 approved = await self._request_approval(tool_def, call["arguments"], context)
                 if receipts:
-                    await receipts.approval(call["id"], approved, preview)
+                    await receipts.approval(call["id"], approved, preview, step=step)
                 if recorder:
                     recorder.tool_event("approval.granted" if approved else "approval.denied", ref)
                 if not approved:
@@ -1747,7 +1764,7 @@ class ToolDispatcher:
                     }
                     if preview is not None and preview.failed_edits is not None:
                         proof["failed_edits"] = preview.failed_edits
-                await receipts.add("effect.started", call["id"], call_id=call["id"], proof=proof)
+                await receipts.add_call("effect.started", step, call["id"], call_id=call["id"], proof=proof)
             if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
                 if recorder:
                     recorder.tool_event("call.blocked", ref)
@@ -1791,7 +1808,10 @@ class ToolDispatcher:
                 # Bind the caller to the original provider message and wire call at dispatch.
                 from functools import partial
 
-                send_peer = partial(tool_source.send, self._llmcore, self._session_id, call["id"], execution_arguments)
+                send_peer = partial(
+                    tool_source.send, self._llmcore, self._session_id, call["id"], execution_arguments,
+                    expected_request_id=self._assistant_message_id,
+                )
                 exec_result = await _run_tool_invocation(send_peer, call["name"], execution_arguments)
             else:
                 exec_result = await execute_source_tool(
@@ -2307,6 +2327,7 @@ class ToolDispatcher:
     async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
         self._last_response_streamed = False
         self.last_service = None
+        self._assistant_message_id = None
         route = self._member_route
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
@@ -2393,6 +2414,8 @@ class ToolDispatcher:
         ``ContextPreparationDetails`` both work.  All-``None`` counts record
         as an unmetered call.
         """
+        message_id = getattr(usage, "assistant_message_id", None)
+        self._assistant_message_id = message_id if isinstance(message_id, str) and message_id else None
         self.last_service = {
             key: value for key in ("provider", "model", "reported_model", "configured_instance")
             if isinstance(value := getattr(usage, key, None), str) and value
@@ -2643,6 +2666,28 @@ class ToolDispatcher:
             dropped = len(self._history) - policy.max_history_turns
             del self._history[:dropped]
             self._dropped_turns += dropped
+
+    async def _native_request_id(self, tool_calls: list[dict[str, Any]], raw_response: dict | None) -> str | None:
+        """Identify the persisted assistant that owns this complete native call group."""
+        if not self._assistant_message_id:
+            return None
+        try:
+            session = await self._llmcore.get_session(self._session_id)
+        except Exception as exc:
+            raise ValueError("Cannot verify the saved native tool request") from exc
+        message = session.messages[-1] if session.messages else None
+        if not message or message.role != "assistant" or message.id != self._assistant_message_id:
+            raise ValueError("Session no longer ends with the assistant message from this call")
+        if not message.tool_calls:
+            from llmcore.context.tool_feedback import response_tool_calls
+
+            if response_tool_calls(raw_response):
+                raise ValueError("The saved assistant did not request this native tool group")
+            return None
+        stored = extract_tool_calls({"message": {"tool_calls": message.tool_calls}}, strict=True)
+        if contract_digest({"calls": stored}) != contract_digest({"calls": tool_calls}):
+            raise ValueError("Tool group differs from the saved assistant request")
+        return message.id
 
     async def _get_last_raw_response(self) -> Optional[dict[str, Any]]:
         """Fetch and normalise the provider's last raw response for this session."""

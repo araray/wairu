@@ -41,7 +41,7 @@ from typing import Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
-from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+from wairu.sessions.coding_receipts import CODING_RECEIPT_VERSION, CodingReceipts, UnsettledTurn
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
@@ -288,7 +288,7 @@ def print_command(
                         receipts.add(
                             "turn.opened",
                             "",
-                            version=1,
+                            version=CODING_RECEIPT_VERSION,
                             prompt=resolved_prompt,
                             attachments=attachments,
                             binding=binding,

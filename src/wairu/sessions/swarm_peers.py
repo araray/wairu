@@ -101,7 +101,7 @@ class PeerMessenger:
     async def execute(self, tool_name, arguments):
         raise ValueError("Peer delivery requires the worker's persisted native tool request")
 
-    async def send(self, client, session_id, wire_id, arguments):
+    async def send(self, client, session_id, wire_id, arguments, *, expected_request_id=None):
         if set(arguments) != {"member", "generation", "text"}:
             raise ValueError("Peer messages require exactly member, generation and text")
         member, generation, text = arguments["member"], arguments["generation"], arguments["text"]
@@ -110,6 +110,8 @@ class PeerMessenger:
             raise ValueError("Peer member and generation must be positive integers")
         saved = await client.get_session(session_id)
         request = saved.messages[-1] if saved.messages else None
+        if expected_request_id and (not request or request.id != expected_request_id):
+            raise ValueError("The worker no longer owns this native request")
         calls = (
             [c for c in (request.tool_calls or []) if c.get("id") == wire_id]
             if (request and request.role == "assistant" and request.id)

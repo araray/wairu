@@ -742,6 +742,35 @@ async def test_replayed_id_across_coding_steps_cannot_repeat_effect():
     handler.assert_awaited_once()
 
 
+@pytest.mark.parametrize("stale", ["session", "arguments", "missing group", "same assistant", "duplicate in group"])
+async def test_native_call_ownership_is_checked_before_effects(stale):
+    from types import SimpleNamespace
+
+    raw = _openai_raw(("id", "read", {"path": "requested"}))
+    group = raw["choices"][0]["message"]["tool_calls"]
+    if stale == "duplicate in group":
+        group.append(group[0])
+    stored_group = group
+    if stale == "arguments":
+        stored_group = _openai_raw(("id", "read", {"path": "changed"}))["choices"][0]["message"]["tool_calls"]
+    if stale == "missing group":
+        stored_group = []
+    message = Message(role=Role.ASSISTANT, content="", id="saved", tool_calls=stored_group)
+    llm = ToolRoleLLMCore(["", ""], [raw, raw])
+
+    async def chat_with_usage(*, extra_messages=None, retain_tool_requests=False, **kwargs):
+        assert retain_tool_requests
+        return "", SimpleNamespace(assistant_message_id="other" if stale == "session" else "saved")
+
+    llm.chat_with_usage = chat_with_usage
+    llm.get_session = AsyncMock(return_value=SimpleNamespace(messages=[message]))
+    handler = AsyncMock(return_value="read")
+    host = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)], coding_loop=True)
+    host._retains_tool_requests = lambda: True
+    result = await host.run_turn("read", "system")
+    assert "round rejected" in result.response_text
+    assert handler.await_count == int(stale == "same assistant")
+
 @pytest.mark.parametrize("bad_args", [
     {"change": {}},
     {"change": {"lines": [True]}},

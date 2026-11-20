@@ -26,6 +26,9 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.sessions import tool_dispatch
 
     if legacy_feedback:
+        from wairu.cli.commands import print_cmd
+
+        print_cmd.CODING_RECEIPT_VERSION = 1
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
 
     os.chdir(workspace)
@@ -60,20 +63,19 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
             last = feedback[-1]
             paired = context[context.index(last) - 1].tool_calls
             assert paired[0]["id"] == last.tool_call_id
-            if last.tool_call_id == "read_file_lines":
+            names = [m.tool_calls[0]["function"]["name"] for m in context if m.tool_calls]
+            if names[-1] == "read_file_lines":
                 assert "value = 1" in last.content
                 name = "patch_file"
                 args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
-            elif last.tool_call_id == "patch_file":
+            elif names[-1] == "patch_file":
                 assert "post_image_observed" in last.content or '"replaced": 1' in last.content
-                assert [m.tool_call_id for m in feedback] == ["read_file_lines", "patch_file"]
+                assert names == ["read_file_lines", "patch_file"]
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
             else:
-                assert [m.tool_call_id for m in feedback] == [
-                    "read_file_lines",
-                    "patch_file",
-                    "run_command",
-                ]
+                assert names == ["read_file_lines", "patch_file", "run_command"]
+                expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
+                assert [m.tool_call_id for m in feedback] == expected_ids
                 assert "Exit code: 0" in last.content and "file checked" in last.content
                 return {"message": {"role": "assistant", "content": "Verified the edit."}}
         assert name in {tool.name for tool in tools}
@@ -83,7 +85,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
                 "content": "",
                 "tool_calls": [
                     {
-                        "id": name,
+                        "id": "wire/id" if Path("reuse-ids").exists() else name,
                         "type": "function",
                         "function": {"name": name, "arguments": json.dumps(args)},
                     }
@@ -237,8 +239,31 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     ]
     assert len((workspace / "requests").read_text().splitlines()) == 4
     turn.load()
-    assert turn.results["patch_file"]["result"]["result"]["recovery"] == "post_image_observed"
+    assert turn.results[turn.call_key(1, "patch_file")]["result"]["result"]["recovery"] == "post_image_observed"
     assert turn.closed == payload
+
+
+def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(workspace):
+    from llmcore.usage import ChatUsage
+
+    if "assistant_message_id" not in ChatUsage.__dataclass_fields__:
+        pytest.skip("requires the call-local assistant message ID")
+    (workspace / "reuse-ids").touch()
+    turn = interrupted(workspace, "patch_file")
+    assert turn.status()["calls"] == [
+        {"step": 0, "id": "wire/id", "name": "read_file_lines", "state": "settled"},
+        {"step": 1, "id": "wire/id", "name": "patch_file", "state": "started"},
+    ]
+    result = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", "repeated.jsonl"])
+    assert result[0] == 0 and result[1]["response"] == "Verified the edit.", result
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == result[:2]
+    turn.load()
+    assert [c["step"] for c in turn.status()["calls"]] == [0, 1, 2]
+    assert all(c["state"] == "settled" for c in turn.status()["calls"])
+    assert {body["step"] for body in turn.approvals.values()} == {1, 2}
+    assert len({s["request_id"] for s in turn.steps.values() if s["calls"]}) == 3
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 
 
 @pytest.mark.parametrize(

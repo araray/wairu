@@ -185,6 +185,8 @@ async def test_async_owner_lookup_rechecks_grant_and_rejects_untrusted_arguments
         await source.send(client, "session", "wire", {**args, "text": "another value"})
     with pytest.raises(ValueError, match="No matching"):
         await source.send(client, "session", "invented", args)
+    with pytest.raises(ValueError, match="no longer owns"):
+        await source.send(client, "session", "wire", args, expected_request_id="replaced")
     assert "messages" not in read_swarm(batch.journal, "workspace", batch.id)["members"][0]
 
 
