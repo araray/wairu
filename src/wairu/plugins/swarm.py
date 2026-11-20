@@ -321,7 +321,10 @@ class LocalSwarm:
         finally:
             self._running = False
 
-    async def resume(self, batch: str, *, retry_unknown: bool = False) -> dict[str, Any]:
+    async def resume(
+        self, batch: str, *, retry_unknown: bool = False, members: list[int] | None = None,
+        generation: int | None = None,
+    ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -340,6 +343,8 @@ class LocalSwarm:
                 roster = await asyncio.to_thread(
                     read_swarm, self.journal, receipt.workspace, receipt.id
                 )
+                if generation is not None and (type(generation) is not int or generation != roster["generation"]):
+                    raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
                 if manifest.get("policy") != policy:
                     raise ValueError(
@@ -360,6 +365,18 @@ class LocalSwarm:
                     raise ValueError("Enable /swarm on --fork to reuse this batch's parent history")
                 eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
                 selected = [m for m in roster["members"] if m["state"] in eligible]
+                if members is not None:
+                    if (
+                        not isinstance(members, list) or not members
+                        or any(type(n) is not int or n < 1 for n in members)
+                        or len(set(members)) != len(members)
+                    ):
+                        raise ValueError("Select each positive member ordinal at most once")
+                    requested = set(members)
+                    ineligible = requested.difference(m["ordinal"] for m in selected)
+                    if ineligible:
+                        raise ValueError(f"Ineligible swarm members: {sorted(ineligible)}. Inspect the roster before retrying.")
+                    selected = [m for m in selected if m["ordinal"] in requested]
                 if not selected:
                     raise ValueError(
                         "No eligible members. Inspect the roster for unconfirmed attempts."
@@ -368,10 +385,12 @@ class LocalSwarm:
                     m["state"] in {"stop_requested", "stop_unconfirmed", "cancelled"}
                     for m in roster["members"]
                 )
-                has_unknown = (
-                    any(m["state"] == "started" for m in roster["members"]) and not retry_unknown
-                )
                 ordinals = [m["ordinal"] for m in selected]
+                pending = [
+                    m for m in roster["members"]
+                    if m["ordinal"] not in ordinals and m["state"] in {"started", "queued", "failed"}
+                ]
+                has_unknown = any(m["state"] == "started" for m in pending)
                 routes = []
                 if manifest["version"] == 2:
                     expected = [MemberRoute(**m["requested_route"]) for m in selected]
@@ -407,6 +426,7 @@ class LocalSwarm:
                     scoped,
                     ordinals,
                     has_unknown=has_unknown,
+                    remaining_members=[m["ordinal"] for m in pending],
                     prior_stops=prior_stops,
                     deadline=deadline,
                     controls=controls,
@@ -440,6 +460,7 @@ class LocalSwarm:
         controls: bool,
         prior_stops: bool = False,
         has_unknown: bool = False,
+        remaining_members: list[int] | None = None,
         routes: list[MemberRoute] | None = None,
         schedule: bool = False,
         history: dict[str, Any] | None = None,
@@ -498,6 +519,9 @@ class LocalSwarm:
             if prior_stops:
                 result["ok"] = False
                 result["prior_member_stops"] = True
+            if remaining_members:
+                result["ok"] = False
+                result["remaining_members"] = remaining_members
             if has_unknown:
                 result["ok"] = False
                 result["unresolved_attempts"] = True

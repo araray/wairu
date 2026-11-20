@@ -140,6 +140,28 @@ class CommandRegistry:
 # ---------------------------------------------------------------------------
 
 
+def _swarm_retry_options(tokens: list[str]) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    members = []
+    it = iter(tokens)
+    for flag in it:
+        if flag == "--retry-unknown" and "retry_unknown" not in options:
+            options["retry_unknown"] = True
+        elif flag == "--member" or (flag == "--generation" and "generation" not in options):
+            value = next(it, "")
+            if not value.isascii() or not value.isdecimal() or int(value) < 1:
+                raise ValueError(f"{flag} requires a positive integer")
+            if flag == "--member":
+                members.append(int(value))
+            else:
+                options["generation"] = int(value)
+        else:
+            raise ValueError(f"Unexpected swarm resume option {flag}")
+    if members:
+        options["members"] = members
+    return options
+
+
 class REPLCommandHandler:
     """
     Handler for REPL commands.
@@ -830,7 +852,7 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER or /swarm resume BATCH_ID [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -850,14 +872,19 @@ class REPLCommandHandler:
                 console.print(f"Stop requested for member {receipt['member']} in generation {receipt['generation']}.")
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
-        elif choice.startswith("resume "):
+        elif choice.split()[:1] == ["resume"]:
             tokens = args.split()
-            if len(tokens) not in (2, 3) or (len(tokens) == 3 and tokens[2] != "--retry-unknown"):
-                console.print("Usage: /swarm resume BATCH_ID [--retry-unknown]", markup=False)
+            if len(tokens) < 2:
+                console.print("Usage: /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]", markup=False)
             elif self.session.active_engine != "lite":
                 console.print("Local review workers require /engine lite.")
             else:
-                result = await swarm.resume(tokens[1], retry_unknown=len(tokens) == 3)
+                try:
+                    options = _swarm_retry_options(tokens[2:])
+                except ValueError as exc:
+                    console.print(str(exc), markup=False)
+                    return True
+                result = await swarm.resume(tokens[1], **options)
                 console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
         elif choice.split()[:1] == ["on"] and self.session.active_engine != "lite":
             console.print("Local review workers require /engine lite.")
