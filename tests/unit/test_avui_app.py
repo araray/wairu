@@ -366,6 +366,7 @@ async def test_attached_composer_queues_a_generation_bound_message_from_a_real_t
     import time
 
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_peers import peer_grant
     from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -375,14 +376,16 @@ async def test_attached_composer_queues_a_generation_bound_message_from_a_real_t
     await batch.record("open", "batch.opened", {
         "version": 1, "session_id": "owner", "description": "inspect files",
         "items": ["alpha", "beta"], "member_control": 1, "steering": 1,
-        "generation_deadline": time.time() + 300,
+        "peer_messages": peer_grant([1, 2]), "generation_deadline": time.time() + 300,
     })
     cmd = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch.id]
     await asyncio.to_thread(run_terminal_case, cmd, {**os.environ, "TERM": "xterm-256color"},
                             [(b"Tab to steer", b"\t1 2 Read the changelog\r"),
-                             (b"Queued message", b"\x11")],
+                             (b"Queued message", b"/revoke-peers 1\r"),
+                             (b"Peer messaging revoked", b"\x11")],
                             cwd=tmp_path, dimensions=(24, 80), line_input=False)
     roster = read_swarm(db, str(tmp_path), batch.id)
+    assert roster["peer_messages_revoked"]
     assert "messages" not in roster["members"][0]
     assert roster["members"][1]["messages"][0]["state"] == "queued"
 
@@ -390,6 +393,11 @@ async def test_attached_composer_queues_a_generation_bound_message_from_a_real_t
 async def test_busy_parent_steering_keeps_draft_until_admission():
     admitted = asyncio.Event()
     class Swarm:
+        async def revoke_active_peers(self, generation):
+            if generation != 3:
+                raise ValueError("Stale generation")
+            return {"peer_messages": "revoked", "generation": generation}
+
         async def steer_active_member(self, member, text):
             assert text == "Review again"
             await admitted.wait()
@@ -416,6 +424,13 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
         await wait_for(lambda: not host.composer.submission_pending)
         assert host.composer.value == ""
         assert any("Queued message 5 for member 2" in b.content for b in host.model.blocks)
+        for gen in (2, 3):
+            command = f"/swarm revoke-peers {gen}"
+            host.composer.set_text(command)
+            assert host.composer.submit()
+            await wait_for(lambda: not host.composer.submission_pending)
+            assert host.composer.value == ("" if gen == 3 else command)
+        assert any("Peer messaging revoked for generation 3" in b.content for b in host.model.blocks)
     finally:
         admitted.set()
         host.app.stop(reason="test complete")

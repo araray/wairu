@@ -28,6 +28,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message
+from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
 
 _STATES = {
@@ -93,30 +94,54 @@ class SwarmInspector(AgentTaskActionService):
         self.composer = AgentComposer(WidgetConfig("steer", focusable=True, tab_index=2),
                                      AgentComposerConfig(persist_history=False))
         self.composer.set_submission_handler(self._submit_message)
-        self.root.add_child(Label("Tab to steer · enter GENERATION MEMBER MESSAGE"))
+        hint = "Tab to steer · GENERATION MEMBER MESSAGE"
+        if self.last_roster.get("peer_messages"):
+            hint += " · /revoke-peers GENERATION"
+        self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
         self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(1), Length.cells(3)])
 
     def _submit_message(self, draft, done):
         parts = draft.split(maxsplit=2)
-        if len(parts) != 3 or not all(p.isascii() and p.isdecimal() for p in parts[:2]):
-            done(False, "Enter GENERATION MEMBER MESSAGE")
-            return
-        generation, member = map(int, parts[:2])
-        target = f"{self.batch}/{member}"
-        if self.read_error or self.eligible.get(target) != (member, generation) or target in self.pending:
-            done(False, "Member is unavailable in that generation")
+        if self.read_error or not self.last_roster:
+            done(False, "Roster unavailable")
             return
         parent = self.last_roster["session_id"]
+        if parts[:1] == ["/revoke-peers"]:
+            if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal():
+                done(False, "Enter /revoke-peers GENERATION")
+                return
+            generation = int(parts[1])
+            target = self.batch
+            if (not self.last_roster.get("peer_messages") or target in self.pending
+                    or generation != self.last_roster["generation"]):
+                done(False, "No peer grant in that generation")
+                return
+            request = asyncio.to_thread(revoke_peers, self.journal, self.workspace, parent,
+                                        self.batch, generation)
+        else:
+            if len(parts) != 3 or not all(p.isascii() and p.isdecimal() for p in parts[:2]):
+                done(False, "Enter GENERATION MEMBER MESSAGE")
+                return
+            generation, member = map(int, parts[:2])
+            target = f"{self.batch}/{member}"
+            if self.eligible.get(target) != (member, generation) or target in self.pending:
+                done(False, "Member is unavailable in that generation")
+                return
+            request = asyncio.to_thread(submit_message, self.journal, self.workspace, parent,
+                                        self.batch, member, generation, uuid.uuid4().hex, parts[2])
+
         async def send():
             try:
-                receipt = await asyncio.to_thread(submit_message, self.journal, self.workspace, parent,
-                                                  self.batch, member, generation, uuid.uuid4().hex, parts[2])
+                receipt = await request
             except (ValueError, OSError, sqlite3.Error) as exc:
                 self.status.set_text(str(exc))
                 done(False, str(exc))
             else:
-                self.status.set_text(f"Queued message {receipt['sequence']} for member {member}")
+                if receipt.get("peer_messages") == "revoked":
+                    self.status.set_text(f"Peer messaging revoked for generation {generation}")
+                else:
+                    self.status.set_text(f"Queued message {receipt['sequence']} for member {receipt['member']}")
                 done(True, "")
             finally:
                 self.pending.pop(target, None)

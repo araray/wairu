@@ -295,6 +295,14 @@ class LocalSwarm:
         return asyncio.to_thread(submit_message, self.journal, receipt.workspace, receipt.parent,
                                  receipt.id, ordinal, receipt.generation, uuid.uuid4().hex, text)
 
+    def revoke_active_peers(self, generation: int) -> Awaitable[dict]:
+        if not self.enabled or self._active_batch is None:
+            raise ValueError("No active swarm in this session")
+        receipt, _ = self._active_batch
+        return asyncio.to_thread(
+            revoke_peers, self.journal, receipt.workspace, receipt.parent, receipt.id, generation
+        )
+
     async def prepare_parent_turn(self, provider: str | None, model: str | None) -> None:
         """Capture the cursor before the parent model can append the swarm request itself."""
         self._history = None

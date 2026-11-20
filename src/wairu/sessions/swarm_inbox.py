@@ -135,7 +135,7 @@ def submit_message(
 def read_message(
     journal: SessionJournal, workspace: str, parent: str, batch: str, message_id: str
 ) -> dict:
-    """Explicit parent-scoped lookup of the original operator text for a parked message."""
+    """Read the original message and its provenance within the owning parent session."""
     with journal.transaction() as db:
         _scope(db, workspace, parent, batch)
         row = db.execute(

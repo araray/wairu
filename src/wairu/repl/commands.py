@@ -852,7 +852,7 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER|steer MEMBER TEXT or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER|steer MEMBER TEXT|revoke-peers GENERATION or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -870,6 +870,15 @@ class REPLCommandHandler:
                     raise ValueError("Usage: /swarm steer MEMBER TEXT")
                 receipt = await swarm.steer_active_member(int(parts[1]), parts[2])
                 console.print(f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}.")
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
+        elif choice.split()[:1] == ["revoke-peers"]:
+            tokens = args.split()
+            try:
+                if len(tokens) != 2 or not tokens[1].isascii() or not tokens[1].isdecimal():
+                    raise ValueError("Usage: /swarm revoke-peers GENERATION")
+                receipt = await swarm.revoke_active_peers(int(tokens[1]))
+                console.print(f"Peer messaging revoked for generation {receipt['generation']}.")
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["stop"]:

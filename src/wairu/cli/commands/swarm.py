@@ -98,7 +98,7 @@ def revoke_peer_grant(
 
 @app.command("message")
 def message(batch_id: str, message_id: str, parent: str = typer.Option(...)) -> None:
-    """Read the original operator text from the specified parent session."""
+    """Read a peer observation or operator instruction from its parent session."""
     try:
         record = read_message(
             default_journal(), str(Path.cwd().resolve()), parent, batch_id, message_id

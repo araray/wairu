@@ -133,15 +133,20 @@ class WairuAvui:
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
-        elif command.split()[:2] == ["/swarm", "steer"]:
+        elif command.split()[:2] in (["/swarm", "steer"], ["/swarm", "revoke-peers"]):
             tokens = command.split(maxsplit=3)
             swarm = getattr(self.session, "_swarm", None)
             try:
-                if len(tokens) != 4 or not tokens[2].isascii() or not tokens[2].isdecimal():
-                    raise ValueError("Usage: /swarm steer MEMBER TEXT")
                 if swarm is None:
                     raise ValueError("Local swarm unavailable")
-                request = swarm.steer_active_member(int(tokens[2]), tokens[3])
+                if tokens[1] == "revoke-peers":
+                    if len(tokens) != 3 or not tokens[2].isascii() or not tokens[2].isdecimal():
+                        raise ValueError("Usage: /swarm revoke-peers GENERATION")
+                    request = swarm.revoke_active_peers(int(tokens[2]))
+                else:
+                    if len(tokens) != 4 or not tokens[2].isascii() or not tokens[2].isdecimal():
+                        raise ValueError("Usage: /swarm steer MEMBER TEXT")
+                    request = swarm.steer_active_member(int(tokens[2]), tokens[3])
             except ValueError as exc:
                 done(False, str(exc))
                 return
@@ -179,7 +184,11 @@ class WairuAvui:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
             done(False, str(exc))
             return
-        self._append(TranscriptRole.SYSTEM, f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}.")
+        if receipt.get("peer_messages") == "revoked":
+            text = f"Peer messaging revoked for generation {receipt['generation']}."
+        else:
+            text = f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}."
+        self._append(TranscriptRole.SYSTEM, text)
         done(True, "")
 
     async def _report_member_stop(self, request) -> None:
