@@ -130,6 +130,11 @@ class WairuAvui:
                 done(False, "No matching pending decision")
                 return
             self.pending.set_result(command.startswith("/allow "))
+        elif command.split()[:2] in (["/council", "list"], ["/council", "show"]):
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._council(command))
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
@@ -211,9 +216,21 @@ class WairuAvui:
                 TranscriptRole.SYSTEM, f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED
             )
 
+    async def _council(self, command: str) -> None:
+        from wairu.cli.commands.council import council_command
+
+        try:
+            parts = command.split(maxsplit=1)
+            text = await council_command(self.session, parts[1] if len(parts) == 2 else "")
+            self._append(TranscriptRole.SYSTEM, text)
+        except Exception as exc:
+            self._append(TranscriptRole.SYSTEM, f"Council command failed. {exc}", TranscriptStatus.FAILED)
+
     async def _process(self, draft: str) -> None:
         try:
-            if draft.lstrip().startswith("/"):
+            if draft.split(maxsplit=1)[:1] == ["/council"]:
+                await self._council(draft.strip())
+            elif draft.lstrip().startswith("/"):
                 from wairu.repl import commands
 
                 with commands.console.capture() as capture:

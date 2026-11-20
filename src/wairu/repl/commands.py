@@ -852,6 +852,17 @@ class REPLCommandHandler:
         )
         return True
 
+    @command("council", help="Consult selected models and inspect recorded decisions. Use /council for options.")
+    async def _cmd_council(self, args: str) -> bool:
+        from wairu.cli.commands.council import council_command
+
+        try:
+            message = await council_command(self.session, args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            message = f"Council command failed. {exc}"
+        console.print(message, markup=False, highlight=False)
+        return True
+
     @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER|steer MEMBER TEXT|revoke-peers GENERATION or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)

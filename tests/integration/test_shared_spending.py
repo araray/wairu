@@ -1255,3 +1255,99 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
         )
     }
     assert cli(["council", "show", memo["council_id"]]) == memo and len(calls) == 5
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pinned_routes, interrupt):
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.tui.avui_app import WairuAvui
+
+    config, calls = pinned_routes
+    budget = create("0.0001")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    parent_guard = BudgetLedger(default_journal(), str(config.parent)).bind(budget, "parent")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(payload, default):
+        text = payload["messages"][-1]["content"]
+        if text.startswith("{") and "source_round" in json.loads(text):
+            entered.set()
+            await release.wait()
+            return {"role": "assistant", "content": '{"challenges":[]}'}
+        return default
+
+    calls.scripted_reply = respond
+
+    class Session:
+        _llmcore = client
+        llmcore_session_id = "operator-session"
+        _require_grimoire_runtime = staticmethod(bundled_runtime)
+
+        def get_transcript(self):
+            return []
+
+        def attach_ui(self, ui):
+            self.ui = ui
+
+        async def _chat(self, prompt):
+            text = await self._llmcore.chat(prompt, target="deepseek:deepseek-fixture",
+                                            save_session=False, enable_rag=False, max_tokens=25, spend_guard=parent_guard)
+            self.ui.assistant_message(text)
+
+    session = Session()
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(80, 24))))
+    mounted = asyncio.create_task(host.run())
+
+    async def until(check):
+        async with asyncio.timeout(10):
+            while not check():
+                await asyncio.sleep(0.01)
+
+    async def submit(prompt):
+        await until(lambda: not host.composer.submission_pending)
+        host.composer.set_text(prompt)
+        assert host.composer.submit()
+
+    def seen(text):
+        return any(text in block.content for block in host.model.blocks if block.role.value == "system")
+
+    try:
+        await until(lambda: getattr(session, "ui", None) is host)
+        await submit(f'/council run --question "Which change?" --option A --option B '
+                     f'--seat reader={KIMI} --seat reviewer={DEEP} --facilitator {DEEP} '
+                     f'--max-rounds 2 --budget {budget} --record')
+        await asyncio.wait_for(entered.wait(), 10)
+        [row] = default_journal().streams(str(config.parent), "council")
+        assert row["parent"] == "operator-session"
+        identifier = row["id"]
+        await submit("/council list")
+        await until(lambda: seen(identifier))
+        await submit(f"/council show {identifier}")
+        await until(lambda: seen("facilitator · outcome unconfirmed"))
+        assert seen("Round 1 sealed") and len(calls) == 3 and not host.turn.done()
+        if interrupt:
+            await submit("/cancel")
+            await until(lambda: host.turn.cancelled())
+            balance = cli(["budget", "show", budget, "--attempts"])
+            assert balance["held"] == 8217 and balance["settled"] == 22
+            assert [a["state"] for a in balance["attempts"] if a["owner"].endswith("/facilitator")] == ["unknown"]
+            assert cli(["council", "show", identifier])["status"] == "incomplete"
+        else:
+            release.set()
+            await until(lambda: seen("Recommendation · A"))
+            assert len(calls) == 5 and seen("Verify · Run checks.")
+            memo = cli(["council", "show", identifier])
+            assert memo["recommendation"] == "A" and memo["budget"]["held"] == 0
+        await submit("Continue the parent session")
+        await until(lambda: any("GOAL_COMPLETE" in block.content for block in host.model.blocks))
+        assert len(calls) == (4 if interrupt else 6)
+    finally:
+        release.set()
+        host.app.stop(reason="fixture complete")
+        await mounted
+        await client.close()

@@ -483,6 +483,26 @@ whose identity comes only from the resolved route. Ties remain unresolved.
 The default requests one advisory round. `--max-rounds 2` or `3` gives every seat
 the same sealed ballots from the preceding round. Provider charges apply per call.
 
+To ask one model to facilitate the discussion, add a second round and give the
+facilitator an exact route. This also works from a running classic or AVUI session.
+
+```text
+/council run --question "Which migration should we ship?" --option expand-first --option cutover --seat analyst=providerA/modelA --seat reviewer=providerB/modelB --max-rounds 2 --facilitator providerC/modelC --record
+```
+
+The facilitator reads the sealed ballots and can address one question to each
+seat. The recipient gets the question and the original ballot passage. Every
+seat votes independently and the memo preserves earlier votes. Two seats and
+two rounds use up to five model calls, including the facilitator. A failed
+facilitator leaves its outcome in the memo and the next round uses the shared
+ballots. Pass `--budget ID` to charge supported routes to one workspace limit.
+
+In AVUI, `/council list` and `/council show COUNCIL_ID` can inspect a recorded
+council while the models are responding. `/cancel` interrupts the running turn.
+A started request with no recorded reply has an unconfirmed outcome. Opening
+that record again makes zero model calls. The next chat message uses the
+existing parent session.
+
 To have the council consider an existing swarm, add `--swarm-evidence BATCH_ID`.
 Use `--member 1 --member 3` to send only those members' summaries and states
 to the selected routes. The memo identifies the receipt sequence and packet
