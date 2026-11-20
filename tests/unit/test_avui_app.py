@@ -96,7 +96,11 @@ def run_terminal_case(command, env, actions, *, cwd=None):
 
         def expect(marker):
             deadline = time.monotonic() + 20
-            while marker not in data:
+
+            def reached():
+                return marker in data if isinstance(marker, bytes) else marker.exists()
+
+            while not reached():
                 assert process.poll() is None and time.monotonic() < deadline, marker
                 if select.select([master], [], [], 0.1)[0]:
                     data.extend(os.read(master, 32768))
@@ -127,7 +131,7 @@ def test_operator_can_type_and_approve_in_a_real_terminal():
     )
 
 
-def test_run_cli_avui_uses_real_session_to_approve_edit(tmp_path):
+def test_run_cli_avui_approves_edit_and_cancels_a_live_verifier(tmp_path):
     import os
     import sys
     from pathlib import Path
@@ -175,14 +179,23 @@ def test_run_cli_avui_uses_real_session_to_approve_edit(tmp_path):
         [
             (b"Enter sends", b"Change hello.txt"),
             (b"/allow 1", b"/allow 1"),
-            (b"File updated", b"/quit"),
+            (b"File updated", b"Start verifier"),
+            (b"/allow 2", b"/allow 2"),
+            (tmp_path / "verifier.ready", b"/cancel"),
+            (b"Turn cancelled", b"/quit"),
         ],
         cwd=tmp_path,
     )
     assert target.read_bytes() == b"new text\n"
+    import fcntl
+
+    with (tmp_path / "verifier.lock").open("rb") as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def run_cli_with_fixture_provider():
+    import shlex
+    import sys
     from unittest.mock import AsyncMock
 
     from llmcore.providers.base import BaseProvider
@@ -201,30 +214,32 @@ def run_cli_with_fixture_provider():
     backend.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
 
     async def respond(*, context, tools, **kwargs):
-        if not any(m.role == "tool" for m in context):
-            assert any(t.name == "patch_file" for t in tools)
-            return {
-                "message": {
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "edit",
-                            "type": "function",
-                            "function": {
-                                "name": "patch_file",
-                                "arguments": json.dumps(
-                                    {
-                                        "path": "hello.txt",
-                                        "old_string": "old text",
-                                        "new_string": "new text",
-                                    }
-                                ),
-                            },
-                        }
-                    ],
-                }
+        if any(m.role == "user" and "Start verifier" in (m.content or "") for m in context):
+            command = (
+                "import fcntl,time; from pathlib import Path; lock=open('verifier.lock','w'); "
+                "fcntl.flock(lock,fcntl.LOCK_EX); Path('verifier.ready').touch(); time.sleep(30)"
+            )
+            name, args = "run_command", {"command": shlex.join([sys.executable, "-c", command])}
+        elif not any(m.role == "tool" for m in context):
+            name, args = (
+                "patch_file",
+                {"path": "hello.txt", "old_string": "old text", "new_string": "new text"},
+            )
+        else:
+            return {"message": {"content": "File updated"}}
+        assert any(t.name == name for t in tools)
+        return {
+            "message": {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": name,
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)},
+                    }
+                ],
             }
-        return {"message": {"content": "File updated"}}
+        }
 
     backend.chat_completion.side_effect = respond
 
