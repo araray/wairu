@@ -7,7 +7,6 @@ import time
 
 from wairu.sessions.journal import SessionJournal
 
-
 # Task.cancel preserves this identity in CancelledError.args. Parent shutdown
 # and whole-batch cancellation must continue to propagate independently.
 MEMBER_STOP = object()

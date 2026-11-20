@@ -213,3 +213,45 @@ async def test_durable_stop_before_coordinator_death_fences_retry_unknown(tmp_pa
         "gamma",
         "delta",
     ]
+
+
+async def test_old_generation_stop_committed_during_resume_fences_first_send(tmp_path, monkeypatch):
+    from wairu.sessions.swarm_control import request_member_stop
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    workspace = str(tmp_path)
+    receipt = SwarmReceipts(swarm.journal, workspace, "parent")
+    _, policy = swarm.plugin.review_scope()
+    await receipt.record(
+        "open",
+        "batch.opened",
+        {
+            "version": 1,
+            "member_control": 1,
+            "items": ["alpha", "beta"],
+            "prompt_template": "Review {{item}}",
+            "description": "review",
+            "session_id": "parent",
+            "policy": policy,
+        },
+    )
+    with monkeypatch.context() as old_client:
+        old_client.setattr(swarm.plugin, "review_items", lambda *args: None)
+        assert "requires selected-member stop support" in (await swarm.resume(receipt.id))["error"]
+
+    record = SwarmReceipts.record
+
+    async def stop_after_roster_read(self, command, kind, body):
+        if kind == "batch.resumed":
+            request_member_stop(self.journal, workspace, self.id, 1, generation=1)
+        await record(self, command, kind, body)
+
+    monkeypatch.setattr(SwarmReceipts, "record", stop_after_roster_read)
+    result = await swarm.resume(receipt.id)
+    assert not result["ok"] and result["members"][0]["cancelled"]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["beta"]
+    roster = read_swarm(swarm.journal, workspace, receipt.id)
+    assert roster["members"][0]["history"][0]["stop_requested_at"] > 0
+    assert roster["members"][1]["state"] == "completed"

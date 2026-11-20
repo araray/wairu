@@ -84,6 +84,10 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     if controls:
         stops = member_stops(journal, workspace, batch)
         for member in members:
+            for prior in member.get("history", []):
+                requested_at = stops.get((prior["generation"], member["ordinal"]))
+                if requested_at is not None:
+                    prior["stop_requested_at"] = requested_at
             when = stops.get((member.get("generation", 1), member["ordinal"]))
             if when is not None:
                 member["stop_requested_at"] = when

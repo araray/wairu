@@ -331,7 +331,8 @@ class LocalSwarm:
                 receipt.generation = roster["generation"] + 1
                 deadline = time.time() + GENERATION_SECONDS
                 controls = self._can_stop_members()
-                if roster.get("member_control") and not controls:
+                version = roster.get("member_control")
+                if version is not None and (version != 1 or not controls):
                     raise ValueError("This batch requires selected-member stop support to resume")
                 await receipt.record(
                     "resume",

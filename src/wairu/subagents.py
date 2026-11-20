@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from wairu.sessions.correlation import correlation_scope, current_correlation_id
+from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.signals import (
     GOAL_COMPLETE as _COMPLETE_MARKER,
 )
@@ -56,7 +57,6 @@ from wairu.sessions.signals import (
 from wairu.sessions.signals import (
     token_regex as _token_regex,
 )
-from wairu.sessions.resilience import ErrorClass, classify
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_control import MEMBER_STOP
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
