@@ -1429,10 +1429,27 @@ class ToolDispatcher:
                 )
                 continue
 
+            execution_arguments = call["arguments"]
+            expected_post = None
             if getattr(tool_def, "requires_approval", False):
                 context = await self._build_approval_context(
                     tool_def, call["arguments"], local=tool_source is None
                 )
+                preview = context.preview
+                if (preview and preview.revision is not None and tool_source is None
+                        and "expected_revision" in (getattr(tool_def, "parameters", {}) or {})):
+                    requested = execution_arguments.get("expected_revision")
+                    if requested and requested != preview.revision:
+                        if recorder:
+                            recorder.tool_event("call.blocked", ref)
+                        round_results.append({
+                            "tool_name": call["name"], "call_id": call["id"], "success": False,
+                            "result": None, "error": "Stale file revision: re-read the file before editing",
+                        })
+                        continue
+                    execution_arguments = {**execution_arguments, "path": preview.path,
+                                           "expected_revision": preview.revision}
+                    expected_post = preview.proposed_revision
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
                 approved = await self._request_approval(tool_def, call["arguments"], context)
@@ -1496,13 +1513,13 @@ class ToolDispatcher:
             # mutation can be reverted (/undo).  Best-effort — a failed
             # snapshot never blocks execution.
             undo_snapshot = (
-                await self._record_undo_snapshot(tool_def, call["arguments"])
+                await self._record_undo_snapshot(tool_def, execution_arguments, expected_post)
                 if tool_source is None else None
             )
             if tool_source is None:
                 exec_result = await execute_tool(
                     tool_def,
-                    call["arguments"],
+                    execution_arguments,
                     retry_policy=tool_retry,
                 )
             else:
@@ -1654,6 +1671,7 @@ class ToolDispatcher:
         self,
         tool_def: Any,
         arguments: dict[str, Any],
+        expected_post: str | None = None,
     ) -> Optional[Any]:
         """Snapshot the pre-image of a mutating file tool call (F3 /undo).
 
@@ -1668,7 +1686,8 @@ class ToolDispatcher:
         if target is None:
             return None
         try:
-            return await asyncio.to_thread(self._undo_manager.record, tool_name, target)
+            return await asyncio.to_thread(self._undo_manager.record, tool_name, target,
+                                           expected_post=expected_post)
         except Exception as e:
             logger.warning("Undo snapshot failed for %s: %s", tool_name, e)
             return None
@@ -2328,6 +2347,7 @@ __all__ = [
     "ToolActivityCallback",
     "ToolDispatcher",
     "ToolTurnResult",
+    "coding_loop_from_config",
     "convert_tools_to_llmcore",
     "default_tool_results_continuation",
     "execute_source_tool",
@@ -2336,7 +2356,6 @@ __all__ = [
     "find_tool_handler",
     "format_tool_result_content",
     "format_tool_results_as_message",
-    "coding_loop_from_config",
     "tool_outcome_ok",
     "tool_role_mode_from_config",
 ]

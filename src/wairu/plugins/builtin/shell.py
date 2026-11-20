@@ -22,6 +22,7 @@ import signal
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.text_edits import write_revision
 from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
@@ -264,12 +265,13 @@ class ShellPlugin(WairuPlugin):
             "A04:2021-Insecure Design",
         ],
     )
-    async def write_file(self, path: str, content: str) -> dict[str, Any]:
+    async def write_file(self, path: str, content: str, expected_revision: str = "") -> dict[str, Any]:
         """Write content to a file.
 
         Args:
             path: Absolute or relative file path.
             content: The text content to write.
+            expected_revision: Optional expected byte revision or "absent" for a new file.
 
         Returns:
             Dict with ``written`` (bool) and ``size`` (int), or ``error``.
@@ -280,11 +282,13 @@ class ShellPlugin(WairuPlugin):
             # Create parent directories
             file_path.parent.mkdir(parents=True, exist_ok=True)
 
-            file_path.write_text(content, encoding="utf-8")
+            data = content.encode("utf-8")
+            revision = write_revision(file_path, data, expected_revision)
 
             return {
                 "written": True,
-                "size": len(content.encode("utf-8")),
+                "revision": revision,
+                "size": len(data),
                 "path": str(file_path),
             }
 

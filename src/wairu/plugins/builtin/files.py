@@ -37,7 +37,12 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
-from wairu.plugins.text_edits import decode_editable, replace_unique_text
+from wairu.plugins.text_edits import (
+    byte_revision,
+    decode_editable,
+    replace_unique_text,
+    write_revision,
+)
 from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
@@ -346,7 +351,8 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"Not a file: {path}"}
 
         try:
-            content = resolved.read_text(encoding="utf-8", errors="replace")
+            data = resolved.read_bytes()
+            content = data.decode("utf-8", errors="replace")
         except OSError as exc:
             return {"error": f"Could not read file: {exc}"}
 
@@ -377,6 +383,7 @@ class FilesPlugin(WairuPlugin):
 
         return {
             "path": str(resolved),
+            "revision": byte_revision(data),
             "offset": offset,
             "limit": limit,
             "total_lines": total,
@@ -407,6 +414,7 @@ class FilesPlugin(WairuPlugin):
         path: str,
         old_string: str,
         new_string: str,
+        expected_revision: str = "",
     ) -> dict[str, Any]:
         """Apply a targeted find-and-replace edit to a file.
 
@@ -416,6 +424,7 @@ class FilesPlugin(WairuPlugin):
                 empty (in which case the file is created/overwritten with
                 new_string).
             new_string: Text to replace it with.
+            expected_revision: Optional revision from read_file_lines or "absent" for creation.
 
         Returns:
             Dict describing the result, including ``path`` and ``replaced`` count.
@@ -428,10 +437,14 @@ class FilesPlugin(WairuPlugin):
         # Create-new path
         if not old_string:
             resolved.parent.mkdir(parents=True, exist_ok=True)
-            resolved.write_text(new_string, encoding="utf-8")
+            try:
+                revision = write_revision(resolved, new_string.encode("utf-8"), expected_revision)
+            except (OSError, ValueError) as exc:
+                return {"error": str(exc)}
             return {
                 "path": str(resolved),
                 "created": True,
+                "revision": revision,
                 "replaced": 0,
                 "size": len(new_string.encode("utf-8")),
             }
@@ -467,10 +480,14 @@ class FilesPlugin(WairuPlugin):
                 "replaced": 0,
             }
 
-        resolved.write_bytes(new_content.encode("utf-8"))
+        try:
+            revision = write_revision(resolved, new_content.encode("utf-8"), expected_revision)
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
         return {
             "path": str(resolved),
             "created": False,
+            "revision": revision,
             "replaced": 1,
             "size": len(new_content.encode("utf-8")),
         }
@@ -494,6 +511,7 @@ class FilesPlugin(WairuPlugin):
         self,
         path: str,
         edits: list[dict[str, str]],
+        expected_revision: str = "",
     ) -> dict[str, Any]:
         """Apply multiple find-and-replace edits to one file.
 
@@ -501,6 +519,7 @@ class FilesPlugin(WairuPlugin):
             path: File to edit.
             edits: Ordered list of ``{old, new}`` mappings. Each ``old`` must
                 be unique in the file at the point it is applied.
+            expected_revision: Optional full-file revision from read_file_lines.
 
         Returns:
             Dict with ``path``, ``applied`` (count), ``failed`` (count),
@@ -553,10 +572,14 @@ class FilesPlugin(WairuPlugin):
                 "errors": errors,
             }
 
-        resolved.write_bytes(content.encode("utf-8"))
+        try:
+            revision = write_revision(resolved, content.encode("utf-8"), expected_revision)
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
         result: dict[str, Any] = {
             "path": str(resolved),
             "applied": applied,
+            "revision": revision,
             "failed": len(errors),
             "size": len(content.encode("utf-8")),
         }

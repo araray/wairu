@@ -1,8 +1,38 @@
 """Literal text edits shared by the approval preview and the workspace writer."""
 
+import hashlib
 import re
+from pathlib import Path
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
+
+
+def byte_revision(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def file_revision(path: Path) -> str:
+    """Identify full file bytes, including line endings. Absence is a separate state."""
+    try:
+        with path.open("rb") as source:
+            return "sha256:" + hashlib.file_digest(source, "sha256").hexdigest()
+    except FileNotFoundError:
+        return "absent"
+
+
+def write_revision(path: Path, data: bytes, expected: str) -> str:
+    """Compare at the local write boundary and return the revision of submitted bytes."""
+    if expected == "absent":
+        try:
+            with path.open("xb") as target:
+                target.write(data)
+        except FileExistsError as exc:
+            raise ValueError("Stale file revision: the target now exists") from exc
+    else:
+        if expected and file_revision(path) != expected:
+            raise ValueError("Stale file revision: re-read the file before editing")
+        path.write_bytes(data)
+    return byte_revision(data)
 
 
 def decode_editable(data: bytes) -> str:

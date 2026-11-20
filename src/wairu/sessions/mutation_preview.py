@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from wairu.plugins.text_edits import decode_editable, replace_unique_text
+from wairu.plugins.text_edits import byte_revision, decode_editable, replace_unique_text
 from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,8 @@ class MutationPreview:
     is_creation: bool = False
     diff: str = ""
     error: Optional[str] = None
+    revision: str | None = None
+    proposed_revision: str | None = None
 
 
 def mutation_target_path(
@@ -123,6 +125,7 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
         return MutationPreview(path=str(target), error="target exists and is not a regular file")
 
     current: Optional[str] = None
+    revision = "absent"
     if exists:
         if target.stat().st_size > _MAX_PREVIEW_BYTES:
             return MutationPreview(
@@ -130,18 +133,22 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
                 error="preview skipped: file larger than 2 MB",
             )
         try:
-            current = decode_editable(target.read_bytes())
+            data = target.read_bytes()
+            revision = byte_revision(data)
+            current = decode_editable(data)
         except (OSError, ValueError) as e:
             return MutationPreview(path=str(target), error=f"could not read file: {e}")
 
     proposed, error = _propose_content(tool_name, arguments, current)
     if error is not None:
-        return MutationPreview(path=str(target), is_creation=not exists, error=error)
+        return MutationPreview(path=str(target), is_creation=not exists, error=error, revision=revision)
 
     return MutationPreview(
         path=str(target),
         is_creation=not exists,
         diff=unified_diff_text(current, proposed, str(target)),
+        revision=revision,
+        proposed_revision=byte_revision(proposed.encode("utf-8")),
     )
 
 

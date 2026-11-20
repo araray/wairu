@@ -372,3 +372,54 @@ async def test_workspace_policy_is_applied_before_preview_and_snapshot(tmp_path)
     assert len(contexts) == 1 and contexts[0].preview is None
     undo.record.assert_not_called()
     assert outside.read_text() == "private file"
+
+
+async def test_changing_file_while_granting_approval_invalidates_edit(tmp_path):
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.undo import UndoManager
+
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await files.initialize()
+    target = tmp_path / "shared.py"
+    target.write_text("value = 1\n")
+    args = {"path": str(target), "old_string": "value = 1", "new_string": "value = 2"}
+    llm = _FakeLLMCore(["", "done"], [_tool_call_raw("patch_file", args), None])
+
+    async def approve(tool, arguments, context):
+        assert context.preview.revision and "+value = 2" in context.preview.diff
+        target.write_text("# concurrent edit\nvalue = 1\n")
+        return True
+
+    undo = UndoManager(tmp_path)
+    dispatcher = ToolDispatcher(llm, "sid", tools=files.get_tools(), approval_callback=approve,
+                                undo_manager=undo)
+    result = await dispatcher.run_turn("change", "system")
+    assert "Stale file revision" in result.tools_executed[0]["result"]["error"]
+    assert target.read_text() == "# concurrent edit\nvalue = 1\n"
+    assert undo.list_snapshots() == []
+
+
+async def test_undo_uses_approved_post_image_after_reopening(tmp_path):
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.undo import UndoManager
+
+    files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+    await files.initialize()
+    target = tmp_path / "shared.py"
+    target.write_text("value = 1\n")
+    revision = (await files.read_file_lines(str(target)))["revision"]
+    args = {"path": str(target), "old_string": "value = 1", "new_string": "value = 2",
+            "expected_revision": revision}
+    llm = _FakeLLMCore(["", "done"], [_tool_call_raw("patch_file", args), None])
+    dispatcher = ToolDispatcher(llm, "sid", tools=files.get_tools(),
+                                approval_callback=AsyncMock(return_value=True),
+                                undo_manager=UndoManager(tmp_path))
+    await dispatcher.run_turn("change", "system")
+    assert target.read_text() == "value = 2\n"
+    target.write_text("human revision\n")
+    reopened = UndoManager(tmp_path)
+    assert not reopened.undo_last().ok
+    assert target.read_text() == "human revision\n"
+    assert len(reopened.list_snapshots()) == 1
+    target.write_text("value = 2\n")
+    assert reopened.undo_last().ok and target.read_text() == "value = 1\n"

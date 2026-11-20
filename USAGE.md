@@ -113,6 +113,17 @@ provider charges. To authorize another attempt for it, use
 the batch. Forking the parent conversation and resuming a child's exact model
 history are separate features still in development.
 
+### File revision checks
+
+`read_file_lines` returns a SHA-256 revision of the whole file, even for a single
+page. Pass it as `expected_revision` on `patch_file`, `edit_file` or `write_file`.
+Use `absent` to require exclusive creation. The lite dispatcher also binds a
+successfully computed local edit preview to its original bytes. A change observed
+before the write rejects that edit. When a guarded edit has an undo snapshot,
+`/undo` compares the current bytes against the intended post-image before restoring
+or deleting anything. On conflict, it keeps both the human edit and the snapshot.
+Existing-file writes still have a compare/write race with independent processes.
+
 ### Inspect a lite run offline
 
 ```sh

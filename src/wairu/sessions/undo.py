@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from wairu.plugins.text_edits import file_revision
+
 logger = logging.getLogger(__name__)
 
 #: Number of undo snapshots retained (oldest pruned first).
@@ -91,7 +93,7 @@ class UndoManager:
     # Recording
     # ------------------------------------------------------------------
 
-    def record(self, tool_name: str, target_path: str) -> Optional[Path]:
+    def record(self, tool_name: str, target_path: str, *, expected_post: str | None = None) -> Optional[Path]:
         """Snapshot ``target_path``'s pre-image before a mutation.
 
         Args:
@@ -103,12 +105,12 @@ class UndoManager:
             was skipped/failed (never raises).
         """
         try:
-            return self._record(tool_name, Path(target_path))
+            return self._record(tool_name, Path(target_path), expected_post)
         except Exception as e:
             logger.warning("Undo snapshot failed for %s(%s): %s", tool_name, target_path, e)
             return None
 
-    def _record(self, tool_name: str, target: Path) -> Optional[Path]:
+    def _record(self, tool_name: str, target: Path, expected_post: str | None) -> Optional[Path]:
         existed = target.is_file()
         if not existed and target.exists():
             logger.debug("Undo snapshot skipped: %s is not a regular file", target)
@@ -126,7 +128,8 @@ class UndoManager:
         if existed:
             shutil.copy2(target, snapshot / "pre_image")
         (snapshot / "meta.json").write_text(
-            json.dumps({"tool": tool_name, "path": str(target), "existed": existed}),
+            json.dumps({"tool": tool_name, "path": str(target), "existed": existed,
+                        **({"expected_post": expected_post} if expected_post is not None else {})}),
             encoding="utf-8",
         )
         self._prune()
@@ -208,6 +211,13 @@ class UndoManager:
             existed = bool(meta.get("existed", False))
             if not str(target):
                 raise ValueError("snapshot meta has no target path")
+
+            if "expected_post" in meta and (
+                target.resolve() != target or file_revision(target) != meta["expected_post"]
+            ):
+                return UndoResult(ok=False, tool=tool, path=str(target),
+                                  message="Undo conflict: the target changed after the proposed edit. "
+                                          "The file and recovery snapshot were preserved.")
 
             if existed:
                 pre_image = snapshot / "pre_image"
