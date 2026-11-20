@@ -43,12 +43,14 @@ def routes(tmp_path, monkeypatch, request):
         scripted_reply = None
 
     calls = Calls()
+    calls.hosts = []
     calls.waiting_for_operator = asyncio.Event()
     budgeted = getattr(request, "param", "budgeted") == "budgeted"
 
     async def transport(_transport, request):
         payload = json.loads(await request.aread()) if request.method == "POST" else {}
         calls.append((request.url.path, payload))
+        calls.hosts.append(request.url.host)
         assert request.url.path == "/v1/chat/completions", request.url.path
         model = payload["model"]
         if budgeted:
@@ -1400,3 +1402,46 @@ def test_reviewed_preset_pins_configured_roster_before_dispatch_and_is_replayabl
     config.write_text(base)
     assert cli(root + ["presets"]) == []
     assert cli(root + ["show", memo["council_id"]]) == memo and len(calls) == 5
+
+
+def test_council_named_instances_of_one_adapter_do_not_supply_model_diversity(pinned_routes, monkeypatch):
+    from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.providers.manager import ProviderManager
+
+    config, calls = pinned_routes
+    previous = ProviderManager._load_configured_providers
+
+    def register(manager):
+        previous(manager)
+        for region in ("east", "west"):
+            manager._providers[f"review-{region}"] = KimiProvider({
+                "api_key": "offline-fixture", "base_url": f"https://{region}.invalid/v1",
+                "default_model": "kimi-fixture", "thinking": "disabled",
+            })
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", register)
+    with config.open("a") as cfg:
+        cfg.write('\n[wairu.council.presets.regional]\nrevision=1\n'
+                  'seats=["east=review-east/kimi-fixture","west=review-west/kimi-fixture"]\n')
+    budget = create("0.0001")
+    memo = cli(["--config", str(config), "council", "run", "--preset", "regional",
+                "--question", "Release?", "--option", "A", "--option", "B", "--budget", budget])
+    assert [(r["configured_instance"], r["resolved"]) for r in memo["seats"]] == [
+        ("review-east", "kimi:kimi-fixture"), ("review-west", "kimi:kimi-fixture"),
+    ]
+    assert memo["votes"] == {"A": 2, "B": 0} and memo["recommendation"] is None
+    assert memo["support"]["A"]["distinct_model_identities"] == 1
+    assert sorted(calls.hosts) == ["east.invalid", "west.invalid"]
+
+
+def test_exhausted_budget_refuses_moderator_and_followup_before_transport(pinned_routes):
+    config, calls = pinned_routes
+    budget = create("0.000008217")
+    memo = council(config, budget, expected=1, facilitator=DEEP)
+    blind, followup = memo["rounds"]
+    assert sorted(r["status"] for r in blind["seats"]) == ["budget_denied", "voted"]
+    assert followup["facilitation"]["status"] == "budget_denied"
+    assert followup["facilitation"]["challenges"] == []
+    assert [r["status"] for r in followup["seats"]] == ["budget_denied", "budget_denied"]
+    assert memo["recommendation"] is None and memo["budget"]["settled"] == 11
+    assert len(calls) == 1 and len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == 1
