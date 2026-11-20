@@ -143,6 +143,8 @@ class SubagentResult:
     output_tokens: int = 0
     cost_usd: float = 0.0
     session_id: str | None = None
+    metered_calls: int = 0
+    unmetered_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -162,6 +164,8 @@ class SubagentResult:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
         }
+        if self.unmetered_calls:
+            usage.update(metered_calls=self.metered_calls, unmetered_calls=self.unmetered_calls)
         if self.cost_usd:
             usage["cost_usd"] = round(self.cost_usd, 6)
         payload["usage"] = usage
@@ -535,6 +539,8 @@ class SubagentRunner:
             result.input_tokens = int(getattr(tally, "input_tokens", 0) or 0)
             result.output_tokens = int(getattr(tally, "output_tokens", 0) or 0)
             result.cost_usd = float(getattr(tally, "cost_usd", 0.0) or 0.0)
+            result.metered_calls = int(getattr(tally, "calls", 0) or 0)
+            result.unmetered_calls = int(getattr(tally, "unmetered_calls", 0) or 0)
         except (TypeError, ValueError):
             return
         if self._parent_usage_tally is not None:

@@ -63,6 +63,8 @@ def routes(tmp_path, monkeypatch):
                 },
             )
         if text.startswith("{"):
+            if "unmetered ballot" in text and model == "kimi-fixture":
+                usage = None
             message["content"] = json.dumps(
                 dict(
                     choice="A",
@@ -163,9 +165,9 @@ def create(limit):
     return cli(["budget", "create", "--usd", limit, "--max-output-tokens", "25"])["budget_id"]
 
 
-def council(config, budget, expected=0):
+def council(config, budget, expected=0, question="Which change?"):
     brief = config.parent / "question.md"
-    brief.write_text("Which change?")
+    brief.write_text(question)
     return cli(
         [
             "--config",
@@ -224,6 +226,8 @@ def test_same_budget_survives_swarm_retry_and_denies_council(routes):
     budget = create("0.000016434")
     batch, retry = asyncio.run(run_swarm(config, budget, ["known", "unknown"]))
     assert [m["ok"] for m in batch["members"]] == [True, False], batch
+    assert batch["members"][1]["usage"]["unmetered_calls"] == 1
+    assert batch["members"][1]["usage"]["metered_calls"] == 0
     assert "budget_denied" in retry["members"][0]["error"], retry
     assert [m["ordinal"] for m in retry["members"]] == [2]
     report = council(config, budget, expected=1)
@@ -321,3 +325,19 @@ def test_offline_quote_uses_real_bundled_card_and_moves_no_money(tmp_path, monke
     result = CliRunner().invoke(app, ["budget", "quote", budget, "kimi/missing-card"])
     assert result.exit_code != 0 and "USD text tariff" in result.output
     assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+
+
+def test_uncertain_counts_stay_unknown_in_the_published_vote(routes):
+    config, calls = routes
+    budget = create("0.0001")
+    report = council(config, budget, question="Consider the unmetered ballot")
+    assert len(calls) == 4
+    assert report["budget"]["held"] == 2 * 8217
+    for round_ in report["rounds"]:
+        reader = next(seat for seat in round_["seats"] if seat["seat"] == "reader")
+        assert reader["status"] == "voted" and reader["resolved"] == "kimi:kimi-fixture"
+        assert reader["usage"] == {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+        }

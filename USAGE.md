@@ -197,13 +197,16 @@ card-priced usage. The provider's invoice can differ.
 
 While an AVUI turn is busy, enter `/swarm status` in the composer to read the
 active batch ID, generation, worker counts and available, held and settled
-amounts. A pending approval keeps its original decision ID. Each status command takes a fresh snapshot.
+amounts. A pending approval keeps its original decision ID. Each status
+command takes a fresh snapshot.
 
 Inspect `owner` to find the seat and round or the worker and generation.
 `started` after a process crash and `unknown` after an ambiguous reply both
 retain the full reservation. A new coordinator inherits that balance. A
 reported overrun freezes new admissions. A council seat denied admission
-contributes no vote, and the memo still includes the other seats.
+contributes no vote, and the memo still includes the other seats. A valid
+ballot can carry null usage when the provider omits counts. Worker usage
+summaries flag unmetered calls alongside their known token totals.
 
 ### File revision checks
 
