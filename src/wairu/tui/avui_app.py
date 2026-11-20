@@ -133,6 +133,22 @@ class WairuAvui:
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
+        elif command.split()[:2] == ["/swarm", "steer"]:
+            tokens = command.split(maxsplit=3)
+            swarm = getattr(self.session, "_swarm", None)
+            try:
+                if len(tokens) != 4 or not tokens[2].isascii() or not tokens[2].isdecimal():
+                    raise ValueError("Usage: /swarm steer MEMBER TEXT")
+                if swarm is None:
+                    raise ValueError("Local swarm unavailable")
+                request = swarm.steer_active_member(int(tokens[2]), tokens[3])
+            except ValueError as exc:
+                done(False, str(exc))
+                return
+            action = asyncio.create_task(self._report_message(request, done))
+            self.member_actions.add(action)
+            action.add_done_callback(self.member_actions.discard)
+            return
         elif command.split()[:2] == ["/swarm", "stop"]:
             tokens = command.split()
             swarm = getattr(self.session, "_swarm", None)
@@ -154,6 +170,16 @@ class WairuAvui:
         elif command:
             self._append(TranscriptRole.USER, draft)
             self.turn = asyncio.create_task(self._process(draft))
+        done(True, "")
+
+    async def _report_message(self, request, done) -> None:
+        try:
+            receipt = await request
+        except Exception as exc:
+            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+            done(False, str(exc))
+            return
+        self._append(TranscriptRole.SYSTEM, f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}.")
         done(True, "")
 
     async def _report_member_stop(self, request) -> None:

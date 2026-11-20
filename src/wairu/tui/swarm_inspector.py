@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sqlite3
+import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -13,6 +14,8 @@ from avui.commands import CommandResult
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
+    AgentComposer,
+    AgentComposerConfig,
     AgentGraph,
     AgentGraphNode,
     AgentTaskActionService,
@@ -24,6 +27,7 @@ from avui.widgets import (
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_control import request_member_stop
+from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_receipts import read_swarm
 
 _STATES = {
@@ -45,6 +49,10 @@ def _summary(record: dict) -> str:
             lines.append(f"Configured instance {instance}")
         if reported := service.get("reported_model"):
             lines.append(f"Provider reported {reported}")
+    for msg in record.get("messages", []):
+        attempts = ", ".join(f"g{a['generation']} {a['state']}" for a in msg["attempts"])
+        lines.append(f"Message {msg['sequence']} · {msg['message_id']} · {msg['state']}" +
+                     (f" · {attempts}" if attempts else ""))
     lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
     return "\n".join(lines)
 
@@ -72,9 +80,43 @@ class SwarmInspector(AgentTaskActionService):
             if supports_actions
             else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
         )
-        root = Stack(self.graph, self.status, Label(help_text))
-        root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1)])
-        self.app.set_root(root)
+        self.root = Stack(self.graph, self.status, Label(help_text))
+        self.composer = None
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1)])
+        self.app.set_root(self.root)
+
+    def _show_composer(self):
+        self.composer = AgentComposer(WidgetConfig("steer", focusable=True, tab_index=2),
+                                     AgentComposerConfig(persist_history=False))
+        self.composer.set_submission_handler(self._submit_message)
+        self.root.add_child(Label("Tab to steer · enter GENERATION MEMBER MESSAGE"))
+        self.root.add_child(self.composer)
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(1), Length.cells(3)])
+
+    def _submit_message(self, draft, done):
+        parts = draft.split(maxsplit=2)
+        if len(parts) != 3 or not all(p.isascii() and p.isdecimal() for p in parts[:2]):
+            done(False, "Enter GENERATION MEMBER MESSAGE")
+            return
+        generation, member = map(int, parts[:2])
+        target = f"{self.batch}/{member}"
+        if self.read_error or self.eligible.get(target) != (member, generation) or target in self.pending:
+            done(False, "Member is unavailable in that generation")
+            return
+        parent = self.last_roster["session_id"]
+        async def send():
+            try:
+                receipt = await asyncio.to_thread(submit_message, self.journal, self.workspace, parent,
+                                                  self.batch, member, generation, uuid.uuid4().hex, parts[2])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self.status.set_text(str(exc))
+                done(False, str(exc))
+            else:
+                self.status.set_text(f"Queued message {receipt['sequence']} for member {member}")
+                done(True, "")
+            finally:
+                self.pending.pop(target, None)
+        self.pending[target] = asyncio.create_task(send())
 
     def can_cancel(self, node, context) -> bool:
         return (
@@ -105,7 +147,7 @@ class SwarmInspector(AgentTaskActionService):
         finally:
             self.pending.pop(node_id, None)
 
-    # These actions belong to the parent session. The inspector only owns scoped stops.
+    # Retries and approvals belong to the coordinator session.
     def can_retry(self, node, context):
         return False
 
@@ -253,6 +295,8 @@ class SwarmInspector(AgentTaskActionService):
         if self.last_roster is None:
             self.graph.tree_view.expand(self.batch)
         self.last_roster = roster
+        if self.composer is None and roster.get("steering") == 1:
+            self._show_composer()
 
     async def _refresh(self) -> None:
         while True:

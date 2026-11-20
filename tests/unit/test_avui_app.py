@@ -360,6 +360,66 @@ async def test_separate_cli_graph_reattaches_and_stops_selected_worker_at_80_col
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_attached_composer_queues_a_generation_bound_message_from_a_real_terminal(tmp_path, monkeypatch):
+    import os
+    import sys
+    import time
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    db = default_journal()
+    batch = SwarmReceipts(db, str(tmp_path), "owner")
+    await batch.record("open", "batch.opened", dict(version=1, session_id="owner",
+        description="inspect files", items=["alpha", "beta"], member_control=1,
+        steering=1, generation_deadline=time.time() + 300))
+    cmd = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch.id]
+    await asyncio.to_thread(run_terminal_case, cmd, {**os.environ, "TERM": "xterm-256color"},
+                            [(b"Tab to steer", b"\t1 2 Read the changelog\r"),
+                             (b"Queued message", b"\x11")],
+                            cwd=tmp_path, dimensions=(24, 80), line_input=False)
+    roster = read_swarm(db, str(tmp_path), batch.id)
+    assert "messages" not in roster["members"][0]
+    assert roster["members"][1]["messages"][0]["state"] == "queued"
+
+
+async def test_busy_parent_steering_keeps_draft_until_admission():
+    admitted = asyncio.Event()
+    class Swarm:
+        async def steer_active_member(self, member, text):
+            assert text == "Review again"
+            await admitted.wait()
+            if member != 2:
+                raise ValueError("Member already closed")
+            return dict(member=member, generation=3, sequence=5)
+
+    session = ReviewSession()
+    session._swarm = Swarm()
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(80, 24))))
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        host.turn = asyncio.create_task(asyncio.Event().wait())
+        draft = "/swarm steer 1 Review again"
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+        assert host.composer.submission_pending and host.composer.value == draft
+        admitted.set()
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host.composer.value == draft
+        host.composer.set_text("/swarm steer 2 Review again")
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host.composer.value == ""
+        assert any("Queued message 5 for member 2" in b.content for b in host.model.blocks)
+    finally:
+        admitted.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 def run_cli_with_fixture_provider():
     import shlex
     import sys
