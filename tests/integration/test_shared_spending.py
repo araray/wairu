@@ -872,6 +872,45 @@ async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_
         await client.close()
 
 
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+async def test_followup_with_reused_wire_id_receives_both_file_revisions(pinned_routes, monkeypatch):
+    from unittest.mock import AsyncMock
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    config, sends = pinned_routes
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    path = config.parent / "example.py"
+    path.write_text("first_revision = 11\n")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), None, "parent", "deepseek")
+        swarm.set_enabled(True, routes=[KIMI])
+        first = await swarm.run("original", "Inspect {{item}}", ["request a file", "peer"], model=KIMI)
+        assert first["ok"], first
+        agent = first["members"][0]["agent_id"]
+        path.write_text("second_revision = 29\n")
+        updated = await swarm.run("recheck", resume_agent_ids={agent: "Please request a file again"})
+        assert updated["ok"], updated
+        assert updated["members"][0]["transcript"]["session_id"] != first["members"][0]["session_id"]
+        # The fixture service always assigns the ID "read". Reopen the now
+        # settled worker and check the exact requests and results sent on wire.
+        final = await swarm.run("compare", resume_agent_ids={agent: "Compare the two observations"})
+        assert final["ok"], final
+        for _, payload in sends[-2:]:
+            messages = payload["messages"]
+            indices = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+            assert len(indices) == 2
+            for index, revision in zip(indices, ["first_revision = 11", "second_revision = 29"]):
+                request, reply = messages[index - 1], messages[index]
+                assert request["role"] == "assistant"
+                assert [c["id"] for c in request["tool_calls"]] == [reply["tool_call_id"]] == ["read"]
+                assert revision in reply["content"]
+    finally:
+        await client.close()
+
+
 async def test_continued_review_keeps_budget_holds_and_retries_the_sealed_instruction(
     pinned_routes,
 ):

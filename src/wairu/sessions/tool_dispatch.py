@@ -485,11 +485,8 @@ def extract_tool_calls(
                 arguments = {"raw": arguments}
 
         # Providers that omit ids (Ollama) get a GENERATED id that is unique
-        # across rounds and turns: on the R-2 native tool-role path these ids
-        # are persisted in the session as tool_call_id pairs, and llmcore's
-        # sanitize_tool_message_pairs treats a repeated id as already
-        # fulfilled — a stable fallback like "call_0" would silently drop
-        # every later tool result from the model's context.
+        # across rounds and turns. This also keeps feedback pairs distinct in
+        # older llmcore stores that treated wire IDs as unique across a session.
         call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}_{i}"
 
         if strict and (
