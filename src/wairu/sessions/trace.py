@@ -22,6 +22,7 @@ _COUNCIL_KINDS = frozenset(
     {
         "council.opened",
         "owner.decided",
+        "owner.retry_authorized",
         "seat.started",
         "seat.returned",
         "facilitator.started",
@@ -211,6 +212,7 @@ class TraceRecorder:
         *,
         number=None,
         revision=None,
+        attempt=None,
         ordinal=None,
         status=None,
         prompt_tokens=None,
@@ -225,6 +227,7 @@ class TraceRecorder:
             for k, v in (
                 ("round", number),
                 ("brief_revision", revision),
+                ("attempt", attempt),
                 ("ordinal", ordinal),
                 ("journal_seq", journal_seq),
             )
@@ -254,7 +257,7 @@ def inspect_trace(path: Path) -> dict:
     closed = False
     run_id = turn_id = council_id = None
     outcomes: Counter = Counter()
-    participants: dict[tuple[int, int], dict] = {}
+    participants: dict[tuple[int, int, int], dict] = {}
     schema = _SCHEMA
     with path.open("rb") as stream:
         while line := stream.readline(8193):
@@ -290,6 +293,9 @@ def inspect_trace(path: Path) -> dict:
             kind, number = row.get("kind"), row.get("seq")
             if schema == _COUNCIL_SCHEMA:
                 allowed_kinds = _COUNCIL_KINDS | {"run.started", "run.closed"}
+                for field in ("brief_revision", "attempt"):
+                    if field in row and (type(row[field]) is not int or row[field] < 1):
+                        raise ValueError("Invalid council revision or attempt")
                 if "status" in row:
                     if not isinstance(row["status"], str) or row["status"] not in _COUNCIL_STATUSES:
                         raise ValueError("Invalid council trace outcome")
@@ -328,13 +334,14 @@ def inspect_trace(path: Path) -> dict:
                     or (role == "facilitator" and ordinal is not None)
                 ):
                     raise ValueError("Invalid council participant observation")
-                key = (round_number, ordinal or 0)
+                key = (round_number, ordinal or 0, row.get("attempt", 1))
                 item = participants.setdefault(
                     key,
                     {
                         "round": round_number,
                         "role": role,
                         **({"ordinal": ordinal} if ordinal else {}),
+                        **{k: row[k] for k in ("brief_revision", "attempt") if k in row},
                         "outcome": "unconfirmed",
                         "duration_ns": None,
                     },

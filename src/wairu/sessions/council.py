@@ -236,6 +236,7 @@ async def deliberate(
     review_between_rounds: bool = False,
     previous: CouncilReview | None = None,
     intent: dict | None = None,
+    retry_unknown_at: int | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or rounds < 2):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -260,27 +261,40 @@ async def deliberate(
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
-    if "target" not in inspect.signature(llm.chat).parameters or not callable(
-        getattr(llm, "chat_with_usage", None)
-    ):
-        raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
-    if budget_id:
-        require_guarded_chat(llm)
-    if preset or review_between_rounds:
-        pinned = [seat.pin(llm, output_limit) for seat in seats]
-        moderator = facilitator.pin(llm, output_limit) if facilitator else None
-        if previous and (pinned != seats or moderator != facilitator):
-            raise ValueError("Configured council routes changed since this roster was admitted")
-        seats, facilitator = pinned, moderator
+    replay_only = previous is not None and previous.ready_to_seal()
+    if not replay_only:
+        if "target" not in inspect.signature(llm.chat).parameters or not callable(
+            getattr(llm, "chat_with_usage", None)
+        ):
+            raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
+        if budget_id:
+            require_guarded_chat(llm)
+        if preset or review_between_rounds:
+            pinned = [seat.pin(llm, output_limit) for seat in seats]
+            moderator = facilitator.pin(llm, output_limit) if facilitator else None
+            if previous and (pinned != seats or moderator != facilitator):
+                raise ValueError("Configured council routes changed since this roster was admitted")
+            seats, facilitator = pinned, moderator
     revision = 1
     first_round = 1
     returned = {}
     prior_agenda = None
+    attempts = {}
     if previous:
         seal = previous.seals[-1]["body"]
         decision = seal["decision"]
         revision = decision["brief_revision"] + int(intent["action"] == "redirect")
         first_round = seal["round"] + 1
+        tail = writer.tail
+        await previous.authorize_retry(writer, intent, retry_unknown_at)
+        if trace and writer.tail != tail:
+            trace.council_event(
+                "owner.retry_authorized",
+                number=first_round,
+                revision=revision,
+                journal_seq=writer.tail,
+            )
+        attempts = previous.attempt_numbers()
         material["previous_round"] = ballot_projection(decision["seats"])
         material["previous_round_context"] = {
             "question": decision["question"],
@@ -301,6 +315,13 @@ async def deliberate(
     async def publish(command: str, kind: str, body: dict) -> None:
         if review_between_rounds and kind != "owner.decided":
             body = {**body, "brief_revision": revision}
+            role = kind.partition(".")[0]
+            if role in {"seat", "facilitator"}:
+                name = body.get("record", body).get("seat")
+                attempt = attempts.get((role, name), 1)
+                body["attempt"] = attempt
+                if attempt > 1:
+                    command += f":attempt-{attempt}"
         if writer:
             await writer.record(command, kind, body)
         if trace:
@@ -309,7 +330,10 @@ async def deliberate(
             trace.council_event(
                 kind,
                 revision=revision if review_between_rounds else None,
-                number=body.get("round", body.get("for_round")),
+                attempt=body.get("attempt"),
+                number=first_round
+                if kind == "owner.decided"
+                else body.get("round", body.get("for_round")),
                 ordinal=ordinals.get(record.get("seat")),
                 status=record.get("status"),
                 prompt_tokens=usage.get("prompt_tokens"),
@@ -373,7 +397,9 @@ async def deliberate(
         if seat.name in returned:
             return returned[seat.name]
         async with limit:
-            guard = await guard_for(f"round/{number}/seat/{seat.name}")
+            attempt = attempts.get(("seat", seat.name), 1)
+            suffix = f"/attempt/{attempt}" if attempt > 1 else ""
+            guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
             if trace or (writer and (facilitator or preset or review_between_rounds)):
                 await publish(
                     f"start:{number}:{seat.name}",
@@ -387,6 +413,8 @@ async def deliberate(
                 )
             reply = await _ask(llm, seat, brief, system, seat_seconds, guard)
             record = {"seat": seat.name, **_vote(reply, options)}
+            if review_between_rounds:
+                record["attempt"] = attempt
             if writer or trace:
                 await publish(
                     f"{number}:{seat.name}",
@@ -400,6 +428,8 @@ async def deliberate(
         briefs = dict.fromkeys((seat.name for seat in seats), brief)
         agenda = None
         if number > 1 and facilitator:
+            moderator_attempt = attempts.get(("facilitator", None), 1)
+            suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
             agenda = prior_agenda or await _facilitate(
                 llm,
                 facilitator,
@@ -407,9 +437,11 @@ async def deliberate(
                 facilitator_system,
                 number,
                 seat_seconds,
-                await guard_for(f"round/{number}/facilitator"),
+                await guard_for(f"round/{number}/facilitator{suffix}"),
                 publish,
             )
+            if review_between_rounds:
+                agenda["attempt"] = moderator_attempt
             if prior_agenda is None and (writer or trace):
                 await publish(f"facilitator-{number}", "facilitator.returned", agenda)
             for challenge in agenda["challenges"]:

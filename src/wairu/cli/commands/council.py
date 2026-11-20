@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shlex
 import sqlite3
 import uuid
 from contextlib import nullcontext
@@ -17,7 +18,7 @@ from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_review import CouncilReview, owner_decision
-from wairu.sessions.journal import JournalWriter, default_journal
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
 
@@ -212,8 +213,11 @@ def review_owner(session: REPLSession | None) -> str:
 async def _drive(session, config, grimoire, seats, writer, trace_file, **round_options) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
 
-    continuing = round_options.get("previous") is not None
-    if session is None:
+    previous = round_options.get("previous")
+    continuing = previous is not None
+    if continuing and previous.ready_to_seal():
+        runtime = llm = None
+    elif session is None:
         runtime = None if continuing else build_grimoire_runtime(grimoire or {})
         llm = await _create_llmcore(
             config, seats[0].provider, seats[0].model, runtime.grimoire if runtime else None
@@ -237,14 +241,14 @@ async def _drive(session, config, grimoire, seats, writer, trace_file, **round_o
     finally:
         if trace:
             await asyncio.to_thread(trace.close, exit_code)
-        if session is None:
+        if session is None and llm is not None:
             await llm.close()
 
 
 def council_exit_code(report: dict) -> int:
     return (
         0
-        if report["status"] == "awaiting_owner"
+        if report["status"] in {"awaiting_owner", "running"}
         or any(r["status"] in {"voted", "abstained"} for r in report["seats"])
         else 1
     )
@@ -260,10 +264,13 @@ async def review_options(
     question: str | None,
     reason: str | None,
     trace_file: Path | None,
+    retry_unknown_at: int | None = None,
     session=None,
     config=None,
 ) -> dict:
     intent = owner_decision(action, seal, revision, operation, question, reason)
+    if action == "end" and retry_unknown_at is not None:
+        raise ValueError("Retry requires a pass or redirect")
     parent = review_owner(session)
     writer = JournalWriter(
         default_journal(), str(Path.cwd().resolve()), parent, "council", council_id
@@ -272,54 +279,69 @@ async def review_options(
     initial = await asyncio.to_thread(CouncilReview.read, writer)
     if replay := initial.admit(intent, parent):
         return replay
-    with writer.claim():
-        saved = await asyncio.to_thread(CouncilReview.read, writer)
-        if replay := saved.admit(intent, parent):
+    try:
+        with writer.claim():
+            saved = await asyncio.to_thread(CouncilReview.read, writer)
+            if replay := saved.admit(intent, parent):
+                return replay
+            writer.tail = saved.events[-1]["seq"]
+            opened, seals = saved.opened, saved.seals
+            last = seals[-1]["body"]
+            if action == "end" or last["round"] == opened["round_limit"]:
+                report = saved.report(seals, awaiting=False)
+                if action == "end":
+                    report["ended_by_owner"] = intent
+                trace = TraceRecorder(trace_file, council_id=writer.id) if trace_file else None
+                code = 1
+                try:
+                    await writer.record("memo", "council.closed", report)
+                    code = council_exit_code(report)
+                    if trace:
+                        trace.council_event(
+                            "council.closed",
+                            revision=report["brief_revision"],
+                            status=report["status"],
+                            journal_seq=writer.tail,
+                        )
+                finally:
+                    if trace:
+                        await asyncio.to_thread(trace.close, code)
+                return report
+            if saved.unconfirmed() and retry_unknown_at is None:
+                raise ValueError(
+                    "A council request has an unconfirmed outcome. Inspect it and use --retry-unknown-at to authorize another attempt."
+                )
+            seats = [Seat(**entry) for entry in opened["pinned_seats"]]
+            facilitator = (
+                Seat(**opened["pinned_facilitator"]) if opened["pinned_facilitator"] else None
+            )
+            return await _drive(
+                session,
+                config,
+                None,
+                seats,
+                writer,
+                trace_file,
+                question=intent.get("question", last["decision"]["question"]),
+                options=opened["options"],
+                seat_seconds=opened["seat_seconds"],
+                rounds=opened["round_limit"],
+                evidence=opened.get("review_evidence"),
+                budget_id=opened.get("budget_id"),
+                facilitator=facilitator,
+                preset=opened.get("preset"),
+                review_between_rounds=True,
+                previous=saved,
+                intent=intent,
+                retry_unknown_at=retry_unknown_at,
+            )
+    except CoordinatorBusy:
+        snapshot = await asyncio.to_thread(CouncilReview.read, writer)
+        if replay := snapshot.admit(intent, parent):
             return replay
-        writer.tail = saved.events[-1]["seq"]
-        opened, seals = saved.opened, saved.seals
-        last = seals[-1]["body"]
-        if action == "end" or last["round"] == opened["round_limit"]:
-            report = saved.report(seals, awaiting=False)
-            if action == "end":
-                report["ended_by_owner"] = intent
-            trace = TraceRecorder(trace_file, council_id=writer.id) if trace_file else None
-            code = 1
-            try:
-                await writer.record("memo", "council.closed", report)
-                code = council_exit_code(report)
-                if trace:
-                    trace.council_event(
-                        "council.closed",
-                        revision=report["brief_revision"],
-                        status=report["status"],
-                        journal_seq=writer.tail,
-                    )
-            finally:
-                if trace:
-                    await asyncio.to_thread(trace.close, code)
-            return report
-        seats = [Seat(**entry) for entry in opened["pinned_seats"]]
-        facilitator = Seat(**opened["pinned_facilitator"]) if opened["pinned_facilitator"] else None
-        return await _drive(
-            session,
-            config,
-            None,
-            seats,
-            writer,
-            trace_file,
-            question=intent.get("question", last["decision"]["question"]),
-            options=opened["options"],
-            seat_seconds=opened["seat_seconds"],
-            rounds=opened["round_limit"],
-            evidence=opened.get("review_evidence"),
-            budget_id=opened.get("budget_id"),
-            facilitator=facilitator,
-            preset=opened.get("preset"),
-            review_between_rounds=True,
-            previous=saved,
-            intent=intent,
-        )
+        if retry_unknown_at is None and snapshot.command_event(intent["operation"]):
+            return {**snapshot.inspect(), "status": "running", "operation": intent["operation"]}
+        raise
 
 
 @app.command("review")
@@ -330,6 +352,12 @@ def review(
     seal: int = typer.Option(..., "--seal", min=1),
     revision: int = typer.Option(..., "--revision", min=1),
     operation: str | None = typer.Option(None, "--operation"),
+    retry_unknown_at: int | None = typer.Option(
+        None,
+        "--retry-unknown-at",
+        min=1,
+        help="Authorize fresh attempts for unconfirmed requests at this observed journal cursor.",
+    ),
     question: str | None = typer.Option(None, "--question"),
     reason: str | None = typer.Option(None, "--reason"),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
@@ -412,8 +440,8 @@ def run(
 
 def format_memo(report: dict) -> str:
     """Render the council's evidence and explicit stances in the parent terminal."""
-    if report["status"] == "incomplete":
-        lines = [f"Council {report['council_id']} · incomplete"]
+    if report["status"] in {"incomplete", "running"}:
+        lines = [f"Council {report['council_id']} · {report['status']}"]
         pending = {}
         for event in report["events"]:
             body = event["body"]
@@ -422,6 +450,9 @@ def format_memo(report: dict) -> str:
                 lines.append(body["question"])
             elif kind == "seat.started":
                 pending[("seat", body["round"], body["seat"])] = body["seat"]
+            elif kind == "owner.retry_authorized":
+                for item in body["requests"]:
+                    pending.pop((item["role"], body["round"], item["seat"] or ""), None)
             elif kind == "seat.returned":
                 seat = body["record"]
                 pending.pop(("seat", body["round"], seat["seat"]), None)
@@ -432,6 +463,10 @@ def format_memo(report: dict) -> str:
                     lines.append(f"  Objection · {ballot['strongest_objection']}")
             elif kind == "round.sealed":
                 lines.append(f"Round {body['round']} sealed")
+            elif kind == "owner.decided" and body["action"] == "redirect":
+                lines.extend(
+                    (f"Revised question · {body['question']}", f"Reason · {body['reason']}")
+                )
             elif kind == "facilitator.started":
                 pending[("facilitator", body["for_round"], "")] = "facilitator"
             elif kind == "facilitator.returned":
@@ -439,6 +474,32 @@ def format_memo(report: dict) -> str:
                 lines.append(f"Round {body['for_round']} · facilitator · {body['status']}")
         for (_, number, _), label in pending.items():
             lines.append(f"Round {number} · {label} · outcome unconfirmed")
+        if report.get("through_seq"):
+            lines.append(f"Journal cursor · {report['through_seq']}")
+        if decision := report.get("owner_decision"):
+            lines.append(f"Owner operation · {decision['operation']}")
+            if report["status"] == "incomplete" and report.get("unconfirmed"):
+                command = [
+                    "/council",
+                    "review",
+                    report["council_id"],
+                    decision["action"],
+                    "--seal",
+                    str(decision["seal_seq"]),
+                    "--revision",
+                    str(decision["brief_revision"]),
+                    "--operation",
+                    decision["operation"],
+                ]
+                if decision["action"] == "redirect":
+                    command.extend(
+                        ("--question", decision["question"], "--reason", decision["reason"])
+                    )
+                command.extend(("--retry-unknown-at", str(report["through_seq"])))
+                lines.append(
+                    "To authorize another attempt for every unconfirmed request at this cursor:"
+                )
+                lines.append(shlex.join(command))
         return "\n".join(lines)
     lines = [report["question"]]
     if saved := report.get("preset"):
@@ -483,7 +544,6 @@ def format_memo(report: dict) -> str:
 
 async def council_command(session: REPLSession, args: str) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
-    import shlex
 
     from typer.main import get_command
 

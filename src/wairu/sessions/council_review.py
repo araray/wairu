@@ -89,29 +89,46 @@ class CouncilReview:
             return last["body"]
         if last["kind"] == "round.sealed" and last["body"]["round"] < self.opened["round_limit"]:
             return self.report(self.seals, awaiting=True)
-        return {"council_id": self.council_id, "status": "incomplete", "events": self.events}
+        return {
+            "council_id": self.council_id,
+            "status": "incomplete",
+            "through_seq": last["seq"],
+            "owner_decision": next(
+                (
+                    e["body"]
+                    for e in reversed(self.pending_events())
+                    if e["kind"] == "owner.decided"
+                ),
+                None,
+            ),
+            "unconfirmed": self.unconfirmed(),
+            "events": self.events,
+        }
+
+    def command_event(self, operation: str) -> dict | None:
+        for event in self.events:
+            if event["kind"] == "owner.decided":
+                request = event["body"]
+            elif event["kind"] == "council.closed":
+                request = event["body"].get("ended_by_owner")
+            else:
+                continue
+            if request and request["operation"] == operation:
+                return event
+        return None
 
     def admit(self, intent: dict, parent: str) -> dict | None:
         """Return the original result on replay, or validate the boundary for further execution."""
         if self.opened["owner_parent"] != parent:
             raise ValueError("This council belongs to a different parent session")
-        operation = intent["operation"]
-        accepted = None
-        for event in self.events:
-            body = event["body"]
-            previous = (
-                body
-                if event["kind"] == "owner.decided"
-                else body.get("ended_by_owner")
-                if event["kind"] == "council.closed"
-                else None
-            )
-            if previous and previous["operation"] == operation:
-                if previous != intent:
-                    raise ValueError("Operation ID already used for a different council decision")
-                if event["kind"] == "council.closed":
-                    return body
-                accepted = event
+        accepted = self.command_event(intent["operation"])
+        if accepted:
+            closed = accepted["kind"] == "council.closed"
+            original = accepted["body"]["ended_by_owner"] if closed else accepted["body"]
+            if original != intent:
+                raise ValueError("Operation ID already used for a different council decision")
+            if closed:
+                return accepted["body"]
         seals = self.seals
         if accepted:
             following = next((e for e in seals if e["seq"] > accepted["seq"]), None)
@@ -123,10 +140,6 @@ class CouncilReview:
                     return self.events[-1]["body"]
                 # The final seal survived a crash before publication. The owner can finish offline.
                 return None
-            if self.unknown_attempts():
-                raise ValueError(
-                    "A council request has an unconfirmed outcome. Inspect the journal before another dispatch."
-                )
             return None
         if self.events[-1]["kind"] != "round.sealed" or not seals:
             raise ValueError("Council has no available owner-review boundary")
@@ -149,16 +162,73 @@ class CouncilReview:
         sealed = self.seals[-1]["seq"] if self.seals else 0
         return [e for e in self.events if e["seq"] > sealed]
 
-    def unknown_attempts(self) -> set[tuple[str, str]]:
-        pending = set()
+    def ready_to_seal(self) -> bool:
+        events = self.pending_events()
+        returned = {e["body"]["record"]["seat"] for e in events if e["kind"] == "seat.returned"}
+        roster = {s["name"] for s in self.opened["pinned_seats"]}
+        return returned == roster and (
+            not self.opened["pinned_facilitator"]
+            or any(e["kind"] == "facilitator.returned" for e in events)
+        )
+
+    def unconfirmed(self) -> list[dict]:
+        pending = {}
         for event in self.pending_events():
             kind, body = event["kind"], event["body"]
-            if kind == "seat.started":
-                pending.add(("seat", body["seat"]))
+            if kind in {"seat.started", "facilitator.started"}:
+                role = kind.partition(".")[0]
+                key = (role, body.get("seat"))
+                pending[key] = {
+                    "role": role,
+                    "seat": body.get("seat"),
+                    "started_seq": event["seq"],
+                    "attempt": body.get("attempt", 1),
+                }
             elif kind == "seat.returned":
-                pending.discard(("seat", body["record"]["seat"]))
-            elif kind == "facilitator.started":
-                pending.add(("facilitator", ""))
+                pending.pop(("seat", body["record"]["seat"]), None)
             elif kind == "facilitator.returned":
-                pending.discard(("facilitator", ""))
-        return pending
+                pending.pop(("facilitator", None), None)
+            elif kind == "owner.retry_authorized":
+                for item in body["requests"]:
+                    pending.pop((item["role"], item["seat"]), None)
+        return list(pending.values())
+
+    def attempt_numbers(self) -> dict[tuple[str, str | None], int]:
+        numbers = {}
+        for event in self.pending_events():
+            if event["kind"] == "owner.retry_authorized":
+                for item in event["body"]["requests"]:
+                    numbers[(item["role"], item["seat"])] = item["attempt"] + 1
+        return numbers
+
+    async def authorize_retry(
+        self, writer: JournalWriter, intent: dict, cursor: int | None
+    ) -> None:
+        pending = self.unconfirmed()
+        if cursor is None:
+            if pending:
+                raise ValueError(
+                    "A council request has an unconfirmed outcome. Inspect it, then explicitly authorize --retry-unknown-at with the current journal cursor."
+                )
+            return
+        accepted = self.command_event(intent["operation"])
+        if not accepted or accepted["kind"] != "owner.decided":
+            raise ValueError("Retry requires the original accepted pass or redirect command")
+        for event in self.pending_events():
+            if event["kind"] == "owner.retry_authorized" and event["body"]["through_seq"] == cursor:
+                if pending:
+                    raise ValueError(
+                        "A later dispatch has an unconfirmed outcome. Inspect the new cursor."
+                    )
+                return
+        if cursor != writer.tail or not pending:
+            raise ValueError("Stale retry cursor or no unconfirmed requests")
+        body = {
+            "operation": intent["operation"],
+            "through_seq": cursor,
+            "requests": pending,
+            "round": self.seals[-1]["body"]["round"] + 1,
+            "brief_revision": intent["brief_revision"] + int(intent["action"] == "redirect"),
+        }
+        await writer.record(f"retry-{cursor}", "owner.retry_authorized", body)
+        self.events.append({"kind": "owner.retry_authorized", "body": body, "seq": writer.tail})
