@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.text_edits import decode_editable, replace_unique_text
 from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
@@ -441,11 +442,11 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"Not a file: {path}"}
 
         try:
-            content = resolved.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
+            content = decode_editable(resolved.read_bytes())
+        except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 
-        occurrences = content.count(old_string)
+        new_content, occurrences = replace_unique_text(content, old_string, new_string)
         if occurrences == 0:
             return {
                 "error": (
@@ -466,8 +467,7 @@ class FilesPlugin(WairuPlugin):
                 "replaced": 0,
             }
 
-        new_content = content.replace(old_string, new_string, 1)
-        resolved.write_text(new_content, encoding="utf-8")
+        resolved.write_bytes(new_content.encode("utf-8"))
         return {
             "path": str(resolved),
             "created": False,
@@ -517,8 +517,8 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"File not found or not a file: {path}"}
 
         try:
-            content = resolved.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
+            content = decode_editable(resolved.read_bytes())
+        except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 
         applied = 0
@@ -532,14 +532,17 @@ class FilesPlugin(WairuPlugin):
             if not isinstance(old, str) or not old:
                 errors.append(f"edit {i}: missing or empty 'old'")
                 continue
-            occurrences = content.count(old)
+            if not isinstance(new, str):
+                errors.append(f"edit {i}: replacement must be text")
+                continue
+            updated, occurrences = replace_unique_text(content, old, new)
             if occurrences == 0:
                 errors.append(f"edit {i}: old text not found")
                 continue
             if occurrences > 1:
                 errors.append(f"edit {i}: old text appears {occurrences} times (not unique)")
                 continue
-            content = content.replace(old, new, 1)
+            content = updated
             applied += 1
 
         if applied == 0:
@@ -550,7 +553,7 @@ class FilesPlugin(WairuPlugin):
                 "errors": errors,
             }
 
-        resolved.write_text(content, encoding="utf-8")
+        resolved.write_bytes(content.encode("utf-8"))
         result: dict[str, Any] = {
             "path": str(resolved),
             "applied": applied,

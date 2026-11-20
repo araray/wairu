@@ -24,6 +24,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from wairu.plugins.text_edits import decode_editable, replace_unique_text
+from wairu.plugins.workspace import resolve_workspace_path
+
 logger = logging.getLogger(__name__)
 
 #: Tool names whose executions mutate a single target file and support
@@ -56,7 +59,9 @@ class MutationPreview:
     error: Optional[str] = None
 
 
-def mutation_target_path(tool_name: str, arguments: dict[str, Any]) -> Optional[str]:
+def mutation_target_path(
+    tool_name: str, arguments: dict[str, Any], *, definition: Any = None
+) -> Optional[str]:
     """Resolved target path of a mutating file tool call, else ``None``.
 
     Args:
@@ -74,7 +79,11 @@ def mutation_target_path(tool_name: str, arguments: dict[str, Any]) -> Optional[
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
-        return str(Path(raw).expanduser().resolve())
+        if getattr(definition, "execution_target", None) == "remote":
+            return None
+        owner = getattr(getattr(definition, "handler", None), "__self__", None)
+        roots = getattr(owner, "allowed_dirs", [])
+        return str(resolve_workspace_path(raw, roots if isinstance(roots, list) else []))
     except (OSError, RuntimeError):
         return None
 
@@ -82,6 +91,8 @@ def mutation_target_path(tool_name: str, arguments: dict[str, Any]) -> Optional[
 def compute_mutation_preview(
     tool_name: str,
     arguments: dict[str, Any],
+    *,
+    definition: Any = None,
 ) -> Optional[MutationPreview]:
     """Compute the diff preview for a mutating file tool call.
 
@@ -94,7 +105,7 @@ def compute_mutation_preview(
         (possibly diff-less with ``error`` set), or ``None`` for any other
         tool.  Never raises.
     """
-    target = mutation_target_path(tool_name, arguments)
+    target = mutation_target_path(tool_name, arguments, definition=definition)
     if target is None:
         return None
 
@@ -119,8 +130,8 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
                 error="preview skipped: file larger than 2 MB",
             )
         try:
-            current = target.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
+            current = decode_editable(target.read_bytes())
+        except (OSError, ValueError) as e:
             return MutationPreview(path=str(target), error=f"could not read file: {e}")
 
     proposed, error = _propose_content(tool_name, arguments, current)
@@ -165,12 +176,12 @@ def _propose_content(
             return "", "old_string argument is not a string"
         if current is None:
             return "", "file does not exist (tool will fail)"
-        occurrences = current.count(old)
+        proposed, occurrences = replace_unique_text(current, old, new)
         if occurrences == 0:
             return "", "old_string not found in file (tool will fail)"
         if occurrences > 1:
             return "", f"old_string appears {occurrences} times (tool will fail)"
-        return current.replace(old, new, 1), None
+        return proposed, None
 
     if tool_name == "edit_file":
         edits = arguments.get("edits")
@@ -185,9 +196,12 @@ def _propose_content(
                 continue
             old = edit.get("old")
             new = edit.get("new", "")
-            if not isinstance(old, str) or not old or content.count(old) != 1:
+            if not isinstance(old, str) or not old or not isinstance(new, str):
                 continue  # the tool skips this edit too
-            content = content.replace(old, str(new), 1)
+            proposed, count = replace_unique_text(content, old, new)
+            if count != 1:
+                continue
+            content = proposed
             applied += 1
         if applied == 0:
             return "", "no edit applies cleanly (tool will fail)"

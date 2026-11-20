@@ -288,3 +288,32 @@ async def test_workspace_roots_apply_to_both_file_plugins(tmp_path):
     assert "error" in await files.grep("original", str(root), include="../*/*")
     assert (await files.glob("linked/*", str(root)))["matches"] == []
     assert (await shell.write_file(str(root / "ok"), "in scope"))["written"]
+
+
+@pytest.mark.parametrize("name", ["patch_file", "edit_file"])
+async def test_edit_and_preview_preserve_mixed_newlines_and_bom(initialized_plugin, tmp_path, name):
+    from wairu.sessions.mutation_preview import compute_mutation_preview
+
+    target = tmp_path / "mixed.txt"
+    target.write_bytes(b"\xef\xbb\xbftop\nold one\r\nold two\r\nlast")
+    target.chmod(0o750)
+    old, new = "old one\nold two", "new one\nnew two"
+    args = {"path": str(target)}
+    if name == "patch_file":
+        args.update(old_string=old, new_string=new)
+    else:
+        args["edits"] = [{"old": old, "new": new}]
+    preview = compute_mutation_preview(name, args)
+    assert preview.error is None and "+new one\r\n" in preview.diff
+    result = await getattr(initialized_plugin, name)(**args)
+    assert "error" not in result
+    assert target.read_bytes() == b"\xef\xbb\xbftop\nnew one\r\nnew two\r\nlast"
+    assert target.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.parametrize("original", [b"target\xffend", b"target\0end"])
+async def test_targeted_edit_refuses_lossy_bytes(initialized_plugin, tmp_path, original):
+    target = tmp_path / "binary"
+    target.write_bytes(original)
+    result = await initialized_plugin.patch_file(str(target), "target", "updated")
+    assert result["error"] and target.read_bytes() == original

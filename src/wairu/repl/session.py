@@ -1441,7 +1441,7 @@ class REPLSession:
             return ApprovalContext(
                 tool_name=str(tool_def.name),
                 risk_level=str(getattr(tool_def, "risk_level", "unknown")),
-                preview=compute_mutation_preview(str(tool_def.name), arguments),
+                preview=compute_mutation_preview(str(tool_def.name), arguments, definition=tool_def),
             )
         except Exception as e:
             logger.debug(f"Darwin approval context skipped: {e}")

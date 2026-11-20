@@ -1738,7 +1738,7 @@ class AutonomousSession:
         try:
             from wairu.sessions.mutation_preview import compute_mutation_preview
 
-            preview = compute_mutation_preview(str(tool_def.name), arguments)
+            preview = compute_mutation_preview(str(tool_def.name), arguments, definition=tool_def)
             if preview is not None and preview.diff:
                 pending["diff"] = preview.diff
                 pending["diff_path"] = preview.path

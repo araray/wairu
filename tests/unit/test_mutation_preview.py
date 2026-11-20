@@ -343,3 +343,32 @@ class TestApprovalContextDispatch:
         result = await d.run_turn("run", "SYS")
         assert result.tools_executed[0]["success"] is True
         assert result.pending_approvals == []
+
+
+async def test_workspace_policy_is_applied_before_preview_and_snapshot(tmp_path):
+    from wairu.plugins.builtin.shell import ShellPlugin
+    from wairu.sessions.undo import UndoManager
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "other"
+    outside.write_text("private file")
+    (root / "link").symlink_to(outside)
+    shell = ShellPlugin({"allowed_dirs": [str(root)]})
+    await shell.initialize()
+    args = {"path": str(root / "link"), "content": "change"}
+    llm = _FakeLLMCore(["", "done"], [_tool_call_raw("write_file", args), None])
+    undo = UndoManager(root)
+    undo.record = AsyncMock(side_effect=AssertionError("attempted out-of-scope snapshot"))
+    contexts = []
+
+    async def approve(tool, arguments, context):
+        contexts.append(context)
+        return True
+
+    dispatcher = ToolDispatcher(llm, "session", tools=shell.get_tools(), approval_callback=approve,
+                                undo_manager=undo)
+    await dispatcher.run_turn("change", "system")
+    assert len(contexts) == 1 and contexts[0].preview is None
+    undo.record.assert_not_called()
+    assert outside.read_text() == "private file"

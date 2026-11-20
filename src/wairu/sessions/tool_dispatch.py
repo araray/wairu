@@ -1426,7 +1426,9 @@ class ToolDispatcher:
                 continue
 
             if getattr(tool_def, "requires_approval", False):
-                context = await self._build_approval_context(tool_def, call["arguments"])
+                context = await self._build_approval_context(
+                    tool_def, call["arguments"], local=tool_source is None
+                )
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
                 approved = await self._request_approval(tool_def, call["arguments"], context)
@@ -1489,7 +1491,10 @@ class ToolDispatcher:
             # F3: snapshot the pre-image of mutating file tools so the
             # mutation can be reverted (/undo).  Best-effort — a failed
             # snapshot never blocks execution.
-            undo_snapshot = await self._record_undo_snapshot(call["name"], call["arguments"])
+            undo_snapshot = (
+                await self._record_undo_snapshot(tool_def, call["arguments"])
+                if tool_source is None else None
+            )
             if tool_source is None:
                 exec_result = await execute_tool(
                     tool_def,
@@ -1643,7 +1648,7 @@ class ToolDispatcher:
 
     async def _record_undo_snapshot(
         self,
-        tool_name: str,
+        tool_def: Any,
         arguments: dict[str, Any],
     ) -> Optional[Any]:
         """Snapshot the pre-image of a mutating file tool call (F3 /undo).
@@ -1654,7 +1659,8 @@ class ToolDispatcher:
         """
         if self._undo_manager is None:
             return None
-        target = mutation_target_path(tool_name, arguments)
+        tool_name = tool_def.name
+        target = mutation_target_path(tool_name, arguments, definition=tool_def)
         if target is None:
             return None
         try:
@@ -1667,6 +1673,8 @@ class ToolDispatcher:
         self,
         tool_def: Any,
         arguments: dict[str, Any],
+        *,
+        local: bool = True,
     ) -> ApprovalContext:
         """Assemble the :class:`ApprovalContext` for one gated tool call (F3).
 
@@ -1676,9 +1684,10 @@ class ToolDispatcher:
         """
         preview: Optional[MutationPreview] = None
         try:
-            preview = await asyncio.to_thread(
-                compute_mutation_preview, str(tool_def.name), arguments
-            )
+            if local:
+                preview = await asyncio.to_thread(
+                    compute_mutation_preview, str(tool_def.name), arguments, definition=tool_def
+                )
         except Exception as e:
             logger.debug("Approval preview failed for %s: %s", tool_def.name, e)
         return ApprovalContext(
