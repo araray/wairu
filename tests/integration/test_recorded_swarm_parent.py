@@ -232,6 +232,17 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         payload = json.loads(feedback[1][1])
         assert payload["batch_id"] == batch and [m["item"] for m in payload["members"]] == list(ITEMS)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if saved_replies:
+            from llmcore import LLMCore
+
+            from wairu.sessions.swarm_reads import read_counts
+
+            counts = read_counts(journal, str(workspace), batch)
+            assert set(counts) == {(member, 1) for member in (1, 2, 3)}
+            assert counts[1, 1] == {"confirmed": 1, "unconfirmed": 0}
+            supported = getattr(LLMCore, "supports_saved_buffered_tool_results", False) is True
+            for member in (2, 3):
+                assert counts[member, 1] == {"confirmed": int(supported), "unconfirmed": int(not supported)}
         if cut in {"partial-authorized", "partial-saved"}:
             kind = "attempt.owner_retry" if cut == "partial-authorized" else "attempt.reconciled"
             for worker in journal.streams(str(workspace), "swarm-turn"):
