@@ -290,7 +290,131 @@ async def test_required_feedback_preflight_respects_pool_and_distinguishes_prior
         assert route[-1].available_input_tokens < route[-1].required_input_tokens
 
 
-async def test_required_feedback_refuses_a_guarded_route_before_reserving(routes):
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize("mode", ["larger_route", "all_denied", "prior_sdk_send", "both_fit"])
+async def test_history_handoff_preserves_bound_history_across_sdk_routes(routes, monkeypatch, mode):
+    from contextlib import asynccontextmanager
+
+    from llmcore.api import LLMCore
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.models import ChatSession, Message
+    from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.routing import pools
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.trace import TraceRecorder, format_trace, inspect_trace
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    if "history_handoff" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore history handoffs")
+    from llmcore.context import HistoryHandoff, history_handoff_digest
+    from llmcore.exceptions import RequiredContextOverflow
+
+    config, sends = routes
+    with config.open("a") as stream:
+        stream.write(
+            '\n[routing]\nenabled=true\ndefault_pool="review"\n'
+            '[routing.pools.review]\nstrategy="priority"\n'
+            'targets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\n'
+        )
+    succeeds = mode in {"larger_route", "both_fit"}
+    windows = {
+        "deepseek-fixture": 4096 if mode in {"prior_sdk_send", "both_fit"} else 900,
+        "kimi-fixture": 1800 if succeeds else 900,
+    }
+
+    async def context_window(self, adapter, model):
+        return windows[model]
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", context_window)
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    monkeypatch.setattr(pools, "context_window", lambda target, **kwargs: None)
+    wire = {"id": "repeated", "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"}}
+    older = [
+        Message(role="user", content="private earlier request"),
+        Message(role="assistant", content="", tool_calls=[wire]),
+        Message(role="tool", content="private original result " * 700, tool_call_id="repeated"),
+    ]
+    stored = ChatSession(id="handoff-fixture", messages=[
+        Message(role="system", content="system authority"), *older,
+        Message(role="assistant", content="retained suffix"),
+    ])
+    active_result = Message(role="tool", content="required active result", tool_call_id="repeated")
+    extras = [Message(role="assistant", content="", tool_calls=[wire]), active_result] if succeeds else None
+    note = "private handoff text " + "verified " * 600
+    handoff = HistoryHandoff(tuple(m.id for m in older), history_handoff_digest(older), note)
+    slots = []
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, provider, model):
+            slots.append(model)
+            yield
+
+    backend = await _create_llmcore(config, None, None)
+    path = config.parent / "history-attempts.jsonl"
+    recorder = TraceRecorder(path, provider_attempts=True, trace_context=True)
+    try:
+        await backend._session_manager.save_session(stored)
+        baseline = await backend.get_session(stored.id)
+        with recorder.attempt(0, 0, 0):
+            options = {
+                "session_id": stored.id, "history_handoff": handoff, "request_schedule": Schedule(),
+                "extra_messages": extras, "required_tool_result_ids": (active_result.id,) if succeeds else (),
+                **recorder.provider_options(backend.chat_with_usage),
+            }
+            if succeeds:
+                query = "pressure-first" if mode == "both_fit" else "continue"
+                reply, usage = await backend.chat_with_usage(query, **options)
+                assert reply.startswith("Checked.") and usage.configured_instance == "kimi"
+            else:
+                with pytest.raises(RequiredContextOverflow) as caught:
+                    await backend.chat_with_usage("pressure-first", **options)
+                assert caught.value.source == "history_handoff"
+                assert caught.value.request_not_sent is (mode == "all_denied")
+        saved = await backend.get_session(stored.id)
+        assert saved.messages[:len(baseline.messages)] == baseline.messages
+        assert all(message.content != note for message in saved.messages)
+        if not succeeds:
+            assert saved == baseline
+    finally:
+        recorder.close(0 if succeeds else 1)
+        await backend.close()
+
+    expected_routes = {
+        "larger_route": ["kimi-fixture"], "all_denied": [],
+        "prior_sdk_send": ["deepseek-fixture"], "both_fit": ["deepseek-fixture", "kimi-fixture"],
+    }[mode]
+    assert [body["model"] for _, body in sends] == slots == expected_routes
+    for _, payload in sends:
+        messages = payload["messages"]
+        assert [(m["role"], m["content"]) for m in messages[:3]] == [
+            ("system", "system authority"), ("assistant", note), ("assistant", "retained suffix"),
+        ]
+        assert all("private original result" not in (m.get("content") or "") for m in messages)
+        if succeeds:
+            request, result = messages[-3:-1]
+            assert request["tool_calls"][0]["id"] == result["tool_call_id"] == "repeated"
+
+    report = inspect_trace(path)
+    attempts = report["provider_attempts"]
+    if not succeeds:
+        refused = [item for item in attempts if item.get("required_context_source") == "history_handoff"]
+        assert refused and all(item["phases"] == ["resolved", "finished"] for item in refused)
+        assert "History handoff preflight" in format_trace(report)
+    if sends:
+        prepared = [item["context"]["preparation"] for item in attempts if "context" in item]
+        assert len(prepared) == len(sends)
+        assert all(details["source_counts"]["compacted_history"] == 1 for details in prepared)
+        assert all(["history_handoff", "tool_exchange", 2] in details["changes"] for details in prepared)
+    portable = config.parent / "history-portable.jsonl"
+    export_shareable_trace(path, portable)
+    for capture in (path.read_text(), portable.read_text()):
+        assert all(value not in capture for value in (note, handoff.source_digest, *handoff.source_message_ids))
+
+
+@pytest.mark.parametrize("kind", ["feedback", "handoff"])
+async def test_required_feedback_refuses_a_guarded_route_before_reserving(routes, kind):
     from llmcore.api import LLMCore
     from llmcore.models import Message
 
@@ -312,10 +436,24 @@ async def test_required_feedback_refuses_a_guarded_route_before_reserving(routes
     guard = BudgetGuard(ledger, budget, "preflight-fixture", 25)
     backend = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     try:
-        with pytest.raises(RequiredFeedbackOverflow) as caught:
+        options = {"extra_messages": [request, large], "required_tool_result_ids": (large.id,)}
+        error_type = RequiredFeedbackOverflow
+        if kind == "handoff":
+            if "history_handoff" not in inspect.signature(LLMCore.chat).parameters:
+                pytest.skip("requires llmcore history handoffs")
+            from llmcore.context import HistoryHandoff, history_handoff_digest
+            from llmcore.exceptions import RequiredContextOverflow
+            from llmcore.models import ChatSession
+
+            old_message = Message(role="assistant", content="previous result")
+            await backend._session_manager.save_session(ChatSession(id="guarded-handoff", messages=[old_message]))
+            options = {"session_id": "guarded-handoff", "history_handoff": HistoryHandoff(
+                (old_message.id,), history_handoff_digest([old_message]), "x " * 30_000,
+            )}
+            error_type = RequiredContextOverflow
+        with pytest.raises(error_type) as caught:
             await backend.chat_with_usage(
-                "verify", target="deepseek:deepseek-fixture", extra_messages=[request, large],
-                required_tool_result_ids=(large.id,), spend_guard=guard, save_session=False,
+                "verify", target="deepseek:deepseek-fixture", spend_guard=guard, save_session=False, **options,
             )
         assert caught.value.request_not_sent
     finally:

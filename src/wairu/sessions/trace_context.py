@@ -25,6 +25,7 @@ _SOURCE_LABELS = {
     "system": "system instructions", "history": "conversation history", "tool_exchange": "native tool exchange",
     "staged": "staged context", "active_item": "active context item", "retrieval": "retrieved context",
     "query": "current user query", "retrieval_query": "query with retrieval",
+    "compacted_history": "saved history handoff",
 }
 _ACTION_LABELS = {
     "history_policy": "Excluded by history policy",
@@ -33,11 +34,13 @@ _ACTION_LABELS = {
     "item_clipped": "Clipped at item size limit",
     "orphan_result": "Removed orphan tool result",
     "request_repaired": "Repaired tool declaration",
+    "history_handoff": "Replaced by history handoff",
 }
 _HISTORY_SOURCES = frozenset({"history", "tool_exchange"})
 _ACTION_SOURCES = {
     "history_policy": _HISTORY_SOURCES,
     "history_budget": _HISTORY_SOURCES,
+    "history_handoff": _HISTORY_SOURCES,
     "item_clipped": {"staged", "active_item", "retrieval"},
 }
 

@@ -20,11 +20,12 @@ _ROUTE = ("provider", "configured_instance", "model", "requested_pool")
 _LABELS = (*_ROUTE, "reported_model")
 _COUNTS = ("messages", "tools", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "chunks")
 _PREFLIGHT = ("required_input_tokens", "available_input_tokens")
+_PREFLIGHT_SOURCE = "required_context_source"
 _NAMES = {
     "provider_request": "request_id", "provider_attempt": "attempt_id",
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
     **{name: name for name in (
-        "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS,
+        "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS, _PREFLIGHT_SOURCE,
         *_COUNTS, *_PREFLIGHT,
     )},
 }
@@ -103,6 +104,9 @@ def validate_provider_fields(row):
         or outcome != "failed" or status is not None or row.get("reservation_id") is not None
     ):
         raise ValueError("Invalid required feedback preflight")
+    source = row.get(_PREFLIGHT_SOURCE)
+    if source is not None and (source != "history_handoff" or required is None):
+        raise ValueError("Invalid required context source")
     return {key: row[key] for key in _NAMES if row.get(key) is not None}
 
 
@@ -162,7 +166,7 @@ class ProviderProjection:
             captured != "resolved" for captured in item["phases"][:-1]
         ):
             raise ValueError("Required feedback preflight followed adapter entry")
-        for key in (*_COUNTS, *_PREFLIGHT, "reported_model", "reservation_id", "status_code"):
+        for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code"):
             if key in event:
                 item[key] = event[key]
         if "context_manifest" in row:

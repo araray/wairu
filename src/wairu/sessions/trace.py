@@ -497,7 +497,8 @@ def format_trace(summary: dict) -> str:
         if details:
             lines.append("  " + " · ".join(details))
         if "required_input_tokens" in attempt:
-            lines.append(f"  Required feedback preflight · {attempt['required_input_tokens']} input tokens "
+            label = "History handoff" if attempt.get("required_context_source") == "history_handoff" else "Required feedback"
+            lines.append(f"  {label} preflight · {attempt['required_input_tokens']} input tokens "
                          f"required · {attempt['available_input_tokens']} available")
         if summary.get("context_comparison"):
             if manifest := attempt.get("context"):
