@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from wairu.sessions import trace
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_context import compare_contexts, format_context_diff, validate_manifest
 
@@ -160,3 +161,35 @@ def test_default_inspection_omits_fingerprints_and_rejects_unrequested_capture(t
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match="opted-in provider trace"):
         inspect_trace(path)
+
+
+def test_bounded_writer_keeps_base_evidence_when_handoff_preparation_is_too_large(tmp_path, monkeypatch):
+    path = tmp_path / "handoff.jsonl"
+    base = manifest(
+        [[position, "assistant", f"{position:032x}", None, None] for position in range(1, 33)],
+        [],
+        budget={"max_tokens_for_model": 4096},
+    )
+    extension = {
+        "source_counts": {"compacted_history": 1, "history": 31},
+        "positions": ["compacted_history", *("history" for _ in range(31))],
+        "changes": [["history_handoff", "history", 50]],
+    }
+    evidence = {**base, "preparation_v2": extension}
+    validate_manifest(evidence)
+    fields = {
+        "attempt": 1, "phase": "adapter_entered", "streaming": False, "provider_request": "a" * 32,
+        "provider_attempt": "b" * 32, "route_ordinal": 1, "observation_sequence": 1, "observed_ns": 1,
+        "dropped_before": 0,
+    }
+    base_bytes = len(json.dumps({**fields, "context_manifest": base}, separators=(",", ":")))
+    monkeypatch.setattr(trace, "_RECORD_LIMIT", base_bytes + 225)
+    writer = trace.TraceRecorder(path, provider_attempts=True, trace_context=True)
+    try:
+        assert writer._event("provider.observation", **fields, context_manifest=evidence)
+    finally:
+        writer.close(0)
+    _, observation, _ = [json.loads(line) for line in path.read_text().splitlines()]
+    assert observation["context_manifest"] == base
+    result = inspect_trace(path, include_context=True)
+    assert result["provider_attempts"][0]["context_manifest"] == base
