@@ -751,7 +751,8 @@ accepts the same command with the `/swarm` prefix. Use `/swarm activate REQUEST`
 in the original parent session, with the worker's original routes, readers
 and budget. A replacement coordinator can reopen that parent after the
 creator exits. To accept queued requests while AVUI is idle, opt in with
-`/swarm on --accept-wakes` and the same route and budget options.
+`/swarm on --accept-wakes` and the original route, budget and transport options.
+Use `--guarded-stream` when the parked reviewer used that transport.
 
 Once admitted, the receipt names the new batch. If its first request has an
 unknown outcome, inspect the receipt and use `/swarm resume NEW_BATCH --member 1
@@ -777,9 +778,11 @@ The worker discovers eligible parked reviewers with
 `wake_peer_worker`. The coordinator runs an independent activation while
 the sender can continue. A reopened parent can process its pending native
 wakes by reenrolling in the group with its original reader policy and the
-recipient's granted route. The original budget pinned by the grant pays for
-the wake. Use `wairu swarm wake-status REQUEST --parent PARENT` to inspect
-its disposition and provider attempts.
+recipient's granted route. The recipient keeps its original transport and
+budget. For a guarded sender, Wairu checks the settled sender charge when it
+queues the wake and again when it admits the recipient. Use
+`wairu swarm wake-status REQUEST --parent PARENT` to inspect its disposition
+and delivery attempts.
 
 Use `wairu swarm revoke-peer-wake GROUP GRANT --parent PARENT` to revoke
 the grant. The attached AVUI graph shows usage and accepts
@@ -978,8 +981,21 @@ with the sender's identity. Its budgeted reply confirms delivery.
 Revoking same-batch messaging withdraws the grant for the rest of that
 guarded batch, including resumed generations. A reopened sender can still
 recover the receipt for an observation already queued. Check both sides of
-the delivery with `wairu swarm status BATCH_ID`. Parked worker wakes use the
-buffered swarm profile.
+the delivery with `wairu swarm status BATCH_ID`.
+
+To activate a reviewer parked under guarded streaming, enable the same
+budget and route on the original parent. Then use `/swarm activate REQUEST`,
+or let idle AVUI accept matching requests with `--accept-wakes`.
+
+```text
+/swarm on --accept-wakes --budget BUDGET_ID --guarded-stream --route deepseek/deepseek-chat
+```
+
+The first request contains the ordered activation messages and the worker's
+sealed history. Their delivery is confirmed together when its saved reply
+and original charge agree. If the paid request lost its reply, inspect the
+receipt before allowing another request with `/swarm resume BATCH_ID --member 1
+--retry-unknown`.
 
 ### File revision checks
 

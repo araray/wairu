@@ -1389,12 +1389,12 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
         messages = payload["messages"]
         query = messages[-1]["content"]
         names = {entry["function"]["name"] for entry in payload.get("tools", [])}
-        assert "wake_peer_worker" not in names and "list_parked_peer_workers" not in names
         if query.endswith("Review recipient"):
             receiver_inflight.set()
             await release_receiver.wait()
             return tool("read_file_lines", {"path": "contract.txt"})
         if query.endswith("Review sender"):
+            assert {"wake_peer_worker", "list_parked_peer_workers"} <= names
             sender_inflight.set()
             await link_ready.wait()
             return tool("list_peer_workers", {})

@@ -278,7 +278,9 @@ class GuardedWorkerTurn(CodingReceipts):
             except ValueError as exc:
                 raise UnsettledTurn("budget_unconfirmed", "The peer call lacks a matching settled charge") from exc
 
-        return GuardedPeerInvocation(self._attempt_generations[spend["attempt"]], require_spend)
+        return GuardedPeerInvocation(
+            self._attempt_generations[spend["attempt"]], require_spend, {**spend, "budget": self.budget_id},
+        )
 
     def _input_checkpoint(self, step, binding):
         return {"guarded_turn": self.id, "step": step, **binding}

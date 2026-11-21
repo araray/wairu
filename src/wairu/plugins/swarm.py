@@ -24,7 +24,7 @@ from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_peer_groups import read_peer_group, revoke_peer_group
-from wairu.sessions.swarm_peer_wakes import next_peer_wake, revoke_peer_wake
+from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
@@ -737,14 +737,14 @@ class LocalSwarm:
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
                 group = self.peer_group
                 guarded_peers = bool(guarded and (peers or group))
-                native_wakes = bool(group) and not guarded
+                wake_tools = (GUARDED_WAKE_TOOLS if guarded else BUFFERED_WAKE_TOOLS) if group else None
                 if group and not steering:
                     raise ValueError("Peer group requires native steering")
                 if _wake_request and not steering:
                     raise ValueError("Worker wakes require native steering support")
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
-                    wake=bool(_wake_request), native_wakes=native_wakes,
+                    wake=bool(_wake_request), native_wakes=bool(wake_tools),
                 ) if steering else None
                 await receipt.record(
                     "open",
@@ -764,7 +764,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
-                        **({"peer_wake_tools": 1} if native_wakes else {}),
+                        **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
@@ -947,11 +947,11 @@ class LocalSwarm:
                     raise ValueError("Resume this batch with its original /swarm on --peer-group ID")
                 inboxes = None
                 wake = manifest.get("wake_request")
-                native_wakes = manifest.get("peer_wake_tools") == 1
+                wake_tools = manifest.get("peer_wake_tools")
                 if steering:
                     inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
                                                   manifest.get("fork"), budget_id, peers, group,
-                                                  wake=bool(wake), native_wakes=native_wakes)
+                                                  wake=bool(wake), native_wakes=bool(wake_tools))
                     if not guarded:
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
@@ -965,7 +965,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
-                        **({"peer_wake_tools": 1} if native_wakes else {}),
+                        **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
@@ -1029,7 +1029,7 @@ class LocalSwarm:
         return rows[0] if rows else None
 
     def start_peer_wakes(self) -> None:
-        if not self.enabled or not self.peer_group or self.guarded_streams:
+        if not self.enabled or not self.peer_group:
             return
         if self._wake_parent:
             self._wake_parent.start_peer_wakes()
@@ -1065,6 +1065,7 @@ class LocalSwarm:
                 coordinator.set_enabled(
                     True, allow_fork=self.allow_fork, peer_group=group,
                     budget_id=request["budget"], routes=list(self.route_grants),
+                    guarded_streams=request["transport"] == GUARDED_WORKER_TRANSPORT,
                 )
                 await coordinator.accept_wake(request["id"])
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -1087,6 +1088,8 @@ class LocalSwarm:
         if request.get("worker_transport") != transport:
             option = "with --guarded-stream" if request.get("worker_transport") else "in the buffered profile"
             return {"ok": False, "error": f"Enable the wake coordinator {option}", "wake": request}
+        if request.get("budget_id") != self.budget_id:
+            return {"ok": False, "error": "Enable the wake coordinator with the original spending budget", "wake": request}
         result = await self.run(
             "Wake parked reviewer",
             resume_agent_ids={request["worker_id"]: (
@@ -1222,7 +1225,7 @@ class LocalSwarm:
         state = "failed"
         self._active_batch = (receipt, budget_id)
         self._active_peers = bool(inboxes and inboxes[0].peers and inboxes[0].peers.grant)
-        if self._wake_parent is None and not stream_origins:
+        if self._wake_parent is None:
             self.start_peer_wakes()
 
         async def member_event(position, result):

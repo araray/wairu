@@ -10,7 +10,7 @@ from wairu.sessions.swarm_continuations import claim_sources, continuation_recor
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
-from wairu.sessions.swarm_peer_wakes import require_wake_tools_on_resume
+from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, require_wake_tools_on_resume
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import admit_retry, select_retry_members
@@ -42,7 +42,6 @@ class SwarmReceipts(JournalWriter):
                 body["worker_transport"] != GUARDED_WORKER_TRANSPORT or not body.get("budget_id")
                 or body.get("route_schedule") != 1 or body.get("member_control") != 1
                 or not routes or any(route is None or route.instance is None for route in routes)
-                or "peer_wake_tools" in body
             ):
                 raise ValueError("Invalid scheduled guarded worker manifest")
             if "guarded_inputs" in body and (
@@ -54,6 +53,7 @@ class SwarmReceipts(JournalWriter):
                 raise ValueError("Guarded worker steering requires an input binding")
             _guarded_peer_protocol(body)
             _guarded_wake_protocol(body)
+            _wake_tool_protocol(body)
         if kind == "batch.opened" and continuation_records(body):
             claim = partial(
                 claim_sources,
@@ -76,8 +76,6 @@ class SwarmReceipts(JournalWriter):
                     raise ValueError("A peer group requires native steering")
                 bind_peer_group(db, self.workspace, self.parent, body["peer_group"])
             if kind == "batch.opened" and "peer_wake_tools" in body:
-                if not body.get("peer_group") or body["peer_wake_tools"] != 1:
-                    raise ValueError("Native wake tools require a bound peer group")
                 require_wake_tools_on_resume(db)
             if kind == "batch.opened" and body.get("steering") == 1:
                 enable_inbox(db)
@@ -108,7 +106,7 @@ class SwarmReceipts(JournalWriter):
                 if len(sources) != 1 or len(body["items"]) != 1 or body.get("steering") != 1:
                     raise ValueError("A wake requires one verified continuation with a native inbox")
                 admit_wake(
-                    db, self.workspace, self.parent, self.id, body["wake_request"],
+                    db, self.journal, self.workspace, self.parent, self.id, body["wake_request"],
                     sources[0], body.get("budget_id"),
                     transport=body.get("worker_transport"),
                 )
@@ -162,6 +160,14 @@ def _guarded_wake_protocol(body: dict[str, Any]) -> int | None:
     return marker
 
 
+def _wake_tool_protocol(body: dict[str, Any]) -> int | None:
+    mode = body.get("peer_wake_tools")
+    expected = GUARDED_WAKE_TOOLS if body.get("worker_transport") else BUFFERED_WAKE_TOOLS
+    if mode is not None and (mode != expected or not body.get("peer_group")):
+        raise ValueError("Native wake tools require the admitted transport and a bound peer group")
+    return mode
+
+
 def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str, Any]:
     """Project persisted evidence. A started member can still have an unknown outcome."""
     events = list(journal.replay(workspace, "swarm", batch))
@@ -172,6 +178,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     guarded_inputs = opened.get("guarded_inputs")
     guarded_peers = _guarded_peer_protocol(opened)
     guarded_wake = _guarded_wake_protocol(opened)
+    native_wakes = _wake_tool_protocol(opened)
     if transport is not None and transport != GUARDED_WORKER_TRANSPORT:
         raise ValueError("Unsupported swarm worker transport")
     if guarded_inputs is not None and (guarded_inputs != GUARDED_WORKER_INPUTS or not transport):
@@ -213,6 +220,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                 body.get("worker_transport") != transport or body.get("guarded_inputs") != guarded_inputs
                 or body.get("guarded_peer_effects") != guarded_peers
                 or body.get("guarded_wake_inputs") != guarded_wake
+                or body.get("peer_wake_tools") != native_wakes
             ):
                 raise ValueError("The resumed batch changed its worker protocol")
             state = "open"

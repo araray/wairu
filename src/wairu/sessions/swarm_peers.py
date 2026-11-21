@@ -25,6 +25,7 @@ class GuardedPeerInvocation:
 
     generation: int
     require_spend: Callable
+    spend: dict
 
 
 def peer_grant(members):
@@ -167,6 +168,8 @@ class PeerMessenger:
         tools = [self.tool] if self.grant else []
         if self.group:
             tools.extend((self.discover_tool, self.cross_tool))
+            if self.on_wake:
+                tools.extend((self.parked_tool, self.wake_tool))
         return tools
 
     async def execute(self, tool_name, arguments):
@@ -184,7 +187,7 @@ class PeerMessenger:
         elif tool_name in {self.discover_tool.name, self.cross_tool.name, self.parked_tool.name, self.wake_tool.name}:
             if not self.group or not expected_request_id:
                 raise ValueError("Cross-batch peers require a bound group and native request")
-            if tool_name in {self.parked_tool.name, self.wake_tool.name} and (guarded or not self.on_wake):
+            if tool_name in {self.parked_tool.name, self.wake_tool.name} and not self.on_wake:
                 raise ValueError("This batch lacks native wake authority")
             if discovery:
                 if arguments:
@@ -228,6 +231,7 @@ class PeerMessenger:
             receipt = await asyncio.to_thread(
                 queue_peer_wake, self.inbox, self.group, self.worker_id,
                 request.id, wire_id, arguments, self.group_enabled,
+                **({"guarded": guarded} if guarded else {}),
             )
             self.last_receipt = f"wake request {receipt['id']}"
             self.on_wake()

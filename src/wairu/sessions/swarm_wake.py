@@ -167,9 +167,10 @@ def read_wake(journal, workspace, parent, request):
     with journal.transaction() as db:
         record = _find(db, workspace, parent, request)
         receipt = {**_receipt(record), **actor_receipt(db, record["sequence"])}
-        transport = _source_manifest(db, record["source"]).get("worker_transport")
-        if transport:
-            receipt["worker_transport"] = transport
+        source = _source_manifest(db, record["source"])
+        for field in ("worker_transport", "budget_id"):
+            if field in source:
+                receipt[field] = source[field]
     if receipt["destination"]:
         roster = read_swarm(journal, workspace, receipt["destination"])
         delivery = next(
@@ -217,7 +218,7 @@ def _source_manifest(db, batch):
     return json.loads(row["body"])
 
 
-def admit_wake(db, workspace, parent, destination, request, source, budget, *, transport):
+def admit_wake(db, journal, workspace, parent, destination, request, source, budget, *, transport):
     from wairu.sessions.swarm_peer_wakes import (
         activation_cohort,
         record_native_delivery,
@@ -243,7 +244,7 @@ def admit_wake(db, workspace, parent, destination, request, source, budget, *, t
            AND generation=? AND seal=? AND destination IS NULL ORDER BY sequence""",
         (workspace, parent, *observed),
     ).fetchall()
-    for message, actor in activation_cohort(db, pending, row["sequence"], budget):
+    for message, actor in activation_cohort(db, journal, pending, row["sequence"], budget):
         inbox_id = "wake:" + contract_digest({"id": message["id"]})
         inbox = db.execute(
             "INSERT INTO swarm_messages(batch,member,origin,message_id,text) VALUES(?,1,1,?,?)",

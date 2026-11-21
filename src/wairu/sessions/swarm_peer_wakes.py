@@ -7,6 +7,7 @@ import time
 from uuid import UUID, uuid4
 
 from wairu.sessions.journal import JournalConflict, UninitializedJournal, contract_digest
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_peer_groups import (
     PENDING_LIMIT,
     SENDER_LIMIT,
@@ -23,10 +24,13 @@ from wairu.sessions.swarm_wake import (
     _queue,
     _receipt,
     _settled,
+    _source_manifest,
     validate_wake_address,
 )
 
 WAKE_PEER_TOOL = "wake_peer_worker"
+BUFFERED_WAKE_TOOLS = 1
+GUARDED_WAKE_TOOLS = 2
 
 
 def _exists(db):
@@ -75,6 +79,11 @@ def require_wake_tools_on_resume(db):
         AND EXISTS(SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.kind='batch.opened'
                    AND json_extract(e.body,'$.peer_wake_tools')=1)
         BEGIN SELECT RAISE(ABORT,'This batch requires its original native wake tools'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_wake_tools BEFORE INSERT ON events
+        WHEN NEW.kind='batch.resumed' AND coalesce(json_extract(NEW.body,'$.peer_wake_tools'),0)!=2
+        AND EXISTS(SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.kind='batch.opened'
+                   AND json_extract(e.body,'$.peer_wake_tools')=2)
+        BEGIN SELECT RAISE(ABORT,'This batch requires its original guarded wake tools'); END""")
 
 
 def next_peer_wake(journal, workspace, parent, group):
@@ -83,13 +92,13 @@ def next_peer_wake(journal, workspace, parent, group):
             if not _exists(db):
                 return None
             row = db.execute(
-                """SELECT w.id,g.budget FROM swarm_wakes w JOIN swarm_peer_wakes p ON p.wake=w.sequence
+                """SELECT w.id,g.budget,w.source FROM swarm_wakes w JOIN swarm_peer_wakes p ON p.wake=w.sequence
                    JOIN swarm_peer_wake_grants g ON g.id=p.grant_id
                    WHERE w.workspace=? AND w.parent=? AND g.group_id=? AND w.destination IS NULL AND w.detail IS NULL
                    ORDER BY w.sequence LIMIT 1""",
                 (workspace, parent, group),
             ).fetchone()
-            return dict(row) if row else None
+            return {**row, "transport": _source_manifest(db, row["source"]).get("worker_transport")} if row else None
     except (FileNotFoundError, UninitializedJournal):
         return None
 
@@ -214,9 +223,13 @@ def _sender_grants(db, group, worker):
     )
 
 
-def discover_parked_peers(source, group, worker):
+def discover_parked_peers(source, group, worker, *, guarded=None):
     with source.journal.transaction() as db:
         db.execute("BEGIN")
+        if guarded:
+            guarded.require_spend(db)
+            if guarded.generation != source.generation:
+                raise ValueError("Discover parked peers in the current generation")
         _group(db, source.workspace, source.parent, group, active=True)
         _sender_head(db, source, group, worker)
         targets = []
@@ -280,21 +293,29 @@ def pending_wakes_from(db, workspace, parent, batch):
     }) for row in rows]
 
 
-def queue_peer_wake(source, group, worker, request, wire_id, arguments, enabled):
+def _queued_receipt(wake, actor):
+    return {
+        **_receipt(wake), **_provenance(actor), "state": "queued",
+        "destination": None, "message_sequence": None, "detail": None,
+    }
+
+
+def queue_peer_wake(source, group, worker, request, wire_id, arguments, enabled, *, guarded=None):
     recipient, target, generation, text = (
         arguments[key] for key in ("worker", "target", "generation", "text")
     )
     validate_wake_address(recipient, target, generation, text)
     identity = contract_digest({
         "tool": WAKE_PEER_TOOL, "group": group, "worker": worker, "batch": source.batch,
-        "member": source.member, "generation": source.generation, "request": request, "call": wire_id,
+        "member": source.member, "generation": guarded.generation if guarded else source.generation,
+        "request": request, "call": wire_id,
     })
     digest = contract_digest(arguments)
     with source.journal.transaction(write=True) as db:
-        _group(db, source.workspace, source.parent, group, active=True)
-        if not enabled():
-            raise ValueError("Peer group is inactive in this coordinator")
-        _sender_head(db, source, group, worker)
+        if guarded:
+            guarded.require_spend(db)
+        else:
+            _require_live_sender(db, source, group, worker, enabled)
         if not _exists(db):
             raise ValueError("Recipient is outside the directed wake grant")
         prior = db.execute(
@@ -303,10 +324,16 @@ def queue_peer_wake(source, group, worker, request, wire_id, arguments, enabled)
         ).fetchone()
         if prior:
             actor = _actor(db, prior["sequence"])
-            _check_grant(db, source.workspace, source.parent, actor, time.time(), require_capacity=False)
             if actor["digest"] != digest:
                 raise JournalConflict("Conflicting replay of a native wake invocation")
+            if guarded:
+                return _queued_receipt(prior, actor)
+            _check_grant(db, source.workspace, source.parent, actor, time.time(), require_capacity=False)
             return {**_receipt(prior), **_provenance(actor)}
+        if guarded:
+            if guarded.generation != source.generation:
+                raise ValueError("The wake proposal belongs to an earlier generation")
+            _require_live_sender(db, source, group, worker, enabled)
         grant = next((g for g in _sender_grants(db, group, worker) if g["recipient"] == recipient), None)
         if grant is None:
             raise ValueError("Recipient is outside the directed wake grant")
@@ -332,10 +359,37 @@ def queue_peer_wake(source, group, worker, request, wire_id, arguments, enabled)
                (wake,grant_id,invocation,digest,sender_batch,sender_member,sender_generation) VALUES(?,?,?,?,?,?,?)""",
             (wake["sequence"], grant["id"], identity, digest, source.batch, source.member, source.generation),
         )
-        return {**_receipt(wake), **_provenance(_actor(db, wake["sequence"]))}
+        actor = _actor(db, wake["sequence"])
+        if guarded:
+            db.execute("""CREATE TABLE IF NOT EXISTS swarm_guarded_peer_wakes (
+                wake INTEGER PRIMARY KEY REFERENCES swarm_peer_wakes(wake),
+                spend TEXT NOT NULL)""")
+            db.execute(
+                "INSERT INTO swarm_guarded_peer_wakes VALUES(?,?)",
+                (wake["sequence"], json.dumps(guarded.spend)),
+            )
+            return _queued_receipt(wake, actor)
+        return {**_receipt(wake), **_provenance(actor)}
 
 
-def _check_pending_sender(db, wake, actor, budget, now):
+def _require_live_sender(db, source, group, worker, enabled):
+    _group(db, source.workspace, source.parent, group, active=True)
+    if not enabled():
+        raise ValueError("Peer group is inactive in this coordinator")
+    _sender_head(db, source, group, worker)
+
+
+def _guarded_wake_spend(db, sequence):
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_guarded_peer_wakes'"
+    ).fetchone():
+        row = db.execute("SELECT spend FROM swarm_guarded_peer_wakes WHERE wake=?", (sequence,)).fetchone()
+        if row is not None:
+            return json.loads(row["spend"])
+    return None
+
+
+def _check_pending_sender(db, journal, wake, actor, budget, now):
     from wairu.sessions.swarm_inbox import _stopped
 
     workspace, parent = wake["workspace"], wake["parent"]
@@ -347,7 +401,20 @@ def _check_pending_sender(db, wake, actor, budget, now):
     if (batch, member) != (actor["sender_batch"], actor["sender_member"]):
         raise ValueError("The native wake sender moved after queueing")
     admission = json.loads(_member_admission(db, batch, member)["body"])
-    if admission["generation"] != generation or _stopped(db, batch, member, generation):
+    if _stopped(db, batch, member, admission["generation"]):
+        raise ValueError("The native wake sender's admitted attempt changed or stopped")
+    source_manifest = _source_manifest(db, batch)
+    if source_manifest.get("peer_wake_tools") == GUARDED_WAKE_TOOLS:
+        spend = _guarded_wake_spend(db, wake["sequence"])
+        if not spend or spend["budget"] != source_manifest["budget_id"] or admission["generation"] < generation:
+            raise ValueError("The guarded wake sender has no matching spending proof")
+        owner = f"swarm/{batch}/generation/{generation}/member/{member}"
+        usage = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
+        BudgetLedger(journal, workspace).check_settled(
+            db, spend["budget"], owner, spend["attempt"], spend["model"], usage,
+        )
+        return
+    if admission["generation"] != generation:
         raise ValueError("The native wake sender's admitted attempt changed or stopped")
     result = db.execute(
         "SELECT body FROM events WHERE stream=? AND command=? AND kind='member.result'",
@@ -357,14 +424,14 @@ def _check_pending_sender(db, wake, actor, budget, now):
         raise ValueError("The native wake sender did not finish normally")
 
 
-def activation_cohort(db, pending, selected, budget):
+def activation_cohort(db, journal, pending, selected, budget):
     now = time.time()
     eligible = []
     for wake in pending:
         actor = _actor(db, wake["sequence"])
         if actor is not None:
             try:
-                _check_pending_sender(db, wake, actor, budget, now)
+                _check_pending_sender(db, journal, wake, actor, budget, now)
             except ValueError as exc:
                 if wake["sequence"] == selected:
                     raise
