@@ -3,15 +3,19 @@
 import asyncio
 import multiprocessing
 import os
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.subagents import SubagentsPlugin
 from wairu.plugins.swarm import LocalSwarm
 from wairu.repl.commands import REPLCommandHandler
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
@@ -46,6 +50,99 @@ def start_coordinator(root, started):
         await swarm.run("review", "Review {{item}}", ["alpha", "beta", "gamma"])
 
     asyncio.run(run())
+
+
+def retry_coordinator(root, phase, request_id, interrupted):
+    async def run():
+        os.chdir(root)
+        swarm = await make_swarm(root, started=interrupted if phase == "after" else None)
+        if phase == "before":
+            # Keep the process alive with the lease until the caller kills it.
+            def hold_scope():
+                pause_marker = multiprocessing.Event()
+                interrupted.set()
+                pause_marker.wait()
+
+            swarm.plugin.review_scope = hold_scope
+        await swarm.accept_retry(request_id)
+
+    asyncio.run(run())
+
+
+async def test_retry_handoff_survives_death_on_both_sides_of_admission(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    context = multiprocessing.get_context("spawn")
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    interrupted = context.Event()
+    process = context.Process(target=start_coordinator, args=(tmp_path, interrupted))
+    process.start()
+    try:
+        assert await asyncio.to_thread(interrupted.wait, 30)
+        batch = journal.streams(workspace, "swarm")[0]["id"]
+        roster = read_swarm(journal, workspace, batch)
+        with pytest.raises(CoordinatorBusy):
+            request_retry(journal, workspace, "parent", batch, 1, roster["through_seq"],
+                          [3], False, uuid.uuid4().hex)
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(10)
+
+    def request(position, *, unknown=False, parent="parent", cursor=None, identifier=None):
+        return request_retry(
+            journal, workspace, parent, batch, roster["generation"],
+            roster["through_seq"] if cursor is None else cursor,
+            [position], unknown, uuid.uuid4().hex if identifier is None else identifier,
+        )
+
+    with pytest.raises(JournalConflict, match="Stale"):
+        request(3, cursor=1)
+    with pytest.raises(ValueError, match="different parent"):
+        request(3, parent="other")
+    with pytest.raises(ValueError, match="Ineligible"):
+        request(2)
+    def request_concurrently():
+        try:
+            return request(3)
+        except (CoordinatorBusy, JournalConflict):
+            return None
+
+    outcomes = await asyncio.gather(*(asyncio.to_thread(request_concurrently) for _ in range(2)))
+    [queued] = [receipt for receipt in outcomes if receipt]
+    assert request(3, identifier=queued["id"]) == queued
+    with pytest.raises(JournalConflict, match="already has a queued"):
+        request(2, unknown=True)
+    with pytest.raises(JournalConflict, match="different meaning"):
+        request(2, unknown=True, identifier=queued["id"])
+
+    async def kill_owner(phase, identifier):
+        cut = context.Event()
+        owner = context.Process(target=retry_coordinator, args=(tmp_path, phase, identifier, cut))
+        owner.start()
+        try:
+            assert await asyncio.to_thread(cut.wait, 30)
+        finally:
+            if owner.is_alive():
+                owner.kill()
+            owner.join(10)
+
+    await kill_owner("before", queued["id"])
+    assert read_retry(journal, workspace, "parent", queued["id"])["state"] == "queued"
+    parent = await make_swarm(tmp_path)
+    accepted = await parent.accept_retry(queued["id"])
+    assert accepted["request"]["admitted_generation"] == 2
+    assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "gamma"]
+
+    roster = read_swarm(journal, workspace, batch)
+    unknown = request(2, unknown=True)
+    await kill_owner("after", unknown["id"])
+    prior = read_retry(journal, workspace, "parent", unknown["id"])
+    assert prior["state"] == "admitted" and prior["admitted_generation"] == 3
+    assert (await parent.accept_retry(unknown["id"]))["request"] == prior
+    roster = read_swarm(journal, workspace, batch)
+    assert [m["state"] for m in roster["members"]] == ["completed", "started", "completed"]
+    assert [m.get("generation", 1) for m in roster["members"]] == [1, 3, 2]
+    assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "gamma", "beta"]
 
 
 async def test_recover_queued_then_explicitly_retry_unknown_after_process_death(
@@ -260,6 +357,12 @@ async def test_old_generation_stop_committed_during_resume_fences_first_send(tmp
 async def test_selected_retry_is_atomic_generation_fenced_and_preserves_skipped_work(
     tmp_path, monkeypatch
 ):
+    import json
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands import swarm as swarm_cli
+    from wairu.cli.main import app
     from wairu.sessions.swarm_receipts import SwarmReceipts
     from wairu.subagents import SubagentResult
 
@@ -299,8 +402,20 @@ async def test_selected_retry_is_atomic_generation_fenced_and_preserves_skipped_
         await commands.handle(f"/swarm resume {receipt.id} {args}")
         assert read_swarm(swarm.journal, str(tmp_path), receipt.id)["generation"] == 1
         assert not (tmp_path / "invocations").exists()
+    reviewed = read_swarm(swarm.journal, str(tmp_path), receipt.id)
+    monkeypatch.setattr(swarm_cli, "default_journal", lambda: swarm.journal)
+    cli = CliRunner().invoke(app, [
+        "swarm", "request-retry", receipt.id, "--parent", "parent", "--generation", "1",
+        "--at", str(reviewed["through_seq"]), "--member", "2",
+    ])
+    assert cli.exit_code == 0, cli.output
+    queued = json.loads(cli.stdout)
+    assert queued["state"] == "queued" and queued["members"] == [2]
     await commands.handle(f"/swarm resume {receipt.id} --member 4 --generation 1 --member 2")
     roster = read_swarm(swarm.journal, str(tmp_path), receipt.id)
+    assert read_retry(swarm.journal, str(tmp_path), "parent", queued["id"])["state"] == "superseded"
+    status = CliRunner().invoke(app, ["swarm", "retry-status", queued["id"], "--parent", "parent"])
+    assert status.exit_code == 0 and json.loads(status.stdout)["state"] == "superseded"
     assert roster["state"] == "partial" and roster["generation"] == 2
     assert [m["state"] for m in roster["members"]] == [
         "completed",

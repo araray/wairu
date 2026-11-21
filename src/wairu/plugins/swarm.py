@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
-from wairu.sessions.journal import SessionJournal, contract_digest, default_journal
+from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_continuations import continuation_records, current_member, member_ref
 from wairu.sessions.swarm_control import member_stops, request_member_stop
@@ -24,6 +24,13 @@ from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.swarm_retry import (
+    decline_retry,
+    needs_replay_authority,
+    next_retry,
+    read_retry,
+    select_retry_members,
+)
 from wairu.sessions.swarm_roles import (
     bind_worker, check_readers, freeze_readers, freeze_roles, manifest_roles, public_role, reader_catalog, role_packet, worker_info,
 )
@@ -109,6 +116,7 @@ class LocalSwarm:
         self._enabled_for: str | None = None
         self.allow_fork = False
         self.allow_peers = False
+        self.accept_attached_retries = False
         self._active_peers = False
         self.route_grants: tuple[str, ...] = ()
         self.budget_id: str | None = None
@@ -154,6 +162,7 @@ class LocalSwarm:
         *,
         allow_fork: bool = False,
         allow_peers: bool = False,
+        accept_attached_retries: bool = False,
         budget_id: str | None = None,
         routes: list[str] | None = None,
         roles: list[str] | None = None,
@@ -172,6 +181,7 @@ class LocalSwarm:
             receipt, _ = self._active_batch
             revoke_peers(self.journal, receipt.workspace, receipt.parent, receipt.id, receipt.generation)
         self.allow_peers = enabled and allow_peers
+        self.accept_attached_retries = enabled and accept_attached_retries
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
         self.budget_id = budget_id if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
@@ -679,6 +689,7 @@ class LocalSwarm:
         retry_unknown: bool = False,
         members: list[int] | None = None,
         generation: int | None = None,
+        retry_request: dict | None = None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
@@ -704,6 +715,8 @@ class LocalSwarm:
                     raise ValueError(
                         f"Stale generation {generation}. This swarm is on generation {roster['generation']}"
                     )
+                if retry_request is not None and retry_request["reviewed_at"] != roster["through_seq"]:
+                    raise ValueError("The reviewed roster has changed")
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
                 if manifest["version"] == 4:
                     scoped = freeze_readers(scoped)
@@ -729,47 +742,7 @@ class LocalSwarm:
                 steering = manifest.get("steering")
                 if steering is not None and (steering != 1 or not self._can_steer()):
                     raise ValueError("This batch requires compatible worker steering support")
-                eligible = {"failed", "queued"} | ({"started"} if retry_unknown else set())
-                def needs_replay_authority(member):
-                    # A failed sender may have already influenced another reviewer.
-                    if member.get("sent_messages"):
-                        return True
-                    # Retry restores the latest checkpoint. Older messages in its prefix
-                    # will not be dispatched again.
-                    latest = max(
-                        (msg for msg in member.get("messages", []) if msg["attempts"]),
-                        key=lambda msg: (msg["attempts"][-1]["generation"], msg["sequence"]),
-                        default=None,
-                    )
-                    return latest is not None and any(
-                        attempt["state"] != "budget_denied" for attempt in latest["attempts"]
-                    )
-
-                selected = [
-                    m
-                    for m in roster["members"]
-                    if m["state"] in eligible and not m.get("continued_as")
-                    and (retry_unknown or not needs_replay_authority(m))
-                ]
-                if members is not None:
-                    if (
-                        not isinstance(members, list)
-                        or not members
-                        or any(type(n) is not int or n < 1 for n in members)
-                        or len(set(members)) != len(members)
-                    ):
-                        raise ValueError("Select each positive member ordinal at most once")
-                    requested = set(members)
-                    ineligible = requested.difference(m["ordinal"] for m in selected)
-                    if ineligible:
-                        raise ValueError(
-                            f"Ineligible swarm members: {sorted(ineligible)}. Inspect the roster before retrying."
-                        )
-                    selected = [m for m in selected if m["ordinal"] in requested]
-                if not selected:
-                    raise ValueError(
-                        "No eligible members. Inspect the roster for unconfirmed attempts."
-                    )
+                selected = select_retry_members(roster, members, retry_unknown)
                 prior_stops = any(
                     m["state"] in {"stop_requested", "stop_unconfirmed", "cancelled"}
                     for m in roster["members"]
@@ -783,7 +756,7 @@ class LocalSwarm:
                     and m["state"] in {"started", "queued", "failed"}
                 ]
                 has_unknown = any(
-                    m["state"] == "started" or needs_replay_authority(m)
+                    needs_replay_authority(m)
                     for m in pending
                 )
                 archived = manifest_roles(manifest)
@@ -852,7 +825,9 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"member_control": 1} if controls else {}),
+                        **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },
+                    **({"retry_request": retry_request} if retry_request else {}),
                 )
                 return await self._launch(
                     receipt,
@@ -880,10 +855,39 @@ class LocalSwarm:
                     schedule=schedule == 1,
                     budget_id=budget_id,
                 )
+        except CoordinatorBusy as exc:
+            return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
         except (ValueError, OSError, sqlite3.IntegrityError) as exc:
             return {"ok": False, "error": str(exc)}
         finally:
             self._running = False
+
+    async def queued_retry(self):
+        return await asyncio.to_thread(
+            next_retry, self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
+        )
+
+    async def accept_retry(self, request_id):
+        if reason := self._unavailable():
+            return {"ok": False, "error": reason}
+        workspace = str(Path.cwd().resolve())
+        parent = self.dispatcher.session_id
+        request = await asyncio.to_thread(read_retry, self.journal, workspace, parent, request_id)
+        if request["state"] != "queued":
+            return {"ok": True, "request": request}
+        result = await self.resume(
+            request["batch"], generation=request["generation"], members=request["members"],
+            retry_unknown=request["retry_unknown"], retry_request=request,
+        )
+        if "error" in result and not result.get("retry_pending"):
+            await asyncio.to_thread(decline_retry, self.journal, request, result["error"])
+        disposition = await asyncio.to_thread(
+            read_retry, self.journal, workspace, parent, request_id,
+        )
+        if "generation" not in result and disposition["state"] in {"admitted", "superseded"}:
+            return {"ok": True, "request": disposition}
+        result["request"] = disposition
+        return result
 
     def _can_stop_members(self) -> bool:
         return "requested_stops" in inspect.signature(self.plugin.review_items).parameters

@@ -11,6 +11,7 @@ from wairu.sessions.swarm_control import member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
+from wairu.sessions.swarm_retry import admit_retry, select_retry_members
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -24,7 +25,9 @@ class SwarmReceipts(JournalWriter):
         super().__init__(journal, workspace, parent, "swarm", batch)
         self.generation = 1
 
-    async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
+    async def record(
+        self, command: str, kind: str, body: dict[str, Any], *, retry_request=None,
+    ) -> None:
         claim = None
         if kind == "batch.opened":
             manifest_roles(body)
@@ -47,12 +50,21 @@ class SwarmReceipts(JournalWriter):
                     enable_peers(db)
             if claim:
                 claim(db)
+            if kind == "batch.resumed":
+                if retry_request is not None:
+                    current = read_swarm(self.journal, self.workspace, self.id)
+                    select_retry_members(current, body["ordinals"], body["retry_unknown"])
+                admit_retry(
+                    db, batch=self.id, generation=self.generation, request=retry_request,
+                    workspace=self.workspace, parent=self.parent, cursor=self.tail,
+                    ordinals=body["ordinals"], retry_unknown=body.get("retry_unknown", False),
+                )
 
         await super().record(
             f"{self.generation}:{command}",
             kind,
             {**body, "generation": self.generation},
-            before_insert=admit if kind == "batch.opened" else None,
+            before_insert=admit if kind in {"batch.opened", "batch.resumed"} else None,
         )
 
     async def member_event(self, ordinal: int, result: SubagentResult | None) -> None:

@@ -12,6 +12,7 @@ from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
 
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
 
@@ -47,10 +48,44 @@ def list_batches(limit: int = typer.Option(50, min=1, max=500)) -> None:
 def status(batch_id: str) -> None:
     """Show the last committed state and result for every member in item order."""
     try:
-        roster = read_swarm(default_journal(), str(Path.cwd().resolve()), batch_id)
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        roster = read_swarm(journal, workspace, batch_id)
+        if receipts := batch_retries(journal, workspace, batch_id):
+            roster["retry_requests"] = receipts
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(roster))
+
+
+@app.command("request-retry")
+def request_selected_retry(
+    batch_id: str,
+    parent: str = typer.Option(..., help="Parent session ID from swarm status."),
+    generation: int = typer.Option(..., min=1),
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from swarm status."),
+    member: list[int] = typer.Option(..., help="Repeat --member to select several ordinals."),
+    retry_unknown: bool = False,
+    request_id: str | None = typer.Option(None, help="Reuse this ID to read the same receipt."),
+) -> None:
+    """Queue a selected retry for the original owner without running a model."""
+    try:
+        receipt = request_retry(
+            default_journal(), str(Path.cwd().resolve()), parent, batch_id, generation, at,
+            member, retry_unknown, request_id or uuid.uuid4().hex,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))
+
+
+@app.command("retry-status")
+def retry_status(request_id: str, parent: str = typer.Option(...)) -> None:
+    """Read the disposition of a retry request in this parent session."""
+    try:
+        receipt = read_retry(default_journal(), str(Path.cwd().resolve()), parent, request_id)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))
 
 
 @app.command("stop")

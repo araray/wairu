@@ -1,0 +1,209 @@
+"""Durable handoff of a selected retry to the original swarm parent."""
+
+from __future__ import annotations
+
+import json
+import time
+from uuid import UUID
+
+from wairu.sessions.journal import (
+    CoordinatorBusy,
+    JournalConflict,
+    JournalWriter,
+    UninitializedJournal,
+)
+
+
+def needs_replay_authority(member):
+    if member["state"] == "started" or member.get("sent_messages"):
+        return True
+    # Only the latest parked checkpoint is retried. Earlier instructions
+    # in that checkpoint are already part of its saved conversation.
+    latest = max(
+        (msg for msg in member.get("messages", []) if msg["attempts"]),
+        key=lambda msg: (msg["attempts"][-1]["generation"], msg["sequence"]),
+        default=None,
+    )
+    return latest is not None and any(
+        attempt["state"] != "budget_denied" for attempt in latest["attempts"]
+    )
+
+
+def select_retry_members(roster, members, retry_unknown):
+    selected = [
+        member for member in roster["members"]
+        if member["state"] in {"queued", "failed", "started"}
+        and not member.get("continued_as")
+        and (retry_unknown or not needs_replay_authority(member))
+    ]
+    if members is not None:
+        if (
+            not isinstance(members, list)
+            or not members
+            or any(type(n) is not int or n < 1 for n in members)
+            or len(set(members)) != len(members)
+        ):
+            raise ValueError("Select each positive member ordinal at most once")
+        requested = set(members)
+        ineligible = requested.difference(m["ordinal"] for m in selected)
+        if ineligible:
+            raise ValueError(
+                f"Ineligible swarm members: {sorted(ineligible)}. Inspect the roster before retrying."
+            )
+        selected = [m for m in selected if m["ordinal"] in requested]
+    if not selected:
+        raise ValueError("No eligible members. Inspect the roster for unconfirmed attempts.")
+    return selected
+
+
+def _exists(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_retry_requests'"
+    ).fetchone() is not None
+
+
+def _initialize(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_retry_requests (
+        id TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id),
+        workspace TEXT NOT NULL, parent TEXT NOT NULL, generation INTEGER NOT NULL,
+        reviewed_at INTEGER NOT NULL, members TEXT NOT NULL, retry_unknown INTEGER NOT NULL,
+        requested_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+        admitted_generation INTEGER, detail TEXT
+    )""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS swarm_retry_queue
+        ON swarm_retry_requests(batch,generation) WHERE state='queued'""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_retry_parent
+        ON swarm_retry_requests(workspace,parent,state,requested_at,id)""")
+
+
+def _receipt(row):
+    return {
+        **dict(row),
+        "members": json.loads(row["members"]),
+        "retry_unknown": bool(row["retry_unknown"]),
+    }
+
+
+def _read(journal, sql, parameters):
+    try:
+        with journal.transaction() as db:
+            return [_receipt(row) for row in db.execute(sql, parameters)] if _exists(db) else []
+    except (FileNotFoundError, UninitializedJournal):
+        return []
+
+
+def read_retry(journal, workspace, parent, request_id):
+    rows = _read(
+        journal,
+        "SELECT * FROM swarm_retry_requests WHERE workspace=? AND parent=? AND id=?",
+        (workspace, parent, UUID(request_id).hex),
+    )
+    if not rows:
+        raise ValueError("Unknown retry request in this parent session and workspace")
+    return rows[0]
+
+
+def batch_retries(journal, workspace, batch):
+    return _read(
+        journal,
+        """SELECT * FROM swarm_retry_requests WHERE workspace=? AND batch=?
+           ORDER BY requested_at DESC,id DESC LIMIT 10""",
+        (workspace, batch),
+    )
+
+
+def next_retry(journal, workspace, parent):
+    rows = _read(
+        journal,
+        """SELECT * FROM swarm_retry_requests WHERE workspace=? AND parent=? AND state='queued'
+           ORDER BY requested_at,id LIMIT 1""",
+        (workspace, parent),
+    )
+    return rows[0] if rows else None
+
+
+def coordinator_available(journal, workspace, batch):
+    try:
+        with JournalWriter(journal, workspace, "", "swarm", batch).claim():
+            return True
+    except CoordinatorBusy:
+        return False
+
+
+def request_retry(journal, workspace, parent, batch, generation, cursor, members, retry_unknown, request_id):
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    writer = JournalWriter(journal, workspace, parent, "swarm", batch)
+    request_id = UUID(request_id).hex
+    batch = writer.id
+    # An acknowledgement can be lost while a parent is already working.
+    def previous(db):
+        row = db.execute("SELECT * FROM swarm_retry_requests WHERE id=?", (request_id,)).fetchone()
+        if row is None:
+            return None
+        receipt = _receipt(row)
+        if (
+            (row["workspace"], row["parent"], row["batch"], row["generation"], row["reviewed_at"])
+            != (workspace, parent, batch, generation, cursor)
+            or receipt["members"] != sorted(members)
+            or receipt["retry_unknown"] != retry_unknown
+        ):
+            raise JournalConflict("Retry request ID already has a different meaning")
+        return receipt
+
+    with journal.transaction() as db:
+        if _exists(db) and (receipt := previous(db)):
+            return receipt
+
+    with writer.claim(), journal.transaction(write=True) as db:
+        _initialize(db)
+        if receipt := previous(db):
+            return receipt
+        roster = read_swarm(journal, workspace, batch)
+        if roster["session_id"] != parent:
+            raise ValueError("Retry belongs to a different parent session")
+        if (roster["generation"], roster["through_seq"]) != (generation, cursor):
+            raise JournalConflict("Stale swarm cursor. Inspect the current roster before retrying.")
+        selected = select_retry_members(roster, members, retry_unknown)
+        if db.execute(
+            "SELECT 1 FROM swarm_retry_requests WHERE batch=? AND generation=? AND state='queued'",
+            (batch, generation),
+        ).fetchone():
+            raise JournalConflict("This generation already has a queued retry request")
+        db.execute(
+            """INSERT INTO swarm_retry_requests
+                (id,batch,workspace,parent,generation,reviewed_at,members,retry_unknown,requested_at)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+            (request_id, batch, workspace, parent, generation, cursor,
+             json.dumps([m["ordinal"] for m in selected]), retry_unknown, time.time()),
+        )
+        return previous(db)
+
+
+def admit_retry(db, *, batch, generation, request, workspace, parent, cursor, ordinals, retry_unknown):
+    """Join the handoff receipt to the exact transaction that admits the generation."""
+    if request is not None:
+        result = db.execute(
+            """UPDATE swarm_retry_requests SET state='admitted', admitted_generation=?
+               WHERE id=? AND batch=? AND generation=? AND state='queued'
+               AND workspace=? AND parent=? AND reviewed_at=? AND members=? AND retry_unknown=?""",
+            (generation, request["id"], batch, generation - 1,
+             workspace, parent, cursor, json.dumps(ordinals), retry_unknown),
+        )
+        if result.rowcount != 1:
+            raise JournalConflict("Retry request is no longer queued")
+    if _exists(db):
+        db.execute(
+            """UPDATE swarm_retry_requests SET state='superseded'
+               WHERE batch=? AND generation<? AND state='queued'""",
+            (batch, generation),
+        )
+
+
+def decline_retry(journal, request, detail):
+    with journal.transaction(write=True) as db:
+        db.execute(
+            """UPDATE swarm_retry_requests SET state='declined',detail=?
+               WHERE id=? AND state='queued'""",
+            (detail, request["id"]),
+        )
