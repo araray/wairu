@@ -280,7 +280,7 @@ warn_usd = 0.0
 # auto = "literal"       # or "model" to use the configured summary route
 # threshold = 0.8        # fraction of locally estimated usable input
 # keep_recent = 8        # minimum recent messages outside the cut
-# summary_budget = ""    # optional existing workspace budget ID for model mode
+# summary_budget = "<workspace-budget-id>"  # optional, for model mode
 
 # -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness

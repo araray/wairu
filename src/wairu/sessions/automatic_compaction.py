@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_handoff import (
@@ -34,7 +33,7 @@ def compaction_policy(settings):
     keep = settings.get("keep_recent", DEFAULT_KEEP_RECENT)
     if mode not in ("literal", "model"):
         raise ValueError("wairu.compaction.auto must be 'literal' or 'model'")
-    if type(threshold) not in (int, float) or not math.isfinite(threshold) or not 0 < threshold < 1:
+    if type(threshold) not in (int, float) or not 0 < threshold < 1:
         raise ValueError("wairu.compaction.threshold must be between zero and one")
     if type(keep) is not int or keep < 1:
         raise ValueError("wairu.compaction.keep_recent must be a positive message count")
@@ -234,6 +233,11 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
     else:
         try:
             session = await client.get_session(source)
+        except LLMCoreError as exc:
+            raise UnsettledTurn("history_unavailable", "Could not reread the admitted history before compaction") from exc
+        if history_receipt(session.messages) != receipts.opened["history"]:
+            raise UnsettledTurn("history_changed", "The admitted history changed before compaction")
+        try:
             measure = await _measure(
                 client, session, before_handoff, provider=provider, model=model, tools=tools,
                 prompt=prompt, guidance=guidance, attachments=attachments,
