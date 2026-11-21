@@ -23,6 +23,7 @@ _COUNCIL_KINDS = frozenset(
         "council.opened",
         "owner.decided",
         "owner.retry_authorized",
+        "seat.carried",
         "seat.started",
         "seat.returned",
         "facilitator.started",

@@ -241,6 +241,7 @@ async def deliberate(
     intent: dict | None = None,
     retry_unknown_at: int | None = None,
     source_packet: dict | None = None,
+    source_refresh: dict | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or rounds < 2):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -273,7 +274,10 @@ async def deliberate(
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
     replay_only = previous is not None and previous.ready_to_seal()
-    if not replay_only:
+    review_seats = (
+        set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
+    )
+    if not replay_only and review_seats:
         if "target" not in inspect.signature(llm.chat).parameters or not callable(
             getattr(llm, "chat_with_usage", None)
         ):
@@ -281,14 +285,21 @@ async def deliberate(
         if budget_id:
             require_guarded_chat(llm)
         if preset or review_between_rounds:
-            pinned = [seat.pin(llm, output_limit) for seat in seats]
-            moderator = facilitator.pin(llm, output_limit) if facilitator else None
+            pinned = [
+                seat.pin(llm, output_limit) if seat.name in review_seats else seat for seat in seats
+            ]
+            moderator = (
+                facilitator.pin(llm, output_limit)
+                if facilitator and not source_refresh
+                else facilitator
+            )
             if previous and (pinned != seats or moderator != facilitator):
                 raise ValueError("Configured council routes changed since this roster was admitted")
             seats, facilitator = pinned, moderator
     revision = 1
     first_round = 1
     returned = {}
+    carried = {}
     prior_agenda = None
     attempts = {}
     if previous and intent:
@@ -296,11 +307,28 @@ async def deliberate(
         decision = seal["decision"]
         revision = decision["brief_revision"] + int(intent["action"] == "redirect")
         first_round = seal["round"] + 1
-        material["previous_round"] = ballot_projection(decision["seats"])
-        material["previous_round_context"] = {
-            "question": decision["question"],
-            "brief_revision": decision["brief_revision"],
-        }
+        if source_refresh:
+            for row in decision["seats"]:
+                if row["seat"] in review_seats:
+                    continue
+                basis = row.get("source_basis", row["source_delivery"]["entries"])
+                carried[row["seat"]] = {
+                    **row,
+                    "usage": None,
+                    "carried_from": {"round": seal["round"], "seal_seq": intent["seal_seq"]},
+                    "source_delivery": {"status": "carried", "entries": []},
+                    "source_basis": [
+                        source_refresh["mapping"][key]
+                        for key in basis
+                        if key in source_refresh["mapping"]
+                    ],
+                }
+        else:
+            material["previous_round"] = ballot_projection(decision["seats"])
+            material["previous_round_context"] = {
+                "question": decision["question"],
+                "brief_revision": decision["brief_revision"],
+            }
     if previous:
         tail = writer.tail
         await previous.authorize_retry(writer, intent, retry_unknown_at)
@@ -313,7 +341,7 @@ async def deliberate(
             )
         attempts = previous.attempt_numbers()
         for event in previous.pending_events():
-            if event["kind"] == "seat.returned":
+            if event["kind"] in {"seat.returned", "seat.carried"}:
                 row = event["body"]["record"]
                 returned[row["seat"]] = row
             elif event["kind"] == "facilitator.returned":
@@ -328,7 +356,7 @@ async def deliberate(
         if review_between_rounds and kind != "owner.decided":
             body = {**body, "brief_revision": revision}
             role = kind.partition(".")[0]
-            if role in {"seat", "facilitator"}:
+            if role in {"seat", "facilitator"} and kind != "seat.carried":
                 name = body.get("record", body).get("seat")
                 attempt = attempts.get((role, name), 1)
                 body["attempt"] = attempt
@@ -347,7 +375,7 @@ async def deliberate(
                 if kind == "owner.decided"
                 else body.get("round", body.get("for_round")),
                 ordinal=ordinals.get(record.get("seat")),
-                status=record.get("status"),
+                status=record.get("status") if kind != "seat.carried" else None,
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
                 journal_seq=writer.tail if writer else None,
@@ -355,13 +383,14 @@ async def deliberate(
 
     if previous:
         if intent and not any(e["kind"] == "owner.decided" for e in previous.pending_events()):
-            await publish(f"owner-{intent['operation']}", "owner.decided", intent)
+            body = {**intent, "applied_sources": source_refresh} if source_refresh else intent
+            await publish(f"owner-{intent['operation']}", "owner.decided", body)
     elif writer or trace:
         await publish(
             "open",
             "council.opened",
             {
-                "version": 3
+                "version": (4 if source_packet else 3)
                 if review_between_rounds
                 else (2 if facilitator or preset or trace else 1),
                 **(
@@ -410,6 +439,12 @@ async def deliberate(
     async def consult(seat: Seat, brief: str, number: int) -> dict:
         if seat.name in returned:
             return returned[seat.name]
+        if seat.name in carried:
+            record = carried[seat.name]
+            await publish(
+                f"carry:{number}:{seat.name}", "seat.carried", {"round": number, "record": record}
+            )
+            return record
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
@@ -459,6 +494,9 @@ async def deliberate(
             else material
             for seat in seats
         }
+        if source_refresh:
+            for name, value in seat_material.items():
+                value["removed_source_outcomes"] = source_refresh["removed"][name]
         briefs = {
             name: json.dumps(value, ensure_ascii=False, sort_keys=sort_brief_keys)
             if source_packet
@@ -466,7 +504,7 @@ async def deliberate(
             for name, value in seat_material.items()
         }
         agenda = None
-        if number > 1 and facilitator:
+        if number > 1 and facilitator and not source_refresh:
             moderator_attempt = attempts.get(("facilitator", None), 1)
             suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
             moderator_material = material
@@ -512,12 +550,20 @@ async def deliberate(
         records = [task.result() for task in tasks]
         decision = summarize_round(question, options, seats, records)
         decision["publication"] = "independent" if number == 1 else "previous-round"
+        if source_refresh:
+            decision["publication"] = "source-refresh"
+            decision["source_refresh"] = {
+                "comparison_sha256": intent["comparison"],
+                "review_seats": source_refresh["review_seats"],
+            }
         seal = {"round": number, "brief_sha256": hashlib.sha256(brief.encode()).hexdigest()}
         if agenda:
             decision["facilitation"] = agenda
         if agenda or source_packet:
             decision["seat_brief_sha256"] = {
-                name: hashlib.sha256(value.encode()).hexdigest() for name, value in briefs.items()
+                name: hashlib.sha256(value.encode()).hexdigest()
+                for name, value in briefs.items()
+                if name in review_seats
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
         if source_packet:

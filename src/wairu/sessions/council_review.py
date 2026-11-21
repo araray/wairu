@@ -15,9 +15,14 @@ def owner_decision(
     operation: str | None,
     question: str | None,
     reason: str | None,
+    *,
+    comparison: str | None = None,
+    against: str | None = None,
+    allow_source: list[str] | None = None,
+    replace: list[str] | None = None,
 ) -> dict:
-    if action not in {"pass", "redirect", "end"}:
-        raise ValueError("Choose pass, redirect or end")
+    if action not in {"pass", "redirect", "end", "refresh"}:
+        raise ValueError("Choose pass, redirect, refresh or end")
     if seal < 1 or revision < 1:
         raise ValueError("Review needs a positive seal cursor and brief revision")
     if action == "redirect":
@@ -28,6 +33,17 @@ def owner_decision(
     intent = {"action": action, "seal_seq": seal, "brief_revision": revision}
     if action == "redirect":
         intent.update(question=question.strip(), reason=reason.strip())
+    if action == "refresh":
+        if comparison is None or not re.fullmatch(r"[0-9a-f]{64}", comparison):
+            raise ValueError("Refresh requires --comparison with the digest from council sources")
+        intent.update(
+            comparison=comparison,
+            against=against or "HEAD",
+            allowed_sources=sorted(set(allow_source or [])),
+            replacements=sorted(replace or []),
+        )
+    elif comparison is not None or against is not None or allow_source or replace:
+        raise ValueError("Source comparison options belong to a refresh")
     if operation is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", operation):
         raise ValueError(
             "Choose an operation ID of at most 128 letters, digits, dots, dashes or underscores"
@@ -44,7 +60,7 @@ class CouncilReview:
         if (
             not self.events
             or self.events[0]["kind"] != "council.opened"
-            or self.opened.get("version") != 3
+            or self.opened.get("version") not in {3, 4}
         ):
             raise ValueError("This council was not opened for owner review")
 
@@ -130,7 +146,7 @@ class CouncilReview:
         if accepted:
             closed = accepted["kind"] == "council.closed"
             original = accepted["body"]["ended_by_owner"] if closed else accepted["body"]
-            if original != intent:
+            if {k: v for k, v in original.items() if k != "applied_sources"} != intent:
                 raise ValueError("Operation ID already used for a different council decision")
             if closed:
                 return accepted["body"]
@@ -170,6 +186,9 @@ class CouncilReview:
     def ready_to_seal(self) -> bool:
         events = self.pending_events()
         returned = {e["body"]["record"]["seat"] for e in events if e["kind"] == "seat.returned"}
+        for event in events:
+            if event["kind"] == "owner.decided" and "applied_sources" in event["body"]:
+                return set(event["body"]["applied_sources"]["review_seats"]) <= returned
         roster = {s["name"] for s in self.opened["pinned_seats"]}
         return returned == roster and (
             not self.seals

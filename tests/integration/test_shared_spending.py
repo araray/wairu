@@ -1637,3 +1637,94 @@ def test_git_passages_follow_only_their_voters_and_compare_without_generation(pi
         assert hashlib.sha256(raw.encode()).hexdigest() == final["seat_brief_sha256"][seat]
     assert cli(compare + allow[2:] + ["--round", "1"]) == withheld
     assert cli([*base, "show", identifier]) == final
+
+
+def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(pinned_routes, monkeypatch):
+    import subprocess
+    from pathlib import Path
+    pytest.importorskip("semantiscan.indexing.passages")
+    from wairu.sessions import council_sources
+
+    config, calls = pinned_routes
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(message):
+        git("add", "--", "private.md", "shared.md")
+        git("commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    Path("private.md").write_text("legacy-only-marker\n")
+    Path("shared.md").write_text("shared check\n")
+    commit("old")
+    budget = create("0.0005")
+    base = ["--config", str(config), "council"]
+    args = ["run", "--question", "Approve?", "--option", "A", "--option", "B",
+            "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}", "--facilitator", DEEP,
+            "--max-rounds", "3", "--budget", budget, "--review-between-rounds",
+            "--cite", "reader=private.md:1-1", "--cite", "reader=shared.md:1-1", "--cite", "critic=shared.md:1-1"]
+
+    async def respond(payload, default):
+        material = json.loads(payload["messages"][-1]["content"])
+        ballot = json.loads(default["content"])
+        ballot["rationale"] = " ".join(e["text"] for e in material["source_passages"])
+        return {"role": "assistant", "content": json.dumps(ballot)}
+
+    calls.scripted_reply = respond
+    first = cli(base + args)
+    identifier = first["council_id"]
+    sources = [*base, "sources", identifier]
+    refresh = [*base, "review", identifier, "refresh"]
+    ref = lambda result: ["--seal", str(result["boundary"]["seal_seq"]), "--revision", "1"]
+    path_grants = ["--allow-source", "private.md", "--allow-source", "shared.md"]
+    Path("private.md").write_text("preamble\nreplacement-only-marker\n")
+    new = commit("changed")
+    old_id = first["seats"][0]["source_delivery"]["entries"][0]
+    selection = ["--replace", f"{old_id}=2-2"]
+    preview = cli(sources + selection + path_grants)
+    assert preview["review_seats"] == ["reader"]
+    assert preview["entries"][0]["status"] == "replaced"
+    Path("private.md").write_text("a different change\nshift\n")
+    commit("raced owner")
+    admission = [*ref(first), "--comparison", preview["comparison_sha256"], *selection, *path_grants]
+    stale = CliRunner().invoke(app, refresh + admission)
+    assert stale.exit_code != 0 and "Source comparison changed" in stale.output and len(calls) == 2
+    assert cli([*base, "show", identifier]) == first
+    accepted = [*refresh, *admission, "--against", new]
+    second = cli([*accepted, "--trace-file", "refresh.jsonl"])
+    assert len(calls) == 3 and calls[-1][1]["model"] == "kimi-fixture"
+    brief = calls[-1][1]["messages"][-1]["content"]
+    assert "replacement-only-marker" in brief and "legacy-only-marker" not in brief and "previous_round" not in brief
+    assert second["source_commit"] == new and second["rounds"][0] == first["rounds"][0]
+    assert second["publication"] == "source-refresh" and "facilitation" not in second
+    assert second["seats"][1]["carried_from"]["round"] == 1 and second["seats"][1]["usage"] is None
+    assert second["seats"][1]["ballot"] == first["seats"][1]["ballot"]
+    assert cli(accepted) == second
+    assert cli(["trace", "show", "refresh.jsonl"])["counts"]["seat.carried"] == 1
+    assert "replacement-only-marker" not in Path("refresh.jsonl").read_text()
+    historical = cli([*sources, "--round", "1", "--against", new, *selection, *path_grants])
+    assert historical == preview
+    assert cli([*sources, "--against", new, *path_grants])["review_seats"] == []
+
+    allow_public = ["--allow-source", "shared.md"]
+    read = council_sources._blob
+    def public_only(commit, source):
+        assert source == "shared.md", "a withdrawn path was read"
+        return read(commit, source)
+    monkeypatch.setattr(council_sources, "_blob", public_only)
+    withdrawn = cli(sources + allow_public)
+    assert withdrawn["review_seats"] == ["reader"]
+    final_cmd = [*refresh, *ref(second), "--comparison", withdrawn["comparison_sha256"], *allow_public]
+    final = cli(final_cmd)
+    assert len(calls) == 4 and final["recommendation"] == "A"
+    assert final["rounds"][:2] == second["rounds"] and final["seats"][1]["carried_from"]["round"] == 2
+    wire = calls[-1][1]["messages"][-1]["content"]
+    assert "legacy-only-marker" not in wire and "replacement-only-marker" not in wire and "private.md" not in wire
+    assert json.loads(wire)["removed_source_outcomes"] == ["withdrawn"]
+    assert cli(sources + allow_public)["review_seats"] == []
+    assert cli(accepted) == second and cli(final_cmd) == final and len(calls) == 4
+    ledger = cli(["budget", "show", budget, "--attempts"])
+    assert ledger["settled"] == 44 and ledger["held"] == 0 and len(ledger["attempts"]) == 4

@@ -18,7 +18,12 @@ from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_review import CouncilReview, owner_decision
-from wairu.sessions.council_sources import compare_sources, freeze_sources
+from wairu.sessions.council_sources import (
+    compare_sources,
+    freeze_sources,
+    packet_at,
+    prepare_comparison,
+)
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
@@ -81,7 +86,7 @@ def recorded_councils() -> list[dict]:
 
 def recorded_memo(council_id: str) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
-    if events and events[0]["body"].get("version") == 3:
+    if events and events[0]["body"].get("version") in {3, 4}:
         return CouncilReview(council_id, events).inspect()
     if events and events[-1]["kind"] == "council.closed":
         return events[-1]["body"]
@@ -226,12 +231,15 @@ async def _drive(session, config, grimoire, seats, writer, trace_file, **round_o
 
     previous = round_options.get("previous")
     continuing = previous is not None
-    if continuing and previous.ready_to_seal():
+    refresh = round_options.get("source_refresh")
+    active = refresh["review_seats"] if refresh else [s.name for s in seats]
+    if continuing and (previous.ready_to_seal() or not active):
         runtime = llm = None
     elif session is None:
         runtime = None if continuing else build_grimoire_runtime(grimoire or {})
+        first = next(seat for seat in seats if seat.name in active)
         llm = await _create_llmcore(
-            config, seats[0].provider, seats[0].model, runtime.grimoire if runtime else None
+            config, first.provider, first.model, runtime.grimoire if runtime else None
         )
     else:
         llm = session._llmcore
@@ -276,10 +284,25 @@ async def review_options(
     reason: str | None,
     trace_file: Path | None,
     retry_unknown_at: int | None = None,
+    comparison: str | None = None,
+    against: str | None = None,
+    allow_source: list[str] | None = None,
+    replace: list[str] | None = None,
     session=None,
     config=None,
 ) -> dict:
-    intent = owner_decision(action, seal, revision, operation, question, reason)
+    intent = owner_decision(
+        action,
+        seal,
+        revision,
+        operation,
+        question,
+        reason,
+        comparison=comparison,
+        against=against,
+        allow_source=allow_source,
+        replace=replace,
+    )
     if action == "end" and retry_unknown_at is not None:
         raise ValueError("Retry requires a pass or redirect")
     return await _continue_council(
@@ -314,9 +337,10 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
             last = initial.seals[-1]
             if last == initial.events[-1] and last["body"]["round"] < initial.opened["round_limit"]:
                 return initial.report(initial.seals, awaiting=True)
-            intent = next(
+            accepted = next(
                 e["body"] for e in reversed(initial.events) if e["kind"] == "owner.decided"
             )
+            intent = {k: v for k, v in accepted.items() if k != "applied_sources"}
     if replay := initial.admit(intent, parent):
         return replay
     try:
@@ -352,6 +376,31 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 raise ValueError(
                     "A council request has an unconfirmed outcome. Inspect it and use --retry-unknown-at to authorize another attempt."
                 )
+            source_packet = packet_at(saved.events, writer.tail)
+            refresh = None
+            if intent and intent["action"] == "refresh":
+                accepted = saved.command_event(intent["operation"])
+                if accepted:
+                    refresh = accepted["body"]["applied_sources"]
+                else:
+                    preview, refresh = await asyncio.to_thread(
+                        prepare_comparison,
+                        council_id,
+                        saved.events,
+                        intent["against"],
+                        intent["allowed_sources"],
+                        last["round"],
+                        intent["replacements"],
+                    )
+                    if preview["comparison_sha256"] != intent["comparison"]:
+                        raise ValueError(
+                            "Source comparison changed. Inspect the new comparison before accepting it."
+                        )
+                    if any(entry["status"] == "unverifiable" for entry in preview["entries"]):
+                        raise ValueError(
+                            "A selected source is unverifiable. Resolve it or withdraw its grant."
+                        )
+                source_packet = refresh["packet"]
             seats = [Seat(**entry) for entry in opened["pinned_seats"]]
             facilitator = (
                 Seat(**opened["pinned_facilitator"]) if opened["pinned_facilitator"] else None
@@ -370,7 +419,8 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 seat_seconds=opened["seat_seconds"],
                 rounds=opened["round_limit"],
                 evidence=opened.get("review_evidence"),
-                source_packet=opened.get("source_packet"),
+                source_packet=source_packet,
+                source_refresh=refresh,
                 budget_id=opened.get("budget_id"),
                 facilitator=facilitator,
                 preset=opened.get("preset"),
@@ -433,6 +483,18 @@ def review(
     ),
     question: str | None = typer.Option(None, "--question"),
     reason: str | None = typer.Option(None, "--reason"),
+    comparison: str | None = typer.Option(
+        None, "--comparison", help="Approve this source-comparison digest for refresh."
+    ),
+    against: str | None = typer.Option(
+        None, "--against", help="Git revision used in the source comparison."
+    ),
+    allow_source: list[str] = typer.Option(
+        [], "--allow-source", help="Allow this recorded source in the refreshed round."
+    ),
+    replace: list[str] = typer.Option(
+        [], "--replace", help="Use ENTRY_ID=FIRST-LAST from the compared source."
+    ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
 ) -> None:
     """Pass, redirect or end a recorded council at its displayed seal and revision."""
@@ -453,13 +515,16 @@ def sources(
     allow_source: list[str] = typer.Option(
         [], "--allow-source", help="Allow comparison of this recorded path. Repeat per path."
     ),
+    replace: list[str] = typer.Option(
+        [], "--replace", help="Preview ENTRY_ID=FIRST-LAST as a replacement from that source."
+    ),
     number: int | None = typer.Option(
         None, "--round", min=1, help="Defaults to the latest sealed round."
     ),
 ) -> None:
     """Compare a recorded council's source passages with a Git commit without calling a model."""
     try:
-        report = compare_sources(council_id, against, allow_source, number)
+        report = compare_sources(council_id, against, allow_source, number, replace)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
@@ -590,6 +655,10 @@ def format_memo(report: dict) -> str:
         lines.append(f"Preset {saved['name']} · revision {saved['revision']} · {saved['sha256']}")
     for index, result in enumerate(report.get("rounds", [report]), 1):
         lines.append(f"Round {index} · {result['status']}")
+        if refresh := result.get("source_refresh"):
+            lines.append(
+                "Source review · " + (", ".join(refresh["review_seats"]) or "all ballots carried")
+            )
         if result.get("source_commit"):
             lines.append(f"  Source commit · {result['source_commit']}")
         if "brief_revision" in result:
@@ -605,6 +674,8 @@ def format_memo(report: dict) -> str:
             ballot = row.get("ballot")
             vote = ballot["choice"] if ballot and ballot["choice"] is not None else row["status"]
             lines.append(f"{row['seat']} ({row['requested']}) · {vote}")
+            if carry := row.get("carried_from"):
+                lines.append(f"  Ballot carried from round {carry['round']} · no new request")
             if delivery := row.get("source_delivery"):
                 lines.append(
                     f"  Source passages · {len(delivery['entries'])} · {delivery['status']}"
@@ -624,6 +695,10 @@ def format_memo(report: dict) -> str:
         lines.append(
             f"Awaiting owner after round {boundary['round']}. Choose pass, redirect or end."
         )
+        if "source_packet_sha256" in report:
+            lines.append(
+                "Use /council sources with --allow-source for each path to preview a selective refresh."
+            )
         lines.append(
             f"/council review {report['council_id']} pass --seal {boundary['seal_seq']} --revision {boundary['brief_revision']}"
         )
@@ -662,9 +737,37 @@ async def council_command(session: REPLSession, args: str) -> str:
         if verb == "sources":
             report = await asyncio.to_thread(compare_sources, **context.params)
             lines = [f"Source comparison · round {report['round']} · seal {report['seal_seq']}"]
+            if commit := report["compared_commit"]:
+                lines.append(f"Compared commit · {commit}")
             for entry in report["entries"]:
-                lines.append(f"{entry.get('source', entry['entry_id'][:12])} · {entry['status']}")
+                location = (
+                    f" · bytes [{entry['start']}, {entry['end']})" if "start" in entry else ""
+                )
+                lines.append(
+                    f"{entry.get('source', 'Withheld source')} · {entry['status']}{location}"
+                )
+                lines.append(f"  Entry · {entry['entry_id']}")
+            lines.append(f"Comparison · {report['comparison_sha256']}")
             lines.append("Seats needing review · " + (", ".join(report["review_seats"]) or "none"))
+            if report["brief_revision"] is not None:
+                command = [
+                    "/council",
+                    "review",
+                    report["council_id"],
+                    "refresh",
+                    "--seal",
+                    str(report["seal_seq"]),
+                    "--revision",
+                    str(report["brief_revision"]),
+                    "--comparison",
+                    report["comparison_sha256"],
+                ]
+                if report["compared_commit"]:
+                    command.extend(("--against", report["compared_commit"]))
+                for flag, key in (("--allow-source", "allow_source"), ("--replace", "replace")):
+                    for value in context.params[key]:
+                        command.extend((flag, value))
+                lines.append("To accept at this owner boundary · " + shlex.join(command))
             return "\n".join(lines)
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
