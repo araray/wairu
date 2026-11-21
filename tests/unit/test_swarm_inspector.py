@@ -32,7 +32,11 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     roster["members"][0].update(
         state="failed", generation=2, history=[{"generation": 1, "state": "started"}]
     )
+    roster["members"][0]["file_reads"] = {"confirmed": 2, "unconfirmed": 1}
     inspector.show(roster)
+    detail = inspector.graph.model.node("batch/1").detail
+    assert "2 confirmed · 1 unconfirmed" in detail
+    assert "/council reads batch --member 1 --generation 2" in detail
     assert inspector.graph.tree_view.move_cursor(110)
     assert inspector.graph.selected_node.task_id == "batch/110"
 

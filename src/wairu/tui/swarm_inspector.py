@@ -211,6 +211,14 @@ class SwarmInspector(AgentTaskActionService):
                 model.replace_node(replace(previous, state=AgentTaskState.PENDING))
             model.replace_node(node)
 
+    def _read_detail(self, attempt, ordinal):
+        if counts := attempt.get("file_reads"):
+            return (
+                f"File reads · {counts['confirmed']} confirmed · {counts['unconfirmed']} unconfirmed\n"
+                f"/council reads {self.batch} --member {ordinal} --generation {attempt.get('generation', 1)}"
+            )
+        return ""
+
     def _snapshot(self) -> dict:
         roster = read_swarm(self.journal, self.workspace, self.batch)
         if budget_id := roster.get("budget_id"):
@@ -286,6 +294,7 @@ class SwarmInspector(AgentTaskActionService):
                         (f"Continues {member['source_id']} · generation {member['source_generation']}"
                          if member.get("source_id") else ""),
                         f"Continued in {member['continued_as']}" if member.get("continued_as") else "",
+                        self._read_detail(member, ordinal),
                         routes.get(ordinal),
                         member["item"][:1400],
                         _summary(member),
@@ -303,6 +312,11 @@ class SwarmInspector(AgentTaskActionService):
             )
             for prior in member.get("history", [])[-5:]:
                 number = prior["generation"]
+                last_state = _summary(prior) or (
+                    "Outcome unknown after start" if prior["state"] == "started"
+                    else f"Last recorded state: {prior['state']}"
+                )
+                prior_details = (self._read_detail(prior, ordinal), last_state)
                 self._put(
                     AgentGraphNode(
                         f"{owner}/generation/{number}",
@@ -311,12 +325,7 @@ class SwarmInspector(AgentTaskActionService):
                         state=AgentTaskState.FAILED
                         if prior["state"] == "started"
                         else _STATES.get(prior["state"], AgentTaskState.FAILED),
-                        detail=_summary(prior)
-                        or (
-                            "Outcome unknown after start"
-                            if prior["state"] == "started"
-                            else f"Last recorded state: {prior['state']}"
-                        ),
+                        detail="\n".join(filter(None, prior_details)),
                     )
                 )
             previous = self.last_roster["members"][ordinal - 1] if self.last_roster else {}

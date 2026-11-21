@@ -100,6 +100,30 @@ def confirm_reads(inbox, pending, observations, response_id, service):
         )
 
 
+def read_counts(journal, workspace, batch):
+    """Aggregate observed and unconfirmed reads without loading private receipt bodies."""
+    with journal.transaction() as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_file_reads'"
+        ).fetchone():
+            return {}
+        rows = db.execute(
+            """SELECT r.member,r.generation,COUNT(r.confirmation) AS confirmed,
+                      COUNT(*) - COUNT(r.confirmation) AS unconfirmed
+               FROM swarm_file_reads r JOIN streams s ON s.id=r.batch
+               WHERE r.batch=? AND s.workspace=? AND s.category='swarm'
+               GROUP BY r.member,r.generation""",
+            (batch, workspace),
+        )
+        return {
+            (row["member"], row["generation"]): {
+                "confirmed": row["confirmed"],
+                "unconfirmed": row["unconfirmed"],
+            }
+            for row in rows
+        }
+
+
 def read_receipts(
     journal, workspace, batch, *, member=None, generation=None, after=0, limit=100, identifier=None
 ):

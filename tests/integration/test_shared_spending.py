@@ -1933,9 +1933,24 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     assert {r["id"] for r in rows} == {r["id"] for r in seen.values()}
     assert cli([*base, "reads", batch, "--after", str(rows[0]["sequence"]), "--limit", "1"]) == rows[1:]
     assert all(r["confirmation"]["model"] == r["source"] for r in rows)
+    members = cli(["swarm", "status", batch])["members"]
+    assert all(m["file_reads"] == {"confirmed": 1, "unconfirmed": 0} for m in members)
     rendered = asyncio.run(council_command(SimpleNamespace(), f"reads {batch} --member 1"))
     assert "confirmed" in rendered and seen["kimi-fixture"]["id"] in rendered
     assert seen["deepseek-fixture"]["id"] not in rendered
+    if coding_loop and importlib.util.find_spec("avui"):
+        import os
+        import sys
+        from tests.unit import test_avui_app
+
+        read_command = f"/council reads {batch} --member 1".encode()
+        test_avui_app.run_terminal_case(
+            [sys.executable, test_avui_app.__file__, "--config", str(config),
+             "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+            {**os.environ, "TERM": "xterm-256color"},
+            [(b"Enter sends", read_command), (seen["kimi-fixture"]["id"][:8].encode(), b"/quit")],
+            cwd=config.parent, dimensions=(24, 80),
+        )
     with pytest.raises(ValueError, match="Unknown swarm in this workspace"):
         read_receipts(default_journal(), str(config.parent / "elsewhere"), batch)
 

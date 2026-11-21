@@ -10,6 +10,7 @@ from wairu.sessions.swarm_continuations import claim_sources, continuation_recor
 from wairu.sessions.swarm_control import member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
+from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.subagents import SubagentResult
@@ -146,7 +147,11 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                         member["state"] = "cancelled"
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
+        counts = read_counts(journal, workspace, batch)
         for member in members:
+            for attempt in [member, *member.get("history", [])]:
+                if found := counts.get((member["ordinal"], attempt.get("generation", 1))):
+                    attempt["file_reads"] = found
             receipts = messages.get(member["ordinal"], [])
             if receipts:
                 member["messages"] = receipts
