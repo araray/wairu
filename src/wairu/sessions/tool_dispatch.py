@@ -1417,12 +1417,13 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         handoff = None
-        if receipts and receipts.active_handoff:
+        if receipts and (receipts.active_handoff or receipts.opened.get("compaction")):
             from wairu.sessions.coding_handoff import attached_handoff
 
             if self._context_window is not None or worker_inbox is not None:
                 raise UnsettledTurn("handoff_unavailable", "The recorded handoff requires native session preparation")
-            handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
+            if receipts.active_handoff:
+                handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
         guidance = None
         if receipts and (instructions := receipts.opened.get("workspace_instructions")):
             with_usage = getattr(self._llmcore, "chat_with_usage", None)
