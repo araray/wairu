@@ -109,6 +109,7 @@ class TestBundledComposition:
             "wairu/subagents/worker_system",
             "wairu/subagents/continuation",
             "wairu/subagents/peer_assignment",
+            "wairu/subagents/guarded_peer_assignment",
             "wairu/subagents/peer_observation",
             "wairu/subagents/cross_peer_assignment",
             "wairu/solvers/premature_complete",
