@@ -431,6 +431,11 @@ position and the file revision. If another process changes the file, the
 continuation asks for a fresh read. The lite coding loop and its review
 workers can issue successive reads this way.
 
+A coding turn or steered reviewer interrupted before column continuations
+were introduced can resume with its original three-argument reader. Wairu
+checks the complete saved contract and uses that reader for the recovered
+request. A new turn can use the current schema.
+
 `read_file_lines` returns a SHA-256 revision of the whole file, even for a single
 page. Pass it as `expected_revision` on `patch_file`, `edit_file` or `write_file`.
 Use `absent` to require exclusive creation. The lite dispatcher also binds a
