@@ -16,15 +16,18 @@ from wairu.sessions.coding_handoff import CATEGORY
 routes = sdk_routes
 
 
-def prepare_reactive(routes, monkeypatch, *, reject_twice=False, code="context_length_exceeded"):
+def prepare_reactive(
+    routes, monkeypatch, *, reject_twice=False, code="context_length_exceeded",
+    provider="kimi", prepared_window=32000,
+):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
 
     if "context_recovery" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore native context recovery")
     result = prepare(routes, monkeypatch, 'auto="literal"\nthreshold=0.99\nreactive=true')
-    _, _, calls, _, _, _ = result
-    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=32000))
+    profile, _, calls, source, transcript, captures = result
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=prepared_window))
     original = LLMCore.get_model_card
 
     def cards(self, provider, model):
@@ -43,7 +46,8 @@ def prepare_reactive(routes, monkeypatch, *, reject_twice=False, code="context_l
         return None
 
     calls.http_failure = http_failure
-    return result
+    start = [*profile, "--record-turns", "--session", "owner", "--provider", provider, "--model", f"{provider}-fixture"]
+    return profile, start, calls, source, transcript, captures
 
 
 def _tool_projection(request):
@@ -54,15 +58,17 @@ def _tool_projection(request):
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(routes, monkeypatch):
-    _, start, calls, source, _, captures = prepare_reactive(routes, monkeypatch)
+@pytest.mark.parametrize("provider", ["kimi", "deepseek"])
+def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(routes, monkeypatch, provider):
+    _, start, calls, source, _, captures = prepare_reactive(routes, monkeypatch, provider=provider)
     assert "Checked." in run(start)
     sent = [body for _, body in calls]
-    assert len(sent) == 4 and all(body["model"] == "kimi-fixture" for body in sent)
+    assert len(sent) == 4 and all(body["model"] == f"{provider}-fixture" for body in sent)
     _, rejected, recovered, following = sent
     assert _tool_projection(rejected) == _tool_projection(recovered)
-    assert any("larger log payload" in m["content"] for m in rejected["messages"])
-    assert sum(len(m["content"]) for m in recovered["messages"]) < sum(len(m["content"]) for m in rejected["messages"])
+    assert any("larger log payload" in (m["content"] or "") for m in rejected["messages"])
+    before, after = [sum(len(m["content"] or "") for m in body["messages"]) for body in (rejected, recovered)]
+    assert after < before
 
     next_turn, retried = _command(["turn", "list"])[:2]
     status = _command(["turn", "show", retried["id"]])
@@ -78,6 +84,19 @@ def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(
     trace = next(report for path in captures.glob("*.jsonl")
                  if (report := _command(["trace", "show", str(path)]))["turn_id"] == retried["id"])
     assert trace["context_retry_bindings"] == [{"attempt": 3, "journal_seq": status["context_retry"]["sequence"]}]
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_candidate_that_does_not_shrink_prepared_input_stops_before_retry_transport(routes, monkeypatch):
+    _, start, calls, source, transcript, _ = prepare_reactive(routes, monkeypatch, prepared_window=7000)
+    transcript.messages[4].content = "Earlier check settled."
+    (routes[0].parent / "sessions/owner.json").write_text(transcript.model_dump_json())
+    run(start)
+    status = _command(["turn", "show", _command(["turn", "list"])[0]["id"]])
+    assert len(calls) == 2
+    assert status["context_retry_stop"]["not_sent"] and "did not shrink" in status["context_retry_stop"]["reason"]
+    assert status["unsettled_model_step"] is None
+    assert source.journal.streams(source.workspace, CATEGORY) == []
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
