@@ -47,9 +47,13 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
                     entered.set()
                     await asyncio.Future()
 
-            async def pause_after_save(manager, conversation):
+            async def pause_on_save(manager, conversation):
+                target = conversation.messages[-1].content == answer
+                if target and cut == "settled-cut":
+                    entered.set()
+                    await asyncio.Future()
                 await persist(manager, conversation)
-                if conversation.messages[-1].content == answer:
+                if target:
                     entered.set()
                     await asyncio.Future()
 
@@ -57,13 +61,13 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
                 assert payload["model"] == "kimi-fixture"
                 assert INSTRUCTION in payload["messages"][-1]["content"]
                 (root / "native-wake-wire.json").write_text(json.dumps(payload))
-                if cut == "saved-reply-cut":
+                if cut in {"settled-cut", "saved-reply-cut"}:
                     return {**default, "content": answer}
                 entered.set()
                 await asyncio.Event().wait()
 
-            if cut == "saved-reply-cut":
-                patches.setattr(SessionManager, "save_session", pause_after_save)
+            if cut in {"settled-cut", "saved-reply-cut"}:
+                patches.setattr(SessionManager, "save_session", pause_on_save)
             if cut == "reserved-cut":
                 patches.setattr(GuardedWorkerTurn, "add", pause_after_reservation)
             calls.scripted_reply = wait_in_sdk
@@ -88,7 +92,7 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
     ("guarded", "mode"),
     [(False, "live-sender"), (False, "budget-retry"), (False, "dispatch-kill"),
      (True, "live-sender"), (True, "budget-retry"), (True, "dispatch-kill"), (True, "saved-reply-cut"),
-     (True, "reserved-cut"), (True, "sender-effect-loss")],
+     (True, "reserved-cut"), (True, "settled-cut"), (True, "sender-effect-loss")],
 )
 async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(pinned_routes, monkeypatch, mode, guarded):
     from llmcore.api import LLMCore
@@ -98,7 +102,8 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     denied = mode == "budget-retry"
     saved_reply = mode == "saved-reply-cut"
     reserved = mode == "reserved-cut"
-    killed = mode in {"dispatch-kill", "saved-reply-cut", "reserved-cut"}
+    retry_paid = mode in {"dispatch-kill", "settled-cut"}
+    killed = retry_paid or saved_reply or reserved
     sender_lost = mode == "sender-effect-loss"
     config, calls = pinned_routes
     if guarded and not getattr(LLMCore, "supports_saved_stream_tool_results", False):
@@ -264,6 +269,10 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
         if reserved:
             assert not (config.parent / "native-wake-wire.json").exists()
             assert len(ledger.status(target_budget, attempts=True)["attempts"]) == 3
+        if mode == "settled-cut":
+            balance = ledger.status(target_budget, attempts=True)
+            assert len(balance["attempts"]) == 4 and balance["held"] == 0
+            assert all(attempt["state"] == "settled" for attempt in balance["attempts"])
         if denied:
             await sender._peer_wake_task
             assert delivered_inputs == []
@@ -295,7 +304,7 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
                     finally:
                         with journal.transaction(write=True) as db:
                             db.execute("UPDATE swarm_messages SET text=? WHERE seq=?", (INSTRUCTION, sequence))
-                elif mode == "dispatch-kill":
+                elif retry_paid:
                     sends_before_refusal = len(calls)
                     refused = await recover.resume(destination, members=[1])
                     assert not refused["ok"], refused
@@ -304,7 +313,7 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
                     else:
                         assert "Ineligible" in refused["error"]
                     assert len(calls) == sends_before_refusal
-                result = await recover.resume(destination, members=[1], retry_unknown=mode == "dispatch-kill")
+                result = await recover.resume(destination, members=[1], retry_unknown=retry_paid)
                 assert result["ok"], result.get("members", result)
                 if saved_reply:
                     assert len(calls) == sends_before_adoption
@@ -347,7 +356,7 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
         assert origin["members"][1]["state"] == "completed" and not origin["members"][1].get("continued_as")
         balance = ledger.status(target_budget, attempts=True)
         statuses = [row["state"] for row in balance["attempts"]]
-        assert statuses.count("settled") == 4 + int(denied)
+        assert statuses.count("settled") == 4 + int(denied or mode == "settled-cut")
         if mode == "dispatch-kill":
             assert balance["held"] > 0 and len(statuses) == 5
         assert len([body for _, body in calls if body["model"] == "kimi-fixture"]) == 4 - int(saved_reply)

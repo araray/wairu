@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -34,7 +35,8 @@ main()
 """
 
 
-def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop", [False, True], ids=["delivered", "selected-stop"])
+def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(tmp_path, monkeypatch, stop):
     from llmcore.api import LLMCore
 
     from tests.unit.test_avui_app import run_terminal_case
@@ -47,6 +49,8 @@ def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(t
     calls = []
     first = 'Check the "café" field.'
     second = "Retain the original route."
+    wake_dispatched = threading.Event()
+    release_provider = threading.Event()
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -73,6 +77,10 @@ def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(t
                         "choices": [{"index": 0, "finish_reason": finish, "message": message}]}
                 body, mime = json.dumps(data).encode(), "application/json"
             else:
+                if stop and "Operator instruction:" in query:
+                    wake_dispatched.set()
+                    assert release_provider.wait(30)
+                    return
                 header["object"] = "chat.completion.chunk"
                 answer = (
                     "Resumed the parked reviewer. GOAL_COMPLETE"
@@ -137,19 +145,33 @@ def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(t
             assert all(receipt["state"] == "queued" for receipt in receipts)
 
             enable = f"/swarm on --budget {budget} --guarded-stream --accept-wakes --route deepseek/deepseek-chat\r"
-            run_terminal_case([*base, *launch, "--tui-backend", "avui"], env, [
-                (b"Enter sends", enable.encode()),
-                (b"Wake delivered", b"/quit\r"),
-            ], cwd=tmp_path, dimensions=(28, 105), line_input=False)
+            def stop_activated_worker():
+                assert wake_dispatched.wait(18)
+                wake = cli("swarm", "wake-status", receipts[0]["id"], "--parent", "owner")
+                assert wake["delivery"] == "unconfirmed"
+                cli("swarm", "stop", wake["destination"], "--member", "1", "--generation", "1")
+
+            delivery = "unconfirmed" if stop else "delivered"
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                request_stop = executor.submit(stop_activated_worker) if stop else None
+                try:
+                    run_terminal_case([*base, *launch, "--tui-backend", "avui"], env, [
+                        (b"Enter sends", enable.encode()),
+                        (f"Wake {delivery}".encode(), b"/quit\r"),
+                    ], cwd=tmp_path, dimensions=(28, 105), line_input=False)
+                    if request_stop:
+                        request_stop.result(timeout=20)
+                finally:
+                    release_provider.set()
 
             settled = [cli("swarm", "wake-status", receipt["id"], "--parent", "owner") for receipt in receipts]
             assert settled[0]["destination"] == settled[1]["destination"]
-            assert all(receipt["delivery"] == "delivered" and receipt["worker_transport"] == "guarded-native-v1"
+            assert all(receipt["delivery"] == delivery and receipt["worker_transport"] == "guarded-native-v1"
                        for receipt in settled)
             roster = cli("swarm", "status", settled[0]["destination"])
             [activated] = roster["members"]
             assert roster["budget_id"] == budget and activated["agent_id"] == address
-            assert activated["state"] == "completed"
+            assert activated["state"] == ("cancelled" if stop else "completed")
             assert cli("swarm", "status", parked["id"])["members"][1] == sibling
             parked_calls = [call for call in calls if call["stream"]]
             assert len(parked_calls) == 3
@@ -157,7 +179,10 @@ def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(t
             envelopes = [json.loads(section) for section in query.split("Operator instruction:\n")[1:]]
             assert [envelope["text"] for envelope in envelopes] == [first, second]
             ledger = cli("budget", "show", budget, "--attempts")
-            assert len(ledger["attempts"]) == 3 and all(attempt["state"] == "settled" for attempt in ledger["attempts"])
+            assert len(ledger["attempts"]) == 3
+            assert sum(attempt["state"] == "settled" for attempt in ledger["attempts"]) == 3 - int(stop)
+            assert (ledger["held"] > 0) == stop
         finally:
+            release_provider.set()
             server.shutdown()
             thread.join(timeout=5)
