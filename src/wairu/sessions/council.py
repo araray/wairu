@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.sessions.council_review import CouncilReview
+from wairu.sessions.council_sources import scoped_material
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.trace import TraceRecorder
@@ -239,6 +240,7 @@ async def deliberate(
     previous: CouncilReview | None = None,
     intent: dict | None = None,
     retry_unknown_at: int | None = None,
+    source_packet: dict | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or rounds < 2):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -376,6 +378,7 @@ async def deliberate(
                     else {}
                 ),
                 **({"preset": preset} if preset else {}),
+                **({"source_packet": source_packet} if source_packet else {}),
                 **(
                     {
                         "facilitator": facilitator.target,
@@ -411,7 +414,11 @@ async def deliberate(
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
             guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
-            if trace or (writer and (facilitator or preset or review_between_rounds)):
+            source_ids = source_packet["seats"][seat.name] if source_packet else []
+            brief_digest = hashlib.sha256(brief.encode()).hexdigest()
+            if trace or (
+                writer and (facilitator or preset or review_between_rounds or source_packet)
+            ):
                 await publish(
                     f"start:{number}:{seat.name}",
                     "seat.started",
@@ -419,11 +426,21 @@ async def deliberate(
                         "round": number,
                         "seat": seat.name,
                         "requested": seat.target,
-                        "brief_sha256": hashlib.sha256(brief.encode()).hexdigest(),
+                        "brief_sha256": brief_digest,
+                        **({"source_entries": source_ids} if source_packet else {}),
                     },
                 )
             reply = await _ask(llm, seat, brief, system, seat_seconds, guard)
             record = {"seat": seat.name, **_vote(reply, options)}
+            if source_packet:
+                record["source_delivery"] = {
+                    "status": "returned"
+                    if "response" in reply
+                    else ("denied" if reply["status"] == "budget_denied" else "unconfirmed"),
+                    "entries": source_ids if "response" in reply else [],
+                    "packet_sha256": source_packet["sha256"],
+                    "brief_sha256": brief_digest,
+                }
             if review_between_rounds:
                 record["attempt"] = attempt
             if writer or trace:
@@ -436,15 +453,35 @@ async def deliberate(
 
     for number in range(first_round, rounds + 1):
         brief = json.dumps(material, ensure_ascii=False, sort_keys=sort_brief_keys)
-        briefs = dict.fromkeys((seat.name for seat in seats), brief)
+        seat_material = {
+            seat.name: scoped_material(material, source_packet, source_packet["seats"][seat.name])
+            if source_packet
+            else material
+            for seat in seats
+        }
+        briefs = {
+            name: json.dumps(value, ensure_ascii=False, sort_keys=sort_brief_keys)
+            if source_packet
+            else brief
+            for name, value in seat_material.items()
+        }
         agenda = None
         if number > 1 and facilitator:
             moderator_attempt = attempts.get(("facilitator", None), 1)
             suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
+            moderator_material = material
+            if source_packet:
+                grants = source_packet["seats"]
+                common = [
+                    key
+                    for key in grants[seats[0].name]
+                    if all(key in allowed for allowed in grants.values())
+                ]
+                moderator_material = scoped_material(material, source_packet, common)
             agenda = prior_agenda or await _facilitate(
                 llm,
                 facilitator,
-                material,
+                moderator_material,
                 facilitator_system,
                 number,
                 seat_seconds,
@@ -466,7 +503,7 @@ async def deliberate(
                 await publish(f"facilitator-{number}", "facilitator.returned", agenda)
             for challenge in agenda["challenges"]:
                 briefs[challenge["target"]] = json.dumps(
-                    {**material, "facilitator_question": challenge},
+                    {**seat_material[challenge["target"]], "facilitator_question": challenge},
                     ensure_ascii=False,
                     sort_keys=sort_brief_keys,
                 )
@@ -478,10 +515,14 @@ async def deliberate(
         seal = {"round": number, "brief_sha256": hashlib.sha256(brief.encode()).hexdigest()}
         if agenda:
             decision["facilitation"] = agenda
+        if agenda or source_packet:
             decision["seat_brief_sha256"] = {
                 name: hashlib.sha256(value.encode()).hexdigest() for name, value in briefs.items()
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
+        if source_packet:
+            decision["source_commit"] = source_packet["commit"]
+            decision["source_packet_sha256"] = source_packet["sha256"]
         if review_between_rounds:
             decision["brief_revision"] = revision
             if intent:

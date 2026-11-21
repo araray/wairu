@@ -18,6 +18,7 @@ from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_review import CouncilReview, owner_decision
+from wairu.sessions.council_sources import compare_sources, freeze_sources
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
@@ -140,6 +141,8 @@ async def consult_options(
     council_config: dict | None = None,
     trace_file: Path | None = None,
     review_between_rounds: bool = False,
+    cite: list[str] | None = None,
+    source_ref: str | None = None,
 ) -> dict:
 
     if (question_file is None) == (question is None):
@@ -169,6 +172,13 @@ async def consult_options(
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
+    if source_ref is not None and not cite:
+        raise ValueError("--source-ref requires --cite")
+    source_packet = (
+        await asyncio.to_thread(freeze_sources, cite, [s.name for s in seats], source_ref or "HEAD")
+        if cite
+        else None
+    )
     parent = (
         review_owner(session)
         if review_between_rounds
@@ -176,7 +186,7 @@ async def consult_options(
     )
     writer = (
         JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-        if record or review_between_rounds
+        if record or review_between_rounds or source_packet
         else None
     )
     with writer.claim() if review_between_rounds else nullcontext():
@@ -192,6 +202,7 @@ async def consult_options(
             seat_seconds=seat_seconds,
             rounds=rounds,
             evidence=evidence,
+            source_packet=source_packet,
             budget_id=budget,
             facilitator=moderator,
             preset=selected.snapshot() if selected else None,
@@ -359,6 +370,7 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 seat_seconds=opened["seat_seconds"],
                 rounds=opened["round_limit"],
                 evidence=opened.get("review_evidence"),
+                source_packet=opened.get("source_packet"),
                 budget_id=opened.get("budget_id"),
                 facilitator=facilitator,
                 preset=opened.get("preset"),
@@ -434,11 +446,38 @@ def review(
     raise typer.Exit(council_exit_code(report))
 
 
+@app.command("sources")
+def sources(
+    council_id: str,
+    against: str = typer.Option("HEAD", "--against"),
+    allow_source: list[str] = typer.Option(
+        [], "--allow-source", help="Allow comparison of this recorded path. Repeat per path."
+    ),
+    number: int | None = typer.Option(
+        None, "--round", min=1, help="Defaults to the latest sealed round."
+    ),
+) -> None:
+    """Compare a recorded council's source passages with a Git commit without calling a model."""
+    try:
+        report = compare_sources(council_id, against, allow_source, number)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 @app.command("run")
 def run(
     ctx: typer.Context,
     question_file: Path | None = typer.Option(None, "--question-file", exists=True, dir_okay=False),
     question: str | None = typer.Option(None, "--question", help="Decision brief as text."),
+    cite: list[str] = typer.Option(
+        [],
+        "--cite",
+        help="Send SEAT=PATH:FIRST-LAST from the selected Git commit and record the council.",
+    ),
+    source_ref: str | None = typer.Option(
+        None, "--source-ref", help="Git revision for all selected passages. Defaults to HEAD."
+    ),
     trace_file: Path | None = typer.Option(
         None, "--trace-file", help="Write a new metadata-only council trace."
     ),
@@ -551,6 +590,8 @@ def format_memo(report: dict) -> str:
         lines.append(f"Preset {saved['name']} · revision {saved['revision']} · {saved['sha256']}")
     for index, result in enumerate(report.get("rounds", [report]), 1):
         lines.append(f"Round {index} · {result['status']}")
+        if result.get("source_commit"):
+            lines.append(f"  Source commit · {result['source_commit']}")
         if "brief_revision" in result:
             lines.append(f"  Brief {result['brief_revision']} · {result['question']}")
         if (decision := result.get("owner_decision")) and decision["action"] == "redirect":
@@ -564,6 +605,10 @@ def format_memo(report: dict) -> str:
             ballot = row.get("ballot")
             vote = ballot["choice"] if ballot and ballot["choice"] is not None else row["status"]
             lines.append(f"{row['seat']} ({row['requested']}) · {vote}")
+            if delivery := row.get("source_delivery"):
+                lines.append(
+                    f"  Source passages · {len(delivery['entries'])} · {delivery['status']}"
+                )
             if ballot:
                 lines.extend(
                     (
@@ -599,12 +644,12 @@ async def council_command(session: REPLSession, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council sources ID --allow-source PATH checks it against HEAD. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, review, resume, presets, list or show")
+        raise ValueError("Use /council run, review, resume, sources, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -614,6 +659,13 @@ async def council_command(session: REPLSession, args: str) -> str:
         if verb == "list":
             rows = await asyncio.to_thread(recorded_councils)
             return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
+        if verb == "sources":
+            report = await asyncio.to_thread(compare_sources, **context.params)
+            lines = [f"Source comparison · round {report['round']} · seal {report['seal_seq']}"]
+            for entry in report["entries"]:
+                lines.append(f"{entry.get('source', entry['entry_id'][:12])} · {entry['status']}")
+            lines.append("Seats needing review · " + (", ".join(report["review_seats"]) or "none"))
+            return "\n".join(lines)
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
         if verb == "resume":

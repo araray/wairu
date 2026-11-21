@@ -1557,3 +1557,83 @@ def test_pass_counts_only_the_new_round_after_other_work_exhausts_funds(pinned_r
     assert all(seat["status"] == "budget_denied" for seat in final["seats"])
     assert final["rounds"][0]["recommendation"] == "A" and final["budget"]["held"] == 8217
     assert cli(cmd, expected=1) == final and len(calls) == 2
+
+
+def test_git_passages_follow_only_their_voters_and_compare_without_generation(pinned_routes, monkeypatch):
+    import hashlib
+    import subprocess
+    from pathlib import Path
+    pytest.importorskip("semantiscan.indexing.passages")
+    from wairu.sessions import council_sources
+
+    config, calls = pinned_routes
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    Path("reader.md").write_bytes("one\r\nRéd detail\r\n".encode())
+    Path("critic.md").write_text("Blue detail\n")
+    Path("shared.md").write_text("Common detail\n")
+    git("add", "--", "reader.md", "critic.md", "shared.md")
+    git("commit", "-qm", "admitted evidence")
+    original = git("rev-parse", "HEAD")
+    Path("reader.md").write_text("dirty unpublished edit\n")
+    budget = create("0.0005")
+    base = ["--config", str(config), "council"]
+    args = ["run", "--question", "Ship?", "--option", "A", "--option", "B", "--seat", f"reader={KIMI}",
+            "--seat", f"critic={DEEP}", "--budget", budget, "--facilitator", DEEP,
+            "--max-rounds", "2", "--review-between-rounds", "--cite", "reader=reader.md:2-2",
+            "--cite", "critic=critic.md:1-1", "--cite", "critic=shared.md:1-1", "--cite", "reader=shared.md:1-1"]
+
+    async def echo_cited_passage(payload, default):
+        brief = json.loads(payload["messages"][-1]["content"])
+        ballot = json.loads(default["content"])
+        ballot["rationale"] = brief["source_passages"][0]["text"]
+        return {"role": "assistant", "content": json.dumps(ballot)}
+
+    calls.scripted_reply = echo_cited_passage
+    first = cli(base + args)
+    identifier = first["council_id"]
+    assert first["source_commit"] == original and len(calls) == 2
+    for _, payload in calls:
+        raw = payload["messages"][-1]["content"]
+        seat = "reader" if payload["model"] == "kimi-fixture" else "critic"
+        texts = [r["text"] for r in json.loads(raw)["source_passages"]]
+        assert texts == (["Réd detail\r\n", "Common detail\n"] if seat == "reader" else ["Blue detail\n", "Common detail\n"])
+        row = next(s for s in first["seats"] if s["seat"] == seat)
+        assert row["source_delivery"]["brief_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+        assert row["source_delivery"]["entries"] == [r["entry_id"] for r in json.loads(raw)["source_passages"]]
+    Path("reader.md").write_text("replacement without old passage\n")
+    git("add", "reader.md")
+    git("commit", "-qm", "change one private source")
+    compare = [*base, "sources", identifier]
+    allow = ["--allow-source", "reader.md", "--allow-source", "critic.md", "--allow-source", "shared.md"]
+    change = cli(compare + allow)
+    assert change["review_seats"] == ["reader"] and change["compared_commit"] == git("rev-parse", "HEAD")
+    assert [e["status"] for e in change["entries"]] == ["changed", "unchanged", "unchanged"]
+    assert cli(compare + allow + ["--against", original])["review_seats"] == []
+    assert len(calls) == 2
+    read = council_sources._blob
+    def only_granted(commit, source):
+        assert source != "reader.md"
+        return read(commit, source)
+    monkeypatch.setattr(council_sources, "_blob", only_granted)
+    withheld = cli(compare + allow[2:])
+    assert withheld["review_seats"] == ["reader"]
+    assert set(withheld["entries"][0]) == {"entry_id", "status"}
+    assert withheld["entries"][0]["status"] == "withdrawn"
+    # Compare grants are local to inspection. Pass uses the council's frozen original admission.
+    final = cli([*base, "review", identifier, "pass", "--seal", str(first["boundary"]["seal_seq"]), "--revision", "1"])
+    assert len(calls) == 4 and final["facilitation"]["status"] == "no_source_ballots"
+    for _, payload in calls[2:]:
+        raw = payload["messages"][-1]["content"]
+        seat = "reader" if payload["model"] == "kimi-fixture" else "critic"
+        other = "critic" if seat == "reader" else "reader"
+        assert next(row for row in json.loads(raw)["previous_round"] if row["seat"] == other) == {
+            "seat": other, "status": "withheld", "ballot": None}
+        assert "Blue detail" not in raw if seat == "reader" else "Réd detail" not in raw
+        assert hashlib.sha256(raw.encode()).hexdigest() == final["seat_brief_sha256"][seat]
+    assert cli(compare + allow[2:] + ["--round", "1"]) == withheld
+    assert cli([*base, "show", identifier]) == final
