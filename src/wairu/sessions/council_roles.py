@@ -38,6 +38,7 @@ def eligible(role) -> bool:
         and not role.required_runes
         and not role.suggested_runes
         and role.output_contract_sha256 is None
+        and getattr(role, "rune_export_sha256", "unknown") is None
     )
 
 

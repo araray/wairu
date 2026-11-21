@@ -2371,11 +2371,11 @@ def test_role_preset_fences_changed_pack_and_recovers_frozen_seat_instructions(p
     (pack / "grimoire.yaml").write_text("name: review\nversion: 1.0.0\n")
     path = directory / "personal.spell.md"
 
-    def write_role(body, effects="[]"):
+    def write_role(body, effects="[]", extra=""):
         path.write_text(
             "---\nid: research/checks\nname: Release verifier\nversion: 1.0.0\nattributes:\n"
             "  grimoire_role:\n    schema: grimoire.role.v1\n    output: wairu.council.ballot.v1\n"
-            f"    effects: {effects}\n---\n\n# SYSTEM\n{body}\n"
+            f"    effects: {effects}\n{extra}---\n\n# SYSTEM\n{body}\n"
         )
 
     original = "Inspect the persisted cursor before recommending the migration."
@@ -2421,8 +2421,12 @@ def test_role_preset_fences_changed_pack_and_recovers_frozen_seat_instructions(p
             assert seat["role_sha256"] == frozen[seat["seat"]]["sha256"]
     assert cli([*root, "show", opened["council_id"]]) == memo
     assert len(calls) == len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == 4
-    write_role(changed, "[write]")
+    write_role(changed, "[write_fs]")
     assert "research/checks" not in {r["id"] for r in cli([*root, "roles"])}
+    denied = CliRunner().invoke(app, run)
+    assert denied.exit_code != 0 and "request no tools or effects" in denied.output
+    assert len(calls) == 4 and len(cli([*root, "list"])) == 1
+    write_role(changed, extra="runes_export:\n  mode: provider_tools\n  tags: [operations]\n")
     denied = CliRunner().invoke(app, run)
     assert denied.exit_code != 0 and "request no tools or effects" in denied.output
     assert len(calls) == 4 and len(cli([*root, "list"])) == 1
