@@ -599,7 +599,7 @@ class REPLSession:
         except UnsettledTurn as e:
             if renderer is not None:
                 renderer.stop()
-            self._recorded_notice(f"{e.state}: {e}")
+            self._recorded_error(e)
         except Exception as e:
             if renderer is not None:
                 renderer.stop()
@@ -644,6 +644,13 @@ class REPLSession:
             display_system_message(message)
         else:
             self._ui.system(message)
+
+    def _recorded_error(self, error: UnsettledTurn) -> None:
+        message = f"{error.state}: {error}"
+        if self._ui is not None and error.state == "provider_outcome_unknown":
+            self._ui.error(message)
+        else:
+            self._recorded_notice(message)
 
     def _recorded_binding(self) -> str:
         return contract_digest({
@@ -805,7 +812,7 @@ class REPLSession:
                     self._ui.assistant_message(response)
             self._show_usage_footer()
         except UnsettledTurn as exc:
-            self._recorded_notice(f"{exc.state}: {exc}")
+            self._recorded_error(exc)
         except ValueError as exc:
             self._recorded_notice(str(exc))
 

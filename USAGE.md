@@ -300,9 +300,17 @@ result. A command with a configured post-tool hook settles after the hook.
 An interrupted command without a committed result remains `outcome_unknown`.
 
 After a crash, try ordinary resume first. With compatible llmcore, Wairu can
-recover a buffered reply saved for the exact recorded attempt. Any tools in
+recover a reply saved for the exact recorded attempt. Any tools in
 the reply still go through catalog validation and the original turn's approval
 policy. `turn show` lists these recoveries in `reconciled_model_steps`.
+
+The native Kimi and DeepSeek Chat Completions adapters also support recovery
+of a text-only stream in a recorded interactive turn. A persona with
+`tool_allow = []` leaves the tool catalog empty. Wairu saves the reply when the
+adapter reports a terminal choice and the stream finishes. Interrupting the
+stream leaves the original session available for an explicitly authorized
+retry. Resume the retry with streaming enabled. A saved stream can also be
+opened with `--no-tui`.
 
 If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
 reports `provider_retry_eligible`, authorize a resend at the displayed

@@ -42,7 +42,7 @@ import json
 import logging
 import uuid
 from collections.abc import Iterable
-from contextlib import contextmanager, nullcontext
+from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -1614,7 +1614,7 @@ class ToolDispatcher:
             if saved:
                 response_text = saved.assistant.content
                 self._assistant_message_id = saved.assistant.id
-                self._last_response_streamed = False
+                self._last_response_streamed = bool(recovered[0]["completion"].get("stream"))
                 self._system_message_sent = True
             elif cached is None:
                 if receipts and receipts.tracks_file_instructions:
@@ -1738,6 +1738,8 @@ class ToolDispatcher:
                 if saved:
                     history = await self._confirmed_completion_history(saved)
                     binding = {"attempt_sequence": recovered[0]["sequence"], "assistant_id": saved.assistant.id}
+                    if finish := getattr(saved, "stream_finish_reason", None):
+                        binding["stream_finish_reason"] = finish
                 elif tool_calls:
                     history = await self._history_digest()
                 await receipts.add(
@@ -1928,6 +1930,8 @@ class ToolDispatcher:
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
             ):
                 raise UnsettledTurn("history_changed", "The pinned session input for the authorized resend changed")
+            if retired and completion.get("stream") != retired.get("stream"):
+                raise UnsettledTurn("provider_retry_changed", "Resume with the streaming mode originally used for this request")
             if initial is not None or completion is not None:
                 from llmcore.sessions import SessionInputPin
 
@@ -1957,7 +1961,7 @@ class ToolDispatcher:
                         request_text, system_prompt,
                         **prepared_options,
                         **({"completion_key": completion["key"]} if completion else {}),
-                        **({"single_attempt": True} if owner_retry else {}),
+                        **({"single_attempt": True} if owner_retry or (completion and completion.get("stream")) else {}),
                     )
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
@@ -2016,11 +2020,15 @@ class ToolDispatcher:
         from wairu.sessions.coding_archive import storage_binding
 
         binding = attempt["completion"]
+        if binding.get("stream") and getattr(self._llmcore, "supports_saved_text_streams", False) is not True:
+            raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore stream completion support")
         try:
             pin = SessionInputPin(**binding["session"])
             if self._session_id != pin.session_id or storage_binding(self._llmcore) != binding["store"]:
                 raise UnsettledTurn("history_changed", "The saved model reply belongs to a different session or store")
             saved = await lookup(pin, binding["key"])
+            if saved is not None and bool(getattr(saved, "stream_finish_reason", None)) != bool(binding.get("stream")):
+                raise UnsettledTurn("history_changed", "The saved model reply belongs to a different request mode")
         except SessionInputChanged as exc:
             raise UnsettledTurn("history_changed", "The saved session differs from the input and the recorded attempt") from exc
         except UnsettledTurn:
@@ -2042,10 +2050,11 @@ class ToolDispatcher:
         return history_receipt(session.messages)["digest"]
 
     async def _bind_saved_completion(self, receipts, step, initial, options, runtime):
+        streams = self._can_stream_chat(options)
         if (
             not self._can_pin_provider_input(receipts) or not self._supports_chat_field("completion_key")
             or not callable(getattr(self._llmcore, "get_saved_chat_completion", None))
-            or self._can_stream_chat(options)
+            or (streams and getattr(self._llmcore, "supports_saved_text_streams", False) is not True)
             or (options.get("tools") and not self._retains_tool_requests())
         ):
             return None
@@ -2070,7 +2079,10 @@ class ToolDispatcher:
             if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
                 raise UnsettledTurn("history_changed", "The saved session changed before sending tool feedback")
             pin = asdict(SessionInputPin.from_session(self._session_id, session))
-        return {"key": uuid.uuid4().hex, "session": pin, "store": store, "runtime": runtime}
+        return {
+            "key": uuid.uuid4().hex, "session": pin, "store": store, "runtime": runtime,
+            **({"stream": True} if streams else {}),
+        }
 
     async def _initial_provider_input(self, receipts):
         recorded = receipts.initial_input
@@ -3098,14 +3110,25 @@ class ToolDispatcher:
         # through the pool before a serving adapter is chosen.
         if self._can_stream_chat(kwargs):
             chat = self._llmcore.chat
+            keyed = "completion_key" in kwargs
             try:
                 response = await chat(stream=True, **kwargs, **self._provider_trace_options(chat))
             except TypeError as e:
+                if keyed:
+                    raise UnsettledTurn("provider_outcome_unknown", "The recorded model stream could not be opened") from e
                 logger.debug("Streaming unsupported by llmcore backend: %s", e)
                 self._stream_unsupported = True
             else:
                 if hasattr(response, "__aiter__"):
-                    text = await self._consume_stream(response)
+                    try:
+                        async with aclosing(response) if keyed else nullcontext():
+                            text = await self._consume_stream(response)
+                    except Exception as exc:
+                        if keyed:
+                            raise UnsettledTurn(
+                                "provider_outcome_unknown", "The recorded model stream did not finish",
+                            ) from exc
+                        raise
                     # F12: streamed chats bypass chat_with_usage (it is
                     # non-streaming only); llmcore populates the per-session
                     # introspection cache after the stream drains, so usage
@@ -3113,6 +3136,8 @@ class ToolDispatcher:
                     await self._record_usage_from_context_info()
                     return text
                 # Backend ignored stream=True → full non-streamed response.
+                if keyed:
+                    raise UnsettledTurn("provider_outcome_unknown", "The recorded model request returned no stream")
                 await self._record_usage_from_context_info()
                 return response
         return await self._chat_nonstreaming(kwargs)
@@ -3122,7 +3147,7 @@ class ToolDispatcher:
             self._on_token is not None and options["tools"] is None and not self._stream_unsupported
             and not options.get("required_tool_result_ids")
             and not any(key in options for key in (
-                "history_handoff", "request_guidance", "context_recovery", "completion_key",
+                "history_handoff", "request_guidance", "context_recovery",
             ))
         )
 

@@ -31,6 +31,8 @@ def _interactive_host(root, command, crash, reached, output, initial):
     from wairu.repl import session
 
     provider = install_coding_provider(root, crash, reached)
+    provider.supports_stream_completion_receipts = True
+    provider.extract_delta_content.side_effect = lambda chunk: chunk["choices"][0]["delta"].get("content", "")
     respond = provider.chat_completion.side_effect
 
     async def reply(*, context, **kwargs):
@@ -47,6 +49,14 @@ def _interactive_host(root, command, crash, reached, output, initial):
             if crash == "model":
                 reached.set()
                 await asyncio.Event().wait()
+            if kwargs.get("stream"):
+                async def chunks():
+                    yield {"choices": [{"delta": {"content": "Verified conversation "}}]}
+                    if (root / "stream-quiet-close").exists():
+                        return
+                    yield {"choices": [{"delta": {"content": "continued."}, "finish_reason": "stop"}]}
+
+                return chunks()
             return {"message": {"role": "assistant", "content": "Verified conversation continued."}}
         if (root / "archived-prefix").exists():
             original = next(m for m in context if m.role == "user" and m.content == PROMPT)
@@ -388,6 +398,75 @@ def _seed_conversation(workspace):
     (workspace / "archived-prefix").touch()
     (workspace / "sessions").mkdir()
     (workspace / "sessions/owner.json").write_text(source.model_dump_json())
+
+
+def _text_only_profile(workspace):
+    _seed_conversation(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.personas.advice]\ntool_allow=[]\n')
+    return ["run", "--engine", "lite", "--session", "owner", "--persona", "advice", "--record-turns"]
+
+
+def test_reopen_an_exact_saved_stream_without_sending_again(workspace):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_saved_text_streams", False):
+        pytest.skip("requires llmcore stream completion receipts")
+    command = _text_only_profile(workspace)
+    process, marker, output = _start(workspace, command, crash="response-saved/0", initial=NEXT_PROMPT)
+    try:
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+    turn = _turn(workspace)
+    assert turn.inflight == 0 and turn.provider_attempt["completion"]["stream"] is True
+    session_file = workspace / "sessions/owner.json"
+    original = session_file.read_bytes()
+
+    # A saved reply can be consumed by an entry point whose renderer does not stream.
+    result = _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
+    assert "Verified conversation continued." in " ".join(result.split())
+    assert session_file.read_bytes() == original
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
+    turn.load()
+    [recovered] = turn.status()["reconciled_model_steps"]
+    assert recovered["step"] == 0 and recovered["stream_finish_reason"] == "stop"
+    assert turn.closed
+
+
+def test_partial_stream_stays_pending_until_authorized_resend(workspace, monkeypatch):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_saved_text_streams", False):
+        pytest.skip("requires llmcore stream completion receipts")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    command = _text_only_profile(workspace)
+    session_file = workspace / "sessions/owner.json"
+    original = session_file.read_bytes()
+    (workspace / "stream-quiet-close").touch()
+    first = _complete(workspace, command, initial=NEXT_PROMPT)
+    assert "provider_outcome_unknown" in first
+    assert session_file.read_bytes() == original
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
+    turn = _turn(workspace)
+    assert turn.inflight == 0 and turn.provider_retry_eligible and not turn.closed
+    (workspace / "stream-quiet-close").unlink()
+
+    resume = ["run", "--resume-turn", turn.id]
+    assert "provider_outcome_unknown" in _complete(workspace, resume)
+    turn.load()
+    _command(["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
+    assert "provider_retry_changed" in _complete(workspace, [*resume, "--no-tui"])
+    assert session_file.read_bytes() == original
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
+    completed = _complete(workspace, resume)
+    assert "Verified conversation continued." in " ".join(completed.split())
+    assert (workspace / "requests").read_text().splitlines() == ["after archive", "after archive"]
+    saved = json.loads(session_file.read_text())["messages"]
+    assert sum(msg["role"] == "user" and msg["content"] == NEXT_PROMPT for msg in saved) == 1
+    turn.load()
+    assert turn.closed and turn.pending_provider_retry is None
 
 
 def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, monkeypatch):
