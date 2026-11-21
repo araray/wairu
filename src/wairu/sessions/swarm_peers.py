@@ -9,7 +9,11 @@ from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_inbox import _active, _scope, validate_message_text
-from wairu.sessions.swarm_peer_groups import admit_cross_peer, discover_peer_workers, peer_group_active
+from wairu.sessions.swarm_peer_groups import (
+    admit_cross_peer,
+    discover_peer_workers,
+    peer_group_active,
+)
 
 
 def peer_grant(members):
