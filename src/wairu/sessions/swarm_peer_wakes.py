@@ -107,7 +107,7 @@ def _public_grant(db, row):
         "id": row["id"], "group_id": row["group_id"], "sender": row["sender"],
         "recipient": row["recipient"], "budget_id": row["budget"],
         "activation_limit": row["activation_limit"], "activations": _used(db, row["id"]),
-        "expires_at": row["expires_at"], "revoked": bool(row["revoked"]),
+        "expires_at": row["expires_at"], "expired": time.time() >= row["expires_at"], "revoked": bool(row["revoked"]),
     }
 
 
@@ -192,6 +192,16 @@ def revoke_peer_wake(journal, workspace, parent, group, grant):
             (row["id"],),
         )
         return {**_public_grant(db, row), "revoked": True}
+
+
+def block_revoked_group_wakes(db, group):
+    if _exists(db):
+        db.execute(
+            """UPDATE swarm_wakes SET detail='Peer group has been revoked' WHERE destination IS NULL
+               AND sequence IN (SELECT p.wake FROM swarm_peer_wakes p JOIN swarm_peer_wake_grants g
+                                ON g.id=p.grant_id WHERE g.group_id=?)""",
+            (group,),
+        )
 
 
 def _sender_grants(db, group, worker):

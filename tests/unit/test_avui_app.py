@@ -635,6 +635,35 @@ async def test_attached_terminal_revokes_an_inspected_peer_group(tmp_path, monke
     assert read_swarm(journal, workspace, batch.id)["peer_group_revoked"]
 
 
+async def test_attached_terminal_revokes_one_pending_native_wake_grant(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from tests.unit.test_swarm_peer_wakes import authorize, branches, native
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_peer_groups import read_peer_group
+    from wairu.sessions.swarm_wake import read_wake
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal = default_journal()
+    scope, _, group, source, parked = await branches(tmp_path, journal=journal, workspace=str(tmp_path))
+    target = f"{parked.id}/1"
+    grant = authorize(scope, group, source, 1, target)
+    queued = native(source, group, 1, target)
+    command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", source.id]
+    await asyncio.to_thread(
+        run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
+        [(b"Tab to steer", f"\t/revoke-peer-wake {group} {grant['id']}\r".encode()),
+         (f"Wake grant {grant['id']} revoked".encode(), b"\x11")],
+        cwd=tmp_path, dimensions=(26, 92), line_input=False,
+    )
+    [saved] = read_peer_group(*scope, group)["wake_grants"]
+    assert saved["revoked"] and saved["activations"] == 0
+    assert not read_peer_group(*scope, group)["revoked"]
+    assert read_wake(*scope, queued["id"])["state"] == "blocked"
+
+
 async def test_attached_terminal_queues_a_wake_for_an_opted_in_parent(tmp_path, monkeypatch):
     import os
     import sys

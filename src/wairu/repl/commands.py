@@ -863,7 +863,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -907,6 +907,15 @@ class REPLCommandHandler:
                     raise ValueError("Usage: /swarm steer MEMBER TEXT")
                 receipt = await swarm.steer_active_member(int(parts[1]), parts[2])
                 console.print(f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}.")
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
+        elif choice.split()[:1] == ["revoke-peer-wake"]:
+            tokens = args.split()
+            try:
+                if len(tokens) != 3:
+                    raise ValueError("Usage: /swarm revoke-peer-wake GROUP GRANT")
+                receipt = await swarm.revoke_worker_wake(tokens[1], tokens[2])
+                console.print(f"Wake grant {receipt['id']} revoked.", markup=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["revoke-peer-group"]:

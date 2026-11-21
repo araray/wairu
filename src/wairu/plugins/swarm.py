@@ -24,7 +24,7 @@ from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_peer_groups import read_peer_group, revoke_peer_group
-from wairu.sessions.swarm_peer_wakes import next_peer_wake
+from wairu.sessions.swarm_peer_wakes import next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
@@ -408,6 +408,12 @@ class LocalSwarm:
         return asyncio.to_thread(
             revoke_peer_group, self.journal, str(Path.cwd().resolve()),
             self.dispatcher.session_id, group,
+        )
+
+    def revoke_worker_wake(self, group: str, grant: str) -> Awaitable[dict]:
+        return asyncio.to_thread(
+            revoke_peer_wake, self.journal, str(Path.cwd().resolve()),
+            self.dispatcher.session_id, group, grant,
         )
 
     async def prepare_parent_turn(self, provider: str | None, model: str | None) -> None:

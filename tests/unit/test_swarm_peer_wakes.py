@@ -10,7 +10,7 @@ import pytest
 from tests.unit.test_swarm_addresses import continuation
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, read_peer_group
+from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import (
     discover_parked_peers,
     grant_peer_wake,
@@ -22,9 +22,9 @@ from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
 from wairu.subagents import SubagentResult
 
 
-async def branches(tmp_path):
-    journal = SessionJournal(tmp_path)
-    scope = journal, "project", "owner"
+async def branches(tmp_path, *, journal=None, workspace="project"):
+    journal = journal or SessionJournal(tmp_path)
+    scope = journal, workspace, "owner"
     budget = BudgetLedger(journal, scope[1]).create(50_000_000, 200)
     group = create_peer_group(*scope)
     source, parked = (SwarmReceipts(*scope) for _ in range(2))
@@ -140,6 +140,8 @@ async def test_revoked_and_moved_senders_cannot_contribute_even_to_an_owner_wake
     revoked = native(source, group, 2, target)
     owner = request_wake(*scope, target, target, 1, "owner", "Owner review")
     assert revoke_peer_wake(*scope, group, revoked_grant["id"])["revoked"]
+    [outgoing] = read_swarm(scope[0], scope[1], source.id)["members"][1]["sent_messages"]
+    assert outgoing["wake_id"] == revoked["id"] and outgoing["state"] == "blocked"
     with pytest.raises(ValueError, match="revoked"):
         await activate(scope, budget, group, parked, target, revoked["id"])
     await source.member_event(1, SubagentResult(ok=True))
@@ -157,3 +159,18 @@ async def test_revoked_and_moved_senders_cannot_contribute_even_to_an_owner_wake
     assert message["wake_id"] == owner["id"] and "source" not in message
     assert moved_grant["id"] != revoked_grant["id"]
     assert {row["activations"] for row in read_peer_group(*scope, group)["wake_grants"]} == {0}
+
+
+async def test_group_revocation_blocks_pending_native_wakes_without_a_coordinator(tmp_path):
+    scope, budget, group, source, parked = await branches(tmp_path)
+    target = f"{parked.id}/1"
+    grant = authorize(scope, group, source, 1, target)
+    queued = native(source, group, 1, target)
+    revoke_peer_group(*scope, group)
+    saved = read_wake(*scope, queued["id"])
+    assert saved["state"] == "blocked" and saved["destination"] is None
+    assert "group has been revoked" in saved["detail"]
+    with pytest.raises(ValueError, match="revoked"):
+        await activate(scope, budget, group, parked, target, queued["id"])
+    assert read_peer_group(*scope, group)["wake_grants"][0]["id"] == grant["id"]
+    assert len(scope[0].streams(scope[1], "swarm")) == 2

@@ -95,9 +95,12 @@ def peer_group_active(journal, workspace, parent, group):
 
 
 def revoke_peer_group(journal, workspace, parent, group):
+    from wairu.sessions.swarm_peer_wakes import block_revoked_group_wakes
+
     with journal.transaction(write=True) as db:
         row = _group(db, workspace, parent, group)
         db.execute("UPDATE swarm_peer_groups SET revoked=1 WHERE id=?", (row["id"],))
+        block_revoked_group_wakes(db, row["id"])
     return {"group_id": row["id"], "revoked": True}
 
 

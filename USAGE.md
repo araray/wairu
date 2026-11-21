@@ -487,6 +487,35 @@ unknown outcome, inspect the receipt and use `/swarm resume NEW_BATCH --member 1
 --retry-unknown` to authorize replay. A recorded budget denial keeps the
 instruction available for a retry after funds become available.
 
+### Let an authorized reviewer wake a parked peer
+
+Enroll both workers under the same `--peer-group`. The target must have
+a completed, sealed review under a finite `--budget`. Link the original
+stable reviewer IDs in the permitted direction, then authorize the sender
+to wake the parked target. This example allows one activation within 15 minutes.
+
+```sh
+wairu swarm link-peers "$group" "$sender" "$recipient" --parent "$parent"
+wairu swarm grant-peer-wake "$group" "$sender" "$recipient" --parent "$parent" \
+  --activations 1 --ttl-seconds 900
+wairu swarm peer-group "$group" --parent "$parent"
+```
+
+The worker discovers eligible parked reviewers with
+`list_parked_peer_workers` and submits an attributed observation with
+`wake_peer_worker`. The coordinator runs an independent activation while
+the sender can continue. A reopened parent can process its pending native
+wakes by reenrolling in the group with its original reader policy and the
+recipient's granted route. The original budget pinned by the grant pays for
+the wake. Use `wairu swarm wake-status REQUEST --parent PARENT` to inspect
+its disposition and provider attempts.
+
+Use `wairu swarm revoke-peer-wake GROUP GRANT --parent PARENT` to revoke
+the grant. The attached AVUI graph shows usage and accepts
+`/revoke-peer-wake GROUP GRANT`. The parent composer takes the same command
+with the `/swarm` prefix. Revocation blocks pending inputs. Once a wake has
+been admitted, its receipt follows the normal stop and recovery controls.
+
 ### Share observations between batches
 
 Create a peer group for the same workspace and parent session as both batches.

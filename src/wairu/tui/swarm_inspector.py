@@ -33,7 +33,8 @@ from wairu.sessions.swarm_addresses import (
 )
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message
-from wairu.sessions.swarm_peer_groups import revoke_peer_group
+from wairu.sessions.swarm_peer_groups import read_peer_group, revoke_peer_group
+from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
@@ -72,7 +73,8 @@ def _summary(record: dict) -> str:
         if wake := msg.get("wake_id"):
             lines.append(f"Wake request {wake} for {target} · {msg['state']}")
             if msg.get("sequence"):
-                lines.append(f"Delivered through message {msg['sequence']}")
+                lines.append(f"Message {msg['sequence']} · parked target {msg['wake_origin']}"
+                             f" · generation {msg['wake_origin_generation']}")
             if msg.get("detail"):
                 lines.append(msg["detail"])
         else:
@@ -173,6 +175,13 @@ class SwarmInspector(AgentTaskActionService):
                 return
             operation = request_wake if parts[0] == "/wake-worker" else submit_worker_message
             arguments = (worker, target, generation, uuid.uuid4().hex, text)
+        elif parts[:1] == ["/revoke-peer-wake"]:
+            if len(parts) != 3 or parts[1] != self.last_roster.get("peer_group") or len(parts[2].split()) != 1:
+                done(False, "Enter /revoke-peer-wake GROUP GRANT for the inspected group")
+                return
+            target = self.batch
+            operation = revoke_peer_wake
+            arguments = (parts[1], parts[2])
         elif parts[:1] == ["/revoke-peer-group"]:
             if len(parts) != 2 or parts[1] != self.last_roster.get("peer_group"):
                 done(False, "Use /revoke-peer-group with the inspected group ID")
@@ -219,6 +228,8 @@ class SwarmInspector(AgentTaskActionService):
             else:
                 if receipt.get("peer_messages") == "revoked":
                     self.status.set_text(f"Peer messaging revoked for generation {receipt['generation']}")
+                elif receipt.get("revoked") and "activation_limit" in receipt:
+                    self.status.set_text(f"Wake grant {receipt['id']} revoked")
                 elif receipt.get("revoked") and "group_id" in receipt:
                     self.status.set_text(f"Peer group {receipt['group_id']} revoked")
                 elif "accepts_messages" in receipt:
@@ -346,6 +357,10 @@ class SwarmInspector(AgentTaskActionService):
     def _snapshot(self) -> dict:
         roster = read_swarm(self.journal, self.workspace, self.batch)
         roster["retry_requests"] = batch_retries(self.journal, self.workspace, self.batch)
+        if group := roster.get("peer_group"):
+            roster["peer_wake_grants"] = read_peer_group(
+                self.journal, self.workspace, roster["session_id"], group,
+            )["wake_grants"]
         if any(m["state"] in {"queued", "failed", "started"} for m in roster["members"]):
             roster["retry_available"] = coordinator_available(self.journal, self.workspace, self.batch)
         if budget_id := roster.get("budget_id"):
@@ -375,6 +390,12 @@ class SwarmInspector(AgentTaskActionService):
         if group := roster.get("peer_group"):
             state = "revoked" if roster.get("peer_group_revoked") else "granted"
             details.extend((f"Peer group {group} · {state}", f"/revoke-peer-group {group}"))
+            for wake_grant in roster.get("peer_wake_grants", []):
+                state = "revoked" if wake_grant["revoked"] or roster.get("peer_group_revoked") else (
+                    "expired" if wake_grant["expired"] else "granted"
+                )
+                details.append(f"Wake grant {wake_grant['id']} · {state} · "
+                               f"{wake_grant['activations']}/{wake_grant['activation_limit']} activations")
         if deadline := roster.get("generation_deadline"):
             details.append(
                 f"Deadline {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}"

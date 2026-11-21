@@ -159,7 +159,7 @@ class WairuAvui:
         elif command.split()[:2] in (
             ["/swarm", "steer"], ["/swarm", "revoke-peers"],
             ["/swarm", "address"], ["/swarm", "steer-worker"], ["/swarm", "wake-worker"],
-            ["/swarm", "revoke-peer-group"],
+            ["/swarm", "revoke-peer-group"], ["/swarm", "revoke-peer-wake"],
         ):
             tokens = command.split(maxsplit=3)
             swarm = getattr(self.session, "_swarm", None)
@@ -170,6 +170,10 @@ class WairuAvui:
                     if len(tokens) != 3 or not tokens[2].isascii() or not tokens[2].isdecimal():
                         raise ValueError("Usage: /swarm revoke-peers GENERATION")
                     request = swarm.revoke_active_peers(int(tokens[2]))
+                elif tokens[1] == "revoke-peer-wake":
+                    if len(tokens) != 4 or len(tokens[3].split()) != 1:
+                        raise ValueError("Usage: /swarm revoke-peer-wake GROUP GRANT")
+                    request = swarm.revoke_worker_wake(tokens[2], tokens[3])
                 elif tokens[1] == "revoke-peer-group":
                     if len(tokens) != 3:
                         raise ValueError("Usage: /swarm revoke-peer-group ID")
@@ -305,6 +309,8 @@ class WairuAvui:
             return
         if receipt.get("peer_messages") == "revoked":
             text = f"Peer messaging revoked for generation {receipt['generation']}."
+        elif receipt.get("revoked") and "activation_limit" in receipt:
+            text = f"Wake grant {receipt['id']} revoked."
         elif receipt.get("revoked") and "group_id" in receipt:
             text = f"Peer group {receipt['group_id']} revoked."
         elif "accepts_messages" in receipt:

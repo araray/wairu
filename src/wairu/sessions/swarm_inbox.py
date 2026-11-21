@@ -257,7 +257,8 @@ def outgoing_peer_receipts(journal, workspace, parent, batch):
         if not has_cross_peer_messages(db):
             return {}
         wakes = has_wakes(db)
-        wake_fields = ",w.id AS wake_id,w.sequence AS wake_sequence,w.source AS wake_origin" if wakes else ""
+        wake_fields = (",w.id AS wake_id,w.sequence AS wake_sequence,w.source AS wake_origin,"
+                       "w.member AS wake_member,w.generation AS wake_generation" if wakes else "")
         wake_join = "LEFT JOIN swarm_wakes w ON w.message=m.seq" if wakes else ""
         rows = db.execute(
             f"""SELECT p.sender_member,p.sender_generation,p.recipient_worker,p.group_id,
@@ -291,7 +292,9 @@ def outgoing_peer_receipts(journal, workspace, parent, batch):
                 "group_id": row["group_id"], "sequence": row["seq"], "message_id": row["message_id"],
                 "state": state,
                 **({"wake_id": row["wake_id"], "wake_sequence": row["wake_sequence"],
-                    "wake_origin": row["wake_origin"]} if wakes and row["wake_id"] else {}),
+                    "wake_origin": f"{row['wake_origin']}/{row['wake_member']}",
+                    "wake_origin_generation": row["wake_generation"]}
+                   if wakes and row["wake_id"] else {}),
             })
         for ordinal, pending in pending_wakes_from(db, workspace, parent, batch):
             sent.setdefault(ordinal, []).append(pending)
