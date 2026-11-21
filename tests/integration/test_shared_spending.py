@@ -1430,7 +1430,10 @@ def test_reviewed_preset_pins_configured_roster_before_dispatch_and_is_replayabl
     assert cli(root + ["show", memo["council_id"]]) == memo and len(calls) == 5
 
 
-def test_council_named_instances_of_one_adapter_do_not_supply_model_diversity(pinned_routes, monkeypatch):
+@pytest.mark.parametrize("distinct_roles", [False, True])
+def test_council_named_instances_of_one_adapter_do_not_supply_model_diversity(pinned_routes, monkeypatch, distinct_roles):
+    if distinct_roles and not hasattr(pytest.importorskip("grimoire").Grimoire, "bind_role"):
+        pytest.skip("requires versioned voting roles")
     from llmcore.providers.kimi_provider import KimiProvider
     from llmcore.providers.manager import ProviderManager
 
@@ -1449,6 +1452,8 @@ def test_council_named_instances_of_one_adapter_do_not_supply_model_diversity(pi
     with config.open("a") as cfg:
         cfg.write('\n[wairu.council.presets.regional]\nrevision=1\n'
                   'seats=["east=review-east/kimi-fixture","west=review-west/kimi-fixture"]\n')
+        if distinct_roles:
+            cfg.write('roles={east="wairu/council/roles/verifier",west="wairu/council/roles/skeptic"}\n')
     budget = create("0.0001")
     args = ["--config", str(config), "council", "run", "--preset", "regional",
             "--question", "Release?", "--option", "A", "--option", "B", "--budget", budget]
@@ -1464,6 +1469,11 @@ def test_council_named_instances_of_one_adapter_do_not_supply_model_diversity(pi
     assert memo["votes"] == {"A": 2, "B": 0} and memo["recommendation"] is None
     assert memo["support"]["A"]["distinct_model_identities"] == 1
     assert sorted(calls.hosts) == ["east.invalid", "west.invalid"]
+
+    if distinct_roles:
+        east, west = memo["seats"]
+        assert east["role_id"] != west["role_id"] and east["system_sha256"] != west["system_sha256"]
+        assert memo["support"]["A"]["distinct_model_identities"] == 1
 
 
 def test_exhausted_budget_refuses_moderator_and_followup_before_transport(pinned_routes):
