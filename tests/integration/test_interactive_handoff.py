@@ -3,6 +3,7 @@
 import asyncio
 import json
 import multiprocessing
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -104,8 +105,16 @@ def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path
         await pending.open_interactive(llmcore_session_id="owner")
         return pending
 
-    pending = asyncio.run(open_pending())
+    async def open_while_loading(_):
+        nonlocal pending
+        pending = await open_pending()
+        return source
+
+    pending = None
+    client.get_session.side_effect = open_while_loading
     _command([*args, "--commit", review["proposal"]], error="pending turn")
+    client.get_session.side_effect = None
+    assert pending is not None and turn.journal.streams(turn.workspace, CATEGORY) == []
     asyncio.run(pending.add("turn.closed", "", session_id="owner"))
     _command([*args, "--commit", review["proposal"]], error="latest closed turn")
 
@@ -125,6 +134,10 @@ def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path
     extended = _command(extended_args)
     assert extended["previous"] == review["proposal"] and extended["previous_sequence"] == 1
     assert extended["source_ids"] == [*review["source_ids"], "older", "recent"]
+    configured_store = client.get_runtime_config
+    client.get_runtime_config = lambda _: {"type": "json", "path": str(tmp_path / "other-store")}
+    _command([*extended_args, "--commit", extended["proposal"]], error="previous handoff belongs")
+    client.get_runtime_config = configured_store
     assert _command([*extended_args, "--commit", extended["proposal"]])["sequence"] == 2
 
 
@@ -144,6 +157,19 @@ def _interactive_host(root, command, prompt, cut, reached, output):
             return await original(self, *args, receipts=receipts, **kwargs)
 
         ToolDispatcher.run_turn = run_turn
+
+    if cut == "feedback":
+        original_chat = ToolDispatcher._chat_recorded
+
+        async def chat_recorded(self, receipts, step, *args, **kwargs):
+            if step == 1:
+                assert receipts.inflight is None
+                assert receipts.results["0/reusable"]["executed"]
+                reached.set()
+                await asyncio.Event().wait()
+            return await original_chat(self, receipts, step, *args, **kwargs)
+
+        ToolDispatcher._chat_recorded = chat_recorded
 
     async def response(*, context, **kwargs):
         with (root / "normalized.jsonl").open("a") as stream:
@@ -220,10 +246,22 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     source = conversation()
+    earlier = [
+        message
+        for index in range(40)
+        for message in (
+            Message(id=f"question-{index}", role="user", content=f"Review case {index}."),
+            Message(id=f"answer-{index}", role="assistant", content="Reviewed. " + "Evidence details. " * 60),
+        )
+    ]
+    source.messages[-2:-2] = earlier
     source.messages.insert(-2, Message(
         id="attachment", role="user", content="See the diagram.",
         metadata={"inline_images": [{"url": "https://fixture.invalid/diagram.png"}]},
     ))
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for index, message in enumerate(source.messages):
+        message.timestamp = start + timedelta(seconds=index)
     (workspace / "sessions").mkdir()
     path = workspace / "sessions/owner.json"
     path.write_text(source.model_dump_json())
@@ -231,7 +269,7 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     review_args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
     preview = json.loads(_complete(workspace, review_args))
     committed = json.loads(_complete(workspace, [*review_args, "--commit", preview["proposal"]]))
-    assert committed["source_ids"] == ["constraint", "request", "result", "older"]
+    assert committed["source_ids"] == ["constraint", "request", "result", "older", *(m.id for m in earlier)]
     assert committed["retained_messages"] == 3
 
     profile = ["run", "--engine", "lite", "--no-tui"]
@@ -266,6 +304,15 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     assert status["unsettled_model_step"] is None
     assert not (workspace / "normalized.jsonl").exists()
 
+    process, reached, output = _start(workspace, resume, cut="feedback")
+    try:
+        _eventually(process, output, reached.is_set)
+    finally:
+        _stop(process, output)
+    status = _command(["turn", "show", head["id"]])
+    assert status["calls"] == [{"id": "reusable", "name": "read_file_lines", "state": "settled", "step": 0}]
+    assert status["unsettled_model_step"] is None
+
     assert "Verified across the handoff." in _complete(workspace, resume)
     initial, follow_up = [
         json.loads(raw) for raw in (workspace / "normalized.jsonl").read_text().splitlines()
@@ -280,3 +327,5 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     persisted = ChatSession.model_validate_json(path.read_text())
     assert persisted.messages[:len(source.messages)] == source.messages
     assert all(message.content != preview["text"] for message in persisted.messages)
+    events = _command(["turn", "show", head["id"], "--events"])
+    assert sum(event["kind"] == "tool.result" for event in events) == 1
