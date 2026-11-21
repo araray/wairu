@@ -1,25 +1,28 @@
 """Drive the installed council picker and the native Kimi and DeepSeek clients over loopback."""
 
+import inspect
 import json
 import os
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
 
-@pytest.mark.parametrize("with_role", [False, True])
-def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, with_role):
-    if with_role and not hasattr(pytest.importorskip("grimoire").Grimoire, "bind_role"):
-        pytest.skip("requires versioned Grimoire voting roles")
-    pytest.importorskip("avui")
+@pytest.fixture
+def council_http(tmp_path):
     pytest.importorskip("openai")
     pytest.importorskip("llmcore.routing.reservations")
-    from tests.unit.test_avui_app import run_terminal_case
-
     calls = []
+    hold_prefix = threading.Event()
+    prefix_seen = threading.Event()
+    release_prefix = threading.Event()
+    coordinate_cut = threading.Event()
+    peer_entered = threading.Event()
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -29,12 +32,49 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, wi
             wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             east = self.path == "/east/v1/chat/completions"
             calls.append((self.path, wire))
+            if not east:
+                peer_entered.set()
+            elif coordinate_cut.is_set() and not peer_entered.wait(20):
+                self.send_error(500)
+                return
             ballot = {
                 "choice": "A" if east else "B",
                 "rationale": "Use incremental changes.",
                 "strongest_objection": "Reversal cost.",
                 "verification": "Run tests.",
             }
+            if wire["stream"]:
+                text = json.dumps(ballot)
+                middle = len(text) // 2
+                chunk = {
+                    "id": "streamed-vote", "object": "chat.completion.chunk",
+                    "created": 1, "model": wire["model"],
+                }
+                frames = [
+                    {**chunk, "choices": [{"index": 0, "delta": {"content": part}}]}
+                    for part in (text[:middle], text[middle:])
+                ]
+                frames.extend([
+                    {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {**chunk, "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+                ])
+                prefix, *tail = [f"data: {json.dumps(frame)}\n\n".encode() for frame in frames]
+                remainder = b"".join(tail) + b"data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(prefix) + len(remainder)))
+                self.end_headers()
+                self.wfile.write(prefix)
+                self.wfile.flush()
+                if east and hold_prefix.is_set():
+                    hold_prefix.clear()
+                    prefix_seen.set()
+                    release_prefix.wait(35)
+                try:
+                    self.wfile.write(remainder)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             body = json.dumps(
                 {
                     "id": "test-completion",
@@ -88,101 +128,230 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, wi
     # Use the package's console entry point under the interpreter being qualified.
     exe = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(cfg)]
 
-    def cli(*args):
+    def cli(*args, error=None):
         result = subprocess.run(
             [*exe, *args],
             cwd=tmp_path,
             env=env,
             capture_output=True,
-            check=True,
             text=True,
             timeout=30,
         )
+        if error:
+            assert result.returncode and error in result.stderr, (result.stdout, result.stderr)
+            return None
+        assert result.returncode == 0, (result.stdout, result.stderr)
         return json.loads(result.stdout)
 
+    try:
+        yield SimpleNamespace(
+            exe=exe, env=env, cli=cli, calls=calls, hold_prefix=hold_prefix,
+            prefix_seen=prefix_seen, release_prefix=release_prefix, coordinate_cut=coordinate_cut,
+        )
+    finally:
+        release_prefix.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def require_metered_streams():
+    from llmcore.api import LLMCore
+
+    if "stream" not in inspect.signature(LLMCore.chat_with_usage).parameters:
+        pytest.skip("requires llmcore metered guarded streams")
+
+
+@pytest.mark.parametrize(("with_role", "guarded_stream"), [(False, False), (True, False), (False, True)])
+def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, council_http, with_role, guarded_stream):
+    if with_role and not hasattr(pytest.importorskip("grimoire").Grimoire, "bind_role"):
+        pytest.skip("requires versioned Grimoire voting roles")
+    if guarded_stream:
+        require_metered_streams()
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    exe, env, cli, calls = council_http.exe, council_http.env, council_http.cli, council_http.calls
     down = b"\x1b[B"
 
     def vote():
         assert calls == [] and cli("council", "list") == []
         return down + b"\r"
 
-    try:
-        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
-        run_terminal_case(
-            [
-                *exe,
-                "run",
-                "--tui-backend",
-                "avui",
-                "--engine",
-                "lite",
-                "--provider",
-                "aa-kimi",
-                "--model",
-                "moonshot-v1-8k",
-            ],
-            env,
-            [
-                (b"Enter sends", b"/council\r"),
-                (b"Build a custom roster", b"\r"),
-                (b"Add voting seat", b"\r"),
-                (b"aa-kimi", b"\r"),
-                (b"model on", b"\r"),
-                (b"Name the seat", b"reader\r"),
-                (b"Add voting seat", down + b"\r"),
-                (b"ab-deep", down + b"\r"),
-                (b"model on", b"\r"),
-                (b"Name the seat", b"critic\r"),
-                *(
-                    [
-                        (b"Use this roster", b"\r"),
-                        (b"Voting role", down + b"\r"),
-                        (b"Independent review", down * 2 + b"\r"),
-                        (b"Assign to reader", b"\r"),
-                    ]
-                    if with_role
-                    else []
-                ),
-                (b"Use this roster", down * 3 + b"\r"),
-                (b"enter question", b"\r"),
-                (b"Decision question", b"Ship the parser?\r"),
-                (b"brief", down + b"\r"),
-                (b"option", b"A\r"),
-                (b"brief", down * 2 + b"\r"),
-                (b"option", b"B\r"),
-                (b"brief", down * 4 + b"\r"),
-                (b"budget ID", budget.encode() + b"\r"),
-                (b"brief", down * 5 + b"\r"),
-                (b"Start recorded vote", vote),
-                (b"Recommendation", b"/quit\r"),
-            ],
-            cwd=tmp_path,
-            dimensions=(24, 80),
-            line_input=False,
-        )
-        [row] = cli("council", "list")
-        memo = cli("council", "show", row["id"])
-        assert memo["votes"] == {"A": 1, "B": 1} and memo["recommendation"] is None
-        assert memo["roster_preview"]["one_attempt_total_nusd"] > 0
-        assert [(s["configured_instance"], s["resolved"]) for s in memo["seats"]] == [
-            ("aa-kimi", "kimi:moonshot-v1-8k"),
-            ("ab-deep", "deepseek:deepseek-chat"),
+    budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+    run_terminal_case(
+        [
+            *exe,
+            "run",
+            "--tui-backend",
+            "avui",
+            "--engine",
+            "lite",
+            "--provider",
+            "aa-kimi",
+            "--model",
+            "moonshot-v1-8k",
+        ],
+        env,
+        [
+            (b"Enter sends", b"/council\r"),
+            (b"Build a custom roster", b"\r"),
+            (b"Add voting seat", b"\r"),
+            (b"aa-kimi", b"\r"),
+            (b"model on", b"\r"),
+            (b"Name the seat", b"reader\r"),
+            (b"Add voting seat", down + b"\r"),
+            (b"ab-deep", down + b"\r"),
+            (b"model on", b"\r"),
+            (b"Name the seat", b"critic\r"),
+            *(
+                [
+                    (b"Use this roster", b"\r"),
+                    (b"Voting role", down + b"\r"),
+                    (b"Independent review", down * 2 + b"\r"),
+                    (b"Assign to reader", b"\r"),
+                ]
+                if with_role
+                else []
+            ),
+            (b"Use this roster", down * 3 + b"\r"),
+            (b"enter question", b"\r"),
+            (b"Decision question", b"Ship the parser?\r"),
+            (b"brief", down + b"\r"),
+            (b"option", b"A\r"),
+            (b"brief", down * 2 + b"\r"),
+            (b"option", b"B\r"),
+            (b"brief", down * 4 + b"\r"),
+            (b"budget ID", budget.encode() + b"\r"),
+            *(
+                [(b"brief", down * 5 + b"\r"), (b"guarded text stream", down * 6 + b"\r")]
+                if guarded_stream else [(b"brief", down * 6 + b"\r")]
+            ),
+            (b"Start recorded vote", vote),
+            (b"Recommendation", b"/quit\r"),
+        ],
+        cwd=tmp_path,
+        dimensions=(24, 80),
+        line_input=False,
+    )
+    [row] = cli("council", "list")
+    memo = cli("council", "show", row["id"])
+    assert memo["votes"] == {"A": 1, "B": 1} and memo["recommendation"] is None
+    assert memo["roster_preview"]["one_attempt_total_nusd"] > 0
+    if guarded_stream:
+        assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v1"
+    assert [(s["configured_instance"], s["resolved"]) for s in memo["seats"]] == [
+        ("aa-kimi", "kimi:moonshot-v1-8k"),
+        ("ab-deep", "deepseek:deepseek-chat"),
+    ]
+    assert {(path, wire["model"]) for path, wire in calls} == {
+        ("/east/v1/chat/completions", "moonshot-v1-8k"),
+        ("/west/v1/chat/completions", "deepseek-chat"),
+    }
+    for _, wire in calls:
+        assert wire["stream"] is guarded_stream
+        if with_role:
+            role = memo["voter_roles"]["reader"]
+            assert role["id"] == "wairu/council/roles/skeptic"
+            system = next(m["content"] for m in wire["messages"] if m["role"] == "system")
+            assert (role["instructions"] in system) == (wire["model"] == "moonshot-v1-8k")
+        brief = json.loads(wire["messages"][-1]["content"])
+        assert brief["question"] == "Ship the parser?" and brief["options"] == ["A", "B"]
+    balance = cli("budget", "show", budget, "--attempts")
+    assert len(calls) == len(balance["attempts"]) == 2 and balance["held"] == 0
+
+
+@pytest.mark.parametrize("cut", ["provider-prefix", "settled-before-ballot"])
+def test_killed_guarded_voter_requires_owner_retry_and_preserves_ledger(tmp_path, council_http, cut):
+    require_metered_streams()
+    exe, env, cli, calls = council_http.exe, council_http.env, council_http.cli, council_http.calls
+    budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+    run = [
+        "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
+        "--seat", "reader=aa-kimi/moonshot-v1-8k", "--seat", "critic=ab-deep/deepseek-chat",
+        "--budget", budget, "--guarded-stream", "--max-rounds", "2", "--review-between-rounds",
+    ]
+    council_http.coordinate_cut.set()
+    if cut == "provider-prefix":
+        council_http.hold_prefix.set()
+    else:
+        # Hold only the journal publication of the target ballot. The actual toolchain,
+        # SDK drain and SQLite financial settlement have already run in the child.
+        exe = [
+            *exe[:2],
+            """
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+
+async def hold(self, command, kind, body, **kwargs):
+    if kind == "seat.returned" and body["record"]["seat"] == "reader":
+        Path("after-settlement").touch()
+        await asyncio.Future()
+    return await record(self, command, kind, body, **kwargs)
+
+JournalWriter.record = hold
+main()
+""",
+            *exe[3:],
         ]
-        assert {(path, wire["model"]) for path, wire in calls} == {
-            ("/east/v1/chat/completions", "moonshot-v1-8k"),
-            ("/west/v1/chat/completions", "deepseek-chat"),
-        }
-        for _, wire in calls:
-            if with_role:
-                role = memo["voter_roles"]["reader"]
-                assert role["id"] == "wairu/council/roles/skeptic"
-                system = next(m["content"] for m in wire["messages"] if m["role"] == "system")
-                assert (role["instructions"] in system) == (wire["model"] == "moonshot-v1-8k")
-            brief = json.loads(wire["messages"][-1]["content"])
-            assert brief["question"] == "Ship the parser?" and brief["options"] == ["A", "B"]
+    child = subprocess.Popen(
+        [*exe, *run], cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 25
+        while True:
+            reached = (
+                council_http.prefix_seen.is_set() if cut == "provider-prefix"
+                else (tmp_path / "after-settlement").exists()
+            )
+            if reached:
+                break
+            if child.poll() is not None:
+                pytest.fail(child.stdout.read().decode())
+            assert time.monotonic() < deadline, cut
+            time.sleep(.02)
+        [identity] = cli("council", "list")
+        show = ["council", "show", identity["id"]]
+        council = cli(*show)
+        assert council["transport"] == "guarded-text-stream-v1"
+        assert council["events"][0]["body"]["version"] == 11
+        assert any(slot["seat"] == "reader" for slot in council["unconfirmed"])
+        assert not any(
+            event["kind"] == "seat.returned" and event["body"]["record"]["seat"] == "reader"
+            for event in council["events"]
+        )
+        started = next(
+            event["body"] for event in council["events"]
+            if event["kind"] == "seat.started" and event["body"]["seat"] == "reader"
+        )
         balance = cli("budget", "show", budget, "--attempts")
-        assert len(calls) == len(balance["attempts"]) == 2 and balance["held"] == 0
+        [original] = [row for row in balance["attempts"] if row["owner"] == started["budget_owner"]]
+        assert original["state"] == ("started" if cut == "provider-prefix" else "settled")
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=10)
+        child.stdout.close()
+        council_http.release_prefix.set()
+
+    observed = cli(*show)
+    retry = ["council", "resume", identity["id"]]
+    sent_before_retry = len(calls)
+    cli(*retry, error="unconfirmed")
+    assert len(calls) == sent_before_retry
+    recovered = cli(*retry, "--retry-unknown-at", str(observed["through_seq"]))
+    assert recovered["status"] == "awaiting_owner" and recovered["votes"] == {"A": 1, "B": 1}
+    assert recovered["transport"] == council["transport"]
+    assert len(calls) == sent_before_retry + len(observed["unconfirmed"])
+    east = [wire for path, wire in calls if "/east/" in path]
+    assert len(east) == 2 and east[0] == east[1]
+    assert all(wire["stream"] and wire["stream_options"] == {"include_usage": True} for _, wire in calls)
+    reopened = cli("budget", "show", budget, "--attempts")
+    [retained] = [row for row in reopened["attempts"] if row["id"] == original["id"]]
+    assert retained == original
+    [new] = [row for row in reopened["attempts"] if row["owner"] == original["owner"] + "/attempt/2"]
+    assert new["state"] == "settled"
