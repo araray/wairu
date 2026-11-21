@@ -137,8 +137,8 @@ the original command with its cursor.
 
 #### Budget a recorded interactive run
 
-Choose an existing workspace budget and a priced direct Kimi or DeepSeek Chat
-Completions route. This protects every model round in the recorded lite run,
+Choose an existing workspace budget and a priced Kimi or DeepSeek Chat
+Completions route, or select an explicit llmcore pool. The budget covers every model round in the recorded lite run,
 including the reply after approved tools finish.
 
 ```sh
@@ -149,15 +149,30 @@ wairu budget show BUDGET_ID --attempts
 wairu run --engine lite --resume-turn TURN_ID --tui-backend avui
 ```
 
+To use a configured pool such as `review`, inspect the member quotes before
+starting the run. Pass `--pool` on its own as the route selector.
+
+```sh
+wairu budget quote BUDGET_ID pool:review
+wairu run --engine lite --record-turns --budget BUDGET_ID --pool review --tui-backend avui
+```
+
 Use the original workspace and route settings on resume. Wairu loads the
-budget from the turn and uses it for later prompts in that interactive process.
+budget and any recorded pool from the turn and uses them for later prompts in
+that interactive process. A fallback can leave a hold on an earlier attempt
+while the serving member settles its own charge. `turn show TURN_ID` and
+`budget show BUDGET_ID --attempts` link the proposal to that charge.
+
 The saved model round needs a matching within-budget settlement before Wairu
 can show, approve or apply its edit. Second-terminal approvals use the ordinary
-`turn decide` command and check the settlement at the reviewed cursor.
+`turn decide` command and check the settlement at the reviewed cursor. For a
+pool, the transaction also checks the serving instance and its recorded tariff.
 
 The guarded route accepts text input and supports proactive compaction. If
-model-assisted compaction has no summary budget configured, it uses the run’s
-budget. Reactive compaction is incompatible with the guarded native stream.
+the run uses a pool, proactive compaction measures against its smallest
+admitted input limit. If model-assisted compaction has no summary budget
+configured, it uses the run’s budget. Reactive compaction is incompatible with
+the guarded native stream.
 Separate model-using tools have their own enrollment.
 
 #### Load nested workspace instructions

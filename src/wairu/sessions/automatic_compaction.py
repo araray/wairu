@@ -110,13 +110,17 @@ def _media_tokens(messages):
     )
 
 
-async def _measure(client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments, target=None):
+async def _measure(
+    client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments,
+    target=None, windows=None,
+):
     from llmcore.context.budgeting import build_context_budget, estimate_tool_schema_tokens
     from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.models import Message, Role
     from llmcore.tokens import EstimateCounter, LocalMessageCounter
 
-    windows = _route_windows(client, provider, model, target=target)
+    if windows is None:
+        windows = _route_windows(client, provider, model, target=target)
     if not windows:
         return None
     config = client.get_runtime_config("context_management")
@@ -251,15 +255,20 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
         if history_receipt(session.messages) != receipts.opened["history"]:
             raise UnsettledTurn("history_changed", "The admitted history changed before compaction")
         try:
-            exact = {}
-            if route := receipts.opened.get("budget_route"):
+            route_options = {}
+            if receipts.pool:
+                route_options["windows"] = [
+                    {"instance": offer["instance"], "model": offer["model"], "window": offer["quote"]["input_limit"]}
+                    for offer in receipts.pool.offers
+                ]
+            elif route := receipts.opened.get("budget_route"):
                 from wairu.sessions.swarm_routes import MemberRoute
 
-                exact["target"] = MemberRoute(**route).target
+                route_options["target"] = MemberRoute(**route).target
             measure = await _measure(
                 client, session, before_handoff, provider=provider, model=model, tools=tools,
                 prompt=prompt, guidance=guidance, attachments=attachments,
-                **exact,
+                **route_options,
             )
         except (ValueError, LLMCoreError):
             measure = None

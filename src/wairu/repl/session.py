@@ -20,6 +20,7 @@ import re
 import shlex
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -38,6 +39,7 @@ from wairu.repl.commands import REPLCommandHandler
 # as conjure variables), so prompts and parsers cannot drift.
 from wairu.sessions import signals as _signals
 from wairu.sessions.coding_archive import verify_archive_binding
+from wairu.sessions.coding_pool import bind_coding_pool, prepare_coding_pool
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     UnsettledTurn,
@@ -194,6 +196,7 @@ class REPLSession:
         record_turns: bool = False,
         resume_turn: CodingReceipts | None = None,
         budget: str | None = None,
+        pool: str | None = None,
         trace_dir: Path | None = None,
         trace_context: bool = False,
     ):
@@ -223,6 +226,8 @@ class REPLSession:
         self._record_coding_turns = record_turns or resume_turn is not None
         self._resume_coding_turn = resume_turn
         self._recorded_budget = resume_turn.budget_id if resume_turn is not None else budget
+        self.recorded_pool_name = resume_turn.pool_name if resume_turn is not None else pool
+        self._recorded_pool = resume_turn.pool if resume_turn is not None else None
         self._trace_dir = trace_dir
         self._trace_context = trace_context
         self.enable_tui = enable_tui
@@ -683,11 +688,19 @@ class REPLSession:
                     raise UnsettledTurn("contract_changed", "Budgeted interactive turns require text-only input")
                 if compaction and compaction.get("reactive"):
                     raise UnsettledTurn("contract_changed", "Budgeted native streams do not support reactive compaction")
-                spending = await bind_coding_spend(
-                    self._llmcore, receipts, self._recorded_budget,
-                    provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
-                )
-                budget_fields = {"budget_id": self._recorded_budget, "budget_route": spending[1].record()}
+                budget_fields["budget_id"] = self._recorded_budget
+                if self.recorded_pool_name:
+                    spending = await prepare_coding_pool(
+                        self._llmcore, receipts, self._recorded_budget, self.recorded_pool_name,
+                        admitted=self._recorded_pool,
+                    )
+                    budget_fields.update(pool_name=self.recorded_pool_name, budget_pool=asdict(spending[1]))
+                else:
+                    spending = await bind_coding_spend(
+                        self._llmcore, receipts, self._recorded_budget,
+                        provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
+                    )
+                    budget_fields["budget_route"] = spending[1].record()
                 if compaction and compaction["auto"] == "model" and "summary_budget" not in compaction:
                     compaction = {**compaction, "summary_budget": self._recorded_budget}
             context_options = {}
@@ -720,6 +733,7 @@ class REPLSession:
                 **instruction_options,
                 **budget_fields,
             )
+            self._recorded_pool = receipts.pool
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
             recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
             return await self._drive_recorded_turn(receipts, recorder, spending=spending)
@@ -774,7 +788,10 @@ class REPLSession:
             if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
                 raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
         receipts.check_pending(allow_saved_completion=True)
-        if receipts.budget_id:
+        if receipts.pool:
+            if spending is None:
+                spending = await bind_coding_pool(self._llmcore, receipts)
+        elif receipts.budget_id:
             options = opened["options"]
             if spending is None:
                 spending = await bind_coding_spend(
@@ -813,6 +830,7 @@ class REPLSession:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
             async with AsyncExitStack() as capture, receipts.coordinate_interactive():
                 await asyncio.to_thread(receipts.load)
+                self._recorded_pool = receipts.pool
                 if receipts.archived:
                     unknown = receipts.archived["unconfirmed"]
                     count = (unknown["model_step"] is not None) + len(unknown["effects"]) + unknown["session_hook"]
@@ -1985,7 +2003,7 @@ class REPLSession:
         configured, AND the target differs from the current provider/model.
         Prints the subtle one-line routing note when a decision applies.
         """
-        if self._router is None:
+        if self._router is None or self.recorded_pool_name:
             return None
         try:
             decision = self._router.route(message)
@@ -2282,8 +2300,8 @@ class REPLSession:
             "llmcore_session_id": self.llmcore_session_id,
             "turn_count": self._turn_count,
             "tokens_used": self._tokens_used,
-            "provider": effective_provider or "default",
-            "model": effective_model or "default",
+            "provider": "pool" if self.recorded_pool_name else effective_provider or "default",
+            "model": self.recorded_pool_name or effective_model or "default",
             "engine": self.active_engine,
         }
 
@@ -2439,10 +2457,11 @@ class REPLSession:
         if data.get("started_at"):
             self._started_at = data["started_at"]
         # Resume with the persisted provider/model unless overridden via CLI.
-        if not self.provider and data.get("provider"):
-            self.provider = data["provider"]
-        if not self.model and data.get("model"):
-            self.model = data["model"]
+        if not self.recorded_pool_name:
+            if not self.provider and data.get("provider"):
+                self.provider = data["provider"]
+            if not self.model and data.get("model"):
+                self.model = data["model"]
 
         # New-format files record the llmcore session id; attach to it.
         # Old-format files fall back to the wairu id (identical to before).

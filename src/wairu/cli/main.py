@@ -528,6 +528,7 @@ def run(
     record_turns: bool = typer.Option(False, "--record-turns", help="Record recoverable lite conversation turns."),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
     budget: str | None = typer.Option(None, "--budget", help="Workspace budget for recorded lite model rounds."),
+    pool: str | None = typer.Option(None, "--pool", help="Explicit llmcore pool for budgeted recorded lite turns."),
     trace_dir: Path | None = typer.Option(
         None, "--trace-dir", exists=True, file_okay=False, resolve_path=True,
         help="Write a private trace for each recorded lite turn or recovery.",
@@ -554,6 +555,8 @@ def run(
 
     if budget is not None and (not record_turns or resume_turn is not None):
         raise typer.BadParameter("--budget requires --record-turns for a new interactive run.")
+    if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
+        raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
     if trace_context and trace_dir is None:
         raise typer.BadParameter("--trace-context requires --trace-dir")
     if trace_dir is not None and not (record_turns or resume_turn):
@@ -573,6 +576,7 @@ def run(
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": resume_turn} if resume_turn else {}),
         **({"budget": budget} if budget is not None else {}),
+        **({"pool": pool} if pool is not None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
     )
 

@@ -34,15 +34,18 @@ ROUTED_CONTEXT_RECEIPT_VERSION = 9
 BUDGETED_CODING_RECEIPT_VERSION = 10
 BUDGETED_INTERACTIVE_RECEIPT_VERSION = 11
 POOLED_CODING_RECEIPT_VERSION = 12
+POOLED_INTERACTIVE_RECEIPT_VERSION = 13
+_POOLED_VERSIONS = (POOLED_CODING_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
+_BUDGETED_INTERACTIVE_VERSIONS = (BUDGETED_INTERACTIVE_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
 _BUDGETED_VERSIONS = (
-    BUDGETED_CODING_RECEIPT_VERSION, BUDGETED_INTERACTIVE_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION,
+    BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION, *_BUDGETED_INTERACTIVE_VERSIONS,
 )
 _REACTIVE_VERSIONS = (REACTIVE_CONTEXT_RECEIPT_VERSION, ROUTED_CONTEXT_RECEIPT_VERSION)
 _COMPACTION_VERSIONS = (COMPACTION_RECEIPT_VERSION, *_REACTIVE_VERSIONS)
 _INSTRUCTION_VERSIONS = (INSTRUCTION_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION)
 _INTERACTIVE_VERSIONS = (
     INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, *_INSTRUCTION_VERSIONS, *_COMPACTION_VERSIONS,
-    BUDGETED_INTERACTIVE_RECEIPT_VERSION,
+    *_BUDGETED_INTERACTIVE_VERSIONS,
 )
 _BUDGETED_INTERACTIVE_PROFILES = (
     INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION,
@@ -257,23 +260,35 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Missing recorded workspace budget")
             elif "budget_id" in body:
                 raise ValueError("Unsupported coding turn budget receipt version")
-            if version == POOLED_CODING_RECEIPT_VERSION:
+            if version in _POOLED_VERSIONS:
                 if not isinstance(body.get("pool_name"), str) or not body["pool_name"].strip():
                     raise ValueError("Missing configured guarded pool")
             elif "pool_name" in body:
                 raise ValueError("Unsupported guarded pool receipt version")
-            if version == BUDGETED_INTERACTIVE_RECEIPT_VERSION:
+            if version in _BUDGETED_INTERACTIVE_VERSIONS:
                 profile = body.get("profile_version")
-                route = body.get("budget_route")
-                if (
-                    type(profile) is not int or profile not in _BUDGETED_INTERACTIVE_PROFILES
-                    or not isinstance(route, dict)
-                    or set(route) != {"grant", "provider", "instance"} or not route["instance"]
-                    or MemberRoute(**route).grant.split("/", 1)[0] != route["instance"]
-                ):
-                    raise ValueError("Invalid budgeted interactive route or profile")
+                if type(profile) is not int or profile not in _BUDGETED_INTERACTIVE_PROFILES:
+                    raise ValueError("Invalid budgeted interactive profile")
+                if version == POOLED_INTERACTIVE_RECEIPT_VERSION:
+                    from wairu.sessions.coding_pool import CodingPool
+
+                    options = body.get("options")
+                    if (
+                        "budget_route" in body or not isinstance(options, dict)
+                        or any(body.get(key) is not None or options.get(key) is not None for key in ("provider", "model"))
+                    ):
+                        raise ValueError("Invalid pooled interactive route")
+                    self.pool = CodingPool.from_record(body["pool_name"], body.get("budget_pool"))
+                else:
+                    route = body.get("budget_route")
+                    if (
+                        "budget_pool" in body or not isinstance(route, dict)
+                        or set(route) != {"grant", "provider", "instance"} or not route["instance"]
+                        or MemberRoute(**route).grant.split("/", 1)[0] != route["instance"]
+                    ):
+                        raise ValueError("Invalid budgeted interactive route")
                 version = profile
-            elif "profile_version" in body or "budget_route" in body:
+            elif any(key in body for key in ("profile_version", "budget_route", "budget_pool")):
                 raise ValueError("Unsupported budgeted interactive receipt")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
@@ -701,7 +716,7 @@ class CodingReceipts(JournalWriter):
             if version not in _BUDGETED_INTERACTIVE_PROFILES:
                 raise UnsettledTurn("contract_changed", "Budgeted native streams do not support reactive compaction")
             body["profile_version"] = version
-            version = BUDGETED_INTERACTIVE_RECEIPT_VERSION
+            version = POOLED_INTERACTIVE_RECEIPT_VERSION if "budget_pool" in body else BUDGETED_INTERACTIVE_RECEIPT_VERSION
 
         def require_idle(db):
             if pending := _pending_interactive(db, self.workspace, self.parent):
@@ -1122,6 +1137,7 @@ def decide_interactive_approval(journal, workspace, turn_id, parent, request_id,
                 ledger.check_settled(
                     db, turn.budget_id, turn.budget_owner, receipt["attempt"], receipt["model"],
                     {name: receipt[name] for name in ("prompt_tokens", "completion_tokens")},
+                    quote=turn.pool.quote(receipt) if turn.pool else None,
                 )
 
             spending["before_insert"] = verify_budget

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from rich.console import Console
+from rich.markup import escape
 
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import REPLSession
@@ -126,6 +127,7 @@ def run_command(
     record_turns: bool = False,
     resume_turn: str | None = None,
     budget: str | None = None,
+    pool: str | None = None,
     trace_dir: Path | None = None,
     trace_context: bool = False,
 ) -> None:
@@ -151,6 +153,8 @@ def run_command(
     """
     if budget is not None and (not record_turns or resume_turn is not None):
         raise ConfigurationError("--budget requires --record-turns for a new interactive run.")
+    if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
+        raise ConfigurationError("--pool requires --budget and selects the route for recorded lite turns.")
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
@@ -191,6 +195,7 @@ def run_command(
                 **({"record_turns": True} if record_turns else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
                 **({"budget": budget} if budget is not None else {}),
+                **({"pool": pool} if pool is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
             )
         )
@@ -216,6 +221,7 @@ async def _run_interactive(
     record_turns: bool = False,
     resume_turn: str | None = None,
     budget: str | None = None,
+    pool: str | None = None,
     trace_dir: Path | None = None,
     trace_context: bool = False,
 ) -> None:
@@ -245,6 +251,9 @@ async def _run_interactive(
         if session_id is not None and session_id != parent:
             raise ConfigurationError("The recorded turn belongs to a different session.")
         receipts.parent = session_id = parent
+        pool = receipts.pool_name
+        if pool and (provider is not None or model is not None):
+            raise ConfigurationError("Resume this turn with its recorded pool and omit --provider and --model.")
         provider = provider if provider is not None else receipts.opened["provider"]
         model = model if model is not None else receipts.opened["model"]
         persona = persona if persona is not None else receipts.opened["persona"]
@@ -281,6 +290,8 @@ async def _run_interactive(
         model = None
         explicit_model = False
         router_enabled = True
+    if pool:
+        router_enabled = False
 
     # Determine provider and model from config (CLI args take precedence)
     wairu_config = early_config.get("wairu", {})
@@ -305,8 +316,8 @@ async def _run_interactive(
     if not (launch_textual or launch_avui):
         display_welcome(
             version=__version__,
-            provider=effective_provider,
-            model=effective_model,
+            provider="pool" if pool else effective_provider,
+            model=escape(pool) if pool else effective_model,
             session_id=session_id,
         )
 
@@ -315,8 +326,8 @@ async def _run_interactive(
     # the correct values even when no CLI overrides were given.
     repl_session = REPLSession(
         config_path=config,
-        provider=effective_provider if effective_provider != "default" else provider,
-        model=effective_model if effective_model != "default" else model,
+        provider=None if pool else (effective_provider if effective_provider != "default" else provider),
+        model=None if pool else (effective_model if effective_model != "default" else model),
         session_id=session_id,
         enable_tui=enable_tui,
         explicit_model=explicit_model,
@@ -326,6 +337,7 @@ async def _run_interactive(
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),
+        **({"pool": pool} if pool and receipts is None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
     )
 

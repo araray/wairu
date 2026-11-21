@@ -184,6 +184,26 @@ if os.environ.get("WAIRU_TEST_INTERACTIVE"):
 main()
 """
 
+PAUSE_AFTER_APPROVAL = """
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+approve = CodingReceipts.interactive_approval
+
+async def pause_after_approval(self, *args, **kwargs):
+    approved = await approve(self, *args, **kwargs)
+    if approved:
+        while not Path("release-approved-effect").exists():
+            await asyncio.sleep(0.02)
+    return approved
+
+CodingReceipts.interactive_approval = pause_after_approval
+main()
+"""
+
+
 def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1):
     env = {**harness.env, "WAIRU_TEST_CUT": cut}
     if interactive:
@@ -345,41 +365,60 @@ def test_pooled_coding_recovers_the_actual_member_charge_before_an_edit(tmp_path
         assert cli(*resume) == result and len(calls) == sends
 
 
-def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_approval(tmp_path):
+@pytest.mark.parametrize("pool", [False, True], ids=["exact-route", "fallback-pool"])
+def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_approval(tmp_path, pool):
     pytest.importorskip("avui")
 
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
 
-    with guarded_coding(tmp_path, "deepseek", "deepseek-chat") as harness:
+    provider, model = ("kimi", "moonshot-v1-8k") if pool else ("deepseek", "deepseek-chat")
+    with guarded_coding(tmp_path, provider, model, pool=pool) as harness:
         cli = harness.cli
         with harness.config.open("a") as config:
             config.write(
                 '[wairu.project]\nscoped_instructions=true\n'
-                '[wairu.compaction]\nauto="model"\nsummary_route="deepseek:deepseek-chat"\n'
+                f'[wairu.compaction]\nauto="model"\nsummary_route="{provider}:{model}"\n'
                 'threshold=0.99\n'
                 '[routing]\nenabled=true\ndefault_pool="alternate"\n'
                 '[routing.pools.alternate]\nstrategy="priority"\ntargets=["deepseek:unused-model"]\n'
             )
         (tmp_path / "AGENTS.md").write_text("Keep other files untouched.\n")
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        launch_route = ["--pool", "review"] if pool else ["--provider", provider, "--model", model]
+        initial_calls = 2 if pool else 1
+        if pool:
+            cli("run", "--record-turns", "--pool", "review", expected=2, error="--pool requires --budget")
+            cli("run", "--record-turns", "--budget", budget, *launch_route, "--model", model,
+                expected=2, error="--pool requires --budget")
         kill_at_spend_cut(harness, "after-save", [
-            "run", "--engine", "lite", "--provider", "deepseek", "--model", "deepseek-chat",
+            "run", "--engine", "lite", *launch_route,
             "--record-turns", "--budget", budget, "--session", "owner", "--no-tui",
-        ], interactive=True)
+        ], interactive=True, expected_calls=initial_calls)
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         workspace = str(tmp_path)
         [identity] = journal.streams(workspace, "coding")
         turn = CodingReceipts(journal, workspace, identity["id"], parent="owner")
         turn.load()
-        assert turn.interactive and turn.opened["version"] == 11 and turn.budget_id == budget
+        assert turn.interactive and turn.opened["version"] == (13 if pool else 11)
+        assert turn.budget_id == budget
         assert turn.opened["profile_version"] == 7 and turn.tracks_file_instructions
         assert turn.opened["compaction"]["summary_budget"] == budget
-        assert turn.opened["budget_route"] == {
-            "grant": "deepseek/deepseek-chat", "provider": "deepseek", "instance": "deepseek",
-        }
-        attempt = turn.status()["pending_spend_attempt"]
+        balance = cli("budget", "show", budget, "--attempts")
+        winner = balance["attempts"][-1]
+        attempt = winner["id"]
+        if pool:
+            first = balance["attempts"][0]
+            assert turn.pool_name == "review" and "budget_route" not in turn.opened
+            assert turn.status()["pending_pool_attempts"] == [first["id"], attempt]
+            assert first["state"] == "unknown" and balance["held"] == first["ceiling"]
+            assert winner["quote"]["configured_instance"] == "kimi" and winner["state"] == "settled"
+        else:
+            assert turn.opened["budget_route"] == {
+                "grant": "deepseek/deepseek-chat", "provider": "deepseek", "instance": "deepseek",
+            }
+            assert turn.status()["pending_spend_attempt"] == attempt
         assert attempt is not None and not turn.requests
         resume = ["run", "--engine", "lite", "--tui-backend", "avui", "--resume-turn", turn.id]
         cli(*resume, "--budget", budget, expected=2, error="--budget requires --record-turns")
@@ -388,9 +427,16 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
             with journal.transaction(write=True) as db:
                 db.execute("UPDATE spend_attempts SET state=? WHERE budget=? AND attempt=?", (state, budget, attempt))
 
+        def set_fixture_tariff(revision):
+            with journal.transaction(write=True) as db:
+                db.execute(
+                    "UPDATE spend_attempts SET quote=json_set(quote,'$.price_revision',?) WHERE budget=? AND attempt=?",
+                    (revision, budget, attempt),
+                )
+
         def check_missing_settlement():
             assert cli("turn", "show", turn.id)["pending_approvals"] == []
-            assert len(harness.calls) == 1 and harness.source.read_text() == harness.original
+            assert len(harness.calls) == initial_calls and harness.source.read_text() == harness.original
             return b"/quit\r"
 
         set_fixture_state("unknown")
@@ -405,18 +451,30 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
             [approval] = report["pending_approvals"]
             assert approval["tool"] == "edit_file"
             assert report["settled_spend_attempts"] == [attempt]
-            assert len(harness.calls) == 1 and harness.source.read_text() == harness.original
+            assert len(harness.calls) == initial_calls and harness.source.read_text() == harness.original
             decide = [
                 "turn", "decide", turn.id, approval["request_id"], "allow",
                 "--session", "owner", "--at", str(approval["sequence"]),
             ]
-            set_fixture_state("unknown")
-            try:
-                cli(*decide, expected=2, error="no matching within-budget settlement")
-            finally:
-                set_fixture_state("settled")
+            if pool:
+                set_fixture_tariff("different-price-revision")
+                try:
+                    cli(*decide, expected=2, error="The charge differs from the recorded pool tariff")
+                finally:
+                    set_fixture_tariff(winner["quote"]["price_revision"])
+            else:
+                set_fixture_state("unknown")
+                try:
+                    cli(*decide, expected=2, error="no matching within-budget settlement")
+                finally:
+                    set_fixture_state("settled")
+            assert cli("turn", "show", turn.id)["pending_approvals"] == [approval]
+            assert len(harness.calls) == initial_calls and harness.source.read_text() == harness.original
             grant = cli(*decide)
             assert grant["approved"] and grant["sequence"] == approval["sequence"] + 1
+            if pool:
+                set_fixture_tariff("changed-after-consent")
+                (tmp_path / "release-approved-effect").touch()
             return b""
 
         def next_turn():
@@ -432,23 +490,60 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
             followup.load()
             return followup.closed is not None
 
+        actions = []
+        if pool:
+            def check_effect_blocked():
+                turn.load()
+                assert turn.approvals[turn.call_key(0, "edit")]["approved"]
+                assert not turn.effects and not turn.results
+                assert len(harness.calls) == initial_calls and harness.source.read_text() == harness.original
+                return b"/quit\r"
+
+            command = [*harness.exe[:2], PAUSE_AFTER_APPROVAL, *harness.exe[3:], *resume]
+            run_terminal_case(
+                command, harness.env,
+                [(b"/allow 1", approve_from_another_terminal), (b"budget_unconfirmed", check_effect_blocked)],
+                cwd=tmp_path, dimensions=(25, 100), line_input=False,
+            )
+            set_fixture_tariff(winner["quote"]["price_revision"])
+        else:
+            actions.append((b"/allow 1", approve_from_another_terminal))
+        actions.extend([(b"tokens: in", next_turn), (b"Budget still active.", b""), (followup_committed, b"/quit\r")])
         run_terminal_case(
             [*harness.exe, *resume], harness.env,
-            [(b"/allow 1", approve_from_another_terminal), (b"tokens: in", next_turn),
-             (b"Budget still active.", b""), (followup_committed, b"/quit\r")],
+            actions,
             cwd=tmp_path, dimensions=(25, 100), line_input=False,
         )
         assert harness.source.read_text() == harness.updated
-        assert len(harness.calls) == 3
         [later, earlier] = journal.streams(workspace, "coding")
         assert earlier["id"] == turn.id
+        turn.load()
+        assert len(turn.effects) == len(turn.results) == 1
         next_record = cli("turn", "show", later["id"])
         assert next_record["closed"] and next_record["budget_id"] == budget
         assert len(next_record["settled_spend_attempts"]) == 1
         events = cli("turn", "show", later["id"], "--events")
         [pressure] = [event["body"] for event in events if event["kind"] == "context.pressure"]
         assert pressure["outcome"] == "below_watermark"
-        assert [route["model"] for route in pressure["routes"]] == ["deepseek-chat"]
+        if pool:
+            assert next_record["pool"] == "review"
+            [opening] = [event["body"] for event in events if event["kind"] == "turn.opened"]
+            assert opening["budget_pool"] == turn.opened["budget_pool"]
+            offers = opening["budget_pool"]["offers"]
+            assert pressure["routes"] == [
+                {"instance": offer["instance"], "model": offer["model"], "window": offer["quote"]["input_limit"]}
+                for offer in offers
+            ]
+            assert pressure["budget"]["context_window_tokens"] == min(route["window"] for route in pressure["routes"])
+        else:
+            assert [route["model"] for route in pressure["routes"]] == ["deepseek-chat"]
         balance = cli("budget", "show", budget, "--attempts")
-        assert balance["held"] == 0 and len(balance["attempts"]) == 3
-        assert all(item["state"] == "settled" for item in balance["attempts"])
+        assert balance["attempts"][initial_calls - 1] == winner
+        assert len(balance["attempts"]) == len(harness.calls) == (5 if pool else 3)
+        if pool:
+            assert balance["attempts"][0] == first
+            assert [item["state"] for item in balance["attempts"]] == ["unknown", "settled", "unknown", "settled", "settled"]
+            assert balance["held"] == sum(item["ceiling"] for item in balance["attempts"] if item["state"] == "unknown")
+        else:
+            assert balance["held"] == 0
+            assert all(item["state"] == "settled" for item in balance["attempts"])

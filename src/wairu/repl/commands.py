@@ -512,6 +512,12 @@ class REPLCommandHandler:
     async def _cmd_model(self, args: str) -> bool:
         """Show or change model, or toggle F5 smart routing with ``auto``."""
         args = args.strip()
+        pool = getattr(self.session, "recorded_pool_name", None)
+        if isinstance(pool, str) and pool:
+            console.print("Guarded model pool: ", pool, sep="", markup=False)
+            if args:
+                console.print("Start a new run to select a different route.")
+            return True
         router = getattr(self.session, "_router", None)
         if not args:
             # Show current model using session info (which resolves from config)
