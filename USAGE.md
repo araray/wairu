@@ -597,6 +597,70 @@ scheduled call. An unknown card price is shown as unknown. Actual charges depend
 on usage, retries and the provider’s receipts. A shared budget checks capacity
 at each enrolled send. Its displayed available balance can change after preview.
 
+### Give council voters different roles
+
+Use `wairu council roles` to list eligible roles from your effective Grimoire
+packs. The bundled choices are **Skeptic**, **Verifier** and **Maintainer**.
+Each supplements the common independent ballot instructions. You can put two
+different roles on the same model. They still count as one model identity when
+Wairu assesses agreement.
+
+```sh
+wairu council roles wairu/council/roles/verifier
+wairu council run --question-file migration.md --option expand-first --option cutover \
+    --seat reader=providerA/modelA --seat critic=providerB/modelB \
+    --seat-role reader=wairu/council/roles/verifier \
+    --seat-role critic=wairu/council/roles/skeptic --record
+```
+
+Replace the example routes with your configured instances. In AVUI, enter
+`/council`, build a custom roster, open a named voting seat and choose
+**Voting role**. Inspect its instructions, then select **Assign**. The final
+preview includes the role ID, version, winning pack layer and full common ballot
+instructions. Leaving a seat on **Independent review** uses the common prompt alone.
+The CLI and classic REPL also accept `--preview-roster` and `--expect-roster`.
+
+A saved preset can carry the assignments alongside the existing `seats` entry.
+
+```toml
+[wairu.council.presets.migration.roles]
+analyst = "wairu/council/roles/maintainer"
+reviewer = "wairu/council/roles/skeptic"
+```
+
+The keys must match voting seat names in the preset. To require an exact role
+across new councils, append `@SHA256` to the role ID using the `sha256` from
+`council roles ID`. The roster digest additionally binds the complete system
+text for each assigned voter. On resume after a pack update or removal, the
+existing council reuses its recorded instructions. `council show ID` exposes
+the role and system digests for each seat beside its votes.
+
+To publish your own role, put a spell under `spells/` in the pack configured
+with `[wairu.grimoire] user_repo_path`. For example, save the following as
+`spells/release/migration.spell.md`. A fresh Wairu invocation lists the role.
+
+```markdown
+---
+id: release/migration
+name: Migration reviewer
+version: 1.0.0
+attributes:
+  grimoire_role:
+    schema: grimoire.role.v1
+    output: wairu.council.ballot.v1
+    effects: []
+---
+
+# SYSTEM
+Check whether an older client can read a record written during migration.
+Identify one observable failure that would change the release decision.
+```
+
+Council voters receive the host’s ballot schema and zero tools. Wairu checks
+the declared output, effects and rune requests before dispatch. A new host can
+reopen an admitted role-bearing council using the private journal, even when
+the current Grimoire pack no longer provides that role.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records
