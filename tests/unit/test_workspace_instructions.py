@@ -65,6 +65,7 @@ def test_chain_prefers_specific_sources_and_keeps_complete_utf8(tmp_path):
 def test_chain_rejects_nonregular_sources_and_invalid_encoding(tmp_path, unsafe_kind):
     root = tmp_path / "workspace"
     root.mkdir()
+    (root / ".git").mkdir()
     source = root / "AGENTS.md"
     if unsafe_kind == "link":
         foreign = tmp_path / "foreign"
