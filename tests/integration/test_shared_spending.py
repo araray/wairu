@@ -2044,3 +2044,79 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         freeze_sources([], ["voter"], original, [f"voter={batch}/{old}"])
     assert cli(["swarm", "status", batch])["members"][0]["file_reads"] == {"confirmed": 0, "unconfirmed": 1}
     assert cli([*base, "show", identifier]) == final and len(calls) == 7
+
+
+async def test_worker_retries_changed_file_without_granting_the_failed_read(pinned_routes, monkeypatch):
+    import io
+    from pathlib import Path
+
+    from llmcore.api import LLMCore
+
+    from wairu.plugins import line_reader
+    from wairu.sessions.swarm_reads import read_receipts
+
+    if "observe_tool_results" not in inspect.signature(LLMCore.chat_with_usage).parameters:
+        pytest.skip("requires paired tool-result observations")
+    config, calls = pinned_routes
+    path = config.parent / "changing.txt"
+    path.write_bytes(b"old private line\n" + b"x" * (2 * line_reader._BLOCK_BYTES))
+    stable = config.parent / "stable.txt"
+    stable.write_text("sibling stable line\n")
+    original_open = Path.open
+    changed = False
+
+    class ChangingFile(io.FileIO):
+        def read(self, size=-1):
+            nonlocal changed
+            block = super().read(size)
+            if not changed:
+                with io.FileIO(path, "wb") as writer:
+                    writer.write(b"new stable line\n")
+                changed = True
+            return block
+
+    def open_file(self, mode="r", *args, **kwargs):
+        if self == path and mode == "rb" and not changed:
+            return ChangingFile(self, "rb")
+        return original_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    journal = default_journal()
+
+    async def respond(payload, default):
+        results = [m["content"] for m in payload["messages"] if m["role"] == "tool"]
+        sibling = payload["model"] == "kimi-fixture"
+        if sibling and results:
+            assert json.loads(results[-1])["lines"] == ["1|sibling stable line"]
+            return {"role": "assistant", "content": "Sibling complete. GOAL_COMPLETE"}
+        if results:
+            assert "File changed during read" in results[0] and "old private line" not in results[0]
+        if len(results) == 1:
+            batch = journal.streams(str(config.parent), "swarm")[0]["id"]
+            assert read_receipts(journal, str(config.parent), batch, member=1) == []
+        if len(results) == 2:
+            page = json.loads(results[-1])
+            assert page["lines"] == ["1|new stable line"]
+            return {"role": "assistant", "content": "Stable read. GOAL_COMPLETE"}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "read-again", "type": "function",
+            "function": {"name": "read_file_lines", "arguments": json.dumps({"path": stable.name if sibling else path.name, "limit": 1})},
+        }]}
+
+    calls.scripted_reply = respond
+    budget = create("0.0004")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, "parent", "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI])
+        result = await swarm.run("check", "Review {{item}}", ["source", "sibling"], member_models=[DEEP, KIMI])
+        assert result["ok"], result
+        rows = read_receipts(journal, str(config.parent), result["batch_id"])
+        assert len(rows) == 2
+        read, sibling = sorted(rows, key=lambda row: row["member"])
+        assert sibling["source"] == stable.name and sibling["confirmation"]["model"] == "kimi-fixture"
+        assert read["source"] == path.name and read["call"] == "read-again"
+        assert read["confirmation"]["model"] == "deepseek-fixture" and len(calls) == 5
+    finally:
+        await client.close()
