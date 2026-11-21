@@ -2011,8 +2011,8 @@ class ToolDispatcher:
             guarded_input = None
             worker_guidance = []
             if isinstance(receipts, GuardedWorkerTurn) and receipts.worker.steering:
-                guarded_input, instruction = await asyncio.to_thread(receipts.steering_input, step)
-                if instruction is not None:
+                guarded_input, instructions = await asyncio.to_thread(receipts.steering_input, step)
+                for instruction in instructions:
                     if source := instruction.get("source"):
                         from wairu.integrations.grimoire_runtime import bundled_runtime
 
@@ -2024,13 +2024,13 @@ class ToolDispatcher:
                     else:
                         text = "Operator instruction:\n" + json.dumps(instruction, ensure_ascii=False)
                         worker_guidance.append(STEERING_GUIDANCE)
-                    attempt_text = f"{request_text}\n\n{text}" if request_text else text
+                    attempt_text = f"{attempt_text}\n\n{text}" if attempt_text else text
             if peer_input and "send_peer_message" in peer_input["tools"]:
                 worker_guidance.append(f"The addressable generation for same-batch messages is {peer_input['generation']}.")
             if worker_guidance:
                 if options.get("request_guidance"):
                     raise UnsettledTurn("contract_changed", "Guarded steering requires its own request guidance")
-                prepared_options = {**options, "request_guidance": " ".join(worker_guidance)}
+                prepared_options = {**options, "request_guidance": " ".join(dict.fromkeys(worker_guidance))}
             if reactive:
                 request = request_fingerprint(request_text, runtime_digest, options)
                 prepared_options = await recovery_options(self._llmcore, receipts, step, request, options)
@@ -2104,6 +2104,11 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:
+                if isinstance(receipts, GuardedWorkerTurn) and isinstance(exc, UnsettledTurn) and exc.state == "budget_denied":
+                    try:
+                        await asyncio.to_thread(receipts.note_budget_denied)
+                    except StopBeforeDispatch:
+                        raise asyncio.CancelledError(MEMBER_STOP) from None
                 if initial is not None or completion is not None:
                     from llmcore.exceptions import SessionInputChanged
 

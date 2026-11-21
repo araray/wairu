@@ -49,6 +49,7 @@ from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
     GUARDED_PEER_EFFECTS,
+    GUARDED_WAKE_INPUTS,
     GUARDED_WORKER_INPUTS,
     GUARDED_WORKER_TRANSPORT,
     GuardedWorker,
@@ -204,8 +205,6 @@ class LocalSwarm:
         if enabled and guarded_streams:
             if not budget_id or not self._can_guard_workers() or not self._can_stop_members():
                 raise ValueError("Guarded workers require a workspace budget and saved scheduled native streaming support")
-            if accept_worker_wakes:
-                raise ValueError("Guarded worker batches cannot accept parked worker wakes")
         if enabled and budget_id is not None:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
         for grant in routes or []:
@@ -652,8 +651,6 @@ class LocalSwarm:
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
-        if guarded and _wake_request:
-            return {"ok": False, "error": "Guarded worker batches cannot admit parked worker wakes"}
         if guarded and items and not fork and not choices:
             if len(self.route_grants) != 1:
                 return {"ok": False, "error": "Choose an exact granted route for every fresh guarded worker"}
@@ -774,6 +771,7 @@ class LocalSwarm:
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded else {}),
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
+                        **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded and _wake_request else {}),
                         "session_id": receipt.parent,
                         "description": description,
                         "items": items,
@@ -803,6 +801,7 @@ class LocalSwarm:
                     stream_origins={ordinal: receipt.generation for ordinal in ordinals} if guarded else None,
                     guarded_steering=guarded,
                     guarded_peers=guarded_peers,
+                    guarded_wake=bool(guarded and _wake_request),
                 )
         except (ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
@@ -862,6 +861,7 @@ class LocalSwarm:
                 guarded = manifest.get("worker_transport") == GUARDED_WORKER_TRANSPORT
                 guarded_steering = manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS
                 guarded_peers = manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS
+                guarded_wake = manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS
                 if guarded and not self._can_guard_workers():
                     raise ValueError("This batch requires supported llmcore guarded worker streaming to resume")
                 if self.budget_id is not None and self.budget_id != budget_id:
@@ -971,6 +971,7 @@ class LocalSwarm:
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
+                        **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },
                     **({"retry_request": retry_request} if retry_request else {}),
@@ -1004,6 +1005,7 @@ class LocalSwarm:
                     retry_unknown=retry_unknown,
                     guarded_steering=guarded_steering,
                     guarded_peers=guarded_peers,
+                    guarded_wake=guarded_wake,
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
@@ -1021,6 +1023,8 @@ class LocalSwarm:
         rows = await asyncio.to_thread(
             list_wakes, self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
             pending=True,
+            transport=GUARDED_WORKER_TRANSPORT if self.guarded_streams else None,
+            budget=self.budget_id,
         )
         return rows[0] if rows else None
 
@@ -1079,6 +1083,10 @@ class LocalSwarm:
         request = await asyncio.to_thread(read_wake, self.journal, workspace, parent, request_id)
         if request["destination"]:
             return {"ok": True, "wake": request}
+        transport = GUARDED_WORKER_TRANSPORT if self.guarded_streams else None
+        if request.get("worker_transport") != transport:
+            option = "with --guarded-stream" if request.get("worker_transport") else "in the buffered profile"
+            return {"ok": False, "error": f"Enable the wake coordinator {option}", "wake": request}
         result = await self.run(
             "Wake parked reviewer",
             resume_agent_ids={request["worker_id"]: (
@@ -1209,6 +1217,7 @@ class LocalSwarm:
         retry_unknown: bool = False,
         guarded_steering: bool = False,
         guarded_peers: bool = False,
+        guarded_wake: bool = False,
     ) -> dict[str, Any]:
         state = "failed"
         self._active_batch = (receipt, budget_id)
@@ -1274,7 +1283,7 @@ class LocalSwarm:
                     self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                     receipt.generation, stream_origins[ordinal], budget_id, route,
                     retry_unknown=retry_unknown, forked=prefix is not None,
-                    steering=guarded_steering, peer_effects=guarded_peers,
+                    steering=guarded_steering, peer_effects=guarded_peers, wake_inputs=guarded_wake,
                 )
                 for ordinal, route, prefix in zip(ordinals, routes or (), histories or [history] * len(items), strict=True)
             ] if stream_origins else None

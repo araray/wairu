@@ -224,19 +224,25 @@ async def test_wake_requires_a_host_that_can_deliver_the_saved_input(tmp_path, m
         await client.close()
 
 
-async def test_wake_blocks_changed_history_and_preserves_budget_denial(pinned_routes):
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
+async def test_wake_blocks_changed_history_and_preserves_budget_denial(pinned_routes, guarded):
+    from llmcore.api import LLMCore
     from llmcore.routing.reservations import SpendQuote
 
     from wairu.sessions.spending import BudgetLedger
 
     config, calls = pinned_routes
+    if guarded and not getattr(LLMCore, "supports_saved_stream_tool_results", False):
+        pytest.skip("requires saved guarded tool-result observations")
+    calls.stream_workers = guarded
     workspace, parent, journal = str(config.parent), "owner", default_journal()
     budget = create("0.000016450")
     ledger = BudgetLedger(journal, workspace)
     client = await _create_llmcore(config, "kimi", "kimi-fixture")
     try:
         swarm = await make_guarded_swarm(config, client, journal, budget, parent, "kimi")
-        swarm.set_enabled(True, budget_id=budget, routes=[KIMI])
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[KIMI], guarded_streams=guarded)
         result = await swarm.run("source review", "Check {{item}}", ["alpha", "beta"], model=KIMI)
         assert result["ok"] and len(calls) == 2
         source = result["members"][0]

@@ -32,6 +32,12 @@ def _initialize(db):
           AND json_type(e.body,'$.wake_request')='text'
           AND json_extract(e.body,'$.wake_request') IS NOT json_extract(NEW.body,'$.wake_request'))
         BEGIN SELECT RAISE(ABORT,'This batch requires its original wake admission'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_wake_source_transport BEFORE INSERT ON events
+        WHEN NEW.kind='batch.opened' AND EXISTS(
+          SELECT 1 FROM swarm_wakes w JOIN events e ON e.stream=w.source AND e.kind='batch.opened'
+          WHERE w.destination=NEW.stream
+          AND json_extract(e.body,'$.worker_transport') IS NOT json_extract(NEW.body,'$.worker_transport'))
+        BEGIN SELECT RAISE(ABORT,'Wake requires the original worker transport'); END""")
 
 
 def _member_admission(db, batch, member):
@@ -161,6 +167,9 @@ def read_wake(journal, workspace, parent, request):
     with journal.transaction() as db:
         record = _find(db, workspace, parent, request)
         receipt = {**_receipt(record), **actor_receipt(db, record["sequence"])}
+        transport = _source_manifest(db, record["source"]).get("worker_transport")
+        if transport:
+            receipt["worker_transport"] = transport
     if receipt["destination"]:
         roster = read_swarm(journal, workspace, receipt["destination"])
         delivery = next(
@@ -172,7 +181,7 @@ def read_wake(journal, workspace, parent, request):
     return receipt
 
 
-def list_wakes(journal, workspace, parent, *, pending=False):
+def list_wakes(journal, workspace, parent, *, pending=False, transport=None, budget=None):
     from wairu.sessions.swarm_peer_wakes import actor_receipt
 
     try:
@@ -180,13 +189,17 @@ def list_wakes(journal, workspace, parent, *, pending=False):
             if not has_wakes(db):
                 return []
             if pending:
-                query = """SELECT * FROM swarm_wakes WHERE workspace=? AND parent=?
-                           AND destination IS NULL AND detail IS NULL ORDER BY sequence LIMIT 1"""
+                query = """SELECT w.* FROM swarm_wakes w JOIN events e ON e.stream=w.source AND e.kind='batch.opened'
+                           WHERE workspace=? AND parent=? AND destination IS NULL AND detail IS NULL
+                           AND json_extract(e.body,'$.worker_transport') IS ?
+                           AND json_extract(e.body,'$.budget_id') IS ? ORDER BY w.sequence LIMIT 1"""
+                args = (workspace, parent, transport, budget)
             else:
                 query = """SELECT * FROM swarm_wakes WHERE workspace=? AND parent=?
                            ORDER BY sequence DESC LIMIT 100"""
+                args = (workspace, parent)
             return [{**_receipt(row), **actor_receipt(db, row["sequence"])}
-                    for row in db.execute(query, (workspace, parent))]
+                    for row in db.execute(query, args)]
     except (FileNotFoundError, UninitializedJournal):
         return []
 
@@ -199,7 +212,12 @@ def block_wake(journal, workspace, parent, request, detail):
         )
 
 
-def admit_wake(db, workspace, parent, destination, request, source, budget):
+def _source_manifest(db, batch):
+    row = db.execute("SELECT body FROM events WHERE stream=? AND kind='batch.opened'", (batch,)).fetchone()
+    return json.loads(row["body"])
+
+
+def admit_wake(db, workspace, parent, destination, request, source, budget, *, transport):
     from wairu.sessions.swarm_peer_wakes import (
         activation_cohort,
         record_native_delivery,
@@ -215,10 +233,10 @@ def admit_wake(db, workspace, parent, destination, request, source, budget):
         or _settled(db, workspace, parent, row["worker"]) != observed
     ):
         raise JournalConflict("The original wake source changed")
-    opened = db.execute(
-        "SELECT body FROM events WHERE stream=? AND kind='batch.opened'", (row["source"],),
-    ).fetchone()
-    if json.loads(opened["body"]).get("budget_id") != budget:
+    opened = _source_manifest(db, row["source"])
+    if opened.get("worker_transport") != transport:
+        raise ValueError("Wake this reviewer using its original worker transport")
+    if opened.get("budget_id") != budget:
         raise ValueError("Wake this reviewer with its original spending budget")
     pending = db.execute(
         """SELECT * FROM swarm_wakes WHERE workspace=? AND parent=? AND source=? AND member=?
