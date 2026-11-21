@@ -271,9 +271,9 @@ def review_verifier(script, receipt):
         script.decisions.append({"tool_call": "q01_3", "decision": "allow", "receipt": receipt})
 
 
-def wairu_status(command, env, root, script, timeout, *args):
+def wairu_status(command, env, root, workspace, timeout, *args):
     code, timed_out, out, err = fixture.invoke(
-        command, ["--config", str(root / "wairu.toml"), "turn", *args], env, script.workspace, timeout,
+        command, ["--config", str(root / "wairu.toml"), "turn", *args], env, workspace, timeout,
     )
     if code or timed_out:
         raise ValueError(f"Could not inspect the recorded Wairu turn: {err.decode(errors='replace').strip()}")
@@ -318,7 +318,7 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
         peer.send(b"\x1b[13;1u")
 
     def events(ident):
-        return wairu_status(command, env, root, script, timeout, "show", ident, "--events")
+        return wairu_status(command, env, root, script.workspace, timeout, "show", ident, "--events")
 
     with contextlib.ExitStack() as stack:
         peer = stack.enter_context(open_terminal(flags, "terminal.log"))
@@ -332,7 +332,7 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
             peer.send(fixture.PROMPT.encode() + b"\r")
         edit_panel(peer)
         if restart and arm == "wairu":
-            [original] = wairu_status(command, env, root, script, timeout, "list")
+            [original] = wairu_status(command, env, root, script.workspace, timeout, "list")
             ident = original["id"]
             pending = pending_wairu_edit(events(ident), script.call_ids[1])
             interrupted_edit(peer, script, before, before_git, ident, pending)

@@ -380,20 +380,21 @@ def run_kimi(command, env, root, workspace, script, timeout):
         return {"session": session, "last_turn_outcome": settled["session"]["last_turn_outcome"]}
 
 
+def open_sdk(stack, command, env, root, workspace, timeout, log):
+    command = [command, "--profile", "sdk", "--patch", str(root / "dsh.patch.yml")]
+    peer = stack.enter_context(Peer(command, {**env, "DSH_PERMISSION_MODE": "read-only"}, workspace, timeout,
+                                    root / log, rpc=True))
+    peer.json_send(id=1, method="initialize", params={
+        "cwd": str(workspace), "provider": "deepseek-official", "model": fixture.MODEL,
+    })
+    peer.json_until(lambda msg: msg.get("id") == 1, "SDK initialization")
+    return peer
+
+
 def run_sdk(command, env, root, workspace, script, timeout):
     session = str(uuid4())
-    command = [command, "--profile", "sdk", "--patch", str(root / "dsh.patch.yml")]
-    def open_sdk(stack, log):
-        peer = stack.enter_context(Peer(command, {**env, "DSH_PERMISSION_MODE": "read-only"}, workspace, timeout,
-                                        root / log, rpc=True))
-        peer.json_send(id=1, method="initialize", params={
-            "cwd": str(workspace), "provider": "deepseek-official", "model": fixture.MODEL,
-        })
-        peer.json_until(lambda msg: msg.get("id") == 1, "SDK initialization")
-        return peer
-
     with contextlib.ExitStack() as stack:
-        peer = open_sdk(stack, "sdk.jsonl")
+        peer = open_sdk(stack, command, env, root, workspace, timeout, "sdk.jsonl")
 
         def prompt(text, request_id):
             peer.json_send(id=request_id, method="session/prompt", params={
@@ -426,7 +427,7 @@ def run_sdk(command, env, root, workspace, script, timeout):
         if script.cold:
             peer.kill()
             script.restart_mark(session)
-            peer = open_sdk(stack, "reopened.sdk.jsonl")
+            peer = open_sdk(stack, command, env, root, workspace, timeout, "reopened.sdk.jsonl")
             peer.json_send(id=2, method="session/resume", params={"sessionId": session})
             peer.json_until(lambda msg: msg.get("id") == 2, "restored SDK session")
             peer.json_send(id=3, method="session/wait", params={"sessionId": session})
@@ -443,9 +444,7 @@ def run_sdk(command, env, root, workspace, script, timeout):
         return {"session": session, "worker_ids": workers}
 
 
-def run_arm(arm, command, build, root, timeout, *, cut):
-    root.mkdir(mode=0o700)
-    workspace = root / "workspace"
+def seed_review(workspace):
     fixture.seed(workspace)
     (workspace / "checks").mkdir()
     for path, token in ITEMS.items():
@@ -453,6 +452,12 @@ def run_arm(arm, command, build, root, timeout, *, cut):
     fixture.git(workspace, "add", "checks")
     fixture.git(workspace, "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
                 "-c", "commit.gpgSign=false", "commit", "-qm", "Add the review inputs")
+
+
+def run_arm(arm, command, build, root, timeout, *, cut):
+    root.mkdir(mode=0o700)
+    workspace = root / "workspace"
+    seed_review(workspace)
     before = fixture.snapshot(workspace)
     git_before = fixture.git_state(workspace)
     script = SwarmScript(arm, timeout, cut)
