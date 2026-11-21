@@ -299,8 +299,10 @@ receipt, including a nonzero exit or a timeout, and continues with the saved
 result. A command with a configured post-tool hook settles after the hook.
 An interrupted command without a committed result remains `outcome_unknown`.
 
-After a model request carrying settled native tool feedback loses its response,
-`turn show` reports `provider_retry_eligible` when the request can be reconstructed.
+After an initial model request or a request carrying settled native tool feedback
+loses its response, `turn show` reports `provider_retry_eligible` when the turn
+has a verified input to retry. First-request recovery requires llmcore session
+input pins.
 Once the original process exits, inspect `through_seq` and explicitly authorize a
 resend. The provider may have billed the unanswered attempt. The authorization
 commits locally and makes no model request.
@@ -315,6 +317,9 @@ For a recorded REPL or AVUI turn, use `wairu run --resume-turn TURN_ID` after
 authorizing. Recovery reuses the settled tool results and verifies the recorded
 history, tool catalog, input and provider configuration before sending. If the
 resend also loses its response, inspect the new cursor before deciding again.
+A first request verifies the original session slot before provider routing. If
+llmcore already saved the response, Wairu stops with `history_changed` and
+preserves that session.
 
 With a compatible llmcore, the current native assistant request and its tool
 results must fit together on the serving route. If a recorded turn reports

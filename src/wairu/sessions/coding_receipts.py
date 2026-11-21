@@ -206,6 +206,8 @@ class CodingReceipts(JournalWriter):
         self.provider_attempt: dict[str, Any] | None = None
         self.provider_retries: dict[int, dict[str, Any]] = {}
         self.pending_provider_retry: dict[str, Any] | None = None
+        self.initial_input: dict[str, Any] | None = None
+        self.initial_input_refusals = 0
         self.rejections: dict[int, int] = {}
         self.compact_feedback: dict[int, dict[str, str]] = {}
         self.compact_sequences: dict[int, int] = {}
@@ -285,6 +287,19 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The model step did not bind the authorized retry")
             if not retry and "owner_retry_sequence" in body:
                 raise ValueError("Missing provider retry authorization")
+            initial = body.get("initial_input")
+            if initial is not None:
+                if (
+                    body["step"] != 0 or not self.step_scoped or not body.get("replay_pin")
+                    or not isinstance(initial, dict) or set(initial) != {"session", "store", "send_system"}
+                    or not isinstance(initial["session"], dict) or not isinstance(initial["store"], str)
+                    or type(initial["send_system"]) is not bool
+                    or (self.initial_input is not None and initial != self.initial_input)
+                ):
+                    raise ValueError("Invalid initial model input pin")
+                self.initial_input = initial
+            elif body["step"] == 0 and self.initial_input is not None:
+                raise ValueError("Missing recorded initial model input")
             if self.opened.get("compaction") and (
                 not self.context_pressure or body.get("pressure_sequence") != self.context_pressure["sequence"]
             ):
@@ -312,6 +327,15 @@ class CodingReceipts(JournalWriter):
             self.provider_retries[body["observed_sequence"]] = retry
             self.pending_provider_retry = retry
             self.inflight = None
+        elif kind == "attempt.input_changed":
+            attempt = self.provider_attempt or {}
+            if self.inflight != 0 or body.get("step") != 0 or not attempt.get("initial_input"):
+                raise ValueError("Invalid initial input refusal receipt")
+            self.initial_input_refusals += 1
+            self.inflight = None
+            retry = self.last_provider_retry
+            if retry and attempt.get("owner_retry_sequence") == retry["sequence"]:
+                self.pending_provider_retry = retry
         elif kind == "attempt.context_rejected" and self.reactive_context:
             step = body.get("step")
             if type(step) is not int or step != self.inflight or not isinstance(body.get("rejection"), dict):
@@ -689,6 +713,8 @@ class CodingReceipts(JournalWriter):
         ):
             return False
         previous = self.steps.get(self.inflight - 1)
+        if self.inflight == 0:
+            return bool(self.initial_input and not self.steps)
         return bool(previous and previous["calls"] and all(
             self.call_key(previous["step"], call["id"]) in self.results for call in previous["calls"]
         ))
@@ -702,7 +728,7 @@ class CodingReceipts(JournalWriter):
                 if self.tail != observed_sequence:
                     raise JournalConflict("Turn changed. Inspect its current through_seq.")
                 if not self.provider_retry_eligible:
-                    raise ValueError("No unanswered model step with replayable settled tool feedback")
+                    raise ValueError("No unanswered model step with a verifiable saved input")
                 attempt = self.provider_attempt
                 assert attempt is not None
                 asyncio.run(self.add(
@@ -713,7 +739,10 @@ class CodingReceipts(JournalWriter):
             return _public_provider_retry(self.provider_retries[observed_sequence])
 
     def attempt_key(self, step: int) -> str:
-        generation = self.rejections.get(step, 0) + self.context_rejections.get(step, 0)
+        generation = (
+            self.rejections.get(step, 0) + self.context_rejections.get(step, 0)
+            + (self.initial_input_refusals if step == 0 else 0)
+        )
         key = f"{step}/{generation}" if generation else str(step)
         retry = self.last_provider_retry
         return f"{key}/owner/{retry['sequence']}" if retry and retry["step"] == step else key

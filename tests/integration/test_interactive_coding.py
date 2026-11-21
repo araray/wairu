@@ -44,6 +44,9 @@ def _interactive_host(root, command, crash, reached, output, initial):
                 assert prior == []
             with (root / "requests").open("a") as log:
                 log.write("after archive\n")
+            if crash == "model":
+                reached.set()
+                await asyncio.Event().wait()
             return {"message": {"role": "assistant", "content": "Verified conversation continued."}}
         if (root / "archived-prefix").exists():
             original = next(m for m in context if m.role == "user" and m.content == PROMPT)
@@ -344,6 +347,34 @@ def _seed_conversation(workspace):
     (workspace / "archived-prefix").touch()
     (workspace / "sessions").mkdir()
     (workspace / "sessions/owner.json").write_text(source.model_dump_json())
+
+
+def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, monkeypatch):
+    from llmcore.api import LLMCore
+    from llmcore.models import ChatSession
+
+    if not hasattr(LLMCore, "get_session_input_pin"):
+        pytest.skip("requires llmcore session input pins")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    _seed_conversation(workspace)
+    command = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    process, marker, output = _start(workspace, command, crash="model", initial=NEXT_PROMPT)
+    try:
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+    turn = _turn(workspace)
+    assert turn.provider_retry_eligible and turn.initial_input["session"]["digest"]
+    authorization = _command(["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
+    assert authorization["step"] == 0
+    assert "Verified conversation continued." in _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"] * 2
+    session = ChatSession.model_validate_json((workspace / "sessions/owner.json").read_text())
+    assert [message.content for message in session.messages] == [
+        "Earlier prompt", "", "Old result", "Earlier answer", NEXT_PROMPT, "Verified conversation continued.",
+    ]
+    assert session.messages[1].tool_calls[0]["id"] == session.messages[2].tool_call_id == "prior-read"
 
 
 @pytest.mark.parametrize("cut", ["model", "shell-before-receipt"])

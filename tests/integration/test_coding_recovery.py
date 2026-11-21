@@ -264,10 +264,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         return returned
 
     tool_dispatch.execute_tool = tracked
-    if crash in {"attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error"}:
+    load_race = workspace / "initial-load-race"
+    if load_race.exists() or crash in {
+        "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "initial-response-saved",
+    }:
         add = CodingReceipts.add
 
         async def checkpoint(self, kind, *args, **kwargs):
+            if crash == "initial-response-saved" and kind == "attempt.settled" and kwargs["step"] == 0:
+                reached.set()
+                await asyncio.Event().wait()
             if kind == "tool.result" and "shell_completion" in kwargs:
                 if crash == "shell-before-receipt":
                     reached.set()
@@ -275,6 +281,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if crash == "shell-receipt-error":
                     raise OSError("Simulated shell receipt write error")
             await add(self, kind, *args, **kwargs)
+            if load_race.exists() and kind == "attempt.started" and kwargs.get("owner_retry_sequence"):
+                from llmcore.models import ChatSession
+
+                session_id = f"headless-{self.id}"
+                (workspace / "sessions" / f"{session_id}.json").write_text(ChatSession(id=session_id).model_dump_json())
+                load_race.unlink()
             if kind == crash:
                 reached.set()
                 await asyncio.Event().wait()
@@ -779,3 +791,57 @@ def test_changed_authority_and_modified_history_stop_before_pending_verifier(wor
     assert (code, payload["state"]) == (1, "history_changed")
     assert not (workspace / "checks").exists()
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file"]
+
+
+@pytest.mark.parametrize("case", ["unchanged", "saved-response", "empty-session", "load-race"])
+def test_owner_can_retry_only_the_original_initial_model_input(workspace, case):
+    from llmcore.api import LLMCore
+    from llmcore.models import ChatSession
+
+    if not hasattr(LLMCore, "get_session_input_pin"):
+        pytest.skip("requires llmcore session input pins")
+    turn = interrupted(workspace, "initial-response-saved" if case == "saved-response" else "model")
+    assert turn.provider_retry_eligible and turn.inflight == 0 and not turn.steps
+    assert turn.initial_input["session"] == {"session_id": f"headless-{turn.id}", "digest": None}
+    assert turn.initial_input["send_system"] is True
+    assert not (workspace / "handlers").exists()
+    resume = ["--resume-turn", turn.id]
+    code, ordinary, _ = run_host(workspace, resume)
+    assert code == 1 and ordinary["state"] == "provider_outcome_unknown"
+    turn.load()
+    authorize = ["turn", "retry-provider", turn.id, "--at", str(turn.tail)]
+    code, receipt, _ = run_host(workspace, authorize)
+    assert code == 0 and receipt["step"] == 0
+    assert run_host(workspace, authorize)[:2] == (code, receipt)
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
+
+    session_id = f"headless-{turn.id}"
+    session_path = workspace / "sessions" / f"{session_id}.json"
+    if case == "empty-session":
+        session_path.write_text(ChatSession(id=session_id).model_dump_json())
+    if case == "load-race":
+        (workspace / "initial-load-race").touch()
+    if case != "unchanged":
+        code, stopped, _ = run_host(workspace, resume)
+        assert code == 1 and stopped["state"] == "history_changed"
+        assert (workspace / "requests").read_text().splitlines() == ["request"]
+        assert not (workspace / "handlers").exists()
+        turn.load()
+        assert turn.status()["provider_retry"] == {**receipt, "pending": True}
+        assert turn.initial_input_refusals == (1 if case == "load-race" else 0)
+        if case == "saved-response":
+            saved = ChatSession.model_validate_json(session_path.read_text()).messages
+            assert [message.role for message in saved] == ["system", "user", "assistant"]
+            assert saved[-1].tool_calls[0]["function"]["name"] == "read_file_lines"
+            return
+        session_path.unlink()
+
+    code, settled, _ = run_host(workspace, resume)
+    assert code == 0 and settled["response"] == "Verified the edit."
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    saved = ChatSession.model_validate_json(session_path.read_text()).messages
+    assert len([message for message in saved if message.role == "user" and message.content == PROMPT]) == 1
+    turn.load()
+    assert turn.closed == settled and turn.pending_provider_retry is None

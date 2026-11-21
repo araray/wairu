@@ -96,7 +96,7 @@ def retry_provider(
     turn_id: str,
     at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn show."),
 ) -> None:
-    """Authorize one resend of an unanswered model request after settled tools."""
+    """Authorize a resend of an unanswered model request with a pinned input."""
     try:
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
         result = turn.authorize_provider_retry(at)

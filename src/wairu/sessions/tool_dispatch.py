@@ -1893,7 +1893,14 @@ class ToolDispatcher:
             attempt = receipts.attempt_key(step)
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
             owner_retry = receipts.pending_provider_retry
-            replay_pin = self._provider_replay_pin(receipts, step, request_text, runtime_digest, prepared_options)
+            initial = await self._initial_provider_input(receipts) if step == 0 else None
+            if initial is not None:
+                from llmcore.exceptions import SessionInputChanged
+                from llmcore.sessions import SessionInputPin
+
+                prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**initial["session"])}
+                self._system_message_sent = not initial["send_system"]
+            replay_pin = self._provider_replay_pin(receipts, step, request_text, runtime_digest, prepared_options, initial)
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
             await receipts.add(
@@ -1902,6 +1909,7 @@ class ToolDispatcher:
                 **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
                 **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
                 **({"replay_pin": replay_pin} if replay_pin else {}),
+                **({"initial_input": initial} if initial is not None else {}),
                 **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
             )
             try:
@@ -1932,6 +1940,9 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:
+                if initial is not None and isinstance(exc, SessionInputChanged):
+                    await receipts.add("attempt.input_changed", attempt, step=step)
+                    raise UnsettledTurn("history_changed", str(exc)) from exc
                 if reactive and isinstance(exc, ContextRequestRejected):
                     await receipts.add(
                         "attempt.context_rejected", attempt, step=step, request=request, rejection=asdict(exc.receipt),
@@ -1941,21 +1952,54 @@ class ToolDispatcher:
                     await stop_context_retry(receipts, step, exc.detail, not_sent=True)
                 raise
 
-    def _provider_replay_pin(self, receipts, step, request, runtime, options):
-        previous = receipts.steps.get(step - 1)
+    def _can_pin_provider_input(self, receipts):
         config = getattr(self._llmcore, "config", None)
+        return (
+            receipts.step_scoped and self._context_window is None
+            and self._spend_guard is None and callable(getattr(config, "get", None))
+        )
+
+    async def _initial_provider_input(self, receipts):
+        recorded = receipts.initial_input
+        inspect_input = getattr(self._llmcore, "get_session_input_pin", None)
         if (
-            not receipts.step_scoped or not previous or not previous.get("history")
-            or not options.get("required_tool_result_ids") or self._context_window is not None
-            or self._spend_guard is not None or not callable(getattr(config, "get", None))
+            not self._can_pin_provider_input(receipts) or not callable(inspect_input)
+            or not self._supports_chat_field("session_input_pin")
+            or not callable(getattr(self._llmcore, "get_runtime_config", None))
+        ):
+            if recorded is not None:
+                raise UnsettledTurn("contract_changed", "The recorded first request requires llmcore session input pins")
+            return None
+
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.sessions.coding_archive import storage_binding
+
+        try:
+            store = storage_binding(self._llmcore)
+            session = asdict(await inspect_input(self._session_id))
+        except (ValueError, LLMCoreError) as exc:
+            if recorded is not None:
+                raise UnsettledTurn("history_unavailable", "The pinned initial session could not be checked") from exc
+            return None
+        if recorded is not None:
+            if store != recorded["store"] or session != recorded["session"]:
+                raise UnsettledTurn("history_changed", "The session store or input changed after the initial request")
+            return recorded
+        return {"session": session, "store": store, "send_system": not self._system_message_sent}
+
+    def _provider_replay_pin(self, receipts, step, request, runtime, options, initial):
+        previous = receipts.steps.get(step - 1)
+        if not self._can_pin_provider_input(receipts) or (
+            initial is None and (not previous or not previous.get("history") or not options.get("required_tool_result_ids"))
         ):
             return None
         return contract_digest({
             "input": request_fingerprint(request, runtime, options),
-            "history": previous["history"],
+            "history": initial if initial is not None else previous["history"],
             "tools": [tool.model_dump(mode="json") for tool in options.get("tools") or ()],
             "route": [options.get("provider"), options.get("model")],
-            "config": {key: config.get(key, {}) for key in
+            "config": {key: self._llmcore.config.get(key, {}) for key in
                        ("providers", "routing", "context_management", "llmcore")},
             "handoff": receipts.active_handoff,
             "context_retry": (receipts.context_retry or {}).get("sequence"),
@@ -2593,17 +2637,13 @@ class ToolDispatcher:
         return self._tool_role_support_cache
 
     def _retains_tool_requests(self) -> bool:
-        if not self._tool_role_supported():
-            return False
-        chat = self._llmcore.chat
-        with_usage = getattr(self._llmcore, "chat_with_usage", None)
-        return _accepts_kwarg(chat, "retain_tool_requests") and (
-            with_usage is None or _accepts_kwarg(with_usage, "retain_tool_requests")
-        )
+        return self._tool_role_supported() and self._supports_chat_field("retain_tool_requests")
 
     def _supports_required_feedback(self) -> bool:
+        return self._supports_chat_field("required_tool_result_ids")
+
+    def _supports_chat_field(self, field: str) -> bool:
         with_usage = getattr(self._llmcore, "chat_with_usage", None)
-        field = "required_tool_result_ids"
         return _accepts_kwarg(self._llmcore.chat, field) and (
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
@@ -2762,6 +2802,7 @@ class ToolDispatcher:
         history_handoff: Any = None,
         request_guidance: str | None = None,
         context_recovery: Any = None,
+        session_input_pin: Any = None,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -2808,6 +2849,7 @@ class ToolDispatcher:
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
+                **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
             )
 
         if single_attempt or required_tool_result_ids or any(
@@ -2838,6 +2880,7 @@ class ToolDispatcher:
         history_handoff: Any = None,
         request_guidance: str | None = None,
         context_recovery: Any = None,
+        session_input_pin: Any = None,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -2894,6 +2937,8 @@ class ToolDispatcher:
             kwargs["request_guidance"] = request_guidance
         if context_recovery is not None:
             kwargs["context_recovery"] = context_recovery
+        if session_input_pin is not None:
+            kwargs["session_input_pin"] = session_input_pin
         if (tools or extra_messages) and self._retains_tool_requests():
             kwargs["retain_tool_requests"] = True
 
@@ -2970,7 +3015,7 @@ class ToolDispatcher:
         ``chat()`` with best-effort usage from the introspection cache.
         """
         required_context = kwargs.get("required_tool_result_ids") or (
-            any(key in kwargs for key in ("history_handoff", "request_guidance", "context_recovery"))
+            any(key in kwargs for key in ("history_handoff", "request_guidance", "context_recovery", "session_input_pin"))
         )
         if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
             try:
