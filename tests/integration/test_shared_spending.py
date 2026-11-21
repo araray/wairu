@@ -45,6 +45,7 @@ def routes(tmp_path, monkeypatch, request):
         scripted_reply = None
         http_failure = None
         stream_workers = False
+        usage_override = None
 
     calls = Calls()
     calls.hosts = []
@@ -72,7 +73,7 @@ def routes(tmp_path, monkeypatch, request):
             entered.set()
             await release.wait()
         message = {"role": "assistant", "content": "Checked. GOAL_COMPLETE"}
-        usage = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+        usage = calls.usage_override or {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
         if payload.get("stream") and text in {"hold stream", "settle stream", "deny stream"}:
             response = response_types[type(request)]
             byte_stream = byte_stream_types[type(request)]
@@ -645,6 +646,206 @@ async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer
         slow, healthy = scheduler.snapshot(writer.id, 1)
         assert slow["throttled"] == 1 and slow["blocked_until"] > time.time()
         assert healthy["throttled"] == 0 and healthy["active"] == 0
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("fits_fallback", [True, False], ids=["fallback", "one-reservation"])
+async def test_guarded_pool_reserves_the_actual_fallback_tariff(routes, monkeypatch, stream, fits_fallback):
+    from llmcore.api import LLMCore
+    from llmcore.model_cards.schema import ModelCard
+    from llmcore.routing.reservations import SpendError
+    from llmcore.sessions.completion import pooled_spend_attempt
+
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.spending import BudgetLedger, format_usd
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires guarded pool dispatch")
+    config, calls = routes
+    calls.stream_workers = True
+    with config.open("a") as stream_config:
+        stream_config.write(
+            '\n[routing]\ndefault_lane="unrelated"\n'
+            '[routing.lanes.unrelated]\ntarget="kimi:kimi-fixture"\n'
+            '[routing.pools.review]\ntargets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\nstrategy="priority"\n'
+        )
+
+    def card(_client, namespace, model):
+        rate = 0.002 if model == "kimi-fixture" else 0.001
+        return ModelCard(
+            provider=namespace, model_type="chat", model_id=model,
+            context={"max_input_tokens": 8192, "max_output_tokens": 100},
+            pricing={"per_million_tokens": {"input": rate, "output": rate}},
+        )
+
+    monkeypatch.setattr(LLMCore, "get_model_card", card)
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    journal, workspace = default_journal(), str(config.parent)
+    ledger = BudgetLedger(journal, workspace)
+    owner = "guarded-pool"
+    observed = []
+    try:
+        (_, first), (_, second) = client.preview_guarded_pool("review", guarded_output_tokens=25, stream=stream)
+        assert second.ceiling_nusd == 2 * first.ceiling_nusd
+        budget = create(format_usd(first.ceiling_nusd + second.ceiling_nusd - int(not fits_fallback)).removeprefix("$"))
+        guard = ledger.bind(budget, owner)
+        pin = await client.get_session_input_pin("pool-session")
+        key = "a" * 32
+        writer = JournalWriter(journal, workspace, "parent", "swarm")
+        scheduler = RouteScheduler(journal, workspace)
+        with writer.claim():
+            scheduler.start_generation(writer.id, 1)
+            options = dict(
+                session_id="pool-session", pool="review", stream=stream, spend_guard=guard,
+                attempt_observer=observed.append,
+                request_schedule=scheduler.bind(writer.id, 1, 1, time.time() + 20),
+                **({"session_input_pin": pin, "completion_key": key} if stream else {}),
+            )
+            if fits_fallback:
+                text, usage = await client.chat_with_usage("pressure-first", **options)
+                assert "GOAL_COMPLETE" in text
+                assert (usage.pool, usage.configured_instance, usage.reported_model) == ("review", "kimi", "kimi-fixture")
+            else:
+                with pytest.raises(SpendError, match="insufficient unreserved funds"):
+                    await client.chat_with_usage("pressure-first", **options)
+        balance = ledger.status(budget, attempts=True)
+        resolved = [event for event in observed if event.phase == "resolved"]
+        assert [(event.ordinal, event.configured_instance) for event in resolved] == [(1, "deepseek"), (2, "kimi")]
+        assert len({event.request_id for event in observed}) == 1
+        assert {event.requested_pool for event in observed} == {"review"}
+        assert [event.reservation_id for event in observed if event.phase == "sdk_entered"] == [
+            attempt["id"] for attempt in balance["attempts"]
+        ]
+        first_attempt = balance["attempts"][0]
+        assert first_attempt["state"] == "unknown" and first_attempt["quote"]["configured_instance"] == "deepseek"
+        assert balance["held"] == first.ceiling_nusd
+        assert [body["model"] for _, body in calls] == (
+            ["deepseek-fixture", "kimi-fixture"] if fits_fallback else ["deepseek-fixture"]
+        )
+        slow, healthy = scheduler.snapshot(writer.id, 1)
+        assert slow["throttled"] == 1 and healthy["active"] == 0
+        if fits_fallback:
+            _, winner = balance["attempts"]
+            assert winner["id"] == usage.spend_attempt_id and winner["quote"]["configured_instance"] == "kimi"
+            assert winner["state"] == "settled" and winner["settled"] == 22
+            ledger.require_settled(budget, owner, winner["id"], "kimi-fixture", {
+                "prompt_tokens": 8, "completion_tokens": 3,
+            })
+            if stream:
+                restored = await client.get_saved_chat_completion(pin, key)
+                assert restored.pool == "review" and restored.usage == usage
+                assert restored.spend_attempt_id == pooled_spend_attempt(key, "review", "kimi", "kimi-fixture")
+                assert restored.spend_attempt_id != key
+                assert first_attempt["id"] == pooled_spend_attempt(key, "review", "deepseek", "deepseek-fixture")
+            session = await client.get_session("pool-session")
+            assert [message.content for message in session.messages if message.role == "user"] == ["pressure-first"]
+        else:
+            assert len(balance["attempts"]) == 1
+            assert await client.get_session_input_pin("pool-session") == pin
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "buffered-unavailable", "overrun", "partial", "unread", "concurrent"])
+async def test_guarded_pool_limits_attempts_to_confirmed_rejection(routes, failure):
+    from llmcore.api import LLMCore
+    from llmcore.routing.reservations import SpendError, SpendUnconfirmed
+
+    from wairu.sessions.spending import BudgetLedger, format_usd
+
+    if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires guarded pool dispatch")
+    config, calls = routes
+    with config.open("a") as stream_config:
+        stream_config.write(
+            '\n[routing.pools.review]\ntargets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\nstrategy="priority"\n'
+        )
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    ledger = BudgetLedger(default_journal(), str(config.parent))
+    try:
+        (_, first), (_, second) = client.preview_guarded_pool("review", guarded_output_tokens=25, stream=True)
+        cap = first.ceiling_nusd + (second.ceiling_nusd if failure != "concurrent" else 0)
+        budget = create(format_usd(cap).removeprefix("$"))
+        guard = ledger.bind(budget, "pool")
+        if failure in {"unavailable", "buffered-unavailable"}:
+            calls.http_failure = lambda payload: (503, "unavailable")
+            with pytest.raises(SpendUnconfirmed):
+                await client.chat_with_usage(
+                    "Provider unavailable", stream=failure == "unavailable", pool="review", spend_guard=guard,
+                )
+        elif failure == "overrun":
+            calls.stream_workers = True
+            calls.usage_override = {"prompt_tokens": 8193, "completion_tokens": 3, "total_tokens": 8196}
+            with pytest.raises(SpendUnconfirmed, match="exceeded its admitted token limits"):
+                await client.chat_with_usage("Overrun", stream=True, pool="review", spend_guard=guard)
+        elif failure == "partial":
+            source = await client.chat("hold stream", stream=True, pool="review", spend_guard=guard)
+            async with aclosing(source):
+                assert await anext(source) == "Checked."
+        elif failure == "unread":
+            source = await client.chat("hold stream", stream=True, pool="review", spend_guard=guard)
+            await source.aclose()
+        else:
+            entered, release = asyncio.Event(), asyncio.Event()
+            calls.pause_on = ("first entrant", entered, release)
+            async with asyncio.TaskGroup() as tasks:
+                task = tasks.create_task(client.chat_with_usage("first entrant", pool="review", spend_guard=guard))
+                async with asyncio.timeout(6):
+                    await entered.wait()
+                    with pytest.raises(SpendError, match="insufficient unreserved funds"):
+                        await client.chat_with_usage("second entrant", pool="review", spend_guard=ledger.bind(budget, "other"))
+                    release.set()
+            assert "GOAL_COMPLETE" in task.result()[0]
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        if failure == "unread":
+            assert not calls and not attempts
+        else:
+            assert [body["model"] for _, body in calls] == ["deepseek-fixture"]
+            [attempt] = attempts
+            expected = {"concurrent": "settled", "overrun": "overrun"}
+            assert attempt["state"] == expected.get(failure, "unknown")
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("previously_sent", [False, True], ids=["first-candidate", "after-paid-rejection"])
+async def test_guarded_pool_context_refusal_reports_the_wire_boundary(routes, monkeypatch, previously_sent):
+    from llmcore.api import LLMCore
+    from llmcore.exceptions import RequiredContextOverflow
+
+    from wairu.sessions.spending import BudgetLedger
+
+    if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires guarded pool dispatch")
+    config, calls = routes
+    with config.open("a") as stream_config:
+        stream_config.write(
+            '\n[routing.pools.review]\ntargets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\nstrategy="priority"\n'
+        )
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    ledger = BudgetLedger(default_journal(), str(config.parent))
+    budget = create("0.0002")
+    prepare = client._memory_manager.prepare_context
+
+    async def refuse(**kwargs):
+        provider = kwargs["provider_name"]
+        if provider == ("kimi" if previously_sent else "deepseek"):
+            raise RequiredContextOverflow(kwargs["model_name"], 8192, 9000, 7800, 392)
+        return await prepare(**kwargs)
+
+    monkeypatch.setattr(client._memory_manager, "prepare_context", refuse)
+    try:
+        with pytest.raises(RequiredContextOverflow) as caught:
+            await client.chat_with_usage(
+                "pressure-first", pool="review", stream=True, spend_guard=ledger.bind(budget, "pool"),
+            )
+        assert caught.value.request_not_sent is (not previously_sent)
+        attempts = ledger.status(budget, attempts=True)["attempts"]
+        assert len(calls) == len(attempts) == int(previously_sent)
+        assert all(attempt["state"] == "unknown" for attempt in attempts)
     finally:
         await client.close()
 

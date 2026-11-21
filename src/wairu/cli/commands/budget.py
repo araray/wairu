@@ -1,5 +1,6 @@
 """Allocate and inspect an operator-owned spending ceiling."""
 
+import asyncio
 import json
 import sqlite3
 from dataclasses import asdict
@@ -37,8 +38,8 @@ def show(budget_id: str, attempts: bool = False) -> None:
 
 
 @app.command("quote")
-def quote(budget_id: str, route: str) -> None:
-    """Price one full-context text dispatch from a local PROVIDER/MODEL card."""
+def quote(ctx: typer.Context, budget_id: str, route: str) -> None:
+    """Price a guarded route, or quote each member with pool:NAME."""
     try:
         from llmcore.model_cards import get_model_card_registry
         from llmcore.routing.reservations import SpendQuote
@@ -46,10 +47,15 @@ def quote(budget_id: str, route: str) -> None:
         raise typer.BadParameter("This llmcore build lacks shared spending quotes") from exc
 
     try:
+        ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+        if route.startswith("pool:"):
+            config = ctx.obj.get("config_path") if ctx.obj else None
+            balance = ledger.status(budget_id)
+            typer.echo(json.dumps(asyncio.run(_quote_pool(config, route.removeprefix("pool:"), balance))))
+            return
         provider, delimiter, model = route.partition("/")
         if not provider or not delimiter or not model:
             raise ValueError("Use PROVIDER/MODEL")
-        ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
         balance = ledger.status(budget_id)
         card = get_model_card_registry().get(provider, model)
         tariff = SpendQuote.from_card(provider, model, card, balance["output_token_limit"])
@@ -58,7 +64,7 @@ def quote(budget_id: str, route: str) -> None:
                 {
                     "budget_id": budget_id,
                     "unit": balance["unit"],
-                    "quote": asdict(tariff),
+                    "quote": {key: value for key, value in asdict(tariff).items() if value is not None},
                     "ceiling": tariff.ceiling_nusd,
                     "available": balance["available"],
                     "fits_available_funds": not balance["quote_breached"]
@@ -68,3 +74,30 @@ def quote(budget_id: str, route: str) -> None:
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+async def _quote_pool(config, name, balance):
+    from llmcore.exceptions import LLMCoreError
+    from llmcore.routing.reservations import SpendQuote
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.coding_pool import CodingPool
+
+    try:
+        client = await _create_llmcore(config, None, None)
+        try:
+            if getattr(client, "supports_guarded_chat_pools", False) is not True:
+                raise ValueError("This llmcore build lacks guarded chat pools")
+            pool = CodingPool.preview(client, name, balance["output_token_limit"])
+            members = []
+            for offer in pool.offers:
+                ceiling = SpendQuote(**offer["quote"]).ceiling_nusd
+                members.append({
+                    **offer, "ceiling": ceiling,
+                    "fits_available_funds": not balance["quote_breached"] and ceiling <= balance["available"],
+                })
+        finally:
+            await client.close()
+    except LLMCoreError as exc:
+        raise ValueError(str(exc)) from exc
+    return {**balance, "pool": name, "members": members}

@@ -33,6 +33,10 @@ REACTIVE_CONTEXT_RECEIPT_VERSION = 8
 ROUTED_CONTEXT_RECEIPT_VERSION = 9
 BUDGETED_CODING_RECEIPT_VERSION = 10
 BUDGETED_INTERACTIVE_RECEIPT_VERSION = 11
+POOLED_CODING_RECEIPT_VERSION = 12
+_BUDGETED_VERSIONS = (
+    BUDGETED_CODING_RECEIPT_VERSION, BUDGETED_INTERACTIVE_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION,
+)
 _REACTIVE_VERSIONS = (REACTIVE_CONTEXT_RECEIPT_VERSION, ROUTED_CONTEXT_RECEIPT_VERSION)
 _COMPACTION_VERSIONS = (COMPACTION_RECEIPT_VERSION, *_REACTIVE_VERSIONS)
 _INSTRUCTION_VERSIONS = (INSTRUCTION_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION)
@@ -229,6 +233,7 @@ class CodingReceipts(JournalWriter):
         self.last_preflight: dict[str, Any] | None = None
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
+        self.pool = None
         self.archive_request: dict[str, Any] | None = None
         self.archived: dict[str, Any] | None = None
         self.file_instruction_targets: dict[str, dict[str, Any]] = {}
@@ -245,13 +250,18 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
-            if version not in (1, CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION, *_INTERACTIVE_VERSIONS):
+            if version not in (1, CODING_RECEIPT_VERSION, *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS):
                 raise ValueError("Unsupported coding turn receipt version")
-            if version in (BUDGETED_CODING_RECEIPT_VERSION, BUDGETED_INTERACTIVE_RECEIPT_VERSION):
+            if version in _BUDGETED_VERSIONS:
                 if not _valid_identifier(body.get("budget_id")):
                     raise ValueError("Missing recorded workspace budget")
             elif "budget_id" in body:
                 raise ValueError("Unsupported coding turn budget receipt version")
+            if version == POOLED_CODING_RECEIPT_VERSION:
+                if not isinstance(body.get("pool_name"), str) or not body["pool_name"].strip():
+                    raise ValueError("Missing configured guarded pool")
+            elif "pool_name" in body:
+                raise ValueError("Unsupported guarded pool receipt version")
             if version == BUDGETED_INTERACTIVE_RECEIPT_VERSION:
                 profile = body.get("profile_version")
                 route = body.get("budget_route")
@@ -311,7 +321,15 @@ class CodingReceipts(JournalWriter):
             elif "workspace_instructions" in body:
                 raise ValueError("Unsupported workspace instruction receipt version")
             self.opened = body
+        elif kind == "turn.pool_admitted":
+            from wairu.sessions.coding_pool import CodingPool
+
+            if not self.pool_name or self.pool is not None or self.provider_attempt or self.steps:
+                raise ValueError("Unexpected guarded pool admission")
+            self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
         elif kind == "attempt.started":
+            if self.pool_name and self.pool is None:
+                raise ValueError("The guarded pool must be admitted before dispatch")
             retry = self.pending_provider_retry
             if retry and (
                 body["step"] != retry["step"] or body.get("replay_pin") != retry["replay_pin"]
@@ -503,15 +521,20 @@ class CodingReceipts(JournalWriter):
             finish = body.get("stream_finish_reason")
             spending = body.get("spend")
             if self.budget_id:
+                fields = {"attempt", "model", "prompt_tokens", "completion_tokens"}
+                if self.pool:
+                    fields.update(("instance", "provider"))
                 if (
                     completion.get("spend") is not True or not isinstance(spending, dict)
-                    or set(spending) != {"attempt", "model", "prompt_tokens", "completion_tokens"}
-                    or spending["attempt"] != completion["key"]
+                    or set(spending) != fields
+                    or (not self.pool and spending["attempt"] != completion["key"])
                     or not isinstance(spending["model"], str) or not spending["model"]
                     or any(type(spending[k]) is not int or spending[k] < 0
                            for k in ("prompt_tokens", "completion_tokens"))
                 ):
                     raise ValueError("Invalid budgeted completion settlement")
+                if self.pool:
+                    self.pool.require_spend(spending, completion["key"])
             elif "spend" in body:
                 raise ValueError("Unexpected coding completion settlement")
             if completion.get("tool_stream") and (
@@ -701,11 +724,17 @@ class CodingReceipts(JournalWriter):
 
     @property
     def step_scoped(self) -> bool:
-        return self.opened.get("version") in (CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION) or self.interactive
+        return self.opened.get("version") in (
+            CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION,
+        ) or self.interactive
 
     @property
     def budget_id(self) -> str | None:
         return self.opened.get("budget_id")
+
+    @property
+    def pool_name(self) -> str | None:
+        return self.opened.get("pool_name")
 
     @property
     def budget_owner(self) -> str:
@@ -941,7 +970,17 @@ class CodingReceipts(JournalWriter):
             **({
                 "budget_id": self.budget_id,
                 "settled_spend_attempts": [item["spend"]["attempt"] for item in self.steps.values()],
-                "pending_spend_attempt": self.provider_attempt["completion"]["key"] if self.inflight is not None else None,
+                **({
+                    "pool": self.pool_name,
+                    "pending_pool_attempts": (
+                        self.pool.attempt_ids(self.provider_attempt["completion"]["key"]) if self.inflight is not None
+                        else []
+                    ),
+                } if self.pool_name else {
+                    "pending_spend_attempt": (
+                        self.provider_attempt["completion"]["key"] if self.inflight is not None else None
+                    ),
+                }),
             } if self.budget_id else {}),
             **({"reconciled_model_steps": list(self.reconciled_attempts.values())} if self.reconciled_attempts else {}),
             **({"provider_retry_eligible": self.provider_retry_eligible}

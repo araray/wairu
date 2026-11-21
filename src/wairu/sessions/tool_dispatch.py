@@ -75,6 +75,7 @@ from wairu.sessions.context_window import (
     elision_marker,
 )
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.mutation_preview import (
     MutationPreview,
@@ -1065,10 +1066,12 @@ class ToolDispatcher:
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
+        coding_pool: CodingPool | None = None,
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
         self._member_route = member_route
+        self._coding_pool = coding_pool
         self._observe_result_ids: tuple[str, ...] = ()
         self._observed_results: tuple = ()
         self.last_service: dict | None = None
@@ -1447,12 +1450,13 @@ class ToolDispatcher:
             raise UnsettledTurn("contract_changed", "The worker requires its admitted scheduled native stream")
         if receipts and receipts.budget_id and (
             self._spend_guard is None or self._spend_guard.budget != receipts.budget_id
-            or self._member_route is None or attachments
+            or (self._member_route is None and self._coding_pool is None) or attachments
+            or receipts.pool != self._coding_pool
             or self._context_window is not None or not self._tool_role_supported()
             or not self._retains_tool_requests()
             or getattr(self._llmcore, "supports_saved_guarded_streams", False) is not True
         ):
-            raise UnsettledTurn("contract_changed", "Budgeted coding requires an exact native saved-stream route")
+            raise UnsettledTurn("contract_changed", "Budgeted coding requires an admitted native saved-stream route")
         handoff = None
         if receipts and (receipts.active_handoff or receipts.opened.get("compaction")):
             from wairu.sessions.coding_handoff import attached_handoff
@@ -1574,7 +1578,10 @@ class ToolDispatcher:
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
             if receipts.budget_id:
-                runtime["budgeted_route"] = self._member_route.record()
+                if self._coding_pool:
+                    runtime["budgeted_pool"] = asdict(self._coding_pool)
+                else:
+                    runtime["budgeted_route"] = self._member_route.record()
                 legacy_digest = contract_digest(runtime)
             runtime_digest = contract_digest(runtime)
             if receipts.steps:
@@ -1802,18 +1809,7 @@ class ToolDispatcher:
                         binding["stream_finish_reason"] = finish
                 if receipts.budget_id:
                     attempt = receipts.provider_attempt["completion"]["key"]
-                    if (
-                        reply is None or reply.spend_attempt_id != attempt
-                        or (reply.usage.adapter_provider, reply.usage.configured_instance,
-                            reply.usage.reported_model) != (
-                            self._member_route.provider, self._member_route.instance, self._member_route.model,
-                        )
-                    ):
-                        raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
-                    spend = {
-                        "attempt": attempt, "model": reply.usage.reported_model,
-                        "prompt_tokens": reply.usage.prompt_tokens, "completion_tokens": reply.usage.completion_tokens,
-                    }
+                    spend = self._recorded_spending(reply, attempt)
                     await self._require_coding_settlement(spend, receipts)
                     binding["spend"] = spend
                 if saved:
@@ -2135,14 +2131,43 @@ class ToolDispatcher:
 
     async def _require_coding_settlement(self, spend, receipts):
         try:
-            if spend["model"] != self._member_route.model:
+            if self._coding_pool:
+                quote = self._coding_pool.quote(spend)
+                counters = {field: spend[field] for field in ("attempt", "model", "prompt_tokens", "completion_tokens")}
+                await self._spend_guard.require_settled(**counters, quote=quote)
+            elif spend["model"] != self._member_route.model:
                 raise ValueError("The settled model differs from the recorded route")
-            if isinstance(receipts, GuardedWorkerTurn):
+            elif isinstance(receipts, GuardedWorkerTurn):
                 await asyncio.to_thread(receipts.check_spend, self._spend_guard.ledger, spend)
             else:
                 await self._spend_guard.require_settled(**spend)
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise UnsettledTurn("budget_unconfirmed", "The model step has no matching within-budget settlement") from exc
+
+    def _recorded_spending(self, reply, key):
+        if reply is None:
+            raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
+        usage = reply.usage
+        spend = {
+            "attempt": reply.spend_attempt_id, "model": usage.reported_model,
+            "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
+        }
+        if self._coding_pool:
+            spend.update(provider=usage.adapter_provider, instance=usage.configured_instance)
+            try:
+                if reply.pool != self._coding_pool.name:
+                    raise ValueError("The saved reply names a different pool")
+                self._coding_pool.require_spend(spend, key)
+            except ValueError as exc:
+                raise UnsettledTurn("budget_unconfirmed", str(exc)) from exc
+        elif (
+            reply.spend_attempt_id != key
+            or (usage.adapter_provider, usage.configured_instance, usage.reported_model) != (
+                self._member_route.provider, self._member_route.instance, self._member_route.model,
+            )
+        ):
+            raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
+        return spend
 
     async def restore_worker_usage(self, receipts: GuardedWorkerTurn):
         from llmcore.usage import ChatUsage
@@ -2183,10 +2208,11 @@ class ToolDispatcher:
             saved = await lookup(pin, binding["key"])
             if saved is not None and bool(getattr(saved, "stream_finish_reason", None)) != bool(binding.get("stream")):
                 raise UnsettledTurn("history_changed", "The saved model reply belongs to a different request mode")
-            if saved is not None and getattr(saved, "spend_attempt_id", None) != (
-                binding["key"] if binding.get("spend") else None
-            ):
-                raise UnsettledTurn("budget_unconfirmed", "The saved model reply belongs to a different spending attempt")
+            if saved is not None:
+                if binding.get("spend"):
+                    self._recorded_spending(saved, binding["key"])
+                elif getattr(saved, "spend_attempt_id", None) is not None:
+                    raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
         except SessionInputChanged as exc:
             raise UnsettledTurn("history_changed", "The saved session differs from the input and the recorded attempt") from exc
         except UnsettledTurn:
@@ -3299,6 +3325,14 @@ class ToolDispatcher:
         self.last_service = None
         self._assistant_message_id = None
         route = self._member_route
+        if self._coding_pool:
+            try:
+                self._coding_pool.require_current(self._llmcore, self._spend_guard.output_limit)
+            except ValueError as exc:
+                raise UnsettledTurn("contract_changed", str(exc)) from exc
+            kwargs.pop("provider_name", None)
+            kwargs.pop("model_name", None)
+            kwargs["pool"] = self._coding_pool.name
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
                 kwargs.update(target=route.target, provider_name=route.provider, model_name=route.model)
@@ -3341,6 +3375,8 @@ class ToolDispatcher:
                     try:
                         async with aclosing(response) if keyed else nullcontext():
                             text = await self._consume_stream(response)
+                    except RequiredContextOverflow:
+                        raise
                     except Exception as exc:
                         if keyed:
                             if self._spend_guard and (status := self._spend_guard.failure_status(exc)):

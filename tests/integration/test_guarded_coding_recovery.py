@@ -14,11 +14,13 @@ import pytest
 
 
 @contextmanager
-def guarded_coding(tmp_path, provider, model):
+def guarded_coding(tmp_path, provider, model, *, pool=False):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
         pytest.skip("requires llmcore saved guarded streams")
+    if pool and not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires llmcore saved guarded pools")
     pytest.importorskip("openai")
 
     original = "answer = 0\n"
@@ -36,6 +38,15 @@ def guarded_coding(tmp_path, provider, model):
             wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append(wire)
             assert wire["stream"] is True and wire["stream_options"] == {"include_usage": True}
+            if pool and wire["model"] == "deepseek-chat":
+                body = b'{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Retry-After", "90")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             assert wire["model"] == model
             assert wire.get("max_completion_tokens", wire.get("max_tokens")) == 100
             header = {"id": "native", "object": "chat.completion.chunk", "created": 1, "model": model}
@@ -85,6 +96,14 @@ def guarded_coding(tmp_path, provider, model):
         'responses_api="never"\nthinking="disabled"\n'
         '[wairu.protocol]\ntool_loop="coding"\n'
     )
+    if pool:
+        with config.open("a") as stream:
+            stream.write(
+                f'\n[providers.deepseek-primary]\ntype="deepseek"\nbase_url="http://127.0.0.1:{server.server_port}/v1"\n'
+                'default_model="deepseek-chat"\napi_key_env_var="WAIRU_TEST_LOCAL_KEY"\nthinking="disabled"\n'
+                '[routing.pools.review]\ntargets=["deepseek-primary:deepseek-chat","kimi:moonshot-v1-8k"]\n'
+                'strategy="priority"\n'
+            )
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "config"),
@@ -136,7 +155,7 @@ async def wait_at_cut():
 
 async def pause_at_save(self, session):
     step = session.messages[-1]
-    if step.tool_calls and step.metadata.get("llmcore_saved_completion", {}).get("version") == 2:
+    if step.tool_calls and step.metadata.get("llmcore_saved_completion", {}).get("version") in (2, 4):
         if cut == "after-save":
             await persist(self, session)
         await wait_at_cut()
@@ -165,7 +184,7 @@ if os.environ.get("WAIRU_TEST_INTERACTIVE"):
 main()
 """
 
-def kill_at_spend_cut(harness, cut, args, *, interactive=False):
+def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1):
     env = {**harness.env, "WAIRU_TEST_CUT": cut}
     if interactive:
         env["WAIRU_TEST_INTERACTIVE"] = "1"
@@ -180,7 +199,7 @@ def kill_at_spend_cut(harness, cut, args, *, interactive=False):
                 pytest.fail(child.stdout.read().decode())
             assert time.monotonic() < deadline, cut
             time.sleep(.02)
-        assert harness.source.read_text() == harness.original and len(harness.calls) == 1
+        assert harness.source.read_text() == harness.original and len(harness.calls) == expected_calls
     finally:
         if child.poll() is None:
             child.kill()
@@ -251,6 +270,79 @@ def test_budgeted_coding_checks_settlement_before_executing_tools(tmp_path, prov
         assert (attempt_id in final["settled_spend_attempts"]) == (cut != "before-save")
         assert cli(*resume) == result
         assert len(calls) == len(charges)
+
+
+@pytest.mark.parametrize("cut", ["before-save", "after-save"])
+def test_pooled_coding_recovers_the_actual_member_charge_before_an_edit(tmp_path, cut):
+    from wairu.sessions.journal import SessionJournal
+
+    with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True) as harness:
+        cli, calls, source = harness.cli, harness.calls, harness.source
+        budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "100")["budget_id"]
+        quote = cli("budget", "quote", budget, "pool:review")
+        assert [member["instance"] for member in quote["members"]] == ["deepseek-primary", "kimi"]
+        assert all(member["fits_available_funds"] for member in quote["members"])
+        assert len(calls) == 0 and cli("budget", "show", budget, "--attempts")["attempts"] == []
+        options = ["--engine", "lite", "--allowed-tools", "edit_file", "--output-format", "json"]
+        kill_at_spend_cut(
+            harness, cut, [*options, "--record-turn", "--budget", budget, "--pool", "review",
+                           "--print", "Set the fixture answer to one."],
+            expected_calls=2,
+        )
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [turn] = journal.streams(str(tmp_path), "coding")
+        status = cli("turn", "show", turn["id"])
+        balance = cli("budget", "show", budget, "--attempts")
+        first, winner = balance["attempts"]
+        assert status["pool"] == "review" and status["pending_pool_attempts"] == [first["id"], winner["id"]]
+        assert first["state"] == "unknown" and first["quote"]["configured_instance"] == "deepseek-primary"
+        assert winner["state"] == "settled" and winner["quote"]["configured_instance"] == "kimi"
+        assert balance["held"] == first["ceiling"]
+        resume = [*options, "--resume-turn", turn["id"]]
+
+        original_config = harness.config.read_text()
+        try:
+            harness.config.write_text(original_config + "max_attempts=1\n")
+            denied = cli(*resume, expected=1)
+            assert denied["state"] == "contract_changed"
+        finally:
+            harness.config.write_text(original_config)
+        assert source.read_text() == harness.original and len(calls) == 2
+        if cut == "before-save":
+            denied = cli(*resume, expected=1)
+            assert denied["state"] == "provider_outcome_unknown"
+            assert len(calls) == 2 and source.read_text() == harness.original
+            status = cli("turn", "show", turn["id"])
+            cli("turn", "retry-provider", turn["id"], "--at", str(status["through_seq"]))
+        else:
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE spend_attempts SET quote=json_set(quote,'$.configured_instance','spoof') WHERE attempt=?",
+                           (winner["id"],))
+            try:
+                denied = cli(*resume, expected=1)
+                assert denied["state"] == "budget_unconfirmed"
+                assert len(calls) == 2 and source.read_text() == harness.original
+            finally:
+                with journal.transaction(write=True) as db:
+                    db.execute(
+                        "UPDATE spend_attempts SET quote=json_set(quote,'$.configured_instance','kimi') WHERE attempt=?",
+                        (winner["id"],),
+                    )
+        result = cli(*resume)
+        assert result["pool"] == "review" and result["response"] == "Updated the fixture."
+        assert source.read_text() == harness.updated
+        if cut == "before-save":
+            assert calls[:2] == calls[2:4]
+        settled = cli("turn", "show", turn["id"])["settled_spend_attempts"]
+        ledger = cli("budget", "show", budget, "--attempts")
+        assert ledger["attempts"][:2] == [first, winner]
+        assert len(ledger["attempts"]) == len(calls)
+        if cut == "after-save":
+            assert settled[0] == winner["id"] and len(calls) == 4
+        else:
+            assert settled[0] != winner["id"]
+        sends = len(calls)
+        assert cli(*resume) == result and len(calls) == sends
 
 
 def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_approval(tmp_path):

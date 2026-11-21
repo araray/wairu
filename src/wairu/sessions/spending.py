@@ -165,7 +165,10 @@ class BudgetLedger:
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
             raise ValueError("Invalid USD reservation")
-        encoded = json.dumps(asdict(quote), sort_keys=True, separators=(",", ":"))
+        fields = asdict(quote)
+        if fields.get("configured_instance") is None:
+            fields.pop("configured_instance", None)
+        encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"))
         with self.journal.transaction(write=True) as db:
             row = self._budget(db, budget)
             previous = db.execute(
@@ -243,18 +246,18 @@ class BudgetLedger:
             )
 
 
-    def require_settled(self, budget, owner, attempt, model, usage):
+    def require_settled(self, budget, owner, attempt, model, usage, *, quote=None):
         """Verify a saved reply against its scoped, within-quote ledger receipt."""
         with self.journal.transaction() as db:
-            self.check_settled(db, budget, owner, attempt, model, usage)
+            self.check_settled(db, budget, owner, attempt, model, usage, quote=quote)
 
-    def check_settled(self, db, budget, owner, attempt, model, usage):
+    def check_settled(self, db, budget, owner, attempt, model, usage, *, quote=None):
         """Verify within the caller's transaction, including approval writes."""
         if any(type(count) is not int or count < 0 for count in usage.values()):
             raise ValueError("Invalid saved provider usage")
         self._budget(db, budget)
         row = db.execute(
-            "SELECT state, receipt FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+            "SELECT state, receipt, quote FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
             (budget, attempt, owner),
         ).fetchone()
         if (
@@ -262,6 +265,12 @@ class BudgetLedger:
             or json.loads(row["receipt"] or "null") != {"model": model, "usage": usage}
         ):
             raise ValueError("The saved provider reply has no matching within-budget settlement")
+        if quote is not None:
+            actual = json.loads(row["quote"])
+            limit = actual.pop("output_limit", None)
+            expected = {key: value for key, value in quote.items() if key != "output_limit"}
+            if actual != expected or type(limit) is not int or not 0 < limit <= quote["output_limit"]:
+                raise ValueError("The charge differs from the recorded pool tariff or configured instance")
 
 
 class BudgetGuard:
@@ -296,8 +305,8 @@ class BudgetGuard:
     async def finish(self, attempt, *, usage, model):
         await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model)
 
-    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens):
+    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens, quote=None):
         await asyncio.to_thread(
             self.ledger.require_settled, self.budget, self.owner, attempt, model,
-            {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+            {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}, quote=quote,
         )

@@ -1,0 +1,106 @@
+"""Reviewed pool membership and charge identity for recorded lite turns."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import asdict, dataclass
+
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+
+
+@dataclass(frozen=True)
+class CodingPool:
+    name: str
+    offers: list[dict]
+    policy: str
+
+    @classmethod
+    def preview(cls, client, name, output_limit):
+        from llmcore.exceptions import ConfigError
+
+        try:
+            targets = client.preview_guarded_pool(name, guarded_output_tokens=output_limit, stream=True)
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+        offers = [
+            {"provider": target.provider, "instance": target.instance, "model": target.model,
+             "quote": asdict(quote)}
+            for target, quote in targets
+        ]
+        return cls(name, offers, contract_digest({"routing": client.config.get("routing", {})}))
+
+    def quote(self, spending):
+        identity = (spending["provider"], spending["instance"], spending["model"])
+        for offer in self.offers:
+            if identity == (offer["provider"], offer["instance"], offer["model"]):
+                return offer["quote"]
+        raise ValueError("The selected provider is outside the recorded pool")
+
+    def require_current(self, client, output_limit):
+        if self != self.preview(client, self.name, output_limit):
+            raise ValueError("The guarded pool membership, tariffs or routing policy changed")
+
+    def require_spend(self, spending, completion_key):
+        from llmcore.sessions.completion import pooled_spend_attempt
+
+        self.quote(spending)
+        if spending["attempt"] != pooled_spend_attempt(
+            completion_key, self.name, spending["instance"], spending["model"],
+        ):
+            raise ValueError("The settlement belongs to a different guarded pool member or request")
+
+    def attempt_ids(self, completion_key):
+        from llmcore.sessions.completion import pooled_spend_attempt
+
+        return [
+            pooled_spend_attempt(completion_key, self.name, offer["instance"], offer["model"])
+            for offer in self.offers
+        ]
+
+    @classmethod
+    def from_record(cls, name, record):
+        if (
+            not isinstance(record, dict) or set(record) != {"name", "offers", "policy"}
+            or record["name"] != name or not isinstance(record["policy"], str)
+            or not isinstance(record["offers"], list) or not record["offers"]
+        ):
+            raise ValueError("Invalid recorded guarded pool")
+        seen = set()
+        for offer in record["offers"]:
+            if not isinstance(offer, dict) or set(offer) != {"provider", "instance", "model", "quote"}:
+                raise ValueError("Invalid recorded guarded pool member")
+            provider, instance, model = (offer[key] for key in ("provider", "instance", "model"))
+            quote = offer["quote"]
+            if (
+                not all(isinstance(value, str) and value for value in (provider, instance, model))
+                or (instance, model) in seen or not isinstance(quote, dict)
+                or set(quote) != {"provider", "model", "configured_instance", "price_revision",
+                                  "input_limit", "output_limit", "input_nusd", "output_nusd"}
+                or quote.get("configured_instance") != instance or quote.get("model") != model
+                or not all(isinstance(quote[k], str) and quote[k] for k in ("provider", "price_revision"))
+                or not all(type(quote[k]) is int and quote[k] > 0 for k in ("input_limit", "output_limit"))
+                or not all(type(quote[k]) is int and quote[k] >= 0 for k in ("input_nusd", "output_nusd"))
+            ):
+                raise ValueError("Invalid recorded guarded pool member identity")
+            seen.add((instance, model))
+        return cls(**record)
+
+
+async def bind_coding_pool(client, receipts):
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    if getattr(client, "supports_guarded_chat_pools", False) is not True:
+        raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded pools")
+    require_guarded_chat(client, stream=True)
+    ledger = BudgetLedger(receipts.journal, receipts.workspace)
+    guard = await asyncio.to_thread(ledger.bind, receipts.budget_id, receipts.budget_owner)
+    try:
+        pool = CodingPool.preview(client, receipts.pool_name, guard.output_limit)
+        if receipts.pool is not None and receipts.pool != pool:
+            raise ValueError("The guarded pool membership, tariffs or routing policy changed")
+    except ValueError as exc:
+        raise UnsettledTurn("contract_changed", str(exc)) from exc
+    if receipts.pool is None:
+        await receipts.add("turn.pool_admitted", "", pool=asdict(pool))
+    return guard, pool

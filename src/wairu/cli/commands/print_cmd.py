@@ -41,10 +41,12 @@ from typing import Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
+from wairu.sessions.coding_pool import bind_coding_pool
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
     OUTPUT_READER_VERSION,
+    POOLED_CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
 )
@@ -89,6 +91,7 @@ def print_command(
     resume_turn: str | None = None,
     trace_context: bool = False,
     budget: str | None = None,
+    pool: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -138,6 +141,9 @@ def print_command(
         return EXIT_FATAL
     if budget is not None and (not record_turn or image):
         print("Error: --budget requires a new recorded text-only coding turn", file=sys.stderr)
+        return EXIT_FATAL
+    if pool is not None and (not budget or not pool.strip() or provider is not None or model is not None):
+        print("Error: --pool requires --budget and selects the route for this recorded turn", file=sys.stderr)
         return EXIT_FATAL
     resolved_prompt = _resolve_prompt(prompt) if resume_turn is None else ""
     if resume_turn is None and not resolved_prompt.strip():
@@ -303,7 +309,11 @@ def print_command(
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:
-                    version = BUDGETED_CODING_RECEIPT_VERSION if budget is not None else CODING_RECEIPT_VERSION
+                    version = CODING_RECEIPT_VERSION
+                    if pool is not None:
+                        version = POOLED_CODING_RECEIPT_VERSION
+                    elif budget is not None:
+                        version = BUDGETED_CODING_RECEIPT_VERSION
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     asyncio.run(
@@ -312,6 +322,7 @@ def print_command(
                             "",
                             version=version,
                             **({"budget_id": budget} if budget is not None else {}),
+                            **({"pool_name": pool} if pool is not None else {}),
                             **({"output_reader": OUTPUT_READER_VERSION} if CODING_RECEIPT_VERSION > 1 else {}),
                             prompt=resolved_prompt,
                             attachments=attachments,
@@ -387,6 +398,10 @@ async def _run_headless(
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
+    if receipts and receipts.pool_name:
+        # Let llmcore initialize from its own configured defaults. Wairu's
+        # single-route model defaults do not select or override pool members.
+        provider = model = None
 
     # W0: build the shared Grimoire control plane FIRST (llmcore receives the
     # instance).  Deliberately outside the try below: a broken user overlay is
@@ -410,7 +425,10 @@ async def _run_headless(
     registry: Optional[Any] = None
     try:
         enrollment = {}
-        if receipts and receipts.budget_id:
+        if receipts and receipts.pool_name:
+            guard, pool = await bind_coding_pool(llmcore, receipts)
+            enrollment = {"spend_guard": guard, "coding_pool": pool}
+        elif receipts and receipts.budget_id:
             guard, route = await bind_coding_spend(
                 llmcore, receipts, receipts.budget_id, provider=provider, model=model,
             )
@@ -519,6 +537,8 @@ async def _run_headless(
                 payload["turn_id"] = receipts.id
                 if receipts.budget_id:
                     payload["budget_id"] = receipts.budget_id
+                if receipts.pool_name:
+                    payload["pool"] = receipts.pool_name
                 await receipts.add("turn.closed", "", **payload)
             _emit_headless(payload, output_format)
         else:

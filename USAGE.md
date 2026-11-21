@@ -388,13 +388,31 @@ saved reply with no matching within-budget receipt cannot release tools. A
 provider charge can settle before the assistant is saved. Retrying that lost
 reply at the journal cursor can create a second charge.
 
+**Use a configured pool for a recorded headless turn.** Set explicit configured
+instances and models in llmcore's `[routing.pools.review]` section. Every member
+needs a supported native Chat Completions adapter and a USD tariff.
+
+```sh
+wairu budget quote BUDGET_ID pool:review
+wairu --record-turn --budget BUDGET_ID --pool review \
+  --allowed-tools patch_file,run_command -p 'Fix the failing test and verify'
+```
+
+The quote lists each member's ceiling against the current balance. Each
+dispatch reserves at that member's own tariff. A verified HTTP 429 received
+before the provider starts a response can move the request to another member.
+The earlier hold remains in the budget. Resume with the same configuration
+and approval settings using `--resume-turn TURN_ID`. The journal supplies the
+pool. `turn show` lists its possible charge IDs while the model reply is pending.
+
 With a compatible llmcore, the current native assistant request and its tool
 results must fit together on the serving route. If a recorded turn reports
 `context_feedback_overflow`, that model step stopped before dispatch.
 `wairu turn show TURN_ID` lists the required and available input estimates
 under `last_context_preflight`. Resume with the original settings once the
 route can hold the input. Wairu reuses the recorded tool results.
-Protected feedback calls are buffered so llmcore can use the configured pool.
+Ordinary protected feedback calls use the buffered routing path. A recorded
+budgeted pool uses the guarded native stream path for the same tool exchange.
 
 When the built-in shell's display cap clips a stream in a recorded turn,
 `wairu turn show TURN_ID` lists it under `tool_output`. From the same workspace,
