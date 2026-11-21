@@ -52,6 +52,9 @@ def owner_decision(
     return {**intent, "operation": operation if operation is not None else contract_digest(intent)}
 
 
+OWNER_VERSIONS = frozenset({3, 4, 5, 6, 7})
+
+
 @dataclass
 class CouncilReview:
     council_id: str
@@ -61,10 +64,14 @@ class CouncilReview:
         if (
             not self.events
             or self.events[0]["kind"] != "council.opened"
-            or self.opened.get("version") not in {3, 4, 5, 6}
+            or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
-        if self.opened["version"] == 6:
+        if self.opened["version"] == 7:
+            packet = self.opened.get("source_packet") or {}
+            if packet.get("schema") != "wairu.council.index-passages.v1" or not packet.get("index"):
+                raise ValueError("Recorded indexed council has no generation receipt")
+        if self.opened["version"] == 6 or self.opened.get("voter_roles"):
             roles = self.opened.get("voter_roles")
             base = self.opened.get("voter_system")
             if (

@@ -491,6 +491,8 @@ async def deliberate(
             review_version = 5 if source_packet.get("worker_reads") else 4
         if roles:
             review_version = 6
+        if source_packet and source_packet.get("index"):
+            review_version = 7
         await publish(
             "open",
             "council.opened",
@@ -591,6 +593,8 @@ async def deliberate(
                     "packet_sha256": source_packet["sha256"],
                     "brief_sha256": brief_digest,
                 }
+                if "response" in reply and source_packet.get("index"):
+                    record["source_delivery"]["index"] = source_packet["index"]
                 reads = source_packet.get("worker_reads", {}).get(seat.name)
                 if reads and "response" in reply:
                     record["source_delivery"]["worker_reads"] = reads
@@ -685,6 +689,8 @@ async def deliberate(
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
         if source_packet:
+            if index := source_packet.get("index"):
+                decision["source_index"] = index
             decision["source_commit"] = source_packet["commit"]
             decision["source_packet_sha256"] = source_packet["sha256"]
         if review_between_rounds:

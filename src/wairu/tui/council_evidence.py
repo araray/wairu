@@ -64,9 +64,10 @@ class CouncilEvidence:
         self.rows = snapshot["rows"]
         self.close = close
         self.draft = draft
-        self.title = Label(
-            f"Council evidence · round {snapshot['round']} · seal {snapshot['seal_seq']}"
-        )
+        title = f"Council evidence · round {snapshot['round']} · seal {snapshot['seal_seq']}"
+        if snapshot.get("original_index"):
+            title += " · indexed source"
+        self.title = Label(title)
         self.selection = _ClaimList(self.select)
         self.details = _text("council-claim-detail", 2)
         self.original = _text("council-original-passage", 3)
@@ -145,14 +146,21 @@ class CouncilEvidence:
                 f"Worker {read['member']} · generation {read['generation']} · "
                 f"{read['batch']}/{read['id']}"
             )
-        details.extend(
-            (
-                f"Entry {row['entry_id']}",
+        if original := row.get("original"):
+            if original.get("chunk_id") is not None:
+                details.append(f"Index chunk {original['chunk_id']}")
+                details.append(f"Verified selection {original['selection_sha256']}")
+        details.append(f"Entry {row['entry_id']}")
+        if index := self.snapshot.get("original_index"):
+            details.append(f"Original index {index['id']} · {index['seal_scope']}")
+            if successor := self.snapshot.get("compared_index"):
+                details.append(f"Compared index {successor['id']} · {successor['seal_scope']}")
+        else:
+            details.extend((
                 f"Original commit {self.snapshot['original_commit']}",
                 f"Compared commit {self.snapshot['compared_commit'] or 'no current source grant'}",
-                f"Comparison {self.snapshot['comparison_sha256']}",
-            )
-        )
+            ))
+        details.append(f"Comparison {self.snapshot['comparison_sha256']}")
         self.details.set_text(_display("\n".join(details)))
         self.details.scroll_document(False)
         self._passage(self.original, "Original", row, row.get("quote"))
@@ -169,7 +177,8 @@ class CouncilEvidence:
             view.set_text(text)
             view.scroll_document(False)
             return
-        location = f"{passage['source']} · bytes [{passage['start']}, {passage['end']})"
+        coordinates = "chunk bytes" if passage.get("chunk_id") is not None else "bytes"
+        location = f"{passage['source']} · {coordinates} [{passage['start']}, {passage['end']})"
         header = f"{title} · {status}\n{location}"
         content = passage["text"]
         if quote:

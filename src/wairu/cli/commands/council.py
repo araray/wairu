@@ -17,10 +17,11 @@ import typer
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
-from wairu.sessions.council_review import CouncilReview, owner_decision
+from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview, owner_decision
 from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog, seat_roles, voter_roles
 from wairu.sessions.council_sources import (
     compare_sources,
+    freeze_index_sources,
     freeze_sources,
     inspect_sources,
     packet_at,
@@ -93,7 +94,7 @@ def recorded_councils() -> list[dict]:
 
 def recorded_memo(council_id: str) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
-    if events and events[0]["body"].get("version") in {3, 4, 5, 6}:
+    if events and events[0]["body"].get("version") in OWNER_VERSIONS:
         return CouncilReview(council_id, events).inspect()
     if events and events[-1]["kind"] == "council.closed":
         return events[-1]["body"]
@@ -190,6 +191,7 @@ async def consult_options(
     review_between_rounds: bool = False,
     cite: list[str] | None = None,
     cite_read: list[str] | None = None,
+    cite_index: list[str] | None = None,
     source_ref: str | None = None,
     preview_only: bool = False,
     expected_roster: str | None = None,
@@ -225,6 +227,8 @@ async def consult_options(
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
+    if cite_index and (cite or cite_read or source_ref is not None):
+        raise ValueError("Choose indexed passages or Git passages for one council")
     if source_ref is not None and not (cite or cite_read):
         raise ValueError("--source-ref requires --cite or --cite-read")
     if preview_only:
@@ -247,11 +251,14 @@ async def consult_options(
                 await client.close()
         return {"roster_preview": result, "question": brief, "options": options}
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
-    source_packet = (
-        await asyncio.to_thread(freeze_sources, cite or [], [s.name for s in seats], source_ref or "HEAD", cite_read)
-        if cite or cite_read
-        else None
-    )
+    source_packet = None
+    seat_names = [s.name for s in seats]
+    if cite_index:
+        source_packet = await asyncio.to_thread(freeze_index_sources, cite_index, seat_names)
+    elif cite or cite_read:
+        source_packet = await asyncio.to_thread(
+            freeze_sources, cite or [], seat_names, source_ref or "HEAD", cite_read
+        )
     parent = (
         review_owner(session)
         if review_between_rounds
@@ -580,10 +587,25 @@ def review(
     raise typer.Exit(council_exit_code(report))
 
 
+@app.command("index-register")
+def index_register(
+    generation: Path = typer.Argument(..., exists=True, dir_okay=False),
+    store: Path = typer.Option(..., "--store", exists=True, file_okay=False),
+) -> None:
+    """Register a Semantiscan exact manifest and receipt for the current workspace."""
+    from wairu.sessions.council_index import register_index
+
+    try:
+        data = register_index(generation, store)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(data, ensure_ascii=True, indent=2))
+
+
 @app.command("sources")
 def sources(
     council_id: str,
-    against: str = typer.Option("HEAD", "--against"),
+    against: str = typer.Option("HEAD", "--against", help="Git ref or index:INDEX_ID."),
     allow_source: list[str] = typer.Option(
         [], "--allow-source", help="Allow comparison of this recorded path. Repeat per path."
     ),
@@ -599,7 +621,7 @@ def sources(
         help="Include original and proposed text for readable, granted paths.",
     ),
 ) -> None:
-    """Compare a recorded council's source passages with a Git commit without calling a model."""
+    """Compare recorded passages with a Git commit or a registered index generation."""
     try:
         report = compare_sources(council_id, against, allow_source, number, replace, show_passages)
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -610,7 +632,7 @@ def sources(
 @app.command("inspect")
 def inspect_evidence(
     council_id: str,
-    against: str = typer.Option("HEAD", "--against"),
+    against: str = typer.Option("HEAD", "--against", help="Git ref or index:INDEX_ID."),
     allow_source: list[str] = typer.Option([], "--allow-source", help="Grant each recorded path to compare."),
     replace: list[str] = typer.Option([], "--replace", help="Set proposed lines with ENTRY_ID=FIRST-LAST."),
     number: int | None = typer.Option(None, "--round", min=1),
@@ -670,6 +692,9 @@ def run(
     ),
     cite_read: list[str] = typer.Option(
         [], "--cite-read", help="Grant SEAT=BATCH/READ_ID after verifying the worker read against Git."
+    ),
+    cite_index: list[str] = typer.Option(
+        [], "--cite-index", help="Send SEAT=INDEX_ID/CHUNK_ID from a registered exact generation."
     ),
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Git revision for all selected passages. Defaults to HEAD."
@@ -793,6 +818,8 @@ def format_memo(report: dict) -> str:
             lines.append(
                 "Source review · " + (", ".join(refresh["review_seats"]) or "all ballots carried")
             )
+        if index := result.get("source_index"):
+            lines.append(f"  Source index · {index['id']} · {index['seal_scope']}")
         if result.get("source_commit"):
             lines.append(f"  Source commit · {result['source_commit']}")
         if "brief_revision" in result:
@@ -895,6 +922,8 @@ async def council_command(session: REPLSession, args: str) -> str:
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
+    if tokens[0] == "index-register":
+        raise ValueError("Run wairu council index-register from the workspace terminal")
     if tokens[0] == "inspect":
         snapshot, _ = await council_evidence_snapshot(args)
         return json.dumps(snapshot, ensure_ascii=True, indent=2)
@@ -917,6 +946,8 @@ async def council_command(session: REPLSession, args: str) -> str:
         if verb == "sources":
             report = await asyncio.to_thread(compare_sources, **context.params)
             lines = [f"Source comparison · round {report['round']} · seal {report['seal_seq']}"]
+            if index := report.get("compared_index"):
+                lines.append(f"Compared index · {index['id']} · {index['seal_scope']}")
             if commit := report["compared_commit"]:
                 lines.append(f"Compared commit · {commit}")
             for entry in report["entries"]:

@@ -2641,3 +2641,119 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
         assert sends[-1][1]["messages"][0]["content"] == preview["system"]
     finally:
         await client.close()
+
+
+def test_council_pins_index_chunks_and_recovers_after_selected_generation_disappears(pinned_routes, monkeypatch):
+    from dataclasses import asdict
+    from pathlib import Path
+
+    chromadb = pytest.importorskip("chromadb")
+    pytest.importorskip("semantiscan")
+    from chromadb.config import Settings
+    from semantiscan import ExactIndexChunk, ExactIndexGeneration, index_exact_generation
+    from semantiscan.adapters.standalone import SimpleEmbedder
+    from wairu.sessions.council_index import RegisteredIndex
+    from tests.integration.test_council_owner import stopped_command
+
+    if not hasattr(ExactIndexGeneration, "manifest"):
+        pytest.skip("requires the Semantiscan exact selection build")
+    from semantiscan.adapters import open_local_chroma
+    config, calls = pinned_routes
+    store_path = config.parent / "vectors"
+    chromadb.PersistentClient(path=str(store_path), settings=Settings(anonymized_telemetry=False))
+    store = open_local_chroma(store_path)
+    budget = create("0.0005")
+    base = ["--config", str(config), "council"]
+    contents = {"old": "ancien résumé\r\nold-check\n", "new": "nouveau contrôle\n"}
+    receipts = {}
+
+    async def publish(name):
+        generation = ExactIndexGeneration((
+            ExactIndexChunk("private/check", contents[name], {
+                "source": "private.md", "source_revision": "private/" + name,
+            }),
+            ExactIndexChunk("shared", "shared-check\n", {
+                "source": "shared.md", "source_revision": "shared/constant",
+            }),
+        ), {"workspace_fixture": "matching"})
+        receipts[name] = await index_exact_generation(
+            "evidence-" + name, generation, storage=store, embedder=SimpleEmbedder(dim=8),
+        )
+        export = Path(f"{name}.json")
+        export.write_text(json.dumps({"receipt": asdict(receipts[name]), "manifest": generation.manifest}))
+        command = [*base, "index-register", str(export), "--store", str(store_path)]
+        row = cli(command)
+        assert row == cli(command) and row["generation_sha256"] == generation.digest
+        return row["index_id"]
+
+    old, new = (asyncio.run(publish(name)) for name in ("old", "new"))
+    other = config.parent / "other-workspace"
+    other.mkdir()
+    with monkeypatch.context() as context:
+        context.chdir(other)
+        with pytest.raises(ValueError, match="Unknown stream in this workspace"):
+            RegisteredIndex(old)
+    with pytest.raises(ValueError, match="outside the registered generation"):
+        RegisteredIndex(old).source("absent")
+
+    async def respond(payload, default):
+        brief = json.loads(payload["messages"][-1]["content"])
+        reader = payload["model"] == "kimi-fixture"
+        [entry] = brief["source_passages"]
+        assert entry["source"] == ("private.md" if reader else "shared.md")
+        assert entry["chunk_id"] == ("private/check" if reader else "shared")
+        assert len(entry["selection_sha256"]) == 64
+        assert str(store_path) not in json.dumps(brief)
+        view = brief["source_index"]
+        assert view["id"] in {old, new} and view["seal_scope"] == "api-custody"
+        if reader:
+            assert entry["text"] == contents["old" if view["id"] == old else "new"]
+            quote = "résumé" if view["id"] == old else "contrôle"
+        else:
+            assert entry["text"] == "shared-check\n"
+            quote = "shared-check"
+        vote = json.loads(default["content"])
+        vote["rationale"] = "Based on " + quote
+        vote["citations"] = [{"field": "rationale", "entry_id": entry["entry_id"], "quote": quote}]
+        return {"role": "assistant", "content": json.dumps(vote)}
+
+    calls.scripted_reply = respond
+    run = [*base, "run", "--question", "Proceed?", "--option", "A", "--option", "B",
+           "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}", "--budget", budget,
+           "--review-between-rounds", "--max-rounds", "2"]
+    denied = CliRunner().invoke(app, [*run, "--cite-index", f"reader={old}/absent"])
+    assert denied.exit_code != 0 and "outside the registered generation" in denied.output
+    assert not calls and cli([*base, "list"]) == []
+    assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+    first = cli([*run, "--cite-index", f"reader={old}/private/check", "--cite-index", f"critic={old}/shared"])
+    identifier = first["council_id"]
+    assert len(calls) == 2 and first["source_index"]["id"] == old
+    inspect = [*base, "inspect", identifier, "--against", "index:" + new, "--json"]
+    public = cli([*inspect, "--allow-source", "shared.md"])
+    assert "private.md" not in json.dumps(public) and "résumé" not in json.dumps(public)
+    assert public["review_seats"] == ["reader"]
+    options = ["--allow-source", "shared.md", "--allow-source", "private.md"]
+    before = cli([*inspect, *options])
+    entry_id = before["rows"][0]["entry_id"]
+    evidence = cli([*inspect, *options, "--replace", entry_id + "=1-1"])
+    previous, carried = evidence["rows"]
+    assert previous["quote"]["text"] == "résumé" and previous["claim_status"] == "changed"
+    assert previous["proposed"]["text"] == contents["new"]
+    assert carried["quote"]["text"] == "shared-check" and carried["in_successor"]
+    assert evidence["review_seats"] == ["reader"] and len(calls) == 2
+    assert evidence["original_index"]["id"] == old and evidence["compared_index"]["id"] == new
+    command = [*base, *evidence["refresh_arguments"]]
+
+    with stopped_command(config.parent, command, "owner.decided"):
+        assert len(calls) == 2
+    asyncio.run(store.delete_collection(receipts["new"].collection))
+    unavailable = CliRunner().invoke(app, [*inspect, *options])
+    assert unavailable.exit_code != 0 and "Indexed source is unverifiable" in unavailable.output
+    assert len(calls) == 2
+    final = cli([*base, "resume", identifier])
+    assert final["source_index"]["id"] == new and len(calls) == 3
+    assert final["seats"][0]["source_delivery"]["index"]["id"] == new
+    assert final["seats"][1]["carried_from"]["round"] == 1
+    assert final["seats"][1]["usage"] is None
+    assert cli(command) == final and len(calls) == 3
+    assert cli(["budget", "show", budget, "--attempts"])["settled"] == 33

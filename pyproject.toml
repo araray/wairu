@@ -43,6 +43,10 @@ dependencies = [
 rag = [
     "semantiscan>=0.39.35",
 ]
+index-evidence = [
+    "semantiscan>=0.39.35",
+    "chromadb>=0.4.0",
+]
 rpi = [
     "psutil>=5.9.0",
 ]
