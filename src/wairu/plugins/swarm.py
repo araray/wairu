@@ -11,6 +11,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from wairu.sessions.swarm_continuations import continuation_records, current_mem
 from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
+from wairu.sessions.swarm_parent import recorded_swarm_result, validate_swarm_scope
 from wairu.sessions.swarm_peer_groups import read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
@@ -451,12 +453,34 @@ class LocalSwarm:
             except Exception as exc:
                 self._history_error = f"Cannot fork this parent turn: {exc}"
 
+    def recorded_scope(self) -> dict | None:
+        if not self.enabled:
+            return None
+        history = None
+        if self._history:
+            history = {**asdict(self._history), "message_ids": list(self._history.message_ids)}
+        return {
+            "allow_fork": self.allow_fork, "allow_peers": self.allow_peers, "peer_group": self.peer_group,
+            "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
+            "guarded_streams": self.guarded_streams, "history": history,
+        }
+
+    def restore_recorded_scope(self, scope: dict) -> None:
+        validate_swarm_scope(scope, self.dispatcher.session_id)
+        self.set_enabled(True, **{key: value for key, value in scope.items() if key != "history"})
+        if history := scope["history"]:
+            self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
+        if self.recorded_scope() != scope:
+            raise ValueError("The recorded swarm grant changed")
+
     def get_tool_definitions(self) -> list[ToolDefinition]:
         return [self._tool] if self.enabled else []
 
     async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         if tool_name != self._tool.name:
             raise LookupError("Unknown swarm tool")
+        if any(name.startswith("_") for name in arguments):
+            raise ValueError("Internal swarm arguments are unavailable to the model")
         return await self.run(**arguments)
 
     def _unavailable(self) -> str | None:
@@ -625,6 +649,7 @@ class LocalSwarm:
         member_roles: object = _OMITTED,
         *,
         _wake_request: str | None = None,
+        _parent_effect: dict | None = None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -697,7 +722,8 @@ class LocalSwarm:
                 self._fresh_roles, role, member_roles, len(items), len(requests)
             )
             receipt = SwarmReceipts(
-                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id
+                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
+                _parent_effect["batch"] if _parent_effect else None,
             )
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
@@ -778,6 +804,7 @@ class LocalSwarm:
                         **({"peer_group": group} if group else {}),
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
+                        **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
@@ -814,6 +841,7 @@ class LocalSwarm:
                     guarded_steering=guarded,
                     guarded_peers=guarded_peers,
                     guarded_wake=bool(guarded and _wake_request),
+                    recorded_parent=_parent_effect is not None,
                 )
         except (ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
@@ -874,6 +902,12 @@ class LocalSwarm:
                 guarded_steering = manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS
                 guarded_peers = manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS
                 guarded_wake = manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS
+                parent_effect = manifest.get("parent_effect")
+                if parent_effect:
+                    _, previous = await asyncio.to_thread(
+                        recorded_swarm_result, self.journal, receipt.workspace, receipt.parent, parent_effect,
+                    )
+                    parent_effect = parent_effect if previous is None else None
                 if guarded and not self._can_guard_workers():
                     raise ValueError("This batch requires supported llmcore guarded worker streaming to resume")
                 if self.budget_id is not None and self.budget_id != budget_id:
@@ -1019,6 +1053,7 @@ class LocalSwarm:
                     guarded_steering=guarded_steering,
                     guarded_peers=guarded_peers,
                     guarded_wake=guarded_wake,
+                    recorded_parent=parent_effect is not None,
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
@@ -1238,8 +1273,10 @@ class LocalSwarm:
         guarded_steering: bool = False,
         guarded_peers: bool = False,
         guarded_wake: bool = False,
+        recorded_parent: bool = False,
     ) -> dict[str, Any]:
         state = "failed"
+        parent_result = None
         self._active_batch = (receipt, budget_id)
         self._active_peers = bool(inboxes and inboxes[0].peers and inboxes[0].peers.grant)
         if self._wake_parent is None:
@@ -1372,20 +1409,42 @@ class LocalSwarm:
                     )
             if budget_id:
                 result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
-            return {"batch_id": receipt.id, "generation": receipt.generation, **result}
+            result = {"batch_id": receipt.id, "generation": receipt.generation, **result}
+            if recorded_parent:
+                if receipt.generation == 1:
+                    parent_result = result
+                else:
+                    parent_result = await self._recovered_parent_result(receipt, result)
+            return result
         except TimeoutError:
             state = "timed_out"
-            return {
+            result = {
                 "batch_id": receipt.id,
                 "ok": False,
                 "error": "Swarm reached its generation deadline.",
             }
+            if recorded_parent and receipt.generation == 1:
+                parent_result = {**result, "generation": receipt.generation}
+            return result
         except asyncio.CancelledError:
             state = "cancelled"
             raise
         finally:
             try:
-                await receipt.record("close", "batch.closed", {"state": state})
+                await receipt.record("close", "batch.closed", {
+                    "state": state, **({"coding_result": parent_result} if parent_result is not None else {}),
+                })
             finally:
                 self._active_peers = False
                 self._active_batch = None
+
+    async def _recovered_parent_result(self, receipt, result):
+        roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
+        if any(member["state"] not in {"completed", "failed", "cancelled"} for member in roster["members"]):
+            return None
+        fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation")
+        members = []
+        for member in roster["members"]:
+            data = member.get("result") or {"ok": False, "cancelled": True, "summary": "Cancelled before dispatch."}
+            members.append({**data, **{key: member[key] for key in fields if key in member}})
+        return {**result, "members": members, "count": len(members), "ok": all(member["ok"] for member in members)}

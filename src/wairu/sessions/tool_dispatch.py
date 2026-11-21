@@ -45,6 +45,7 @@ import uuid
 from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 if TYPE_CHECKING:
@@ -86,6 +87,7 @@ from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
+from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, GuardedWorkerTurn
@@ -1682,6 +1684,8 @@ class ToolDispatcher:
                 if peer_input is None:
                     peer_input = {"tools": names, "generation": worker_turn.worker.generation}
             cached = receipts.steps.get(_round) if receipts else None
+            if cached and "swarm_service" in cached:
+                self.last_service = cached["swarm_service"]
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
             if saved:
                 response_text = saved.assistant.content
@@ -1818,6 +1822,15 @@ class ToolDispatcher:
                     spend = self._recorded_spending(reply, attempt)
                     await self._require_coding_settlement(spend, receipts)
                     binding["spend"] = spend
+                if receipts.opened.get("swarm_scope", {}).get("allow_fork") and any(
+                    call["name"] == "agent_swarm" and call["arguments"].get("fork") is True for call in tool_calls
+                ):
+                    fields = ("provider", "model", "configured_instance")
+                    if saved:
+                        service = {key: getattr(saved.usage, key, None) for key in fields}
+                    else:
+                        service = self.last_service or {}
+                    binding["swarm_service"] = {key: service[key] for key in fields if service.get(key)}
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif tool_calls and reply is None:
@@ -2432,16 +2445,24 @@ class ToolDispatcher:
             result = await self._recorded_peer_call(receipts, step, call, source)
             executed.append(result)
         elif key in receipts.effects:
+            from wairu.plugins.swarm import LocalSwarm
+
+            proof = receipts.effects[key].get("proof") or {}
+            swarm = proof.get("swarm")
             if (
                 moderation_reason
-                or source is not None
+                or (source is not None and not (swarm and type(source) is LocalSwarm))
                 or not self._is_tool_allowed(call["name"])
                 or call["name"] not in (advertised_names or set())
             ):
                 raise UnsettledTurn("outcome_unknown", "Current policy blocks reconciliation")
-            result = await asyncio.to_thread(
-                reconcile_edit, call, definition, receipts.effects[key].get("proof")
-            )
+            if swarm and type(source) is LocalSwarm:
+                result = {"tool_name": call["name"], "call_id": call_id,
+                          **await self._recorded_swarm_call(source, receipts, call, swarm)}
+                if self._recorder:
+                    self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            else:
+                result = await asyncio.to_thread(reconcile_edit, call, definition, proof)
             executed.append(result)
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
@@ -2477,6 +2498,35 @@ class ToolDispatcher:
         tools_executed.extend(executed)
         pending_approvals.extend(pending)
         return result
+
+    async def _recorded_swarm_call(self, source, receipts, call, effect):
+        if (source.recorded_scope() != receipts.opened["swarm_scope"] or source.journal.path != receipts.journal.path
+            or str(Path.cwd().resolve()) != receipts.workspace or source.dispatcher.session_id != self._session_id):
+            raise UnsettledTurn("contract_changed", "The recorded swarm grant or workspace changed")
+
+        async def observe():
+            try:
+                admitted, sealed = await asyncio.to_thread(
+                    recorded_swarm_result, receipts.journal, receipts.workspace, self._session_id, effect,
+                )
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise UnsettledTurn("outcome_unknown", "Could not verify the recorded swarm batch") from exc
+            if admitted and sealed is None:
+                raise UnsettledTurn("swarm_pending", f"Review batch {effect['batch']} with wairu swarm status {effect['batch']}")
+            return sealed
+
+        sealed = await observe()
+        if sealed is None:
+            arguments = call["arguments"]
+            if any(name.startswith("_") for name in arguments):
+                return {"success": False, "result": None, "error": "Internal swarm arguments are unavailable to the model"}
+            outcome = await _run_tool_invocation(
+                lambda: source.run(**arguments, _parent_effect=effect), call["name"], arguments,
+            )
+            sealed = await observe()
+            if sealed is None:
+                return outcome
+        return {"success": True, "result": sealed}
 
     async def _recorded_peer_call(self, receipts, step, call, source):
         name, call_id, arguments = call["name"], call["id"], call["arguments"]
@@ -2635,6 +2685,14 @@ class ToolDispatcher:
             # blocks — see wairu.sessions.hooks).
             handler_owner = getattr(getattr(tool_def, "handler", None), "__self__", None)
             has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+            recorded_swarm = None
+            if receipts and receipts.opened.get("swarm_scope") and not has_tool_hooks and call["name"] == "agent_swarm":
+                from wairu.plugins.swarm import LocalSwarm
+
+                if type(tool_source) is LocalSwarm:
+                    if tool_source.recorded_scope() != receipts.opened["swarm_scope"]:
+                        raise UnsettledTurn("contract_changed", "The recorded swarm grant changed before dispatch")
+                    recorded_swarm = swarm_effect(receipts, step, call)
             # A scoped read can restart before its result receipt if no external hook ran.
             pure_output_read = (
                 tool_source is None and type(handler_owner) is RecordedOutputReader
@@ -2643,7 +2701,7 @@ class ToolDispatcher:
             if receipts and not pure_output_read:
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
-                proof = None
+                proof = {"swarm": recorded_swarm} if recorded_swarm else None
                 if (
                     tool_source is None
                     and expected_post
@@ -2691,7 +2749,9 @@ class ToolDispatcher:
                 await self._record_undo_snapshot(tool_def, execution_arguments, expected_post)
                 if tool_source is None else None
             )
-            if tool_source is None and receipts and call["name"] == "run_command":
+            if recorded_swarm:
+                exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
+            elif tool_source is None and receipts and call["name"] == "run_command":
                 exec_result = await self._execute_recorded_shell(
                     tool_def, execution_arguments, receipts, tool_retry,
                     step=step, call_id=call["id"], checkpoint=not (self._hooks and self._hooks.has_post_tool),

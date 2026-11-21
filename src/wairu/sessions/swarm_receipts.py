@@ -12,6 +12,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
+from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, require_wake_tools_on_resume
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
@@ -69,6 +70,8 @@ class SwarmReceipts(JournalWriter):
             )
 
         def admit(db):
+            if kind == "batch.opened" and "parent_effect" in body:
+                require_parent_effect(db, self, body["parent_effect"])
             if kind == "batch.opened" and "worker_transport" in body:
                 ensure_stop_table(db)
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_worker_transport BEFORE INSERT ON events

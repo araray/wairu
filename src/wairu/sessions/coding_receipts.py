@@ -20,6 +20,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import mutation_target_path
+from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 
@@ -35,6 +36,7 @@ BUDGETED_CODING_RECEIPT_VERSION = 10
 BUDGETED_INTERACTIVE_RECEIPT_VERSION = 11
 POOLED_CODING_RECEIPT_VERSION = 12
 POOLED_INTERACTIVE_RECEIPT_VERSION = 13
+SWARM_INTERACTIVE_RECEIPT_VERSION = 14
 _POOLED_VERSIONS = (POOLED_CODING_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
 _BUDGETED_INTERACTIVE_VERSIONS = (BUDGETED_INTERACTIVE_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
 _BUDGETED_VERSIONS = (
@@ -253,6 +255,13 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
+            if version == SWARM_INTERACTIVE_RECEIPT_VERSION:
+                version = body.get("swarm_profile")
+                if version not in _INTERACTIVE_VERSIONS:
+                    raise ValueError("Invalid recorded swarm parent profile")
+                validate_swarm_scope(body.get("swarm_scope"), body.get("llmcore_session_id"))
+            elif any(field in body for field in ("swarm_profile", "swarm_scope")):
+                raise ValueError("Unsupported recorded swarm scope")
             if version not in (1, CODING_RECEIPT_VERSION, *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS):
                 raise ValueError("Unsupported coding turn receipt version")
             if version in _BUDGETED_VERSIONS:
@@ -531,6 +540,14 @@ class CodingReceipts(JournalWriter):
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if "swarm_service" in body:
+                service = body["swarm_service"]
+                if (not self.opened.get("swarm_scope", {}).get("allow_fork") or not isinstance(service, dict)
+                    or not service.keys() <= {"provider", "model", "configured_instance"}
+                    or any(not isinstance(value, str) or not value for value in service.values())
+                    or not any(call["name"] == "agent_swarm" and call["arguments"].get("fork") is True
+                               for call in body["calls"])):
+                    raise ValueError("Invalid recorded swarm fork route")
             model_attempt = self.provider_attempt or {}
             completion = model_attempt.get("completion", {})
             finish = body.get("stream_finish_reason")
@@ -590,6 +607,16 @@ class CodingReceipts(JournalWriter):
             self.blocked = body
         elif kind == "effect.started":
             key = self.call_key(body.get("step"), body["call_id"])
+            proof = body.get("proof")
+            if isinstance(proof, dict) and "swarm" in proof:
+                effect = proof["swarm"]
+                call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
+                             if call["id"] == body["call_id"] and call["name"] == "agent_swarm"), None)
+                if (not self.opened.get("swarm_scope") or call is None or key in self.effects
+                    or self.approvals.get(key, {}).get("approved") is not True or set(proof) != {"swarm"}
+                    or not isinstance(effect, dict) or not _valid_identifier(effect.get("batch"))
+                    or effect != swarm_effect(self, body["step"], call, effect["batch"])):
+                    raise ValueError("Invalid recorded swarm effect binding")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
         elif kind == "tool.result":
@@ -717,6 +744,10 @@ class CodingReceipts(JournalWriter):
                 raise UnsettledTurn("contract_changed", "Budgeted native streams do not support reactive compaction")
             body["profile_version"] = version
             version = POOLED_INTERACTIVE_RECEIPT_VERSION if "budget_pool" in body else BUDGETED_INTERACTIVE_RECEIPT_VERSION
+        if "swarm_scope" in body:
+            validate_swarm_scope(body["swarm_scope"], current)
+            body["swarm_profile"] = version
+            version = SWARM_INTERACTIVE_RECEIPT_VERSION
 
         def require_idle(db):
             if pending := _pending_interactive(db, self.workspace, self.parent):
@@ -734,12 +765,16 @@ class CodingReceipts(JournalWriter):
         )
 
     @property
+    def version(self) -> int | None:
+        return self.opened.get("swarm_profile", self.opened.get("version"))
+
+    @property
     def interactive(self) -> bool:
-        return self.opened.get("version") in _INTERACTIVE_VERSIONS
+        return self.version in _INTERACTIVE_VERSIONS
 
     @property
     def step_scoped(self) -> bool:
-        return self.opened.get("version") in (
+        return self.version in (
             CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION,
         ) or self.interactive
 
@@ -757,14 +792,14 @@ class CodingReceipts(JournalWriter):
 
     @property
     def tracks_file_instructions(self) -> bool:
-        version = self.opened.get("profile_version", self.opened.get("version"))
+        version = self.opened.get("profile_version", self.version)
         return version in (FILE_INSTRUCTION_RECEIPT_VERSION, *_COMPACTION_VERSIONS) and (
             "workspace_instructions" in self.opened
         )
 
     @property
     def reactive_context(self) -> bool:
-        return self.opened.get("version") in _REACTIVE_VERSIONS
+        return self.version in _REACTIVE_VERSIONS
 
     @property
     def active_handoff(self) -> dict | None:
@@ -961,6 +996,9 @@ class CodingReceipts(JournalWriter):
                 item = {"id": call["id"], "name": call["name"], "state": state}
                 if self.step_scoped:
                     item["step"] = step["step"]
+                effect = (self.effects.get(key, {}).get("proof") or {}).get("swarm")
+                if effect:
+                    item["swarm_batch"] = effect["batch"]
                 saved = self.results.get(key, {})
                 if "shell_completion" in saved:
                     item["shell_completion"] = {

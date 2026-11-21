@@ -314,11 +314,11 @@ def serve(script):
                     if not chat_completions and not self.path.endswith("/messages"):
                         raise ValueError(f"Unexpected model endpoint {self.path}")
                     answer = script.answer(body)
-                    if answer is None:
-                        return
                 # Let independent requests reach a fixture barrier before any response is sent.
                 if callable(answer):
                     answer = answer()
+                if answer is None:
+                    return
                 response = completion(body, answer) if chat_completions else messages_response(answer)
             except (KeyError, TypeError, ValueError) as exc:
                 script.failures.append(str(exc))

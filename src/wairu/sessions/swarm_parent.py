@@ -1,0 +1,94 @@
+"""Join a recorded coding call to the one swarm batch it may admit."""
+
+from __future__ import annotations
+
+import json
+from uuid import uuid4
+
+from wairu.sessions.journal import contract_digest
+
+
+def validate_swarm_scope(scope, session):
+    flags = {"allow_fork", "allow_peers", "guarded_streams"}
+    grants = {"routes", "roles"}
+    selectors = {"peer_group", "budget_id"}
+    if not isinstance(scope, dict) or set(scope) != flags | grants | selectors | {"history"}:
+        raise ValueError("Invalid recorded swarm scope")
+    if any(type(scope[key]) is not bool for key in flags):
+        raise ValueError("Invalid recorded swarm switches")
+    if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
+           for key in grants):
+        raise ValueError("Invalid recorded swarm grants")
+    if any(scope[key] is not None and (not isinstance(scope[key], str) or not scope[key]) for key in selectors):
+        raise ValueError("Invalid recorded swarm group or budget")
+    if (history := scope["history"]) is not None:
+        if (not scope["allow_fork"] or not isinstance(history, dict)
+            or set(history) != {"session", "message_ids", "digest", "provider", "model"}
+            or history["session"] != session or not isinstance(history["message_ids"], list)
+            or any(not isinstance(item, str) or not item for item in history["message_ids"])
+            or any(not isinstance(history[key], str) or not history[key] for key in ("digest", "provider", "model"))):
+            raise ValueError("Invalid recorded swarm fork prefix")
+
+
+def swarm_effect(turn, step, call, batch=None):
+    return {
+        "batch": batch or uuid4().hex,
+        "turn": turn.id,
+        "step": step,
+        "call_id": call["id"],
+        "arguments_sha256": contract_digest(call["arguments"]),
+        "scope_sha256": contract_digest(turn.opened["swarm_scope"]),
+    }
+
+
+def require_parent_effect(db, receipt, effect):
+    """Verify the live parent admission inside the batch-opening transaction."""
+    parent = db.execute(
+        "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='coding'",
+        (effect["turn"], receipt.workspace),
+    ).fetchone()
+    if parent is None or effect["batch"] != receipt.id:
+        raise ValueError("Swarm batch has no matching recorded parent")
+    opening = db.execute(
+        "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='turn.opened'", (effect["turn"],),
+    ).fetchone()
+    parent_scope = json.loads(opening["body"]) if opening else {}
+    call_key = f"{effect['step']}/{effect['call_id']}"
+    started = db.execute(
+        "SELECT body FROM events WHERE stream=? AND command=? AND kind='effect.started'",
+        (effect["turn"], f"effect.started/{call_key}"),
+    ).fetchone()
+    finished = db.execute(
+        "SELECT 1 FROM events WHERE stream=? AND (kind IN ('archive.requested','turn.closed') OR command=?)",
+        (effect["turn"], f"tool.result/{call_key}"),
+    ).fetchone()
+    if (started is None or finished is not None or parent_scope.get("llmcore_session_id") != receipt.parent
+        or contract_digest(parent_scope.get("swarm_scope")) != effect["scope_sha256"]
+        or json.loads(started["body"]).get("proof") != {"swarm": effect}):
+        raise ValueError("Swarm batch is outside the recorded parent call")
+
+
+def recorded_swarm_result(journal, workspace, parent, effect):
+    """Return an exact sealed result, an open batch, or an unused admission slot."""
+    batch = effect["batch"]
+    with journal.transaction() as db:
+        stream = db.execute("SELECT workspace,parent,category FROM streams WHERE id=?", (batch,)).fetchone()
+        if stream is None:
+            return False, None
+        if tuple(stream) != (workspace, parent, "swarm"):
+            raise ValueError("Recorded swarm points outside the parent workspace or session")
+        record = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,)).fetchone()
+        if record is None or json.loads(record["body"]).get("parent_effect") != effect:
+            raise ValueError("Recorded swarm belongs to a different parent invocation")
+        close = db.execute(
+            """SELECT body FROM events WHERE stream=? AND kind='batch.closed'
+               AND json_type(body,'$.coding_result') IS NOT NULL ORDER BY seq LIMIT 1""", (batch,),
+        ).fetchone()
+        if close is None:
+            return True, None
+        body = json.loads(close["body"])
+        result = body["coding_result"]
+        if (not isinstance(result, dict) or result.get("batch_id") != batch
+            or result.get("generation") != body["generation"] or type(result.get("ok")) is not bool):
+            raise ValueError("Invalid sealed recorded swarm result")
+        return True, result

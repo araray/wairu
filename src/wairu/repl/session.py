@@ -681,6 +681,7 @@ class REPLSession:
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
             compaction = compaction_policy(self._wairu_config_section("compaction"))
+            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None else None
             spending = None
             budget_fields = {}
             if self._recorded_budget is not None:
@@ -732,6 +733,7 @@ class REPLSession:
                 **context_options,
                 **instruction_options,
                 **budget_fields,
+                **({"swarm_scope": swarm_scope} if swarm_scope else {}),
             )
             self._recorded_pool = receipts.pool
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
@@ -852,6 +854,14 @@ class REPLSession:
                         recorder.receipt("turn.replayed", receipts.tail)
                     response = receipts.closed["response"]
                 else:
+                    if scope := receipts.opened.get("swarm_scope"):
+                        if self._swarm is None:
+                            raise UnsettledTurn("contract_changed", "The recorded swarm dispatcher is unavailable")
+                        if not self._swarm.enabled:
+                            capture.callback(self._swarm.set_enabled, False)
+                            await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
+                        if self._swarm.recorded_scope() != scope:
+                            raise UnsettledTurn("contract_changed", "The recorded swarm grant changed")
                     response = await self._drive_recorded_turn(receipts, recorder)
             if response:
                 self._record_turn("assistant", response)
