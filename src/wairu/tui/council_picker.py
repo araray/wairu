@@ -57,6 +57,7 @@ class CouncilPicker:
         self.options = []
         self.pause_rounds = False
         self.budget = None
+        self.guarded_stream = False
         self.pending = None
         self.title = Label("")
         self.list = _Menu()
@@ -76,6 +77,7 @@ class CouncilPicker:
         self.question, self.options = prior.question, list(prior.options)
         self.roles = dict(prior.roles)
         self.budget, self.pause_rounds = prior.budget, prior.pause_rounds
+        self.guarded_stream = prior.guarded_stream
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         if prior.selected is None:
             self.custom()
@@ -308,6 +310,9 @@ class CouncilPicker:
         )
         choices.append(("Add decision option", partial(self.edit_option, None)))
         choices.append(("Budget · " + (self.budget or "none"), self.edit_budget))
+        if self.budget:
+            transport = "guarded text stream" if self.guarded_stream else "buffered"
+            choices.append((f"Transport · {transport}", self.toggle_transport))
         if (self.selected.rounds if self.selected else self.rounds) > 1:
             choices.append(
                 (
@@ -322,6 +327,10 @@ class CouncilPicker:
 
     def toggle_pause(self):
         self.pause_rounds = not self.pause_rounds
+        self.brief()
+
+    def toggle_transport(self):
+        self.guarded_stream = not self.guarded_stream
         self.brief()
 
     def edit_question(self):
@@ -368,6 +377,8 @@ class CouncilPicker:
     def edit_budget(self):
         def save(value):
             self.budget = value or None
+            if self.budget is None:
+                self.guarded_stream = False
             self.brief()
 
         self.field("Workspace budget ID", self.budget or "", save, self.brief)
@@ -410,6 +421,8 @@ class CouncilPicker:
                 args.append("--review-between-rounds")
             if self.budget:
                 args.extend(("--budget", self.budget))
+            if self.guarded_stream:
+                args.append("--guarded-stream")
             report = await preview_roster(
                 self.llm,
                 seats,
@@ -418,6 +431,7 @@ class CouncilPicker:
                 self.budget,
                 selectors=selectors,
                 runtime=self.session._require_grimoire_runtime() if selectors else None,
+                guarded_stream=self.guarded_stream,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
@@ -447,6 +461,8 @@ class CouncilPicker:
                 if self.budget
                 else "No shared spending limit"
             )
+            if self.guarded_stream:
+                lines.append("Transport · guarded text stream")
             if rounds > 1 and self.pause_rounds:
                 lines.append("Return to owner after each nonfinal round")
             for name, role in report.get("voter_roles", {}).items():

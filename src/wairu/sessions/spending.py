@@ -36,11 +36,18 @@ def format_usd(nanodollars: int) -> str:
     return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
 
 
-def require_guarded_chat(client: Any) -> None:
+def require_guarded_chat(client: Any, *, stream: bool = False) -> None:
     for method in ("chat", "chat_with_usage"):
         call = getattr(client, method, None)
         if not callable(call) or "spend_guard" not in inspect.signature(call).parameters:
             raise ValueError("This llmcore build lacks shared spending admission")
+    if stream:
+        preview = getattr(client, "preview_chat_target", None)
+        if (
+            not callable(preview) or "guarded_stream" not in inspect.signature(preview).parameters
+            or "stream" not in inspect.signature(client.chat_with_usage).parameters
+        ):
+            raise ValueError("This llmcore build lacks metered guarded text streams")
 
 
 class BudgetLedger:

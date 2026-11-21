@@ -61,7 +61,9 @@ def _operation(intent: dict, operation: str | None) -> dict:
 
 
 LIVE_VERSION = 10
-OWNER_VERSIONS = frozenset(range(3, LIVE_VERSION + 1))
+GUARDED_STREAM_VERSION = 11
+GUARDED_STREAM_TRANSPORT = "guarded-text-stream-v1"
+OWNER_VERSIONS = frozenset(range(3, GUARDED_STREAM_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -129,6 +131,20 @@ class CouncilReview:
         version = self.opened.get("source_protocol") if self.live else self.opened["version"]
         if self.live and version not in range(3, LIVE_VERSION):
             raise ValueError("Recorded council is missing its source protocol")
+        if self.guarded_stream:
+            roster = self.opened.get("roster_preview")
+            if (
+                self.opened.get("transport") != GUARDED_STREAM_TRANSPORT
+                or not self.opened.get("budget_id") or not isinstance(roster, dict)
+                or roster.get("transport") != GUARDED_STREAM_TRANSPORT
+                or roster.get("budget_id") != self.opened["budget_id"]
+                or roster.get("sha256") != contract_digest({
+                    key: val for key, val in roster.items() if key not in {"sha256", "ballot_instructions"}
+                })
+            ):
+                raise ValueError("Recorded council has an invalid guarded stream roster")
+        elif "transport" in self.opened:
+            raise ValueError("Recorded council uses an unsupported transport contract")
         if version in {7, 8, 9}:
             opening_packet = packet_at(self.events, self.events[0]["seq"])
             if version == 9 and not opening_packet.get("search_hits"):
@@ -165,7 +181,11 @@ class CouncilReview:
 
     @property
     def live(self) -> bool:
-        return self.opened.get("version") == LIVE_VERSION
+        return self.opened.get("version") in {LIVE_VERSION, GUARDED_STREAM_VERSION}
+
+    @property
+    def guarded_stream(self) -> bool:
+        return self.opened.get("version") == GUARDED_STREAM_VERSION
 
     @property
     def pause(self) -> dict | None:
@@ -324,7 +344,7 @@ class CouncilReview:
         last = seals[-1]
         history = [e["body"]["decision"] for e in seals]
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
-        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions"):
+        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport"):
             if key in self.opened:
                 result[key] = self.opened[key]
         if "budget" in last["body"]:
@@ -366,6 +386,8 @@ class CouncilReview:
         }
         if active is not None:
             report["active"] = active
+        if self.guarded_stream:
+            report.update(transport=GUARDED_STREAM_TRANSPORT, budget_id=self.opened["budget_id"])
         if pause:
             report["pause"] = self.pause_receipt(pause)
             report.update(self.paused_slots())

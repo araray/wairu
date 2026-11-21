@@ -1072,7 +1072,8 @@ and pause after each nonfinal round for an owner decision.
 Enter the question and at least two distinct alternatives. To share a spending
 limit, enter a workspace budget ID from `wairu budget create`. **Preview council**
 lists each seat’s configured instance, underlying adapter, model and price per
-attempt. The three counts distinguish voting seats, configured routes and
+attempt. A budgeted brief also offers a **Transport** toggle for guarded text
+streaming. The three counts distinguish voting seats, configured routes and
 adapter/model pairs. Two instances serving the same model can appear as two
 routes. Final agreement also checks the model reported by each response.
 
@@ -1094,7 +1095,8 @@ wairu council run --preset migration --question-file migration.md \
 ```
 
 The digest covers ordered participants, instance and adapter identities, model
-IDs, tariffs, round count, output limit and budget ID. The AVUI also pins the
+IDs, tariffs, round count, output limit, budget ID and the guarded stream
+selection when enabled. The AVUI also pins the
 revision and content of a selected preset. Admission checks the roster again
 before the first vote. When it changes, reopen the preview. The picker preserves
 your question, options and budget. You can read the admitted roster in the saved memo.
@@ -1103,6 +1105,25 @@ The displayed USD total assumes full priced input and one transport attempt per
 scheduled call. An unknown card price is shown as unknown. Actual charges depend
 on usage, retries and the provider’s receipts. A shared budget checks capacity
 at each enrolled send. Its displayed available balance can change after preview.
+
+### Stream budgeted council ballots
+
+Add `--guarded-stream` to a council with an existing `--budget ID`. Use it on
+both the preview and the run when passing `--expect-roster`. Every voter and
+facilitator needs a configured Kimi or DeepSeek Chat Completions route with a
+usable USD tariff and a build of llmcore that supports metered guarded streams.
+
+The council collects each streamed reply privately and evaluates the ballot
+after the provider usage report settles. A lost or missing report leaves the
+attempt held and the contribution out of the vote. Every streamed run is
+recorded. In an owner-reviewed run, use `council show ID` to find an interrupted
+round's journal cursor and `wairu budget show ID --attempts` to inspect its spend.
+The council's `budget_owner` identifies the corresponding ledger row. Use the
+budget ID for the ledger command and the council ID for the council command.
+
+An explicit `council resume COUNCIL_ID --retry-unknown-at CURSOR` may commit a
+second charge for a ballot whose earlier result was lost. It retains both
+attempts and uses the admitted transport. [Review a council between rounds](#review-a-council-between-rounds)
 
 ### Give council voters different roles
 

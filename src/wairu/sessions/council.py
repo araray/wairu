@@ -14,7 +14,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from wairu.sessions.council_review import LIVE_VERSION, CouncilReview
+from wairu.sessions.council_review import (
+    GUARDED_STREAM_TRANSPORT, GUARDED_STREAM_VERSION, LIVE_VERSION, CouncilReview,
+)
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
@@ -37,14 +39,17 @@ class Seat:
     def target(self) -> str:
         return f"{self.provider}:{self.model}"
 
-    def pin(self, llm, output_limit: int | None) -> Seat:
+    def pin(self, llm, output_limit: int | None, *, guarded_stream: bool = False) -> Seat:
         from llmcore.exceptions import ConfigError
 
         preview = getattr(llm, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Configured council presets require llmcore target preview")
         try:
-            resolved = preview(f"{self.target}#{self.provider}", guarded_output_tokens=output_limit)
+            resolved = preview(
+                f"{self.target}#{self.provider}", guarded_output_tokens=output_limit,
+                **({"guarded_stream": True} if guarded_stream else {}),
+            )
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
         if not resolved.instance or not resolved.provider or resolved.model != self.model:
@@ -76,12 +81,13 @@ TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
 def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
+    guarded_stream: bool = False,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
 
-    pinned = [seat.pin(llm, output_limit) for seat in seats]
-    moderator = facilitator.pin(llm, output_limit) if facilitator else None
+    pinned = [seat.pin(llm, output_limit, guarded_stream=guarded_stream) for seat in seats]
+    moderator = facilitator.pin(llm, output_limit, guarded_stream=guarded_stream) if facilitator else None
     participants = [(s, rounds, "voter") for s in pinned]
     if moderator:
         participants.append((moderator, rounds - 1, "facilitator"))
@@ -108,6 +114,7 @@ def council_roster(
         })
     projection = {
         "schema": "wairu.council.roster.v1",
+        **({"transport": GUARDED_STREAM_TRANSPORT} if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
         "seats": rows,
         "rounds": rounds,
@@ -163,8 +170,11 @@ async def _ask(
     *,
     trace: TraceRecorder | None = None,
     trace_scope: dict | None = None,
+    guarded_stream: bool = False,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
+    if guarded_stream:
+        record["budget_owner"] = guard.owner
     try:
         chat = llm.chat_with_usage
         observation = trace.provider_options(chat, **(trace_scope or {})) if trace else {}
@@ -178,11 +188,14 @@ async def _ask(
                 tools=None,
                 max_tokens=1200,
                 **({"spend_guard": guard} if guard else {}),
+                **({"stream": True} if guarded_stream else {}),
                 **observation,
             ),
             timeout=seat_seconds,
         )
     except asyncio.TimeoutError:
+        if guarded_stream and guard.admissions:
+            return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
     except Exception as exc:
         if guard and (status := guard.failure_status(exc)):
@@ -270,7 +283,7 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
 
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
-    sort_brief_keys, trace=None, revision=1, attempt=1,
+    sort_brief_keys, trace=None, revision=1, attempt=1, guarded_stream=False,
 ) -> dict:
     prior = material["previous_round"]
     brief = json.dumps(
@@ -284,10 +297,12 @@ async def _facilitate(
     }
     if not any(r["status"] in {"voted", "abstained"} for r in prior):
         return {**receipt, "status": "no_source_ballots", "challenges": []}
+    if guarded_stream:
+        receipt["budget_owner"] = guard.owner
     if not await publish(f"facilitator-start-{number}", "facilitator.started", receipt):
         return None
     reply = await _ask(
-        llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
+        llm, facilitator, brief, system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
         trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
     )
     receipt.update(reply)
@@ -325,12 +340,14 @@ async def deliberate(
     source_refresh: dict | None = None,
     expected_roster: str | None = None,
     role_selectors: dict[str, str] | None = None,
+    guarded_stream: bool = False,
 ) -> dict:
     if review_between_rounds and (writer is None or rounds < 2):
         raise ValueError("Owner review requires recording and at least two rounds")
     if facilitator and rounds < 2:
         raise ValueError("A facilitator needs at least two council rounds")
     if previous:
+        guarded_stream = previous.guarded_stream
         system = previous.opened["voter_system"]
         facilitator_system = previous.opened.get("facilitator_system")
         roles = previous.opened.get("voter_roles", {})
@@ -345,6 +362,8 @@ async def deliberate(
         facilitator_system = (
             runtime.render_system("wairu/council/facilitate") if facilitator else None
         )
+    if guarded_stream and not budget_id:
+        raise ValueError("Guarded council streaming requires a shared budget")
     # SQLite canonicalizes journal keys. Bind the wire encoding so a restored challenge
     # or swarm packet produces the same bytes as its first delivery.
     sort_brief_keys = (
@@ -364,6 +383,7 @@ async def deliberate(
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
     replay_only = previous is not None and previous.ready_to_seal()
+    preview = previous.opened.get("roster_preview") if previous else None
     review_seats = (
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
@@ -375,24 +395,28 @@ async def deliberate(
         ):
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
-            require_guarded_chat(llm)
-        if expected_roster is not None:
+            require_guarded_chat(llm, stream=guarded_stream)
+        if expected_roster is not None or (guarded_stream and previous is None):
             try:
                 seats, facilitator, preview = council_roster(
-                    llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles
+                    llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
+                    guarded_stream=guarded_stream,
                 )
             except ValueError as exc:
-                raise CouncilRosterChanged(f"Could not confirm the inspected roster. {exc}") from exc
+                if expected_roster is not None:
+                    raise CouncilRosterChanged(f"Could not confirm the inspected roster. {exc}") from exc
+                raise
             if roles:
                 preview["ballot_instructions"] = system
-            if preview["sha256"] != expected_roster:
-                raise CouncilRosterChanged("Preview the roster again. A route, role or price changed.")
+            if expected_roster is not None and preview["sha256"] != expected_roster:
+                raise CouncilRosterChanged("Preview the roster again. A route, role, price or transport changed.")
         elif preset or review_between_rounds or roles:
             pinned = [
-                seat.pin(llm, output_limit) if seat.name in review_seats else seat for seat in seats
+                seat.pin(llm, output_limit, guarded_stream=guarded_stream) if seat.name in review_seats else seat
+                for seat in seats
             ]
             moderator = (
-                facilitator.pin(llm, output_limit)
+                facilitator.pin(llm, output_limit, guarded_stream=guarded_stream)
                 if facilitator and not source_refresh
                 else facilitator
             )
@@ -566,9 +590,10 @@ async def deliberate(
             "open",
             "council.opened",
             {
-                "version": LIVE_VERSION
+                "version": (GUARDED_STREAM_VERSION if guarded_stream else LIVE_VERSION)
                 if review_between_rounds
-                else (2 if facilitator or preset or trace else 1),
+                else (2 if facilitator or preset or trace or guarded_stream else 1),
+                **({"transport": GUARDED_STREAM_TRANSPORT} if guarded_stream else {}),
                 **(
                     {
                         "owner_parent": writer.parent,
@@ -586,7 +611,7 @@ async def deliberate(
                 **({"preset": preset} if preset else {}),
                 **({"voter_roles": roles, "ballot_instructions": system,
                     "voter_roles_sha256": contract_digest(roles)} if roles else {}),
-                **({"roster_preview": preview} if expected_roster is not None else {}),
+                **({"roster_preview": preview} if preview is not None else {}),
                 **({"source_packet": source_packet} if source_packet else {}),
                 **(
                     {
@@ -632,7 +657,7 @@ async def deliberate(
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             brief_digest = hashlib.sha256(brief.encode()).hexdigest()
             if trace or (
-                writer and (facilitator or preset or review_between_rounds or source_packet)
+                writer and (facilitator or preset or review_between_rounds or source_packet or guarded_stream)
             ):
                 accepted = await publish(
                     f"start:{number}:{seat.name}",
@@ -642,6 +667,7 @@ async def deliberate(
                         "seat": seat.name,
                         "requested": seat.target,
                         "brief_sha256": brief_digest,
+                        **({"budget_owner": guard.owner} if guarded_stream else {}),
                         **({"source_entries": source_ids} if source_packet else {}),
                     },
                 )
@@ -650,7 +676,7 @@ async def deliberate(
             role = roles.get(seat.name)
             seat_system = system + "\n\n" + role["instructions"] if role else system
             reply = await _ask(
-                llm, seat, brief, seat_system, seat_seconds, guard, trace=trace,
+                llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
                 trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                              "attempt": attempt, "seat": ordinals[seat.name]},
             )
@@ -729,6 +755,7 @@ async def deliberate(
                 trace=trace,
                 revision=revision,
                 attempt=moderator_attempt,
+                guarded_stream=guarded_stream,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
@@ -811,8 +838,10 @@ async def deliberate(
     report = dict(history[-1])
     if roles:
         report.update(voter_roles=roles, ballot_instructions=system)
-    if expected_roster is not None:
+    if preview is not None:
         report["roster_preview"] = preview
+    if guarded_stream:
+        report["transport"] = GUARDED_STREAM_TRANSPORT
     if preset is not None:
         report["preset"] = preset
     if len(history) > 1:

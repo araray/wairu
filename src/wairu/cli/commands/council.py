@@ -154,19 +154,25 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
         raise typer.BadParameter(str(exc)) from exc
 
 
-async def preview_roster(llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None):
+async def preview_roster(
+    llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False,
+):
     from wairu.sessions.council import council_roster
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
     limit = available = None
+    if guarded_stream and not budget:
+        raise ValueError("Guarded council streaming requires --budget")
     if budget:
-        require_guarded_chat(llm)
+        require_guarded_chat(llm, stream=guarded_stream)
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
     base = runtime.render_system(BASE_SPELL) if selectors else None
     roles = voter_roles(runtime, selectors, base) if selectors else {}
-    _, _, preview = council_roster(llm, seats, moderator, rounds, budget, limit, roles=roles)
+    _, _, preview = council_roster(
+        llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
+    )
     if roles:
         preview["ballot_instructions"] = base
     return {**preview, "available_nusd": available}
@@ -201,7 +207,10 @@ async def consult_options(
     preview_only: bool = False,
     expected_roster: str | None = None,
     seat_role: list[str] | None = None,
+    guarded_stream: bool = False,
 ) -> dict:
+    if guarded_stream and not budget:
+        raise ValueError("--guarded-stream requires --budget")
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
     if (question_file is None) == (question is None):
@@ -248,7 +257,8 @@ async def consult_options(
                                            runtime.grimoire if runtime else None)
         try:
             result = await preview_roster(
-                client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors
+                client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors,
+                guarded_stream=guarded_stream,
             )
         finally:
             if session is None:
@@ -268,7 +278,7 @@ async def consult_options(
     )
     writer = (
         JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-        if record or review_between_rounds or source_packet
+        if record or review_between_rounds or source_packet or guarded_stream
         else None
     )
     with writer.claim() if review_between_rounds else nullcontext():
@@ -292,6 +302,7 @@ async def consult_options(
             expected_roster=expected_roster,
             role_selectors=selectors,
             review_between_rounds=review_between_rounds,
+            guarded_stream=guarded_stream,
         )
 
 
@@ -867,7 +878,7 @@ def run(
         None, "--preset", help="Configured roster NAME or NAME@SHA256."
     ),
     preview_only: bool = typer.Option(False, "--preview-roster", help="Show exact seats and local card prices before voting."),
-    expected_roster: str | None = typer.Option(None, "--expect-roster", help="Require the inspected route and tariff digest."),
+    expected_roster: str | None = typer.Option(None, "--expect-roster", help="Require the inspected roster digest."),
     seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
     seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
@@ -878,6 +889,10 @@ def run(
         None,
         "--budget",
         help="Share an existing workspace spending limit across every seat and round.",
+    ),
+    guarded_stream: bool = typer.Option(
+        False, "--guarded-stream",
+        help="Use verified text streams on supported budgeted seats and save the council.",
     ),
     rounds: int | None = typer.Option(
         None,
@@ -930,6 +945,8 @@ def format_memo(report: dict) -> str:
             kind = event["kind"]
             if kind == "council.opened":
                 lines.append(body["question"])
+                if body.get("transport"):
+                    lines.append(f"Transport · guarded text stream · budget {body['budget_id']}")
             elif kind == "seat.started":
                 pending[("seat", body["round"], body["seat"])] = body["seat"]
             elif kind == "owner.retry_authorized":
@@ -990,6 +1007,8 @@ def format_memo(report: dict) -> str:
             lines.append(shlex.join(command))
         return "\n".join(lines)
     lines = [report["question"]]
+    if report.get("transport"):
+        lines.append("Transport · guarded text stream")
     if saved := report.get("preset"):
         lines.append(f"Preset {saved['name']} · revision {saved['revision']} · {saved['sha256']}")
     for index, result in enumerate(report.get("rounds", [report]), 1):
@@ -1122,6 +1141,7 @@ async def council_command(session: REPLSession, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
+            "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )

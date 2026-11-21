@@ -154,6 +154,21 @@ def routes(tmp_path, monkeypatch, request):
             usage = None
         if calls.scripted_reply:
             message = await calls.scripted_reply(payload, message)
+        if payload.get("stream") and text.startswith("{"):
+            content = message["content"]
+            middle = len(content) // 2
+            header = {"object": "chat.completion.chunk", "model": model, "id": model, "created": 1}
+            frames = [
+                {**header, "choices": [{"index": 0, "delta": {"content": part}}]}
+                for part in (content[:middle], content[middle:])
+            ]
+            frames.append({**header, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            if usage is not None:
+                frames.append({**header, "choices": [], "usage": usage})
+            return response_types[type(request)](
+                200, content="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in frames) + "data: [DONE]\n\n",
+                headers={"Content-Type": "text/event-stream"},
+            )
         return response_types[type(request)](
             200,
             json={
@@ -229,7 +244,7 @@ def create(limit):
     return cli(["budget", "create", "--usd", limit, "--max-output-tokens", "25"])["budget_id"]
 
 
-def council(config, budget, expected=0, question="Which change?", *, facilitator=None):
+def council(config, budget, expected=0, question="Which change?", *, facilitator=None, guarded_stream=False):
     brief = config.parent / "question.md"
     brief.write_text(question)
     return cli(
@@ -254,6 +269,7 @@ def council(config, budget, expected=0, question="Which change?", *, facilitator
             "2",
             "--record",
             *(["--facilitator", facilitator] if facilitator else []),
+            *(["--guarded-stream"] if guarded_stream else []),
         ],
         expected,
     )
@@ -1279,10 +1295,15 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
         await client.close()
 
 
-def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_routes):
+@pytest.mark.parametrize("guarded_stream", [False, True])
+def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_routes, guarded_stream):
     import hashlib
 
     from wairu.sessions.journal import contract_digest
+    from llmcore.api import LLMCore
+
+    if guarded_stream and "stream" not in inspect.signature(LLMCore.chat_with_usage).parameters:
+        pytest.skip("requires llmcore metered guarded streams")
 
     config, calls = pinned_routes
     challenge = dict(source="reviewer", target="reader", field="strongest_objection",
@@ -1302,11 +1323,14 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
 
     calls.scripted_reply = respond
     budget = create("0.0001")
-    memo = council(config, budget, facilitator=DEEP)
+    memo = council(config, budget, facilitator=DEEP, guarded_stream=guarded_stream)
     blind, second = memo["rounds"]
     assert blind["votes"] == {"A": 1, "B": 1} and blind["status"] == "unresolved"
     assert second["votes"] == {"A": 0, "B": 2} and memo["recommendation"] == "B"
     assert len(calls) == 5
+    assert all(p["stream"] is guarded_stream for _, p in calls)
+    if guarded_stream:
+        assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v1"
     briefs = [p["messages"][-1]["content"] for _, p in calls]
     assert briefs[0] == briefs[1] and "previous_round" not in json.loads(briefs[0])
     moderator = json.loads(briefs[2])
@@ -1340,6 +1364,42 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
         )
     }
     assert cli(["council", "show", memo["council_id"]]) == memo and len(calls) == 5
+
+
+def test_guarded_council_binds_transport_and_rejects_a_complete_ballot_without_usage(pinned_routes, monkeypatch):
+    from llmcore.api import LLMCore
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    if "stream" not in inspect.signature(LLMCore.chat_with_usage).parameters:
+        pytest.skip("requires llmcore metered guarded streams")
+    config, calls = pinned_routes
+    budget = create("0.0002")
+    args = [
+        "--config", str(config), "council", "run", "--question", "unmetered ballot",
+        "--option", "A", "--option", "B", "--seat", f"reader={KIMI}", "--seat", f"verifier={DEEP}",
+    ]
+    missing_budget = CliRunner().invoke(app, [*args, "--guarded-stream", "--preview-roster"])
+    assert missing_budget.exit_code != 0 and "--guarded-stream requires --budget" in missing_budget.output
+    args.extend(("--budget", budget))
+    buffered = cli([*args, "--preview-roster"])["roster_preview"]
+    streamed = cli([*args, "--guarded-stream", "--preview-roster"])["roster_preview"]
+    assert buffered["sha256"] != streamed["sha256"] and "transport" not in buffered
+    mismatch = CliRunner().invoke(app, [*args, "--guarded-stream", "--expect-roster", buffered["sha256"]])
+    assert mismatch.exit_code != 0 and "Preview the roster again" in mismatch.output
+    with monkeypatch.context() as patch:
+        patch.setattr(KimiProvider, "supports_guarded_chat_stream", False)
+        unsupported = CliRunner().invoke(app, [*args, "--guarded-stream", "--expect-roster", streamed["sha256"]])
+        assert unsupported.exit_code != 0 and "native Chat Completions" in unsupported.output
+    assert not calls and cli(["council", "list"]) == []
+    report = cli([*args, "--guarded-stream", "--expect-roster", streamed["sha256"]])
+    assert report["votes"] == {"A": 1, "B": 0} and report["recommendation"] is None
+    failed, returned = report["seats"]
+    assert failed["status"] == "budget_unconfirmed" and "response" not in failed and "ballot" not in failed
+    assert returned["status"] == "voted"
+    assert len(calls) == 2 and all(p["stream"] for _, p in calls)
+    receipts = {row["owner"]: row for row in cli(["budget", "show", budget, "--attempts"])["attempts"]}
+    assert receipts[failed["budget_owner"]]["state"] == "unknown"
+    assert receipts[returned["budget_owner"]]["state"] == "settled"
 
 
 @pytest.mark.parametrize(
