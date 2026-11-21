@@ -41,7 +41,7 @@ main()
 """
 
 
-@pytest.mark.parametrize("cut", ["pending", "slot", "fork-slot", "open", "partial", "sealed"])
+@pytest.mark.parametrize("cut", ["pending", "slot", "fork-slot", "open", "partial", "partial-inline", "sealed"])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -71,7 +71,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             return answer
 
         def answer_worker(self, path, messages, tools):
-            if cut == "partial" and path != first and self.workers[path] == ["read_proposed"] and not release.is_set():
+            if cut.startswith("partial") and path != first and self.workers[path] == ["read_proposed"] and not release.is_set():
                 def lost_reply():
                     # Hold sibling replies past the crash and drop their connections.
                     release.wait(timeout)
@@ -89,7 +89,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                "--provider", "deepseek", "--model", fixture.MODEL]
 
         def tty(label, *args, fault=False):
-            options = {**env, "WAIRU_SWARM_TEST_CUT": cut} if fault else env
+            options = {**env, "WAIRU_SWARM_TEST_CUT": cut.removesuffix("-inline")} if fault else env
             return Peer([str(host), *run, *args], options, workspace, timeout, tmp_path / f"{label}.log")
 
         def cli(*args):
@@ -126,7 +126,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         batch = call.get("swarm_batch")
         assert [row["id"] for row in cli("swarm", "list")] == ([] if cut in {"slot", "fork-slot", "pending"} else [batch])
         requests_at_death = len(script.requests)
-        if cut == "partial":
+        if cut.startswith("partial"):
             assert 5 <= requests_at_death <= 7
             prior = cli("swarm", "status", batch)["members"]
             assert [item["state"] for item in prior] == ["completed", "started", "started"]
@@ -137,7 +137,22 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         else:
             assert requests_at_death == (7 if cut == "sealed" else 1)
 
-        if cut in {"open", "partial"}:
+        if cut == "partial-inline":
+            with tty("operator-inline", "--resume-turn", turn) as peer:
+                peer.terminal(b"swarm_pending")
+                peer.send(b"/swarm recover 00000000000000000000000000000000 --generation 1\r")
+                peer.terminal(b"Choose the batch and generation")
+                peer.send(f"/swarm recover {batch} --generation 2 --retry-unknown\r".encode())
+                peer.terminal(b"Stale generation 2")
+                peer.send(f"/swarm recover {batch} --generation 1 --member 2 --member 3\r".encode())
+                peer.terminal(b"Ineligible swarm members")
+                assert len(script.requests) == requests_at_death
+                assert cli("swarm", "status", batch)["generation"] == 1
+                peer.send(f"/swarm recover {batch} --generation 1 --member 2 --member 3 --retry-unknown\r".encode())
+                peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
+                peer.send(b"/swarm status\r")
+                peer.terminal(b"Local swarm off.")
+        elif cut in {"open", "partial"}:
             with tty("suspended", "--resume-turn", turn) as peer:
                 peer.terminal(b"swarm_pending")
             assert len(script.requests) == requests_at_death
@@ -150,7 +165,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.send(f"/swarm resume {batch} --generation 1{authority}\r".encode())
                 peer.terminal(b"beta-87dc12")
             assert len(script.requests) == (requests_at_death + 4 if cut == "partial" else 7)
-        reopen(approve=cut == "pending")
+        if cut != "partial-inline":
+            reopen(approve=cut == "pending")
 
         [only_batch] = cli("swarm", "list")
         if batch:
@@ -159,11 +175,11 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         status = cli("turn", "show", turn)
         assert status["closed"] and status["calls"][0]["swarm_batch"] == batch
         roster = cli("swarm", "status", batch)
-        assert roster["generation"] == (2 if cut in {"open", "partial"} else 1)
+        assert roster["generation"] == (2 if cut == "open" or cut.startswith("partial") else 1)
         assert [member["result"]["summary"] for member in roster["members"]] == [
             finding(path, token) for path, token in ITEMS.items()
         ]
-        expected = requests_at_death + 5 if cut == "partial" else 8
+        expected = requests_at_death + 5 if cut.startswith("partial") else 8
         assert len(script.requests) == expected and not script.failures
         feedback = fixture.native_feedback(script.requests[-1]["body"]["messages"], "q06_delegate")
         assert len(feedback) == 2

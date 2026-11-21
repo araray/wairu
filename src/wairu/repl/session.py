@@ -775,7 +775,7 @@ class REPLSession:
             await asyncio.to_thread(recorder.close, exit_code)
 
     async def _drive_recorded_turn(
-        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None,
+        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
     ) -> str:
         opened = receipts.opened
         dispatcher = self._tool_dispatcher
@@ -808,6 +808,7 @@ class REPLSession:
         ):
             turn = await dispatcher.run_turn(
                 opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
+                **({"swarm_retry": swarm_retry} if swarm_retry else {}),
             )
         if receipts.context_retry:
             from wairu.sessions.reactive_compaction import publish_recovered_handoff
@@ -826,8 +827,17 @@ class REPLSession:
 
     async def resume_recorded_turn(self) -> None:
         receipts, self._resume_coding_turn = self._resume_coding_turn, None
-        if receipts is None:
-            return
+        if receipts is not None:
+            await self._resume_recorded_turn(receipts)
+
+    async def recover_recorded_swarm(self, batch: str, **options: Any) -> None:
+        turn = await self._pending_recorded_turn() if self._record_coding_turns else None
+        if turn is None:
+            raise ValueError("Reopen the pending recorded turn with wairu run --resume-turn TURN_ID")
+        receipts = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn, parent=self.session_id)
+        await self._resume_recorded_turn(receipts, swarm_retry=(batch, options))
+
+    async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> None:
         try:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
             async with AsyncExitStack() as capture, receipts.coordinate_interactive():
@@ -848,6 +858,15 @@ class REPLSession:
                         f"--at {receipts.archive_request['reviewed_at']}."
                     )
                     return
+                if swarm_retry:
+                    batch, options = swarm_retry
+                    matches = [
+                        key for key, effect in receipts.effects.items()
+                        if key not in receipts.results and (effect.get("proof") or {}).get("swarm", {}).get("batch") == batch
+                    ]
+                    if (not receipts.blocked or receipts.blocked["state"] != "swarm_pending" or len(matches) != 1
+                        or not (type(options.get("generation")) is int and options["generation"] > 0)):
+                        raise ValueError("Choose the batch and generation from the inspected pending swarm")
                 recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
                 if receipts.closed is not None:
                     if recorder:
@@ -862,7 +881,7 @@ class REPLSession:
                             await asyncio.to_thread(self._swarm.restore_recorded_scope, scope)
                         if self._swarm.recorded_scope() != scope:
                             raise UnsettledTurn("contract_changed", "The recorded swarm grant changed")
-                    response = await self._drive_recorded_turn(receipts, recorder)
+                    response = await self._drive_recorded_turn(receipts, recorder, swarm_retry=swarm_retry)
             if response:
                 self._record_turn("assistant", response)
                 if self._ui is None:

@@ -1422,6 +1422,7 @@ class ToolDispatcher:
         receipts: CodingReceipts | None = None,
         worker_inbox: WorkerInbox | None = None,
         iteration: int = 0,
+        swarm_retry: tuple[str, dict[str, Any]] | None = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -1886,6 +1887,7 @@ class ToolDispatcher:
                         call,
                         tool_entries,
                         moderation_reason,
+                        swarm_retry=swarm_retry,
                         **round_options,
                     )
                     round_results.append(result)
@@ -2417,6 +2419,7 @@ class ToolDispatcher:
         advertised_names: set[str] | None,
         tools_executed: list,
         pending_approvals: list,
+        swarm_retry: tuple[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         call_id = call["id"]
         key = receipts.call_key(step, call_id)
@@ -2457,8 +2460,9 @@ class ToolDispatcher:
             ):
                 raise UnsettledTurn("outcome_unknown", "Current policy blocks reconciliation")
             if swarm and type(source) is LocalSwarm:
+                options = swarm_retry[1] if swarm_retry and swarm_retry[0] == swarm["batch"] else None
                 result = {"tool_name": call["name"], "call_id": call_id,
-                          **await self._recorded_swarm_call(source, receipts, call, swarm)}
+                          **await self._recorded_swarm_call(source, receipts, call, swarm, retry=options)}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
             else:
@@ -2499,33 +2503,43 @@ class ToolDispatcher:
         pending_approvals.extend(pending)
         return result
 
-    async def _recorded_swarm_call(self, source, receipts, call, effect):
+    async def _recorded_swarm_call(self, source, receipts, call, effect, *, retry=None):
         if (source.recorded_scope() != receipts.opened["swarm_scope"] or source.journal.path != receipts.journal.path
             or str(Path.cwd().resolve()) != receipts.workspace or source.dispatcher.session_id != self._session_id):
             raise UnsettledTurn("contract_changed", "The recorded swarm grant or workspace changed")
 
+        batch = effect["batch"]
+
         async def observe():
             try:
-                admitted, sealed = await asyncio.to_thread(
+                return await asyncio.to_thread(
                     recorded_swarm_result, receipts.journal, receipts.workspace, self._session_id, effect,
                 )
             except (ValueError, OSError, sqlite3.Error) as exc:
                 raise UnsettledTurn("outcome_unknown", "Could not verify the recorded swarm batch") from exc
-            if admitted and sealed is None:
-                raise UnsettledTurn("swarm_pending", f"Review batch {effect['batch']} with wairu swarm status {effect['batch']}")
-            return sealed
 
-        sealed = await observe()
-        if sealed is None:
+        admitted, sealed = await observe()
+        if admitted and sealed is None and retry is not None:
+            outcome = await source.resume(batch, **retry)
+            admitted, sealed = await observe()
+            if sealed is None and (error := outcome.get("error")):
+                raise UnsettledTurn("swarm_pending", error)
+        elif not admitted:
+            if retry is not None:
+                raise UnsettledTurn("outcome_unknown", "The inspected swarm batch is no longer available")
             arguments = call["arguments"]
             if any(name.startswith("_") for name in arguments):
                 return {"success": False, "result": None, "error": "Internal swarm arguments are unavailable to the model"}
             outcome = await _run_tool_invocation(
                 lambda: source.run(**arguments, _parent_effect=effect), call["name"], arguments,
             )
-            sealed = await observe()
-            if sealed is None:
+            admitted, sealed = await observe()
+            if not admitted:
                 return outcome
+        if sealed is None:
+            raise UnsettledTurn(
+                "swarm_pending", f"Inspect with wairu swarm status {batch}. Then use /swarm recover {batch} --generation G.",
+            )
         return {"success": True, "result": sealed}
 
     async def _recorded_peer_call(self, receipts, step, call, source):
