@@ -703,10 +703,25 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
 
     monkeypatch.setattr(council, "inspect_sources", load)
     backend = HeadlessBackend(HeadlessConfig(Size(92, 28)))
-    host = WairuAvui(ReviewSession(), backend)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            assert prompt == "A separate turn"
+            entered.set()
+            await release.wait()
+            self.ui.assistant_message("Response arrived during evidence inspection.")
+
+    host = WairuAvui(Session(), backend)
     mounted = asyncio.create_task(host.run())
     try:
         await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("A separate turn")
+        assert host.composer.submit()
+        await asyncio.wait_for(entered.wait(), 3)
+        active = host.turn
+        await wait_for(lambda: not host.composer.submission_pending)
         host.composer.set_text("/council inspect recorded --allow-source rules.md")
         assert host.composer.submit()
         await wait_for(lambda: "⟦café⟧" in backend.plain_text() and "Allow tea" in backend.plain_text())
@@ -716,7 +731,11 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
         assert view.original.arranged_rect.origin.y == view.proposed.arranged_rect.origin.y
         backend.resize(Size(58, 24))
         await wait_for(lambda: view.panes.axis is Axis.VERTICAL)
-        assert view.selected == 0 and view.original.arranged_rect.origin.y < view.proposed.arranged_rect.origin.y
+        assert view.selected == 0
+        assert view.original.arranged_rect.origin.y < view.proposed.arranged_rect.origin.y
+        release.set()
+        await asyncio.wait_for(active, 3)
+        assert host.evidence is view and view.selected == 0
         assert view.selection.move_cursor(1)
         assert view.selection.activate_cursor()
         await wait_for(lambda: "outside the comparison grants" in backend.plain_text())
@@ -725,7 +744,8 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
         assert view.selection.activate_cursor()
         await wait_for(lambda: host.evidence is None and host.composer.value.startswith("/council review"))
         assert host.composer.value == "/council " + " ".join(args)
-        assert host.turn is None
+        assert host.turn is active
+        assert any("Response arrived" in block.content for block in host.model.blocks)
         assert calls == [("recorded", "HEAD", ["rules.md"], None, [])]
     finally:
         host.app.stop(reason="test complete")

@@ -1837,6 +1837,13 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     memo = cli(base + args)
     assert len(calls) == 5 and memo["facilitation"]["status"] == "published"
     assert memo["rounds"][0]["seats"][0]["source_citations"][0]["start"] == len("é keep the ".encode())
+    evidence = cli([*base, "inspect", memo["council_id"], "--round", "1",
+                    "--allow-source", "guide[1].md", "--json"])
+    [reader] = [r for r in evidence["rows"] if r["seat"] == "reader"]
+    assert reader["quote"]["start"] == len("é keep the ".encode())
+    assert reader["quote"]["text"] == "verifier"
+    assert "unshared rationale" not in json.dumps(evidence)
+    assert evidence["refresh_arguments"] is None and len(calls) == 5
     assert memo["seats"][0]["status"] == "invalid_ballot" and memo["recommendation"] is None
     assert "facilitator_question" in json.loads(next(w for w in responses if "Run the verifier?" in w))
     Path("guide[1].md").write_text("é keep the verifier running\nchanged ending\n")
