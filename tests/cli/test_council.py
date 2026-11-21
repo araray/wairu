@@ -496,3 +496,18 @@ async def test_parent_event_loop_remains_responsive_while_loading_council_inputs
                                         '--option A --option B --seat first=p/a --seat second=q/b')
     assert callbacks == ["brief", "swarm"] and "Recommendation · unresolved" in text
     assert len(provider.calls) == 2 and not provider.closed
+
+def test_reading_or_editing_a_role_preview_cannot_change_the_resolved_preset():
+    from wairu.sessions.council_presets import resolve_preset
+
+    bindings = {"reader": "review/verifier"}
+    section = {"presets": {"team": {"revision": 1, "seats": ["reader=a/one", "peer=b/two"], "roles": bindings}}}
+    preset = resolve_preset(section, "team")
+    preview = preset.snapshot()
+    digest = preview["sha256"]
+    preview["roles"].clear()
+    preset.roles.clear()
+    bindings["reader"] = "review/critic"
+    assert preset.snapshot()["roles"] == {"reader": "review/verifier"}
+    assert preset.snapshot()["sha256"] == digest
+    assert resolve_preset(section, "team").snapshot()["sha256"] != digest

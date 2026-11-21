@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from wairu.sessions.council import CouncilRosterChanged, Seat, parse_seats
 from wairu.sessions.council_roles import seat_roles
@@ -17,14 +17,18 @@ class CouncilPreset:
     seats: tuple[Seat, ...]
     rounds: int
     facilitator: Seat | None
-    roles: dict[str, str] = field(default_factory=dict)
+    role_assignments: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def roles(self) -> dict[str, str]:
+        return dict(self.role_assignments)
 
     def snapshot(self) -> dict:
         contract = {
             "schema": "wairu.council.preset.v1",
             "name": self.name,
             "revision": self.revision,
-            **({"roles": self.roles} if self.roles else {}),
+            **({"roles": self.roles} if self.role_assignments else {}),
             "seats": [f"{s.name}={s.provider}/{s.model}" for s in self.seats],
             "max_rounds": self.rounds,
             "facilitator": f"{self.facilitator.provider}/{self.facilitator.model}"
@@ -90,4 +94,4 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
     if not isinstance(roles, dict) or not all(isinstance(v, str) for v in roles.values()):
         raise ValueError("Preset roles must map voting seat names to qualified Grimoire role IDs")
     selected_roles = seat_roles([f"{key}={value}" for key, value in roles.items()], seats)
-    return CouncilPreset(name, revision, seats, rounds, facilitator, selected_roles)
+    return CouncilPreset(name, revision, seats, rounds, facilitator, tuple(selected_roles.items()))
