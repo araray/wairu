@@ -11,6 +11,7 @@ import pytest
 from tests.integration.test_swarm_continuation_recovery import open_swarm
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_inbox import submit_message
+from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 
 
@@ -142,6 +143,16 @@ async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_
         async with asyncio.timeout(15):
             result = await swarm.resume(batch, members=[1], generation=1, retry_unknown=True)
         assert result["ok"], result
+        if not historic_reader and "observe_tool_results" in inspect.signature(client.chat_with_usage).parameters:
+            [read] = read_receipts(journal, workspace, batch)
+            assert (read["member"], read["generation"], read["source"]) == (1, 1, "notes.txt")
+            assert read["confirmation"] is None
+            # The recovered provider sees a copy of the tool result in a new fork.
+            # Neither that replay nor the sender's peer text is a newly executed read.
+            assert roster()["members"][0]["history"][0]["file_reads"] == {
+                "confirmed": 0, "unconfirmed": 1
+            }
+            assert all("file_reads" not in member for member in roster()["members"])
         confirmed = roster()["members"][0]["messages"]
         assert [m["state"] for m in confirmed] == ["delivered", "delivered"]
         assert confirmed[0]["attempts"] == [

@@ -1847,15 +1847,18 @@ async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_rou
         from wairu.sessions.swarm_reads import read_receipts
 
         rows = read_receipts(default_journal(), str(config.parent), result["batch_id"])
-        assert len(rows) == 4
-        assert all(r["confirmation"] for r in rows), rows
-        assert len({r["request"] for r in rows}) == 4
-        assert {r["call"] for r in rows} == {"repeat-read"}
-        for ordinal, model in enumerate(markers, 1):
-            pages = [r for r in rows if r["member"] == ordinal]
-            assert [r["first_column"] for r in pages] == [0, 8]
-            assert all(r["confirmation"]["model"] == model for r in pages)
-        assert all(marker not in json.dumps(rows, ensure_ascii=False) for marker in markers.values())
+        if "observe_tool_results" not in inspect.signature(client.chat_with_usage).parameters:
+            assert rows == []
+        else:
+            assert len(rows) == 4
+            assert all(r["confirmation"] for r in rows), rows
+            assert len({r["request"] for r in rows}) == 4
+            assert {r["call"] for r in rows} == {"repeat-read"}
+            for ordinal, model in enumerate(markers, 1):
+                pages = [r for r in rows if r["member"] == ordinal]
+                assert [r["first_column"] for r in pages] == [0, 8]
+                assert all(r["confirmation"]["model"] == model for r in pages)
+            assert all(marker not in json.dumps(rows, ensure_ascii=False) for marker in markers.values())
         assert len(calls) == 6
     finally:
         await client.close()
@@ -1867,7 +1870,12 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     import subprocess
     from pathlib import Path
 
-    pytest.importorskip("semantiscan.indexing.passages")
+    from llmcore.api import LLMCore
+
+    passage = pytest.importorskip("semantiscan.indexing.passages").SourcePassage
+    if ("observe_tool_results" not in inspect.signature(LLMCore.chat_with_usage).parameters
+            or not hasattr(passage, "from_display_window")):
+        pytest.skip("requires paired tool-result observations and exact Unicode display windows")
     from wairu.cli.commands.council import council_command
     from wairu.sessions.council_sources import freeze_sources
     from wairu.sessions.swarm_reads import read_receipts
