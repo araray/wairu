@@ -372,7 +372,7 @@ async def deliberate(
                 preview["ballot_instructions"] = system
             if preview["sha256"] != expected_roster:
                 raise CouncilRosterChanged("Preview the roster again. A route, role or price changed.")
-        elif preset or review_between_rounds:
+        elif preset or review_between_rounds or roles:
             pinned = [
                 seat.pin(llm, output_limit) if seat.name in review_seats else seat for seat in seats
             ]

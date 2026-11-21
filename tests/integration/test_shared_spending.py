@@ -2440,3 +2440,14 @@ def test_role_preset_fences_changed_pack_and_recovers_frozen_seat_instructions(p
     denied = CliRunner().invoke(app, run)
     assert denied.exit_code != 0 and "request no tools or effects" in denied.output
     assert len(calls) == 4 and len(cli([*root, "list"])) == 1
+
+    direct = [*root, "run", "--question", "Ship?", "--option", "A", "--option", "B",
+              "--seat", f"reader={KIMI}", "--seat-role", "critic=wairu/council/roles/skeptic",
+              "--budget", budget, "--record"]
+    unavailable = CliRunner().invoke(app, [*direct, "--seat", "critic=absent/model"])
+    assert unavailable.exit_code != 0 and len(calls) == 4
+    assert len(cli([*root, "list"])) == 1
+    assert len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == 4
+    admitted = cli([*direct, "--seat", f"critic={DEEP}"])
+    assert [r["configured_instance"] for r in admitted["seats"]] == ["kimi", "deepseek"]
+    assert set(admitted["voter_roles"]) == {"critic"} and len(calls) == 6
