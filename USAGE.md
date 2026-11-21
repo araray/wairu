@@ -802,7 +802,7 @@ wairu council run --question 'Can we ship the migration?' \
   --cite-index "analyst=$index/migration" --cite-index "verifier=$index/rollback"
 ```
 
-Use one registered generation per indexed council. Include a separate
+Use one registered generation per council. Include a separate
 `--cite-index` for each seat and chunk you want that seat to see. Wairu checks
 the stored UTF-8 text and metadata against the receipt before opening the council.
 Coordinates refer to bytes within each chunk. Git-based grants use their
@@ -822,6 +822,39 @@ wairu council inspect "$council" --recorded --allow-source migration.md
 Use `--recorded` to reopen the originally delivered bytes with current path
 grants, including after the store has disappeared. This view has no refresh
 command. Index receipts describe observations under Semantiscan's API custody.
+
+### Compare Git and indexed evidence in one council
+
+Combine `--cite` or `--cite-read` with `--cite-index` on the same council.
+`--source-ref` selects the Git commit. Each `--cite-index` names a chunk
+from the registered generation. A seat can receive either kind of evidence
+or both. Each source retains its own byte coordinates and revision.
+
+```sh
+wairu council run --question 'Do these migration checks agree?' \
+  --option ship --option defer --max-rounds 2 --review-between-rounds \
+  --seat analyst=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL \
+  --cite 'analyst=migration.md:1-12' --cite 'verifier=rollback.md:1-8' \
+  --cite-index "analyst=$index/migration"
+```
+
+For a mixed council, qualify each comparison grant with `git:` or `index:`.
+You can grant either occurrence of a path independently when its name appears
+in both stores. Use `--against` for Git and `--against-index` for the registered
+successor. Omitting them selects HEAD and the original index registration.
+
+```sh
+wairu council inspect "$council" --against HEAD --against-index "$next_index" \
+  --allow-source git:migration.md --allow-source git:rollback.md \
+  --allow-source index:migration.md
+```
+
+The comparison shows the source kind for every entry. If its bytes changed,
+`--replace ENTRY_ID=FIRST-LAST` selects replacement lines in that entry's
+own Git file or index chunk. **Draft source refresh** pins both resolved
+revisions and preserves the typed grants. Withdraw a grant by omitting it
+from the next accepted comparison. Add `--recorded` and omit the revision
+options to inspect the sealed original after a store has retired.
 
 ### Review the votes affected by a changed source
 

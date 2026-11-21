@@ -2763,3 +2763,188 @@ def test_council_pins_index_chunks_and_recovers_after_selected_generation_disapp
     assert final["seats"][1]["usage"] is None
     assert cli(command) == final and len(calls) == 3
     assert cli(["budget", "show", budget, "--attempts"])["settled"] == 33
+
+
+def test_mixed_council_seals_both_revisions_and_preserves_seat_grants(pinned_routes, monkeypatch):
+    import subprocess
+    from dataclasses import asdict
+    from pathlib import Path
+
+    chromadb = pytest.importorskip("chromadb")
+    pytest.importorskip("semantiscan")
+    from chromadb.config import Settings
+    from semantiscan import ExactIndexChunk, ExactIndexGeneration, index_exact_generation
+    from semantiscan.adapters.standalone import SimpleEmbedder
+
+    from tests.integration.test_council_owner import stopped_command
+    from wairu.sessions.council_index import RegisteredIndex
+    from wairu.sessions import council_sources
+
+    if not hasattr(ExactIndexGeneration, "manifest"):
+        pytest.skip("requires the Semantiscan exact selection build")
+    from semantiscan.adapters import open_local_chroma
+
+    config, calls = pinned_routes
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    Path("decision.md").write_text("vérifié dans Git\n")
+    Path("private.md").write_text("old Git evidence\n")
+    git("add", "decision.md", "private.md")
+    git("commit", "-qm", "old git")
+    old_commit = git("rev-parse", "HEAD")
+    Path("private.md").write_text("new Git evidence\n")
+    git("commit", "-qam", "new git")
+    new_commit = git("rev-parse", "HEAD")
+
+    store_path = config.parent / "vectors"
+    chromadb.PersistentClient(path=str(store_path), settings=Settings(anonymized_telemetry=False))
+    store = open_local_chroma(store_path)
+    base = ["--config", str(config), "council"]
+    receipts = {}
+
+    async def publish(name):
+        generation = ExactIndexGeneration((
+            ExactIndexChunk(
+                "indexed/decision", f"{name} résumé from index\r\n",
+                {"source": "decision.md", "source_revision": name},
+            ),
+            ExactIndexChunk("decoy", "never offered",
+                            {"source": "decoy.md", "source_revision": name}),
+        ))
+        receipt = await index_exact_generation(
+            "mixed-" + name, generation, storage=store, embedder=SimpleEmbedder(dim=8),
+        )
+        receipts[name] = receipt
+        export = Path(name + ".json")
+        export.write_text(json.dumps({"receipt": asdict(receipt), "manifest": generation.manifest}))
+        return cli([*base, "index-register", str(export), "--store", str(store_path)])["index_id"]
+
+    old, new = (asyncio.run(publish(name)) for name in ("old", "new"))
+    budget = create("0.0005")
+    old_index_text = "old résumé from index"
+    new_index_text = "new résumé from index"
+
+    async def respond(payload, default):
+        brief = json.loads(payload["messages"][-1]["content"])
+        entries = brief["source_passages"]
+        assert "never offered" not in json.dumps(brief)
+        for row in entries:
+            assert row["origin"] in {"git", "index"}
+        choice = json.loads(default["content"])
+        if payload["model"] == "kimi-fixture" and "source_index" not in brief:
+            assert [r["origin"] for r in entries] == ["git", "git"]
+            assert brief["source_commit"] == new_commit
+            assert "résumé" not in json.dumps(brief, ensure_ascii=False)
+            choice["citations"] = [{"field": "rationale", "entry_id": entries[0]["entry_id"],
+                                    "quote": "vérifié"}]
+        elif payload["model"] == "kimi-fixture":
+            assert [r["origin"] for r in entries] == ["git", "git", "index"]
+            old_round = brief["source_index"]["id"] == old
+            assert brief["source_commit"] == (old_commit if old_round else new_commit)
+            assert brief["source_index"]["id"] == (old if old_round else new)
+            public, private, indexed = entries
+            git_quote = "old Git evidence" if old_round else "new Git evidence"
+            index_quote = old_index_text if old_round else new_index_text
+            assert (private["text"], indexed["text"]) == (git_quote + "\n", index_quote + "\r\n")
+            choice["rationale"] = f"{git_quote}. {index_quote}."
+            choice["citations"] = [
+                {"field": "rationale", "entry_id": r["entry_id"], "quote": text}
+                for r, text in ((private, git_quote), (indexed, index_quote), (public, "vérifié"))
+            ]
+        else:
+            [public] = entries
+            assert "source_index" not in brief and "résumé" not in json.dumps(brief, ensure_ascii=False)
+            assert public["source"] == "decision.md" and brief["source_commit"] == old_commit
+            choice["citations"] = [{"field": "rationale", "entry_id": public["entry_id"], "quote": "vérifié"}]
+        return {"role": "assistant", "content": json.dumps(choice)}
+
+    calls.scripted_reply = respond
+    command = [*base, "run", "--question", "Proceed?", "--option", "A", "--option", "B",
+               "--seat", f"analyst={KIMI}", "--seat", f"verifier={DEEP}", "--budget", budget,
+               "--review-between-rounds", "--max-rounds", "3",
+               "--source-ref", old_commit, "--cite", "analyst=decision.md:1-1",
+               "--cite", "analyst=private.md:1-1", "--cite", "verifier=decision.md:1-1"]
+    denied = CliRunner().invoke(app, [*command, "--cite-index", f"analyst={old}/missing"])
+    assert denied.exit_code != 0 and len(calls) == 0 and cli([*base, "list"]) == []
+    assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+    first = cli([*command, "--cite-index", f"analyst={old}/indexed/decision"])
+    identifier = first["council_id"]
+    assert first["seats"][0]["source_delivery"]["index"]["id"] == old
+    assert first["seats"][0]["source_delivery"]["commit"] == old_commit
+    assert "index" not in first["seats"][1]["source_delivery"]
+    query = [*base, "inspect", identifier, "--json", "--against", new_commit, "--against-index", new]
+    rejected = CliRunner().invoke(app, [*query, "--allow-source", "decision.md"])
+    assert rejected.exit_code != 0 and "git:PATH or index:PATH" in rejected.output
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("ungranted backend was read")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(RegisteredIndex, "read", forbidden)
+        git_only = cli([*query, "--allow-source", "git:decision.md"])
+        assert git_only["compared_index"] is None
+        hidden = [r for r in git_only["rows"] if r["origin"] == "index"]
+        assert len(hidden) == 1 and hidden[0]["entry_status"] == "withdrawn"
+        assert not {"statement", "quote", "original", "proposed"} & hidden[0].keys()
+        assert all("statement" not in r for r in git_only["rows"] if r["seat"] == "analyst")
+    with monkeypatch.context() as scope:
+        scope.setattr(council_sources, "_blob", forbidden)
+        indexed_only = cli([*query, "--allow-source", "index:decision.md"])
+        assert indexed_only["compared_commit"] is None
+        assert [row["entry_status"] for row in indexed_only["rows"] if row["origin"] == "git"] == [
+            "withdrawn", "withdrawn", "withdrawn"
+        ]
+
+    grants = ["--allow-source", "git:decision.md", "--allow-source", "git:private.md",
+              "--allow-source", "index:decision.md"]
+    differences = cli([*query, *grants])
+    changed = [r for r in differences["rows"] if r["entry_status"] == "changed"]
+    assert {r["origin"] for r in changed} == {"git", "index"}
+    index_entry = next(row for row in changed if row["origin"] == "index")
+    invalid = CliRunner().invoke(app, [*query, "--allow-source", "git:decision.md", "--replace",
+                                       index_entry["entry_id"] + "=1-1"])
+    assert invalid.exit_code != 0 and "Replacement requires" in invalid.output
+    replacements = [part for row in changed for part in ("--replace", row["entry_id"] + "=1-1")]
+    preview = cli([*query, *grants, *replacements])
+    args = preview["refresh_arguments"]
+    assert args[args.index("--against") + 1] == new_commit
+    assert args[args.index("--against-index") + 1] == new
+    assert preview["review_seats"] == ["analyst"] and len(calls) == 2
+    wrong = list(args)
+    wrong[wrong.index("--against-index") + 1] = old
+    denied = CliRunner().invoke(app, [*base, *wrong])
+    assert denied.exit_code != 0 and "Source comparison changed" in denied.output and len(calls) == 2
+
+    with stopped_command(config.parent, [*base, *args], "owner.decided"):
+        assert len(calls) == 2
+    asyncio.run(store.delete_collection(receipts["new"].collection))
+    Path("private.md").write_text("newer unapproved Git text\n")
+    git("commit", "-qam", "move HEAD")
+    memo = cli([*base, "resume", identifier])
+    assert memo["source_commit"] == new_commit and memo["source_index"]["id"] == new
+    assert memo["seats"][1]["carried_from"]["round"] == 1
+    assert memo["seats"][1]["usage"] is None and len(calls) == 3
+    assert cli([*base, *args]) == memo and len(calls) == 3
+    archived = cli([*base, "inspect", identifier, "--recorded", "--json", *grants])
+    assert archived["mixed_sources"] and archived["original_commit"] == new_commit
+    assert archived["original_index"]["id"] == new and archived["refresh_arguments"] is None
+    assert any(row.get("quote", {}).get("text") == new_index_text for row in archived["rows"])
+    assert "unapproved Git text" not in json.dumps(archived) and len(calls) == 3
+    assert cli(["budget", "show", budget, "--attempts"])["settled"] == 33
+    # Withdraw the retired index after resuming. The remaining Git grant
+    # uses its own commit even though the whole mixed packet keeps its schema.
+    git_grants = grants[:4]
+    withdrawal = cli([*base, "inspect", identifier, "--against", new_commit, "--json", *git_grants])
+    assert withdrawal["mixed_sources"] and withdrawal["compared_index"] is None
+    assert withdrawal["review_seats"] == ["analyst"] and len(calls) == 3
+    final = cli([*base, *withdrawal["refresh_arguments"]])
+    assert final["seats"][1]["carried_from"]["round"] == 2
+    assert "index" not in final["seats"][0]["source_delivery"]
+    assert len(final["rounds"]) == 3 and len(calls) == 4
+    assert cli(["budget", "show", budget, "--attempts"])["settled"] == 44

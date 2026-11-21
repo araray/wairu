@@ -13,6 +13,15 @@ from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_reads import read_receipts
 
+GIT_SCHEMA = "wairu.council.git-passages.v1"
+INDEX_SCHEMA = "wairu.council.index-passages.v1"
+MIXED_SCHEMA = "wairu.council.mixed-passages.v1"
+
+
+def source_origin(row: dict) -> str:
+    return "index" if "chunk_id" in row else "git"
+
+
 # Hooks and wrappers can export these for a different worktree or object store.
 # Discover the repository from the actual workspace, including linked worktrees.
 _REPO_ENV = frozenset(
@@ -260,9 +269,26 @@ def freeze_index_sources(specs: list[str], seats: list[str]) -> dict:
     return _packet(None, list(entries), entries, grants, index=index.provenance())
 
 
-def _packet(commit, order, entries, seats, origins=None, *, index=None):
+def freeze_evidence(cite, cite_read, cite_index, seats, source_ref):
+    """Resolve both sources before any provider or council admission."""
+    git = freeze_sources(cite or [], seats, source_ref, cite_read) if cite or cite_read else None
+    indexed = freeze_index_sources(cite_index, seats) if cite_index else None
+    if git is None:
+        return indexed
+    if indexed is None:
+        return git
+    if git["entries"].keys() & indexed["entries"].keys():
+        raise ValueError("Git and indexed passages have colliding identifiers")
+    entries = {k: {**v, "origin": source_origin(v)}
+               for packet in (git, indexed) for k, v in packet["entries"].items()}
+    seat_entries = {seat: [*git["seats"][seat], *indexed["seats"][seat]] for seat in seats}
+    return _packet(git["commit"], [*git["order"], *indexed["order"]], entries, seat_entries,
+                   git.get("worker_reads"), index=indexed["index"], schema=MIXED_SCHEMA)
+
+
+def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None):
     body = {
-        "schema": "wairu.council.index-passages.v1" if index else "wairu.council.git-passages.v1",
+        "schema": schema or (INDEX_SCHEMA if index else GIT_SCHEMA),
         "commit": commit,
         "order": order,
         "entries": entries,
@@ -285,12 +311,30 @@ def packet_at(events, through):
         ):
             packet = event["body"]["applied_sources"]["packet"]
             break
-    if packet is not None and events[0]["body"].get("version") == 7:
-        body = {key: value for key, value in packet.items() if key != "sha256"}
-        if (body.get("schema") != "wairu.council.index-passages.v1"
-                or not body.get("index") or contract_digest(body) != packet.get("sha256")):
-            raise ValueError("Recorded indexed source packet differs from the admitted receipt")
+    version = events[0]["body"].get("version")
+    expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA}.get(version)
+    if expected or (packet and packet.get("schema") in {INDEX_SCHEMA, MIXED_SCHEMA}):
+        body = {key: value for key, value in (packet or {}).items() if key != "sha256"}
+        schema = body.get("schema")
+        if (schema not in {INDEX_SCHEMA, MIXED_SCHEMA}
+                or (expected and schema != expected)
+                or not body.get("index")
+                or contract_digest(body) != (packet or {}).get("sha256")):
+            raise ValueError("Recorded source packet differs from the admitted receipt")
+        if schema == MIXED_SCHEMA and any(
+            row.get("origin") != source_origin(row) for row in packet["entries"].values()
+        ):
+            raise ValueError("Recorded mixed passage has an invalid source origin")
     return packet
+
+
+def granted_references(packet, passages):
+    """Expose each revision only to recipients with a grant from that origin."""
+    origins = {source_origin(row) for row in passages}
+    return {
+        **({"index": packet["index"]} if "index" in origins else {}),
+        **({"commit": packet["commit"]} if packet["schema"] == MIXED_SCHEMA and "git" in origins else {}),
+    }
 
 
 def scoped_material(material: dict, packet: dict, allowed: list[str]) -> dict:
@@ -304,9 +348,9 @@ def scoped_material(material: dict, packet: dict, allowed: list[str]) -> dict:
             else {"seat": row["seat"], "status": "withheld", "ballot": None}
             for row in previous
         ]
-    scoped["source_passages"] = [packet["entries"][key] for key in allowed]
-    if allowed and packet.get("index"):
-        scoped["source_index"] = packet["index"]
+    passages = [packet["entries"][key] for key in allowed]
+    scoped["source_passages"] = passages
+    scoped.update({f"source_{key}": value for key, value in granted_references(packet, passages).items()})
     return scoped
 
 
@@ -357,10 +401,13 @@ def compare_sources(
     number: int | None,
     replace: list[str] | None = None,
     show_passages: bool = False,
+    *,
+    against_index: str | None = None,
 ) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
     report, successor = prepare_comparison(
-        council_id, events, against, allow_source, number, replace or []
+        council_id, events, against, allow_source, number, replace or [],
+        against_index=against_index,
     )
     if show_passages:
         original = packet_at(events, report["seal_seq"])
@@ -388,23 +435,29 @@ def refresh_arguments(report, allow_source, replace):
         "--revision", str(report["brief_revision"]),
         "--comparison", report["comparison_sha256"],
     ]
-    if index := report.get("compared_index"):
-        arguments.extend(("--against", "index:" + index["id"]))
-    elif commit := report["compared_commit"]:
+    if commit := report["compared_commit"]:
         arguments.extend(("--against", commit))
+    if index := report.get("compared_index"):
+        if report.get("mixed_sources"):
+            arguments.extend(("--against-index", index["id"]))
+        else:
+            arguments.extend(("--against", "index:" + index["id"]))
     for flag, values in (("--allow-source", allow_source), ("--replace", replace)):
         for value in values:
             arguments.extend((flag, value))
     return arguments
 
 
-def inspect_sources(council_id, against, allow_source, number, replace, *, recorded_only=False):
+def inspect_sources(
+    council_id, against, allow_source, number, replace, *, recorded_only=False, against_index=None,
+):
     """Project one sealed round, preserving the comparison's disclosure and approval scope."""
     from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
     report, successor = prepare_comparison(
         council_id, events, against, allow_source, number, replace, recorded_only=recorded_only,
+        against_index=against_index,
     )
     packet = packet_at(events, report["seal_seq"])
     passages = _visible_passages(report, packet, successor["packet"])
@@ -460,6 +513,7 @@ def inspect_sources(council_id, against, allow_source, number, replace, *, recor
         **({key: report[key] for key in ("original_index", "compared_index")}
            if "original_index" in report else {}),
         **({"recorded_only": True} if recorded_only else {}),
+        **({"mixed_sources": True} if report.get("mixed_sources") else {}),
         "rows": rows,
         "refresh_arguments": refresh,
     }
@@ -474,6 +528,8 @@ def _evidence_row(seat, record, role, entry, passages):
         "entry_id": key,
         "entry_status": entry["status"],
     }
+    if "origin" in entry:
+        row["origin"] = entry["origin"]
     if role:
         row["role"] = {k: role[k] for k in ("id", "name", "version", "layer", "sha256")}
     if carried := record.get("carried_from"):
@@ -489,6 +545,24 @@ def _evidence_row(seat, record, role, entry, passages):
     return row
 
 
+def _comparison_grants(packet, selectors):
+    available = {(source_origin(row), row["source"]) for row in packet["entries"].values()}
+    mixed = packet["schema"] == MIXED_SCHEMA
+    grants = set()
+    for selector in selectors:
+        if mixed:
+            origin, separator, path = selector.partition(":")
+            if not separator or origin not in {"git", "index"}:
+                raise ValueError("Mixed evidence requires --allow-source git:PATH or index:PATH")
+            scope = (origin, path)
+        else:
+            scope = ("index" if packet.get("index") else "git", selector)
+        if scope not in available:
+            raise ValueError("A comparison grant names a source outside the recorded packet")
+        grants.add(scope)
+    return grants
+
+
 def _replacements(selectors, packet, grants):
     replacements = {}
     for selector in selectors:
@@ -499,7 +573,7 @@ def _replacements(selectors, packet, grants):
         if (
             key in replacements
             or key not in packet["entries"]
-            or packet["entries"][key]["source"] not in grants
+            or (source_origin(packet["entries"][key]), packet["entries"][key]["source"]) not in grants
         ):
             raise ValueError("Replacement requires a unique entry and a current source grant")
         replacements[key] = (int(first), int(last))
@@ -546,24 +620,16 @@ def _sealed_ballots(events, number, seal_seq):
     }
 
 
-def _compare_index(against, packet, grants):
+def _compare_index(identifier, packet, grants):
     from wairu.sessions.council_index import RegisteredIndex
 
-    if against == "HEAD":
-        identifier = packet["index"]["id"]
-    elif against.startswith("index:"):
-        identifier = against.removeprefix("index:")
-    else:
-        raise ValueError("Use --against index:INDEX_ID for indexed evidence")
-    if not grants:
-        return None, {}, None
     index = RegisteredIndex(identifier)
     # Require the same source path for a stable chunk ID. Changed or withdrawn
     # sources must never cause an unrelated document to be read from storage.
     candidates = {}
     for row in packet["entries"].values():
-        name, key = row["source"], row["chunk_id"]
-        if name in grants and key in index.entries:
+        name, key = row["source"], row.get("chunk_id")
+        if key is not None and ("index", name) in grants and key in index.entries:
             source, revision = index.source(key)
             if name == source:
                 candidates[key] = revision
@@ -575,7 +641,30 @@ def _compare_index(against, packet, grants):
     return index.provenance(), contents, selected.digest
 
 
-def prepare_comparison(council_id, events, against, allow_source, number, replace, *, recorded_only=False):
+def _comparison_index_id(packet, against, against_index):
+    if against_index is not None and not re.fullmatch(r"[a-f0-9]{64}", against_index):
+        raise ValueError("--against-index requires a registered index ID")
+    if packet["schema"] == MIXED_SCHEMA:
+        if against.startswith("index:"):
+            raise ValueError("Use --against for Git and --against-index INDEX_ID for mixed evidence")
+        return against_index or packet["index"]["id"]
+    if packet.get("index"):
+        if against_index and against != "HEAD":
+            raise ValueError("Choose --against index:INDEX_ID or --against-index INDEX_ID")
+        if against == "HEAD":
+            return against_index or packet["index"]["id"]
+        if against.startswith("index:"):
+            return against.removeprefix("index:")
+        raise ValueError("Use --against index:INDEX_ID for indexed evidence")
+    if against_index is not None:
+        raise ValueError("This council has no registered index to compare")
+    return None
+
+
+def prepare_comparison(
+    council_id, events, against, allow_source, number, replace, *, recorded_only=False,
+    against_index=None,
+):
     """Freeze the successor from exactly the source bytes inspected in the comparison."""
     seals = [
         e
@@ -590,17 +679,19 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
     if not packet:
         raise ValueError("This council has no recorded source passages")
     results = _sealed_ballots(events, number, seal["seq"])
-    grants = set(allow_source)
-    if grants.difference(row["source"] for row in packet["entries"].values()):
-        raise ValueError("A comparison grant names a source outside the recorded packet")
-    if recorded_only and (against != "HEAD" or replace):
-        raise ValueError("--recorded cannot be combined with --against or --replace")
+    grants = _comparison_grants(packet, allow_source)
+    if recorded_only and (against != "HEAD" or against_index is not None or replace):
+        raise ValueError("--recorded cannot be combined with --against, --against-index or --replace")
     replacements = _replacements(replace, packet, grants)
-    is_index = "index" in packet
+    mixed = packet["schema"] == MIXED_SCHEMA
+    index_id = _comparison_index_id(packet, against, against_index)
     current_index, indexed, selection_id = (None, {}, None)
-    if is_index and not recorded_only:
-        current_index, indexed, selection_id = _compare_index(against, packet, grants)
-    commit = _commit(against) if grants and not is_index and not recorded_only else None
+    commit = None
+    if not recorded_only:
+        if any(origin == "git" for origin, _ in grants):
+            commit = _commit(against)
+        if any(origin == "index" for origin, _ in grants):
+            current_index, indexed, selection_id = _compare_index(index_id, packet, grants)
     span_type = passage_type()
     comparisons = {}
     successor_entries, mapping = {}, {}
@@ -616,9 +707,11 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
     for (source, chunk), rows in by_source.items():
         content = revision = None
         unsupported = False
-        if is_index:
+        origin = "index" if chunk is not None else "git"
+        granted = (origin, source) in grants
+        if chunk is not None:
             content, revision = indexed.get(chunk, (None, None))
-        elif source in grants and not recorded_only:
+        elif granted and not recorded_only:
             try:
                 content, revision = _blob(commit, source)
             except UnsupportedSource:
@@ -626,16 +719,18 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
         for key, row in rows:
             span = _restore(row)
             if recorded_only:
-                comparisons[key] = {"status": "recorded" if source in grants else "withdrawn"}
+                comparisons[key] = {"status": "recorded" if granted else "withdrawn"}
             elif unsupported:
                 comparisons[key] = {"status": "unverifiable"}
             else:
                 comparisons[key] = span.compare(
-                    granted=source in grants, current=content, revision=revision
+                    granted=granted, current=content, revision=revision
                 )
             item = comparisons[key]
             item["entry_id"] = key
-            if source in grants:
+            if mixed:
+                item["origin"] = origin
+            if granted:
                 item["source"] = source
             successor = None
             if key in replacements:
@@ -648,10 +743,12 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
             elif item["status"] in {"unchanged", "reanchored"}:
                 successor = span_type(source, revision, item["start"], item["end"], span.text)
             if successor:
-                entry = (_indexed_entry(successor, chunk, selection_id) if is_index else {
+                entry = (_indexed_entry(successor, chunk, selection_id) if chunk is not None else {
                     **asdict(successor), "entry_id": successor.entry_id,
                     "content_sha256": successor.content_sha256,
                 })
+                if mixed:
+                    entry["origin"] = origin
                 next_id = entry["entry_id"]
                 if next_id not in successor_entries:
                     successor_bytes += successor.end - successor.start
@@ -668,7 +765,7 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
                     }
                 else:
                     check = _inspect_claim(
-                        span, claim, content, revision, source in grants, unsupported, successor
+                        span, claim, content, revision, granted, unsupported, successor
                     )
                 claim_checks[seat].append(check)
     seats = []
@@ -697,7 +794,8 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
         "packet_sha256": packet["sha256"],
         "original_commit": packet["commit"],
         "compared_commit": commit,
-        **({"original_index": packet["index"], "compared_index": current_index} if is_index else {}),
+        **({"original_index": packet["index"], "compared_index": current_index} if index_id is not None else {}),
+        **({"mixed_sources": True} if mixed else {}),
         "entries": [comparisons[key] for key in packet["order"]],
         "seats": seats,
         "review_seats": [seat["seat"] for seat in seats if seat["needs_review"]],
@@ -722,7 +820,7 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
                 origins.setdefault(seat, {}).setdefault(mapping[key], []).extend(reads)
     return report, {
         "packet": _packet(commit, order, successor_entries, seat_entries, origins,
-                          index=(current_index or packet["index"]) if is_index else None),
+                          index=current_index or packet.get("index"), schema=packet["schema"]),
         "mapping": mapping,
         "removed": removed,
         "review_seats": report["review_seats"],

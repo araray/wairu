@@ -6,6 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
+from wairu.sessions.council_sources import packet_at
 from wairu.sessions.journal import JournalWriter, contract_digest
 
 
@@ -19,6 +20,7 @@ def owner_decision(
     *,
     comparison: str | None = None,
     against: str | None = None,
+    against_index: str | None = None,
     allow_source: list[str] | None = None,
     replace: list[str] | None = None,
 ) -> dict:
@@ -43,7 +45,9 @@ def owner_decision(
             allowed_sources=sorted(set(allow_source or [])),
             replacements=sorted(replace or []),
         )
-    elif comparison is not None or against is not None or allow_source or replace:
+        if against_index is not None:
+            intent["against_index"] = against_index
+    elif comparison is not None or against is not None or against_index is not None or allow_source or replace:
         raise ValueError("Source comparison options belong to a refresh")
     if operation is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", operation):
         raise ValueError(
@@ -52,7 +56,7 @@ def owner_decision(
     return {**intent, "operation": operation if operation is not None else contract_digest(intent)}
 
 
-OWNER_VERSIONS = frozenset({3, 4, 5, 6, 7})
+OWNER_VERSIONS = frozenset({3, 4, 5, 6, 7, 8})
 
 
 @dataclass
@@ -67,10 +71,8 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
-        if self.opened["version"] == 7:
-            packet = self.opened.get("source_packet") or {}
-            if packet.get("schema") != "wairu.council.index-passages.v1" or not packet.get("index"):
-                raise ValueError("Recorded indexed council has no generation receipt")
+        if self.opened["version"] in {7, 8}:
+            packet_at(self.events, self.events[0]["seq"])
         if self.opened["version"] == 6 or self.opened.get("voter_roles"):
             roles = self.opened.get("voter_roles")
             base = self.opened.get("voter_system")

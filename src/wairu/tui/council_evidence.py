@@ -65,7 +65,9 @@ class CouncilEvidence:
         self.close = close
         self.draft = draft
         title = f"Council evidence · round {snapshot['round']} · seal {snapshot['seal_seq']}"
-        if snapshot.get("original_index"):
+        if snapshot.get("mixed_sources"):
+            title += " · Git and index"
+        elif snapshot.get("original_index"):
             title += " · indexed source"
         self.title = Label(title)
         self.selection = _ClaimList(self.select)
@@ -94,7 +96,9 @@ class CouncilEvidence:
         for index, row in enumerate(self.rows):
             field = _FIELDS.get(row.get("field"), "Passage")
             outcome = row.get("claim_status", row["entry_status"])
-            items.append({"id": index, "label": _display(f"{row['seat']} · {field} · {outcome}")})
+            origin = {"git": "Git", "index": "Index"}.get(row.get("origin"))
+            label = " · ".join(part for part in (row["seat"], origin, field, outcome) if part)
+            items.append({"id": index, "label": _display(label)})
         if draft and snapshot["refresh_arguments"]:
             self.actions.append(
                 ("Draft source refresh", lambda: draft(snapshot["refresh_arguments"]))
@@ -156,7 +160,8 @@ class CouncilEvidence:
                 details.append(f"Index chunk {original['chunk_id']}")
                 details.append(f"Verified selection {original['selection_sha256']}")
         details.append(f"Entry {row['entry_id']}")
-        if index := self.snapshot.get("original_index"):
+        if self.snapshot.get("original_index") and row.get("origin") != "git":
+            index = self.snapshot["original_index"]
             details.append(f"Original index {index['id']} · {index['seal_scope']}")
             if successor := self.snapshot.get("compared_index"):
                 details.append(f"Compared index {successor['id']} · {successor['seal_scope']}")

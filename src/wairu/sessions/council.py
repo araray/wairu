@@ -15,7 +15,9 @@ from typing import Any
 
 from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
-from wairu.sessions.council_sources import bind_citations, passage_type, scoped_material
+from wairu.sessions.council_sources import (
+    MIXED_SCHEMA, bind_citations, granted_references, passage_type, scoped_material,
+)
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.trace import TraceRecorder
@@ -492,7 +494,7 @@ async def deliberate(
         if roles:
             review_version = 6
         if source_packet and source_packet.get("index"):
-            review_version = 7
+            review_version = 8 if source_packet["schema"] == MIXED_SCHEMA else 7
         await publish(
             "open",
             "council.opened",
@@ -593,8 +595,10 @@ async def deliberate(
                     "packet_sha256": source_packet["sha256"],
                     "brief_sha256": brief_digest,
                 }
-                if "response" in reply and source_packet.get("index"):
-                    record["source_delivery"]["index"] = source_packet["index"]
+                if "response" in reply:
+                    record["source_delivery"].update(
+                        granted_references(source_packet, admitted.values())
+                    )
                 reads = source_packet.get("worker_reads", {}).get(seat.name)
                 if reads and "response" in reply:
                     record["source_delivery"]["worker_reads"] = reads

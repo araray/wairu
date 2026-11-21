@@ -697,7 +697,8 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
                 "original_commit": "abcd", "compared_commit": "1234", "comparison_sha256": "digest"}
     calls = []
 
-    def load(council_id, against, allow_source, number, replace, *, recorded_only):
+    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index):
+        assert against_index is None
         calls.append((council_id, against, allow_source, number, replace, recorded_only))
         return snapshot
 

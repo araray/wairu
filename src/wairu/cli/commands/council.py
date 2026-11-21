@@ -21,8 +21,7 @@ from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview, owner_d
 from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog, seat_roles, voter_roles
 from wairu.sessions.council_sources import (
     compare_sources,
-    freeze_index_sources,
-    freeze_sources,
+    freeze_evidence,
     inspect_sources,
     packet_at,
     prepare_comparison,
@@ -227,8 +226,6 @@ async def consult_options(
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
-    if cite_index and (cite or cite_read or source_ref is not None):
-        raise ValueError("Choose indexed passages or Git passages for one council")
     if source_ref is not None and not (cite or cite_read):
         raise ValueError("--source-ref requires --cite or --cite-read")
     if preview_only:
@@ -251,14 +248,11 @@ async def consult_options(
                 await client.close()
         return {"roster_preview": result, "question": brief, "options": options}
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
-    source_packet = None
-    seat_names = [s.name for s in seats]
-    if cite_index:
-        source_packet = await asyncio.to_thread(freeze_index_sources, cite_index, seat_names)
-    elif cite or cite_read:
-        source_packet = await asyncio.to_thread(
-            freeze_sources, cite or [], seat_names, source_ref or "HEAD", cite_read
-        )
+    source_packet = (
+        await asyncio.to_thread(
+            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD"
+        ) if cite or cite_read or cite_index else None
+    )
     parent = (
         review_owner(session)
         if review_between_rounds
@@ -365,6 +359,7 @@ async def review_options(
     retry_unknown_at: int | None = None,
     comparison: str | None = None,
     against: str | None = None,
+    against_index: str | None = None,
     allow_source: list[str] | None = None,
     replace: list[str] | None = None,
     session=None,
@@ -379,6 +374,7 @@ async def review_options(
         reason,
         comparison=comparison,
         against=against,
+        against_index=against_index,
         allow_source=allow_source,
         replace=replace,
     )
@@ -470,6 +466,7 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                         intent["allowed_sources"],
                         last["round"],
                         intent["replacements"],
+                        against_index=intent.get("against_index"),
                     )
                     if preview["comparison_sha256"] != intent["comparison"]:
                         raise ValueError(
@@ -568,6 +565,9 @@ def review(
     against: str | None = typer.Option(
         None, "--against", help="Git revision used in the source comparison."
     ),
+    against_index: str | None = typer.Option(
+        None, "--against-index", help="Workspace registration for the compared index generation."
+    ),
     allow_source: list[str] = typer.Option(
         [], "--allow-source", help="Allow this recorded source in the refreshed round."
     ),
@@ -606,8 +606,11 @@ def index_register(
 def sources(
     council_id: str,
     against: str = typer.Option("HEAD", "--against", help="Git ref or index:INDEX_ID."),
+    against_index: str | None = typer.Option(
+        None, "--against-index", help="Workspace registration for the compared index generation."
+    ),
     allow_source: list[str] = typer.Option(
-        [], "--allow-source", help="Allow comparison of this recorded path. Repeat per path."
+        [], "--allow-source", help="Grant a recorded path. Use git:PATH or index:PATH in a mixed council."
     ),
     replace: list[str] = typer.Option(
         [], "--replace", help="Preview ENTRY_ID=FIRST-LAST as a replacement from that source."
@@ -621,9 +624,12 @@ def sources(
         help="Include original and proposed text for readable, granted paths.",
     ),
 ) -> None:
-    """Compare recorded passages with a Git commit or a registered index generation."""
+    """Compare recorded passages with a Git commit, a registered index generation, or both."""
     try:
-        report = compare_sources(council_id, against, allow_source, number, replace, show_passages)
+        report = compare_sources(
+            council_id, against, allow_source, number, replace, show_passages,
+            against_index=against_index,
+        )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=show_passages, indent=2))
@@ -633,7 +639,10 @@ def sources(
 def inspect_evidence(
     council_id: str,
     against: str = typer.Option("HEAD", "--against", help="Git ref or index:INDEX_ID."),
-    allow_source: list[str] = typer.Option([], "--allow-source", help="Grant each recorded path to compare."),
+    against_index: str | None = typer.Option(
+        None, "--against-index", help="Workspace registration for the compared index generation."
+    ),
+    allow_source: list[str] = typer.Option([], "--allow-source", help="Grant a recorded path. Use git:PATH or index:PATH in a mixed council."),
     replace: list[str] = typer.Option([], "--replace", help="Set proposed lines with ENTRY_ID=FIRST-LAST."),
     number: int | None = typer.Option(None, "--round", min=1),
     json_output: bool = typer.Option(False, "--json", help="Print the same read-only evidence as JSON."),
@@ -641,7 +650,10 @@ def inspect_evidence(
 ) -> None:
     """Open the sealed round's claim and source comparison in AVUI."""
     try:
-        snapshot = inspect_sources(council_id, against, allow_source, number, replace, recorded_only=recorded_only)
+        snapshot = inspect_sources(
+            council_id, against, allow_source, number, replace, recorded_only=recorded_only,
+            against_index=against_index,
+        )
         if json_output:
             typer.echo(json.dumps(snapshot, ensure_ascii=True, indent=2))
             return
@@ -957,6 +969,8 @@ async def council_command(session: REPLSession, args: str) -> str:
                 )
                 path = entry.get("source", "Withheld source")
                 label = path if path.isprintable() else json.dumps(path, ensure_ascii=True)
+                if origin := entry.get("origin"):
+                    label = f"{origin}:{label}"
                 lines.append(f"{label} · {entry['status']}{location}")
                 lines.append(f"  Entry · {entry['entry_id']}")
                 if "passages" in report and entry["entry_id"] in report["passages"]:
