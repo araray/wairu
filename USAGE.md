@@ -439,6 +439,12 @@ supply source evidence for a council. Stopping one swarm member during a read
 lets its siblings continue. Its scanner closes the file after any read already
 in progress returns.
 
+For a quick preview, `read_file` returns plain text and the byte size of the
+file it opened. With a nonnegative character limit it stops after the prefix
+and a one-character truncation check. A revision-bound read is the tool to use
+for an edit or a council citation. The council accepts committed regular UTF-8
+text files up to 8 MiB and applies a separate 64 KiB passage budget.
+
 A coding turn or steered reviewer interrupted before column continuations
 were introduced can resume with its original three-argument reader. Wairu
 checks the complete saved contract and uses that reader for the recovered

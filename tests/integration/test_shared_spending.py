@@ -1895,9 +1895,15 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         # The first copy is outside the granted window. The UTF-8 row separator in
         # the ignored line straddles two 64 KiB reads in the production reader.
         header = (marker + "\n").encode()
-        prefix = header + b"x" * (2 * 65536 - 1 - len(header)) + "\u2028é|".encode()
+        at_blob_cap = coding_loop and model == "kimi-fixture"
+        boundary = (8 * 1024 * 1024 - 65536) if at_blob_cap else 2 * 65536
+        prefix = header + b"x" * (boundary - 1 - len(header)) + "\u2028é|".encode()
         starts[model] = len(prefix)
-        Path(model).write_bytes(prefix + (marker + "\r\nend\nexcluded").encode())
+        content = prefix + (marker + "\r\nend\nexcluded").encode()
+        if at_blob_cap:
+            # Qualify a private selection near EOF in the largest admitted Git blob.
+            content = content.ljust(8 * 1024 * 1024, b"x")
+        Path(model).write_bytes(content)
     git("add", "--", *markers)
     git("commit", "-qm", "worker inputs")
     original = git("rev-parse", "HEAD")
