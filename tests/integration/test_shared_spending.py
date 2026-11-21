@@ -6,6 +6,7 @@ import inspect
 import json
 import socket
 import time
+from contextlib import aclosing
 from types import SimpleNamespace
 
 import pytest
@@ -69,6 +70,26 @@ def routes(tmp_path, monkeypatch, request):
             await release.wait()
         message = {"role": "assistant", "content": "Checked. GOAL_COMPLETE"}
         usage = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+        if payload.get("stream") and text in {"hold stream", "settle stream", "deny stream"}:
+            response = response_types[type(request)]
+            byte_stream = byte_stream_types[type(request)]
+            header = {"object": "chat.completion.chunk", "model": model, "id": model, "created": 1}
+            chunks = [
+                {**header, "choices": [{"index": 0, "delta": {"content": "Checked."}}]},
+                {**header, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {**header, "choices": [], "usage": usage},
+            ]
+
+            class Body(byte_stream):
+                async def __aiter__(self):
+                    for index, chunk in enumerate(chunks):
+                        if index == 1 and text == "hold stream":
+                            calls.waiting_for_operator.set()
+                            await asyncio.Future()
+                        yield f"data: {json.dumps(chunk)}\n\n".encode()
+                    yield b"data: [DONE]\n\n"
+
+            return response(200, stream=Body(), headers={"Content-Type": "text/event-stream"})
         if (
             text.endswith("pressure-first")
             and sum(p.get("messages", [{}])[-1].get("content") == text for _, p in calls) == 1
@@ -152,11 +173,13 @@ def routes(tmp_path, monkeypatch, request):
         )
 
     response_types = {httpx.Request: httpx.Response}
+    byte_stream_types = {httpx.Request: httpx.AsyncByteStream}
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
     if importlib.util.find_spec("httpx2") is not None:
         import httpx2
 
         response_types[httpx2.Request] = httpx2.Response
+        byte_stream_types[httpx2.Request] = httpx2.AsyncByteStream
         monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", transport)
 
     def offline(*args, **kwargs):
@@ -352,6 +375,53 @@ def test_one_reservation_per_paid_http_attempt(routes, message):
     assert [r["state"] for r in records] == (
         ["unknown", "settled"] if message == "negotiate" else ["unknown"]
     )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_guarded_streams_use_the_wairu_budget_ledger(routes):
+    from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.routing.reservations import SpendError
+
+    from wairu.sessions.spending import BudgetLedger
+
+    if not getattr(KimiProvider, "supports_guarded_chat_stream", False):
+        pytest.skip("requires llmcore guarded native text streams")
+    config, calls = routes
+    ledger = BudgetLedger(default_journal(), str(config.parent))
+    budget = ledger.create(2 * 8217, 25)
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+
+    async def stream(provider, prompt):
+        return await client.chat(
+            prompt, stream=True, target=f"{provider}:{provider}-fixture", session_id=prompt,
+            enable_rag=False, spend_guard=ledger.bind(budget, prompt),
+        )
+
+    try:
+        async with aclosing(await stream("kimi", "hold stream")) as first:
+            assert await anext(first) == "Checked."
+            pending = asyncio.create_task(anext(first))
+            try:
+                await asyncio.wait_for(calls.waiting_for_operator.wait(), 2)
+                async with aclosing(await stream("deepseek", "settle stream")) as second:
+                    assert await anext(second) == "Checked."
+                    full = ledger.status(budget)
+                    assert full["held"] == 2 * 8217 and full["available"] == 0
+                    async with aclosing(await stream("deepseek", "deny stream")) as third:
+                        with pytest.raises(SpendError, match="insufficient unreserved funds"):
+                            await anext(third)
+                    assert [chunk async for chunk in second] == []
+            finally:
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+    finally:
+        await client.close()
+
+    reopened = BudgetLedger(default_journal(), str(config.parent)).status(budget, attempts=True)
+    assert [request[1]["model"] for request in calls] == ["kimi-fixture", "deepseek-fixture"]
+    assert (reopened["held"], reopened["settled"], reopened["available"]) == (8217, 11, 8206)
+    assert [row["state"] for row in reopened["attempts"]] == ["unknown", "settled"]
 
 
 def test_offline_quote_uses_real_bundled_card_and_moves_no_money(tmp_path, monkeypatch):
