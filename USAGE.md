@@ -909,6 +909,13 @@ a started member's stop, a successor reports `stop_unconfirmed`. Ordinary
 resume and `--retry-unknown` both respect the operator's stop. To run that
 item again, submit it as part of a new batch.
 
+For a recorded parent, `wairu run --resume-turn TURN_ID` can finish the original
+swarm call as soon as every member has a result or a durable stop. The partial
+report keeps completed findings and identifies any `stop_unconfirmed` outcome.
+If an unstopped member still needs work, inspect the roster and use
+`/swarm recover` for that member. Its work can finish in the original parent
+turn while the stop remains in force.
+
 ### Request a retry from an attached swarm terminal
 
 In the original lite AVUI conversation, enter `/swarm on --accept-retries` with
