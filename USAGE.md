@@ -431,6 +431,14 @@ position and the file revision. If another process changes the file, the
 continuation asks for a fresh read. The lite coding loop and its review
 workers can issue successive reads this way.
 
+Each page scans the file in 64 KiB blocks. A short selection in a large file
+uses bounded memory and still reads through EOF to count lines and verify the
+complete revision. If the file changes during the scan, the tool returns an
+error and the worker can request a fresh read. Only a successful read can
+supply source evidence for a council. Stopping one swarm member during a read
+lets its siblings continue. Its scanner closes the file after any read already
+in progress returns.
+
 A coding turn or steered reviewer interrupted before column continuations
 were introduced can resume with its original three-argument reader. Wairu
 checks the complete saved contract and uses that reader for the recovered
