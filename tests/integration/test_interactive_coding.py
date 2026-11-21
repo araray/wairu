@@ -211,3 +211,36 @@ def test_interactive_pending_preview_survives_death_and_rejects_changed_file(wor
     assert current.closed is None and current.blocked["state"] == "approval_changed"
     assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+
+
+@pytest.mark.parametrize(("cut", "expected"), [
+    ("model", "provider_outcome_unknown"),
+    ("run_command", "outcome_unknown"),
+])
+def test_interactive_recovery_never_repeats_an_unconfirmed_operation(workspace, cut, expected):
+    process, marker, output = _start(
+        workspace, ["run", "--engine", "lite", "--no-tui", "--record-turns"],
+        crash=cut, initial=True,
+    )
+    try:
+        if cut == "run_command":
+            turn = _eventually(process, output, lambda: _pending(workspace))
+            [request] = turn.status()["pending_approvals"]
+            decide_interactive_approval(
+                turn.journal, str(workspace), turn.id, turn.parent, request["request_id"],
+                turn.tail, True,
+            )
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+    interrupted = _turn(workspace)
+    sent = (workspace / "requests").read_text().splitlines()
+    assert len(sent) == (1 if cut == "model" else 3)
+    command = ["run", "--engine", "lite", "--no-tui", "--resume-turn", interrupted.id]
+    assert expected in _complete(workspace, command)
+    assert _turn(workspace).blocked["state"] == expected
+    assert (workspace / "requests").read_text().splitlines() == sent
+    if cut == "run_command":
+        assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    else:
+        assert not (workspace / "handlers").exists()
