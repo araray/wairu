@@ -161,6 +161,10 @@ class CodingReceipts(JournalWriter):
         self, journal: SessionJournal, workspace: str, stream: str | None = None, *, parent: str = "",
     ) -> None:
         super().__init__(journal, workspace, parent, "coding", stream)
+        self._reset_projection()
+
+    def _reset_projection(self) -> None:
+        self.tail = 0
         self.opened: dict[str, Any] = {}
         self.steps: dict[int, dict[str, Any]] = {}
         self.results: dict[str, dict[str, Any]] = {}
@@ -266,6 +270,9 @@ class CodingReceipts(JournalWriter):
             raise ValueError("Unknown required coding turn transition")
 
     def load(self) -> None:
+        # Interactive resume first reads the admission, then reloads under the
+        # coordinator lease. Rebuild from the journal on both reads.
+        self._reset_projection()
         for event in self.journal.replay(self.workspace, self.category, self.id):
             self._apply(event["kind"], event["body"], event["seq"])
             self.tail = event["seq"]

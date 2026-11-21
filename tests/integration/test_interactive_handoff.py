@@ -4,7 +4,10 @@ import asyncio
 import json
 import multiprocessing
 import os
+import re
+import shlex
 import sys
+from base64 import b64decode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -156,8 +159,16 @@ def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path
 def _install_handoff_provider(root, cut=None, reached=None):
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
-    provider = install_coding_provider(root, None, reached)
+    provider = install_coding_provider(root, cut if cut == "feedback.compacted" else None, reached)
     original = ToolDispatcher.run_turn
+    scoped_output = (root / "handoff-artifact").exists()
+
+    def propose(wire_id, name, arguments):
+        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+            "id": wire_id, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments),
+            },
+        }]}}
 
     if cut == "admitted":
         async def run_turn(self, *args, receipts=None, **kwargs):
@@ -190,15 +201,27 @@ def _install_handoff_provider(root, cut=None, reached=None):
             reached.set()
             await asyncio.Event().wait()
         feedback = [message for message in context if message.role == "tool"]
+        if scoped_output:
+            if not feedback:
+                return propose("shell", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
+            if feedback[-1].tool_call_id == "shell":
+                compact = feedback[-1].content
+                assert len(compact) < 1000 and "tail" in compact and "MID" not in compact
+                identifier = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", compact)[1]
+                return propose("range", "read_tool_output", {
+                    "artifact_id": identifier, "offset": 30000, "limit": 4,
+                })
+            if (root / "missing-artifact").exists():
+                assert "Stored tool output is unavailable" in feedback[-1].content
+                return {"message": {"role": "assistant", "content": "The retained range is unavailable."}}
+            exact = json.loads(feedback[-1].content)
+            assert exact["start"] == 30000 and b64decode(exact["data"]) == b"\xffMID"
+            return {"message": {"role": "assistant", "content": "Verified the retained bytes."}}
         if feedback:
             assert feedback[-1].tool_call_id == "reusable"
             assert "value = 1" in feedback[-1].content
             return {"message": {"role": "assistant", "content": "Verified across the handoff."}}
-        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
-            "id": "reusable", "type": "function", "function": {
-                "name": "read_file_lines", "arguments": '{"path":"answer.py"}',
-            },
-        }]}}
+        return propose("reusable", "read_file_lines", {"path": "answer.py"})
 
     provider.chat_completion.side_effect = response
 
@@ -224,12 +247,15 @@ def _interactive_host(root, command, prompt, cut, reached, output):
     from wairu.repl import session
 
     _install_handoff_provider(root, cut, reached)
+    scoped_output = (root / "handoff-artifact").exists()
 
     class Prompt:
         def __init__(self, **kwargs):
             self.prompts = iter((prompt, "/quit") if prompt else ("/quit",))
 
         async def prompt_async(self, label):
+            if scoped_output and label.startswith("Approve run_command"):
+                return "yes"
             return next(self.prompts)
 
     session.PromptSession = Prompt
@@ -420,12 +446,13 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
 
 
 def test_interactive_trace_keeps_an_unconfirmed_dispatch_across_restart(workspace, monkeypatch):
+    from inspect import signature
+
     from llmcore.api import LLMCore
 
-    from wairu.sessions.coding_handoff import supports_handoff
     from wairu.sessions.trace import inspect_trace
 
-    if not supports_handoff(LLMCore):
+    if "attempt_observer" not in signature(LLMCore.chat_with_usage).parameters:
         pytest.skip("requires the llmcore attempt boundary")
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
@@ -461,6 +488,83 @@ def test_interactive_trace_keeps_an_unconfirmed_dispatch_across_restart(workspac
     assert diagnostic["kind"] == "recovery.blocked"
     assert diagnostic["body"]["state"] == "provider_outcome_unknown"
     assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("artifact_available", [True, False])
+def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatch, artifact_available):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.coding_handoff import supports_handoff
+    from wairu.sessions.trace import inspect_trace
+
+    if not supports_handoff(LLMCore):
+        pytest.skip("requires llmcore verified handoffs")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    (workspace / "handoff-artifact").touch()
+    (workspace / "feedback-spill").touch()
+    (workspace / "verifier.py").write_text(
+        'import sys\n'
+        'from pathlib import Path\n'
+        'with Path("checks").open("a") as record: record.write("verifier ran\\n")\n'
+        'sys.stdout.buffer.write(b"x " * 15000 + b"\\xffMID" + b"x " * 15000 + b"tail\\n")\n'
+    )
+    source = conversation()
+    (workspace / "sessions").mkdir()
+    (workspace / "sessions/owner.json").write_text(source.model_dump_json())
+    closed = _closed_turn(workspace, source.messages)
+    args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
+    preview = json.loads(_complete(workspace, args))
+    _complete(workspace, [*args, "--commit", preview["proposal"]])
+    captures = workspace / "captures"
+    captures.mkdir()
+    profile = ["run", "--engine", "lite", "--no-tui", "--trace-dir", str(captures), "--trace-context"]
+    process, reached, output = _start(
+        workspace, [*profile, "--record-turns", "--session", "owner"],
+        prompt="Verify the output and recover the exact bytes.", cut="feedback.compacted",
+    )
+    try:
+        _eventually(process, output, reached.is_set)
+    finally:
+        _stop(process, output)
+    [first] = captures.glob("*.jsonl")
+    interrupted = inspect_trace(first)
+    turn_id = interrupted["turn_id"]
+    assert not interrupted["closed"]
+    status = _command(["turn", "show", turn_id])
+    assert status["last_context_preflight"]["compacted_feedback"]
+    assert status["unsettled_model_step"] is None and status["history_handoff"]["proposal"] == preview["proposal"]
+    replay = CodingReceipts(closed.journal, closed.workspace, turn_id, parent=closed.parent)
+    replay.load()
+    replay.load()
+    assert replay.rejections == {1: 1} and len(replay.compact_feedback) == 1
+    [locator] = replay.status()["tool_output"]
+    expected = "Verified the retained bytes."
+    if not artifact_available:
+        (workspace / "missing-artifact").touch()
+        (replay.output_directory / f"{locator['artifact_id']}.bin").unlink()
+        expected = "The retained range is unavailable."
+    assert expected in _complete(workspace, [*profile, "--resume-turn", turn_id])
+    assert (workspace / "checks").read_text() == "verifier ran\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["run_command", "read_tool_output"]
+    assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 3
+
+    [second] = set(captures.glob("*.jsonl")) - {first}
+    reopened = inspect_trace(second, include_context=True)
+    assert reopened["turn_id"] == turn_id and reopened["closed"]
+    assert reopened["counts"]["feedback.compacted"] == 1
+    first_reply, final_reply = reopened["provider_attempts"]
+    assert first_reply["context"]["native_pairs_observed"] == 1
+    assert final_reply["context"]["native_pairs_observed"] == 2
+    assert all(
+        observation["context"]["preparation"]["source_counts"]["compacted_history"] == 1
+        for observation in reopened["provider_attempts"]
+    )
+    assert reopened["counts"].get("effect.failed", 0) == int(not artifact_available)
+    portable = workspace / "portable-output.jsonl"
+    _command(["trace", "export", str(second), "--output", str(portable)])
+    assert locator["artifact_id"] not in second.read_text()
+    assert locator["artifact_id"] not in portable.read_text()
 
 
 if __name__ == "__main__":
