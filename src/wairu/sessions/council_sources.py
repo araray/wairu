@@ -398,12 +398,14 @@ def refresh_arguments(report, allow_source, replace):
     return arguments
 
 
-def inspect_sources(council_id, against, allow_source, number, replace):
+def inspect_sources(council_id, against, allow_source, number, replace, *, recorded_only=False):
     """Project one sealed round, preserving the comparison's disclosure and approval scope."""
     from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
-    report, successor = prepare_comparison(council_id, events, against, allow_source, number, replace)
+    report, successor = prepare_comparison(
+        council_id, events, against, allow_source, number, replace, recorded_only=recorded_only,
+    )
     packet = packet_at(events, report["seal_seq"])
     passages = _visible_passages(report, packet, successor["packet"])
     opening = events[0]["body"]
@@ -444,7 +446,7 @@ def inspect_sources(council_id, against, allow_source, number, replace):
             if key not in citations:
                 rows.append(_evidence_row(seat, record, roles.get(name), entries[key], passages))
     refresh = None
-    if opening.get("version") in OWNER_VERSIONS:
+    if not recorded_only and opening.get("version") in OWNER_VERSIONS:
         live = CouncilReview(council_id, events).inspect()
         if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
             arguments = refresh_arguments(report, allow_source, replace)
@@ -457,6 +459,7 @@ def inspect_sources(council_id, against, allow_source, number, replace):
         )},
         **({key: report[key] for key in ("original_index", "compared_index")}
            if "original_index" in report else {}),
+        **({"recorded_only": True} if recorded_only else {}),
         "rows": rows,
         "refresh_arguments": refresh,
     }
@@ -572,7 +575,7 @@ def _compare_index(against, packet, grants):
     return index.provenance(), contents, selected.digest
 
 
-def prepare_comparison(council_id, events, against, allow_source, number, replace):
+def prepare_comparison(council_id, events, against, allow_source, number, replace, *, recorded_only=False):
     """Freeze the successor from exactly the source bytes inspected in the comparison."""
     seals = [
         e
@@ -590,12 +593,14 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
     grants = set(allow_source)
     if grants.difference(row["source"] for row in packet["entries"].values()):
         raise ValueError("A comparison grant names a source outside the recorded packet")
+    if recorded_only and (against != "HEAD" or replace):
+        raise ValueError("--recorded cannot be combined with --against or --replace")
     replacements = _replacements(replace, packet, grants)
     is_index = "index" in packet
     current_index, indexed, selection_id = (None, {}, None)
-    if is_index:
+    if is_index and not recorded_only:
         current_index, indexed, selection_id = _compare_index(against, packet, grants)
-    commit = _commit(against) if grants and not is_index else None
+    commit = _commit(against) if grants and not is_index and not recorded_only else None
     span_type = passage_type()
     comparisons = {}
     successor_entries, mapping = {}, {}
@@ -613,18 +618,21 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
         unsupported = False
         if is_index:
             content, revision = indexed.get(chunk, (None, None))
-        elif source in grants:
+        elif source in grants and not recorded_only:
             try:
                 content, revision = _blob(commit, source)
             except UnsupportedSource:
                 unsupported = True
         for key, row in rows:
             span = _restore(row)
-            comparisons[key] = (
-                {"entry_id": key, "status": "unverifiable"}
-                if unsupported
-                else span.compare(granted=source in grants, current=content, revision=revision)
-            )
+            if recorded_only:
+                comparisons[key] = {"status": "recorded" if source in grants else "withdrawn"}
+            elif unsupported:
+                comparisons[key] = {"status": "unverifiable"}
+            else:
+                comparisons[key] = span.compare(
+                    granted=source in grants, current=content, revision=revision
+                )
             item = comparisons[key]
             item["entry_id"] = key
             if source in grants:
@@ -653,17 +661,24 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
                 successor_entries[next_id] = entry
                 mapping[key] = next_id
             for seat, claim in claims_by_entry.get(key, []):
-                claim_checks[seat].append(
-                    _inspect_claim(
+                if recorded_only:
+                    check = {
+                        "field": claim["field"], "entry_id": key,
+                        "status": item["status"], "in_successor": False,
+                    }
+                else:
+                    check = _inspect_claim(
                         span, claim, content, revision, source in grants, unsupported, successor
                     )
-                )
+                claim_checks[seat].append(check)
     seats = []
     for member in events[0]["body"]["roster"]:
         seat = member["seat"]
         record = results[seat]
         basis = record.get("source_basis", record.get("source_delivery", {}).get("entries", []))
-        affected = [key for key in basis if comparisons[key]["status"] != "unchanged"]
+        affected = [
+            key for key in basis if not recorded_only and comparisons[key]["status"] != "unchanged"
+        ]
         seats.append(
             {
                 "seat": seat,
@@ -687,6 +702,9 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
         "seats": seats,
         "review_seats": [seat["seat"] for seat in seats if seat["needs_review"]],
     }
+    if recorded_only:
+        report["comparison_sha256"] = None
+        return report, {"packet": {"entries": {}}}
     report["comparison_sha256"] = contract_digest(report)
     order = list(dict.fromkeys(mapping[key] for key in packet["order"] if key in mapping))
     seat_entries = {

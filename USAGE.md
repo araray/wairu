@@ -769,6 +769,60 @@ in the private local journal. From the same working directory, `wairu council li
 finds prior requests and `wairu council show COUNCIL_ID` reopens a memo or shows
 the partial seat receipts if the process stopped.
 
+### Cite a registered Semantiscan index in a council
+
+Install the `index-evidence` extra with the Semantiscan build that provides
+`read_exact_chunks`. Start from an exact generation published into an existing
+local persistent Chroma store. Each selected chunk needs metadata keys
+`source` (a relative path) and `source_revision` (the publisher's revision).
+Give a chunk a stable ID if you want to compare it across generations.
+
+At publication, save the metadata-only manifest and custody receipt. With
+`generation` and `receipt` returned from your Semantiscan publishing workflow:
+
+```python
+from dataclasses import asdict
+import json
+from pathlib import Path
+
+Path("generation.json").write_text(
+    json.dumps({"receipt": asdict(receipt), "manifest": generation.manifest}),
+    encoding="utf-8",
+)
+```
+
+Register the export from the workspace where the council will run. The command
+returns an `index_id`. It records the store and generation locally.
+
+```sh
+wairu council index-register generation.json --store /path/to/chroma
+wairu council run --question 'Can we ship the migration?' \
+  --option ship --option defer --max-rounds 2 --review-between-rounds \
+  --seat analyst=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL \
+  --cite-index "analyst=$index/migration" --cite-index "verifier=$index/rollback"
+```
+
+Use one registered generation per indexed council. Include a separate
+`--cite-index` for each seat and chunk you want that seat to see. Wairu checks
+the stored UTF-8 text and metadata against the receipt before opening the council.
+Coordinates refer to bytes within each chunk. Git-based grants use their
+existing commands.
+
+After registering a successor generation, open it for comparison. Add
+`--replace ENTRY_ID=FIRST-LAST` to choose replacement lines inside the matching
+chunk. The view's refresh draft pins the selected generation. An accepted
+refresh keeps the exact packet even if that generation is later retired.
+
+```sh
+wairu council inspect "$council" --against "index:$next_index" \
+  --allow-source migration.md --allow-source rollback.md
+wairu council inspect "$council" --recorded --allow-source migration.md
+```
+
+Use `--recorded` to reopen the originally delivered bytes with current path
+grants, including after the store has disappeared. This view has no refresh
+command. Index receipts describe observations under Semantiscan's API custody.
+
 ### Review the votes affected by a changed source
 
 A native swarm worker can supply the exact file fragment behind a vote. From the swarm’s workspace, run `wairu council reads BATCH --member 1` to inspect the worker’s numbered reads. Each row gives the source path, file revision, first and last row, character columns and a receipt ID. A non-null `confirmation` identifies the assistant response and service whose prepared context contained the paired tool result. The list supports `--generation`, `--after` and `--limit`. In a lite or AVUI session, `/council reads BATCH` displays the same addresses.

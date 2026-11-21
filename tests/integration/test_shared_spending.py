@@ -2752,6 +2752,12 @@ def test_council_pins_index_chunks_and_recovers_after_selected_generation_disapp
     assert len(calls) == 2
     final = cli([*base, "resume", identifier])
     assert final["source_index"]["id"] == new and len(calls) == 3
+    archived = cli([*base, "inspect", identifier, "--recorded", "--json", *options])
+    assert archived["recorded_only"] and archived["refresh_arguments"] is None
+    assert archived["comparison_sha256"] is None and archived["original_index"]["id"] == new
+    assert [row["quote"]["text"] for row in archived["rows"]] == ["contrôle", "shared-check"]
+    assert all("proposed" not in row for row in archived["rows"])
+    assert len(calls) == 3
     assert final["seats"][0]["source_delivery"]["index"]["id"] == new
     assert final["seats"][1]["carried_from"]["round"] == 1
     assert final["seats"][1]["usage"] is None

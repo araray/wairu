@@ -697,8 +697,8 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
                 "original_commit": "abcd", "compared_commit": "1234", "comparison_sha256": "digest"}
     calls = []
 
-    def load(council_id, against, allow_source, number, replace):
-        calls.append((council_id, against, allow_source, number, replace))
+    def load(council_id, against, allow_source, number, replace, *, recorded_only):
+        calls.append((council_id, against, allow_source, number, replace, recorded_only))
         return snapshot
 
     monkeypatch.setattr(council, "inspect_sources", load)
@@ -746,7 +746,7 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
         assert host.composer.value == "/council " + " ".join(args)
         assert host.turn is active
         assert any("Response arrived" in block.content for block in host.model.blocks)
-        assert calls == [("recorded", "HEAD", ["rules.md"], None, [])]
+        assert calls == [("recorded", "HEAD", ["rules.md"], None, [], False)]
     finally:
         host.app.stop(reason="test complete")
         await mounted

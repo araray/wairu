@@ -71,11 +71,16 @@ class CouncilEvidence:
         self.selection = _ClaimList(self.select)
         self.details = _text("council-claim-detail", 2)
         self.original = _text("council-original-passage", 3)
-        self.proposed = _text("council-proposed-passage", 4)
+        self.proposed = (
+            None if snapshot.get("recorded_only") else _text("council-proposed-passage", 4)
+        )
         self.selected = None
-        self.panes = _Passages(self.original, self.proposed)
+        panes = [self.original]
+        if self.proposed is not None:
+            panes.append(self.proposed)
+        self.panes = _Passages(*panes)
         self.panes.set_gap(1)
-        self.panes.set_tracks([Length.fill(), Length.fill()])
+        self.panes.set_tracks([Length.fill()] * len(panes))
         self.root = Stack(
             self.title,
             self.selection,
@@ -131,7 +136,7 @@ class CouncilEvidence:
             if row["in_successor"]:
                 span = row["proposed_quote"]
                 details.append(f"Quote in the proposed passage [{span['start']}, {span['end']})")
-            else:
+            elif not self.snapshot.get("recorded_only"):
                 details.append("Quote absent from the proposed passage")
         if statement := row.get("statement"):
             details.append(f"Ballot · {statement}")
@@ -156,15 +161,21 @@ class CouncilEvidence:
             if successor := self.snapshot.get("compared_index"):
                 details.append(f"Compared index {successor['id']} · {successor['seal_scope']}")
         else:
-            details.extend((
-                f"Original commit {self.snapshot['original_commit']}",
-                f"Compared commit {self.snapshot['compared_commit'] or 'no current source grant'}",
-            ))
-        details.append(f"Comparison {self.snapshot['comparison_sha256']}")
+            details.extend(
+                (
+                    f"Original commit {self.snapshot['original_commit']}",
+                    f"Compared commit {self.snapshot['compared_commit'] or 'no current source grant'}",
+                )
+            )
+        if digest := self.snapshot["comparison_sha256"]:
+            details.append(f"Comparison {digest}")
+        else:
+            details.append("Archived passage from the sealed round")
         self.details.set_text(_display("\n".join(details)))
         self.details.scroll_document(False)
         self._passage(self.original, "Original", row, row.get("quote"))
-        self._passage(self.proposed, "Proposed", row, row.get("proposed_quote"))
+        if self.proposed is not None:
+            self._passage(self.proposed, "Proposed", row, row.get("proposed_quote"))
 
     @staticmethod
     def _passage(view, title, row, quote):

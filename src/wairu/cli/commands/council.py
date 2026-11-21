@@ -637,10 +637,11 @@ def inspect_evidence(
     replace: list[str] = typer.Option([], "--replace", help="Set proposed lines with ENTRY_ID=FIRST-LAST."),
     number: int | None = typer.Option(None, "--round", min=1),
     json_output: bool = typer.Option(False, "--json", help="Print the same read-only evidence as JSON."),
+    recorded_only: bool = typer.Option(False, "--recorded", help="Show the archived passages without opening the source store."),
 ) -> None:
     """Open the sealed round's claim and source comparison in AVUI."""
     try:
-        snapshot = inspect_sources(council_id, against, allow_source, number, replace)
+        snapshot = inspect_sources(council_id, against, allow_source, number, replace, recorded_only=recorded_only)
         if json_output:
             typer.echo(json.dumps(snapshot, ensure_ascii=True, indent=2))
             return
