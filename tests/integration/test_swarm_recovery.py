@@ -312,6 +312,38 @@ async def test_durable_stop_before_coordinator_death_fences_retry_unknown(tmp_pa
     ]
 
 
+@pytest.mark.parametrize("recovery_state", [None, "provider_outcome_unknown"])
+async def test_stop_committed_before_a_worker_failure_remains_in_force(tmp_path, monkeypatch, recovery_state):
+    from wairu.sessions.swarm_control import request_member_stop
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.sessions.swarm_retry import select_retry_members
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    receipt = SwarmReceipts(swarm.journal, str(tmp_path), "parent")
+    _, policy = swarm.plugin.review_scope()
+    await receipt.record("open", "batch.opened", {
+        "version": 1, "member_control": 1, "items": ["alpha", "beta"], "policy": policy,
+        "description": "Test an admitted stop racing a result", "session_id": "parent",
+    })
+    await receipt.member_event(1, None)
+    request_member_stop(swarm.journal, receipt.workspace, receipt.id, 1, generation=1)
+    await receipt.member_event(1, SubagentResult(error="saved failure", recovery_state=recovery_state))
+    await receipt.member_event(2, None)
+    await receipt.member_event(2, SubagentResult(ok=True, summary="saved sibling"))
+    roster = read_swarm(swarm.journal, receipt.workspace, receipt.id)
+    assert roster["members"][0]["result"]["error"] == "saved failure"
+    with pytest.raises(ValueError, match="Ineligible swarm members"):
+        select_retry_members(roster, [1], retry_unknown=True)
+    report = swarm._parent_report(roster, {"generation": 1})
+    assert report["members"][1]["summary"] == "saved sibling" and not report["ok"]
+    if recovery_state:
+        assert report["members"][0]["state"] == "stop_unconfirmed"
+    else:
+        assert report["members"][0]["error"] == "saved failure"
+
+
 async def test_old_generation_stop_committed_during_resume_fences_first_send(tmp_path, monkeypatch):
     from wairu.sessions.swarm_control import request_member_stop
     from wairu.sessions.swarm_receipts import SwarmReceipts

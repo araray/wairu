@@ -42,6 +42,7 @@ from wairu.sessions.swarm_retry import (
     coordinator_available,
     needs_replay_authority,
     request_retry,
+    retry_candidate,
 )
 from wairu.sessions.swarm_wake import request_wake
 
@@ -458,7 +459,7 @@ class SwarmInspector(AgentTaskActionService):
                 else state
             )
             retry_hint = ""
-            if retry_available and state in {"queued", "failed", "started"} and not member.get("continued_as"):
+            if retry_available and retry_candidate(member):
                 unknown = needs_replay_authority(member)
                 self.retryable[owner] = ordinal, unknown
                 retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}"

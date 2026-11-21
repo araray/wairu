@@ -29,11 +29,18 @@ def needs_replay_authority(member):
     )
 
 
+def retry_candidate(member: dict) -> bool:
+    return (
+        member["state"] in {"queued", "failed", "started"}
+        and not member.get("continued_as")
+        and "stop_requested_at" not in member
+    )
+
+
 def select_retry_members(roster, members, retry_unknown):
     selected = [
         member for member in roster["members"]
-        if member["state"] in {"queued", "failed", "started"}
-        and not member.get("continued_as")
+        if retry_candidate(member)
         and (retry_unknown or roster.get("worker_transport") or not needs_replay_authority(member))
     ]
     if members is not None:

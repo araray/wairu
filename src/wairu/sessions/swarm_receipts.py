@@ -373,6 +373,8 @@ def read_swarm(
                         member["state"] = "stop_unconfirmed"
                     else:
                         member["state"] = "cancelled"
+                elif member["state"] == "failed" and member["result"].get("recovery_state"):
+                    member["state"] = "stop_unconfirmed"
     if opened.get("steering") == 1 or transport:
         counts = read_counts(journal, workspace, batch)
         for member in members:

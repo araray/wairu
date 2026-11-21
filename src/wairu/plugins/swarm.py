@@ -35,6 +35,7 @@ from wairu.sessions.swarm_retry import (
     needs_replay_authority,
     next_retry,
     read_retry,
+    retry_candidate,
     select_retry_members,
 )
 from wairu.sessions.swarm_roles import (
@@ -974,7 +975,7 @@ class LocalSwarm:
                     raise ValueError("This batch requires compatible worker steering support")
                 selected = select_retry_members(roster, members, retry_unknown)
                 prior_stops = any(
-                    m["state"] in {"stop_requested", "stop_unconfirmed", "cancelled"}
+                    "stop_requested_at" in m or m["state"] == "cancelled"
                     for m in roster["members"]
                 )
                 ordinals = [m["ordinal"] for m in selected]
@@ -982,8 +983,7 @@ class LocalSwarm:
                     m
                     for m in roster["members"]
                     if m["ordinal"] not in ordinals
-                    and not m.get("continued_as")
-                    and m["state"] in {"started", "queued", "failed"}
+                    and retry_candidate(m)
                 ]
                 has_unknown = any(
                     needs_replay_authority(m)
@@ -1471,8 +1471,8 @@ class LocalSwarm:
             if budget_id:
                 result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
             result = {"batch_id": receipt.id, "generation": receipt.generation, **result}
-            if recorded_parent and not any(member.get("recovery_state") for member in result.get("members", [])):
-                if receipt.generation == 1:
+            if recorded_parent:
+                if receipt.generation == 1 and not any(row.get("recovery_state") for row in result.get("members", [])):
                     parent_result = result
                 else:
                     roster = await asyncio.to_thread(
@@ -1504,8 +1504,11 @@ class LocalSwarm:
 
     @staticmethod
     def _parent_report(roster, result):
-        if any(member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
-               or (member.get("result") or {}).get("recovery_state") for member in roster["members"]):
+        if any(
+            member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
+            or (member["state"] != "stop_unconfirmed" and (member.get("result") or {}).get("recovery_state"))
+            for member in roster["members"]
+        ):
             return None
         fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation")
         members = []
