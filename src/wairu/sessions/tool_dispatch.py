@@ -42,6 +42,7 @@ import json
 import logging
 import uuid
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -1226,6 +1227,16 @@ class ToolDispatcher:
     def _is_tool_allowed(self, tool_name: str) -> bool:
         """Whether ``tool_name`` is permitted by the active allowlist (F7)."""
         return self._tool_allowlist is None or tool_name in self._tool_allowlist
+
+    @contextmanager
+    def capture(self, recorder: "TraceRecorder"):
+        """Use a single recorder for the current turn while the host owns the dispatcher."""
+        previous = self._recorder
+        self._recorder = recorder
+        try:
+            yield
+        finally:
+            self._recorder = previous
 
     def attach_session(self, session_id: str) -> None:
         """Re-attach the dispatcher to a different llmcore session (F2 /resume).

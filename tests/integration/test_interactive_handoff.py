@@ -3,7 +3,10 @@
 import asyncio
 import json
 import multiprocessing
+import os
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -38,16 +41,16 @@ def conversation():
     ])
 
 
-def _closed_turn(root, messages):
+def _closed_turn(root, messages, parent="owner", provider="fixture", model="fixture-model"):
     async def record():
-        turn = CodingReceipts(default_journal(), str(root), parent="owner")
+        turn = CodingReceipts(default_journal(), str(root), parent=parent)
         await turn.open_interactive(
-            llmcore_session_id="owner", provider="fixture", model="fixture-model",
+            llmcore_session_id=parent, provider=provider, model=model,
             history=history_receipt(messages[:1]),
             archive_history_digest=history_receipt(messages[:1], exclude_tokens=True)["digest"],
         )
         await turn.add("attempt.settled", "0", step=0, text=messages[-1].content, calls=[])
-        await turn.add("turn.closed", "", response=messages[-1].content, session_id="owner")
+        await turn.add("turn.closed", "", response=messages[-1].content, session_id=parent)
         return turn
 
     return asyncio.run(record())
@@ -62,6 +65,15 @@ def _command(args, *, error=None):
         return
     assert result.exit_code == 0, (result.output, result.exception)
     return json.loads(result.stdout)
+
+
+def test_interactive_trace_options_require_a_recorded_turn_and_directory(tmp_path):
+    _command(["run", "--trace-context"], error="--trace-context requires --trace-dir")
+    _command(["run", "--trace-dir", str(tmp_path)], error="--trace-dir requires")
+    _command(
+        ["run", "--record-turns", "--trace-dir", str(tmp_path / "missing")],
+        error="does not exist",
+    )
 
 
 def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path, monkeypatch):
@@ -141,9 +153,7 @@ def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path
     assert _command([*extended_args, "--commit", extended["proposal"]])["sequence"] == 2
 
 
-def _interactive_host(root, command, prompt, cut, reached, output):
-    from wairu.cli.main import app
-    from wairu.repl import session
+def _install_handoff_provider(root, cut=None, reached=None):
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     provider = install_coding_provider(root, None, reached)
@@ -176,6 +186,9 @@ def _interactive_host(root, command, prompt, cut, reached, output):
             stream.write(json.dumps([
                 message.model_dump(mode="json", exclude={"tokens"}) for message in context
             ]) + "\n")
+        if cut == "inflight":
+            reached.set()
+            await asyncio.Event().wait()
         feedback = [message for message in context if message.role == "tool"]
         if feedback:
             assert feedback[-1].tool_call_id == "reusable"
@@ -204,6 +217,13 @@ def _interactive_host(root, command, prompt, cut, reached, output):
             return 64
 
         MemoryManager._get_precise_context_length = window
+
+
+def _interactive_host(root, command, prompt, cut, reached, output):
+    from wairu.cli.main import app
+    from wairu.repl import session
+
+    _install_handoff_provider(root, cut, reached)
 
     class Prompt:
         def __init__(self, **kwargs):
@@ -235,14 +255,18 @@ def _complete(root, command, *, cut=None):
         _stop(process, output)
 
 
-def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_source(workspace, monkeypatch):
+@pytest.mark.parametrize("client", ["classic", "avui"])
+def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_source(workspace, monkeypatch, client):
     from llmcore.api import LLMCore
     from llmcore.models import ChatSession, Message
 
     from wairu.sessions.coding_handoff import supports_handoff
+    from wairu.sessions.trace import inspect_trace
 
     if not supports_handoff(LLMCore):
         pytest.skip("installed llmcore predates verified handoffs")
+    if client == "avui":
+        pytest.importorskip("avui")
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     source = conversation()
@@ -272,7 +296,10 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     assert committed["source_ids"] == ["constraint", "request", "result", "older", *(m.id for m in earlier)]
     assert committed["retained_messages"] == 3
 
-    profile = ["run", "--engine", "lite", "--no-tui"]
+    captures = workspace / "private traces [owner]"
+    captures.mkdir()
+    trace_flags = ["--trace-dir", str(captures), "--trace-context"]
+    profile = ["run", "--engine", "lite", "--no-tui", *trace_flags]
     process, reached, output = _start(
         workspace, [*profile, "--record-turns", "--session", "owner"],
         prompt="Read and verify the current file.", cut="admitted",
@@ -282,6 +309,10 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     finally:
         _stop(process, output)
     head, _ = closed.journal.streams(closed.workspace, "coding")
+    [first_capture] = captures.glob("*.jsonl")
+    partial = inspect_trace(first_capture)
+    assert partial["turn_id"] == head["id"] and not partial["closed"]
+    assert partial["counts"] == {"run.started": 1}
     pinned = _command(["turn", "show", head["id"]])["history_handoff"]
     assert pinned == {"sequence": 1, "proposal": preview["proposal"]}
     assert not (workspace / "normalized.jsonl").exists()
@@ -298,22 +329,73 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     assert [event["kind"] for event in events] == ["turn.opened", "recovery.blocked", "recovery.blocked"]
 
     path.write_text(source.model_dump_json())
+    known = set(captures.glob("*.jsonl"))
     assert "context_handoff_overflow" in _complete(workspace, resume, cut="narrow")
+    [refusal_capture] = set(captures.glob("*.jsonl")) - known
+    refusal = inspect_trace(refusal_capture)
+    assert refusal["closed"] and refusal["counts"]["turn.suspended"] == 1
+    [denied] = refusal["provider_attempts"]
+    assert denied["required_context_source"] == "history_handoff"
+    assert denied["required_input_tokens"] > denied["available_input_tokens"]
     status = _command(["turn", "show", head["id"]])
     assert status["last_context_preflight"]["context_source"] == "history_handoff"
     assert status["unsettled_model_step"] is None
     assert not (workspace / "normalized.jsonl").exists()
 
+    known = set(captures.glob("*.jsonl"))
     process, reached, output = _start(workspace, resume, cut="feedback")
     try:
         _eventually(process, output, reached.is_set)
+        [feedback_capture] = set(captures.glob("*.jsonl")) - known
+        _eventually(
+            process, output, lambda: inspect_trace(feedback_capture)["counts"].get("effect.succeeded") == 1,
+        )
     finally:
         _stop(process, output)
     status = _command(["turn", "show", head["id"]])
     assert status["calls"] == [{"id": "reusable", "name": "read_file_lines", "state": "settled", "step": 0}]
     assert status["unsettled_model_step"] is None
 
-    assert "Verified across the handoff." in _complete(workspace, resume)
+    known = set(captures.glob("*.jsonl"))
+    if client == "classic":
+        assert "Verified across the handoff." in _complete(workspace, resume)
+    else:
+        from tests.unit.test_avui_app import run_terminal_case
+
+        def inspect_from_composer():
+            [produced] = set(captures.glob("*.jsonl")) - known
+            return f'/trace "{produced.relative_to(workspace)}"'.encode()
+
+        run_terminal_case(
+            [sys.executable, "-m", __name__, str(workspace), "--config", "fixture.toml", "run",
+             "--engine", "lite", "--tui-backend", "avui", *trace_flags, "--resume-turn", head["id"]],
+            {**os.environ, "TERM": "xterm-256color"},
+            [(b"Verified across the handoff.", inspect_from_composer),
+             (b"Replaced by history handoff", b"/quit")],
+            cwd=Path(__file__).resolve().parents[2], dimensions=(26, 98),
+        )
+    [resumed_capture] = set(captures.glob("*.jsonl")) - known
+    interrupted, resumed = map(inspect_trace, (feedback_capture, resumed_capture))
+    assert interrupted["turn_id"] == resumed["turn_id"] == head["id"]
+    assert interrupted["run"] != resumed["run"]
+    assert not interrupted["closed"] and resumed["closed"]
+    [returned] = resumed["provider_attempts"]
+    assert returned["outcome"] == "returned"
+    assert returned["context"]["native_pairs_observed"] == 1
+    assert returned["context"]["preparation"]["source_counts"]["compacted_history"] == 1
+
+    for index, capture in enumerate((feedback_capture, resumed_capture)):
+        assert capture.stat().st_mode & 0o777 == 0o600
+        portable = workspace / f"portable-{index}.jsonl"
+        _command(["trace", "export", str(capture), "--profile", "shareable", "--output", str(portable)])
+        report = _command(["trace", "show", str(portable)])
+        assert report["closed"] == bool(index)
+        assert len(report["attempts"]) == 1
+        private_values = (
+            head["id"], pinned["proposal"], preview["source_digest"], "Do not run a deployment",
+            "VERIFIED RESULT", str(workspace), "answer.py", "reusable", "context_manifest",
+        )
+        assert all(value not in portable.read_text() for value in private_values)
     initial, follow_up = [
         json.loads(raw) for raw in (workspace / "normalized.jsonl").read_text().splitlines()
     ]
@@ -329,3 +411,60 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     assert all(message.content != preview["text"] for message in persisted.messages)
     events = _command(["turn", "show", head["id"], "--events"])
     assert sum(event["kind"] == "tool.result" for event in events) == 1
+    known = set(captures.glob("*.jsonl"))
+    assert "Verified across the handoff." in _complete(workspace, resume)
+    [reopened_capture] = set(captures.glob("*.jsonl")) - known
+    reopened = inspect_trace(reopened_capture)
+    assert reopened["counts"]["turn.replayed"] == 1 and reopened["provider_attempts"] == []
+    assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 2
+
+
+def test_interactive_trace_keeps_an_unconfirmed_dispatch_across_restart(workspace, monkeypatch):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.coding_handoff import supports_handoff
+    from wairu.sessions.trace import inspect_trace
+
+    if not supports_handoff(LLMCore):
+        pytest.skip("requires the llmcore attempt boundary")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    captures = workspace / "captures"
+    captures.mkdir()
+    profile = ["run", "--engine", "lite", "--no-tui", "--trace-dir", str(captures)]
+    process, reached, output = _start(
+        workspace, [*profile, "--record-turns", "--session", "owner"],
+        prompt="Check the current file.", cut="inflight",
+    )
+    try:
+        _eventually(process, output, reached.is_set)
+        [first] = captures.glob("*.jsonl")
+        partial = _eventually(
+            process, output,
+            lambda: next((attempt for attempt in inspect_trace(first)["provider_attempts"]
+                          if "adapter_entered" in attempt["phases"]), None),
+        )
+    finally:
+        _stop(process, output)
+    original = inspect_trace(first)
+    assert partial["outcome"] == "unconfirmed" and not original["closed"]
+    turn_id = original["turn_id"]
+    assert "provider_outcome_unknown" in _complete(workspace, [*profile, "--resume-turn", turn_id])
+    [second] = set(captures.glob("*.jsonl")) - {first}
+    retry = inspect_trace(second)
+    assert retry["closed"] and retry["turn_id"] == turn_id
+    assert retry["counts"]["turn.suspended"] == 1 and retry["provider_attempts"] == []
+    rows = [json.loads(line) for line in second.read_text().splitlines()]
+    event = next(row for row in rows if row["kind"] == "turn.suspended")
+    journal = _command(["turn", "show", turn_id, "--events"])
+    diagnostic = next(row for row in journal if row["seq"] == event["journal_seq"])
+    assert diagnostic["kind"] == "recovery.blocked"
+    assert diagnostic["body"]["state"] == "provider_outcome_unknown"
+    assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 1
+
+
+if __name__ == "__main__":
+    from wairu.cli.main import app
+
+    _install_handoff_provider(Path(sys.argv.pop(1)))
+    app()

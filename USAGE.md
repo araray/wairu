@@ -135,6 +135,32 @@ command. If the archive itself is interrupted, repeat the same command with the
 same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
 the original command with its cursor.
 
+#### Capture a recorded interactive turn
+
+Give the lite REPL or AVUI an existing directory for private captures. Wairu
+prints the path for the current turn. Use `--trace-context` to include
+normalized preparation evidence such as history cuts, native tool pair counts
+and token estimates.
+
+```sh
+mkdir -p .wairu-traces
+wairu run --engine lite --tui-backend avui --record-turns --trace-dir .wairu-traces --trace-context
+wairu run --engine lite --tui-backend avui --resume-turn "$turn" --trace-dir .wairu-traces --trace-context
+wairu trace show "$capture" --tree
+```
+
+Each admitted turn or reopen gets an exclusive mode-0600 file. After a restart,
+the files share the recorded turn ID and have separate run IDs. An interrupted
+file reports the observations it captured, and `turn show "$turn"` reports the
+durable state. Model call numbers restart in each file. When Wairu cannot open
+the trace file, it reports the capture failure and continues recording the turn
+in its journal.
+
+Use `/trace "PATH"` to open a capture from either composer. Preparation
+fingerprints support comparisons inside one file. To share a report with
+turn IDs and context fingerprints removed, use `wairu trace export "$capture"
+--profile shareable --output "$report"`.
+
 #### Save a conversation handoff
 
 In the same workspace and with the same configuration, select the latest closed

@@ -16,6 +16,76 @@ from tests.integration.test_shared_spending import routes as _routes
 routes = _routes
 
 
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
+    routes, observations, monkeypatch, provider,
+):
+    from typer.testing import CliRunner
+
+    from llmcore.api import LLMCore
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    from tests.integration.test_interactive_handoff import _closed_turn, conversation
+    from wairu.cli.main import app
+    from wairu.repl import session
+    from wairu.sessions.coding_handoff import supports_handoff
+
+    if not supports_handoff(LLMCore):
+        pytest.skip("requires llmcore verified handoffs")
+    require_context_capture()
+    config, sends = routes
+    model = provider + "-fixture"
+    root = config.parent
+    with config.open("a") as stream:
+        stream.write('\n[wairu.plugins.files]\nallowed_dirs=["."]\n')
+    (root / "example.py").write_text("value = 42\n")
+    store, captures = root / "sessions", root / "prepared traces"
+    store.mkdir()
+    captures.mkdir()
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=32000))
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+
+    class Prompt:
+        def __init__(self, **kwargs):
+            self.prompts = iter(("Please request a file", "Summarize the verification.", "/quit"))
+
+        async def prompt_async(self, label):
+            return next(self.prompts)
+
+    monkeypatch.setattr(session, "PromptSession", Prompt)
+    transcript = conversation()
+    full_input = []
+    for parent in ("capture-active", "capture-inactive"):
+        transcript.id = parent
+        (store / f"{parent}.json").write_text(transcript.model_dump_json())
+        turn = _closed_turn(root, transcript.messages, parent, provider, model)
+        owner = ["--config", str(config)]
+        command = [*owner, "turn", "handoff", turn.id, "--session", parent, "--keep-recent", "2"]
+        proposal = cli(command)
+        cli([*command, "--commit", proposal["proposal"]])
+        trace_args = ["--trace-dir", str(captures), "--trace-context"] if parent == "capture-active" else []
+        result = CliRunner().invoke(app, [
+            *owner, "run", "--engine", "lite", "--no-tui", "--record-turns", "--session", parent,
+            "--provider", provider, "--model", model, *trace_args,
+        ])
+        assert result.exit_code == 0 and "Checked." in result.output, (result.output, result.exception)
+        full_input.append(sends[:])
+        sends.clear()
+    assert full_input[0] == full_input[1] and len(full_input[0]) == 3
+    assert [payload["model"] for _, payload in full_input[0]] == [model] * 3
+    for _, payload in full_input[0]:
+        assert any(message["content"] == proposal["text"] for message in payload["messages"])
+    assert "value = 42" in full_input[0][1][1]["messages"][-2]["content"]
+    reports = [cli(["trace", "show", str(capture)]) for capture in captures.glob("*.jsonl")]
+    assert len({report["turn_id"] for report in reports}) == len(reports) == 2
+    assert all(report["closed"] and report["context_comparison"] for report in reports)
+    assert sorted(
+        [event["context"]["native_pairs_observed"] for event in report["provider_attempts"]] for report in reports
+    ) == [[0, 1], [1]]
+
+
 @pytest.fixture
 def observations():
     from llmcore.api import LLMCore

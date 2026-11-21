@@ -304,7 +304,7 @@ def format_trace_report(report: dict) -> str:
     for item in report["attempts"]:
         host = item["host"]
         if host["kind"] == "step":
-            position = f"Step {host['attempt']}"
+            position = f"Model call {host['attempt']}"
         else:
             seat = f" {host['ordinal']}" if host["kind"] == "seat" else ""
             position = f"Round {host['round']} · {host['kind']}{seat} · attempt {host['attempt']}"

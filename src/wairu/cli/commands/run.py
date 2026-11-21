@@ -125,6 +125,8 @@ def run_command(
     tui_backend: Optional[str] = None,
     record_turns: bool = False,
     resume_turn: str | None = None,
+    trace_dir: Path | None = None,
+    trace_context: bool = False,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -185,6 +187,7 @@ def run_command(
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
+                **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
             )
         )
     except KeyboardInterrupt:
@@ -208,6 +211,8 @@ async def _run_interactive(
     launch_avui: bool = False,
     record_turns: bool = False,
     resume_turn: str | None = None,
+    trace_dir: Path | None = None,
+    trace_context: bool = False,
 ) -> None:
     """
     Run the interactive session.
@@ -315,6 +320,7 @@ async def _run_interactive(
         engine=engine,
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": receipts} if receipts else {}),
+        **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
     )
 
     try:

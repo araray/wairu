@@ -19,14 +19,16 @@ import logging
 import re
 import shlex
 import uuid
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.history import FileHistory
 from rich.console import Console
+from rich.markup import escape
 
 from wairu.exceptions import SessionError
 from wairu.repl.commands import REPLCommandHandler
@@ -60,6 +62,9 @@ from wairu.tui.components import (
     format_darwin_stream_line,
     format_tool_activity_line,
 )
+
+if TYPE_CHECKING:
+    from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -187,6 +192,8 @@ class REPLSession:
         engine: Optional[str] = None,
         record_turns: bool = False,
         resume_turn: CodingReceipts | None = None,
+        trace_dir: Path | None = None,
+        trace_context: bool = False,
     ):
         self.config_path = config_path
         self.provider = provider
@@ -213,6 +220,8 @@ class REPLSession:
         self.llmcore_session_id: str = self.session_id
         self._record_coding_turns = record_turns or resume_turn is not None
         self._resume_coding_turn = resume_turn
+        self._trace_dir = trace_dir
+        self._trace_context = trace_context
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
@@ -649,7 +658,7 @@ class REPLSession:
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
         )
-        async with receipts.coordinate_interactive():
+        async with AsyncExitStack() as capture, receipts.coordinate_interactive():
             history = await saved_history(
                 self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
             )
@@ -662,18 +671,57 @@ class REPLSession:
                 archive_history_digest=history.pop("archive_digest"), history=history,
             )
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
-            return await self._drive_recorded_turn(receipts)
+            recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
+            return await self._drive_recorded_turn(receipts, recorder)
 
-    async def _drive_recorded_turn(self, receipts: CodingReceipts) -> str:
+    @asynccontextmanager
+    async def _capture_recorded_turn(self, receipts: CodingReceipts):
+        if self._trace_dir is None:
+            yield None
+            return
+        from wairu.sessions.trace import TraceRecorder
+
+        path = self._trace_dir / f"{receipts.id}-{uuid.uuid4().hex}.jsonl"
+        try:
+            recorder = TraceRecorder(
+                path, turn_id=receipts.id, provider_attempts=True, trace_context=self._trace_context,
+            )
+        except (OSError, RuntimeError) as exc:
+            self._recorded_notice(f"Could not open the private trace in {escape(str(self._trace_dir))} "
+                                  f"({type(exc).__name__}).")
+            yield None
+            return
+        exit_code = 1
+        try:
+            self._recorded_notice(f"Private trace {escape(shlex.quote(str(path)))}")
+            yield recorder
+        except UnsettledTurn:
+            # The coordinator has already journaled the suspension.
+            if receipts.blocked:
+                recorder.receipt("turn.suspended", receipts.tail)
+            raise
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            exit_code = 130
+            raise
+        else:
+            exit_code = 0
+        finally:
+            await asyncio.to_thread(recorder.close, exit_code)
+
+    async def _drive_recorded_turn(
+        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None,
+    ) -> str:
         opened = receipts.opened
-        if self._tool_dispatcher is None or self._tool_dispatcher.session_id != opened["llmcore_session_id"]:
+        dispatcher = self._tool_dispatcher
+        if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
         if self._recorded_binding() != opened["binding"]:
             raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
         receipts.check_pending()
-        turn = await self._tool_dispatcher.run_turn(
-            opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
-        )
+        with dispatcher.capture(recorder) if recorder else nullcontext():
+            turn = await dispatcher.run_turn(
+                opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
+            )
         response = clean_assistant_text(turn.response_text)
         await receipts.add(
             "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
@@ -690,7 +738,7 @@ class REPLSession:
             return
         try:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
-            async with receipts.coordinate_interactive():
+            async with AsyncExitStack() as capture, receipts.coordinate_interactive():
                 await asyncio.to_thread(receipts.load)
                 if receipts.archived:
                     unknown = receipts.archived["unconfirmed"]
@@ -707,10 +755,13 @@ class REPLSession:
                         f"--at {receipts.archive_request['reviewed_at']}."
                     )
                     return
+                recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
                 if receipts.closed is not None:
+                    if recorder:
+                        recorder.receipt("turn.replayed", receipts.tail)
                     response = receipts.closed["response"]
                 else:
-                    response = await self._drive_recorded_turn(receipts)
+                    response = await self._drive_recorded_turn(receipts, recorder)
             if response:
                 self._record_turn("assistant", response)
                 if self._ui is None:

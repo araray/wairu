@@ -515,6 +515,13 @@ def run(
     ),
     record_turns: bool = typer.Option(False, "--record-turns", help="Record recoverable lite conversation turns."),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
+    trace_dir: Path | None = typer.Option(
+        None, "--trace-dir", exists=True, file_okay=False, resolve_path=True,
+        help="Write a private trace for each recorded lite turn or recovery.",
+    ),
+    trace_context: bool = typer.Option(
+        False, "--trace-context", help="Include private context and tool comparison evidence in these traces.",
+    ),
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -532,6 +539,10 @@ def run(
     """
     from wairu.cli.commands.run import run_command
 
+    if trace_context and trace_dir is None:
+        raise typer.BadParameter("--trace-context requires --trace-dir")
+    if trace_dir is not None and not (record_turns or resume_turn):
+        raise typer.BadParameter("--trace-dir requires --record-turns or --resume-turn")
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     run_command(
@@ -546,6 +557,7 @@ def run(
         engine=engine,
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": resume_turn} if resume_turn else {}),
+        **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
     )
 
 
