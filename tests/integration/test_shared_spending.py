@@ -1725,6 +1725,17 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     rendered = asyncio.run(council_command(SimpleNamespace(), command))
     assert "Original [0," in rendered and "Proposed [9," in rendered
     assert json.dumps(replacement, ensure_ascii=True) in rendered and "\x1b" not in rendered
+    evidence = cli([*base, "inspect", identifier, *selection, *path_grants, "--json"])
+    reader_claim, reader_context, critic_claim = evidence["rows"]
+    assert evidence["comparison_sha256"] == preview["comparison_sha256"]
+    assert reader_claim["quote"]["text"] == "legacy-only-marker"
+    assert reader_claim["original"]["text"] == "legacy-only-marker\n"
+    assert reader_claim["proposed"]["text"] == replacement
+    assert reader_claim["claim_status"] == "changed" and "proposed_quote" not in reader_claim
+    assert "statement" not in reader_context and "quote" not in reader_context
+    assert critic_claim["proposed_quote"] == {"start": 0, "end": len("shared check")}
+    assert evidence["refresh_arguments"][-8:] == ["--against", new, *path_grants, *selection]
+    assert cli([*base, "show", identifier]) == first and len(calls) == 2
     old_claim = preview["seats"][0]["cited_claims"][0]
     assert old_claim["status"] == "changed" and not old_claim["in_successor"]
     other_claim = preview["seats"][1]["cited_claims"][0]
@@ -1735,7 +1746,7 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     stale = CliRunner().invoke(app, refresh + admission)
     assert stale.exit_code != 0 and "Source comparison changed" in stale.output and len(calls) == 2
     assert cli([*base, "show", identifier]) == first
-    accepted = [*refresh, *admission, "--against", new]
+    accepted = [*base, *evidence["refresh_arguments"]]
     second = cli([*accepted, "--trace-file", "refresh.jsonl"])
     assert len(calls) == 3 and calls[-1][1]["model"] == "kimi-fixture"
     brief = calls[-1][1]["messages"][-1]["content"]
@@ -1765,6 +1776,13 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     assert withdrawn["seats"][0]["cited_claims"] == [
         {"field": "rationale", "entry_id": second["seats"][0]["source_citations"][0]["entry_id"],
          "status": "withdrawn", "in_successor": False}]
+    hidden = cli([*base, "inspect", identifier, *allow_public, "--json"])
+    assert not any(secret in json.dumps(hidden) for secret in (
+        "private.md", "legacy-only-marker", "replacement-only-marker",
+    ))
+    assert all("statement" not in r for r in hidden["rows"] if r["seat"] == "reader")
+    assert cli([*base, "inspect", identifier, "--round", "1", *allow_public,
+                "--json"])["refresh_arguments"] is None
     final_cmd = [*refresh, *ref(second), "--comparison", withdrawn["comparison_sha256"], *allow_public]
     final = cli(final_cmd)
     assert len(calls) == 4 and final["recommendation"] == "A"
@@ -2041,6 +2059,12 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     identifier = first["council_id"]
     preview = cli([*base, "sources", identifier, *selection, "--against", newer])
     assert preview["review_seats"] == ["reader"]
+    evidence = cli([*base, "inspect", identifier, *selection, "--against", newer, "--json"])
+    assert evidence["comparison_sha256"] == preview["comparison_sha256"]
+    for row, model in zip(evidence["rows"], markers, strict=True):
+        [read] = row["worker_reads"]
+        assert read["id"] == seen[model]["id"] and read["commit"] == original
+        assert row["quote"]["text"] == markers[model] and row["quote"]["start"] == starts[model]
     refresh = [*base, "review", identifier, "refresh", "--seal", str(first["boundary"]["seal_seq"]),
                "--revision", "1", "--comparison", preview["comparison_sha256"], "--against", newer, *selection]
     from tests.integration.test_council_owner import stopped_command
@@ -2053,6 +2077,11 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     assert "worker_reads" not in final["seats"][0]["source_delivery"]
     assert final["seats"][1]["carried_from"]["round"] == 1
     assert final["seats"][1]["source_basis_reads"] == first["seats"][1]["source_delivery"]["worker_reads"]
+    evidence = cli([*base, "inspect", identifier, "--against", newer, *selection[:4], "--json"])
+    replaced, carried = evidence["rows"]
+    assert "worker_reads" not in replaced and "worker_reads" in carried
+    assert carried["carried_from"]["round"] == 1 and carried["in_successor"]
+    assert evidence["refresh_arguments"] is None
     assert final["rounds"][0] == first["rounds"][0]
     assert cli([*base, "show", identifier]) == cli(refresh) == final
     ledger = cli(["budget", "show", budget, "--attempts"])

@@ -308,18 +308,122 @@ def compare_sources(
     )
     if show_passages:
         original = packet_at(events, report["seal_seq"])
-        passages = {}
-        for entry in report["entries"]:
-            if entry["status"] in {"withdrawn", "missing", "unverifiable"}:
-                continue
-            key = entry["entry_id"]
-            passages[key] = original["entries"][key]
-            if key := entry.get("successor_id"):
-                passages[key] = successor["packet"]["entries"][key]
-        # The comparison already binds the exact bytes through their entry IDs.
-        # A local display choice must never require a different owner approval.
-        report["passages"] = passages
+        # Entries bind the bytes. The local projection leaves the comparison digest intact.
+        report["passages"] = _visible_passages(report, original, successor["packet"])
     return report
+
+
+def _visible_passages(report, original, proposed):
+    passages = {}
+    for entry in report["entries"]:
+        if entry["status"] in {"withdrawn", "missing", "unverifiable"}:
+            continue
+        key = entry["entry_id"]
+        passages[key] = original["entries"][key]
+        if key := entry.get("successor_id"):
+            passages[key] = proposed["entries"][key]
+    return passages
+
+
+def refresh_arguments(report, allow_source, replace):
+    arguments = [
+        "review", report["council_id"], "refresh",
+        "--seal", str(report["seal_seq"]),
+        "--revision", str(report["brief_revision"]),
+        "--comparison", report["comparison_sha256"],
+    ]
+    if commit := report["compared_commit"]:
+        arguments.extend(("--against", commit))
+    for flag, values in (("--allow-source", allow_source), ("--replace", replace)):
+        for value in values:
+            arguments.extend((flag, value))
+    return arguments
+
+
+def inspect_sources(council_id, against, allow_source, number, replace):
+    """Project one sealed round, preserving the comparison's disclosure and approval scope."""
+    from wairu.sessions.council_review import CouncilReview
+
+    events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
+    report, successor = prepare_comparison(council_id, events, against, allow_source, number, replace)
+    packet = packet_at(events, report["seal_seq"])
+    passages = _visible_passages(report, packet, successor["packet"])
+    opening = events[0]["body"]
+    ballots = _sealed_ballots(events, report["round"], report["seal_seq"])
+    entries = {e["entry_id"]: e for e in report["entries"]}
+    roles = opening.get("voter_roles", {})
+    rows = []
+    for seat in report["seats"]:
+        name = seat["seat"]
+        record = ballots[name]
+        basis = seat["basis"]
+        can_show_statement = all(key in passages for key in basis)
+        citations = {}
+        for claim in record.get("source_citations", []):
+            citations.setdefault(claim["entry_id"], []).append(claim)
+        offsets = {}
+        for check in seat["cited_claims"]:
+            key = check["entry_id"]
+            index = offsets.get(key, 0)
+            offsets[key] = index + 1
+            claim = citations[key][index]
+            entry = entries[key]
+            row = _evidence_row(seat, record, roles.get(name), entry, passages)
+            row.update(field=claim["field"], claim_status=check["status"],
+                       in_successor=check["in_successor"])
+            if original := row.get("original"):
+                excerpt = _claim_excerpt(_restore(original), claim)
+                row["quote"] = {
+                    "text": excerpt.text, "start": excerpt.start, "end": excerpt.end,
+                    "sha256": excerpt.content_sha256,
+                }
+                if check["in_successor"]:
+                    row["proposed_quote"] = {k: check[k] for k in ("start", "end")}
+                if can_show_statement:
+                    row["statement"] = record["ballot"][claim["field"]]
+            rows.append(row)
+        for key in basis:
+            if key not in citations:
+                rows.append(_evidence_row(seat, record, roles.get(name), entries[key], passages))
+    refresh = None
+    if opening.get("version") in {3, 4, 5, 6}:
+        live = CouncilReview(council_id, events).inspect()
+        if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
+            arguments = refresh_arguments(report, allow_source, replace)
+            if all(arg.isprintable() for arg in arguments):
+                refresh = arguments
+    return {
+        **{key: report[key] for key in (
+            "council_id", "round", "seal_seq", "brief_revision", "original_commit",
+            "compared_commit", "comparison_sha256", "review_seats",
+        )},
+        "rows": rows,
+        "refresh_arguments": refresh,
+    }
+
+
+def _evidence_row(seat, record, role, entry, passages):
+    key = entry["entry_id"]
+    row = {
+        "seat": seat["seat"],
+        "ballot_status": seat["ballot_status"],
+        "needs_review": seat["needs_review"],
+        "entry_id": key,
+        "entry_status": entry["status"],
+    }
+    if role:
+        row["role"] = {k: role[k] for k in ("id", "name", "version", "layer", "sha256")}
+    if carried := record.get("carried_from"):
+        row["carried_from"] = carried
+    if original := passages.get(key):
+        row["original"] = original
+        if proposed := passages.get(entry.get("successor_id")):
+            row["proposed"] = proposed
+        delivery = record.get("source_delivery", {})
+        reads = record.get("source_basis_reads", delivery.get("worker_reads", {}))
+        if key in reads:
+            row["worker_reads"] = reads[key]
+    return row
 
 
 def _replacements(selectors, packet, grants):
@@ -339,12 +443,17 @@ def _replacements(selectors, packet, grants):
     return replacements
 
 
-def _inspect_claim(span, claim, content, revision, granted, unsupported, successor):
+def _claim_excerpt(span, claim):
     start, end = claim["start"], claim["end"]
     quote = span.text.encode()[start - span.start : end - span.start].decode()
     excerpt = span.locate_quote(quote, offset=start - span.start)
     if excerpt.content_sha256 != claim["quote_sha256"]:
         raise ValueError("Stored claim quote differs from its admitted passage")
+    return excerpt
+
+
+def _inspect_claim(span, claim, content, revision, granted, unsupported, successor):
+    excerpt = _claim_excerpt(span, claim)
     observed = (
         {"status": "unverifiable"}
         if unsupported
@@ -364,6 +473,16 @@ def _inspect_claim(span, claim, content, revision, granted, unsupported, success
     }
 
 
+def _sealed_ballots(events, number, seal_seq):
+    return {
+        e["body"]["record"]["seat"]: e["body"]["record"]
+        for e in events
+        if e["kind"] in {"seat.returned", "seat.carried"}
+        and e["body"]["round"] == number
+        and e["seq"] < seal_seq
+    }
+
+
 def prepare_comparison(council_id, events, against, allow_source, number, replace):
     """Freeze a proposed successor from the same Git objects used for the public comparison."""
     seals = [
@@ -378,13 +497,7 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
     packet = packet_at(events, seal["seq"])
     if not packet:
         raise ValueError("This council has no recorded source passages")
-    results = {
-        e["body"]["record"]["seat"]: e["body"]["record"]
-        for e in events
-        if e["kind"] in {"seat.returned", "seat.carried"}
-        and e["body"]["round"] == number
-        and e["seq"] < seal["seq"]
-    }
+    results = _sealed_ballots(events, number, seal["seq"])
     grants = set(allow_source)
     if grants.difference(row["source"] for row in packet["entries"].values()):
         raise ValueError("A comparison grant names a source outside the recorded packet")

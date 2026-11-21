@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import time
 from collections.abc import Callable
 from typing import Any
@@ -45,6 +46,7 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
         self.picker = None
+        self.evidence = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -139,6 +141,11 @@ class WairuAvui:
                 done(False, "No matching pending decision")
                 return
             self.pending.set_result(command.startswith("/allow "))
+        elif command.split()[:2] == ["/council", "inspect"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._open_evidence(command.split(maxsplit=1)[1]))
         elif command.split()[:2] in (["/council", "list"], ["/council", "show"], ["/council", "sources"], ["/council", "reads"], ["/council", "presets"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -193,6 +200,49 @@ class WairuAvui:
             self.turn = asyncio.create_task(self._process(draft))
         done(True, "")
 
+    def _mount_view(self, view, focus):
+        if self.picker is not None or self.evidence is not None:
+            raise ValueError("Close the current council view first")
+        tree = self.surface.tree
+        tree.mount(self.surface, view)
+        self.surface.set_tracks([Length.cells(0), Length.fill()])
+        tree.focus_manager.request_focus(focus, "open-council")
+        self.root.set_visibility(Visibility.HIDDEN)
+
+    def _unmount_view(self, view):
+        tree = self.surface.tree
+        self.root.set_visibility(Visibility.VISIBLE)
+        tree.focus_manager.request_focus(self.composer, "close-council")
+        tree.unmount(view.identifier)
+        self.surface.set_tracks([Length.fill()])
+
+    async def _open_evidence(self, args):
+        from wairu.cli.commands.council import council_evidence_snapshot
+        from wairu.tui.council_evidence import CouncilEvidence
+
+        try:
+            snapshot, as_json = await council_evidence_snapshot(args)
+            if as_json:
+                self._append(TranscriptRole.SYSTEM, json.dumps(snapshot, ensure_ascii=True, indent=2))
+                return
+            evidence = CouncilEvidence(snapshot, self._close_evidence, draft=self._close_evidence)
+            self._mount_view(evidence.root, evidence.selection)
+            self.evidence = evidence
+        except Exception as exc:
+            self._append(TranscriptRole.SYSTEM, f"Could not inspect council evidence. {exc}",
+                         TranscriptStatus.FAILED)
+
+    def _close_evidence(self, arguments=None):
+        asyncio.get_running_loop().call_soon(self._finish_evidence, self.evidence, arguments)
+
+    def _finish_evidence(self, evidence, arguments):
+        if evidence is None or self.evidence is not evidence or self.surface.tree is None:
+            return
+        self.evidence = None
+        self._unmount_view(evidence.root)
+        if arguments:
+            self.composer.set_text(shlex.join(["/council", *arguments]))
+
     async def _open_picker(self, prior=None, reason=None) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.tui.council_picker import CouncilPicker
@@ -203,12 +253,8 @@ class WairuAvui:
             picker = CouncilPicker(self.session, section, self._close_picker)
             if prior is not None:
                 picker.restore(prior, reason)
-            tree = self.surface.tree
-            tree.mount(self.surface, picker.root)
+            self._mount_view(picker.root, picker.list)
             self.picker = picker
-            self.surface.set_tracks([Length.cells(0), Length.fill()])
-            tree.focus_manager.request_focus(picker.list, "open-council")
-            self.root.set_visibility(Visibility.HIDDEN)
         except Exception as exc:
             self.error(f"Could not open council picker. {exc}")
 
@@ -222,11 +268,7 @@ class WairuAvui:
             return
         self.picker = None
         picker.cancel()
-        tree = self.surface.tree
-        self.root.set_visibility(Visibility.VISIBLE)
-        tree.focus_manager.request_focus(self.composer, "close-council")
-        tree.unmount(picker.root.identifier)
-        self.surface.set_tracks([Length.fill()])
+        self._unmount_view(picker.root)
         if draft:
             self.composer.set_text(command)
         elif command:

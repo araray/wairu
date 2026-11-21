@@ -804,6 +804,22 @@ Each seat lists the passages in its vote’s evidence basis and any literal quot
 
 Add `--show-passages` to inspect the exact original and proposed text before you approve. The CLI returns a `passages` object keyed by the entry IDs in the comparison. The REPL and AVUI show each pair with its byte offsets. Missing, withdrawn and unreadable files contribute no text. The same comparison digest applies with either display.
 
+For a keyboard-operated comparison, open the same seal in AVUI. The standalone
+command is `wairu council inspect`. Inside a running AVUI session, use
+`/council inspect` with the same options.
+
+```sh
+wairu council inspect "$id" --allow-source migration.md --allow-source rollback.md
+```
+
+Use the arrow keys to select a claim and Enter to open it. The original and
+proposed panes mark the cited bytes with ⟦brackets⟧. Tab moves between the claim
+details and the passages. Narrow terminals stack the panes. Add `--round N`
+for a historical seal or `--json` for the same comparison as structured output.
+On a live owner boundary, press End in the claim list to reach the actions.
+In the running session, **Draft source refresh** returns the pinned command
+to the composer. Review it there and submit when ready.
+
 A unique moved passage gets new coordinates. A changed, missing or ambiguous passage drops out of the proposed packet. To select replacement text, add `--replace ENTRY_ID=FIRST-LAST` to **both** the preview and the approval. An unreadable file type must be resolved or its grant withdrawn before the refresh. Review the preview, then approve the exact comparison at the owner boundary.
 
 ```sh

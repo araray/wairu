@@ -677,3 +677,56 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
     assert memo["preset"]["name"] == "pair" and memo["preset"]["revision"] == (3 if change_preset else 2)
     assert memo["roster_preview"]["one_attempt_total_nusd"] is None
     assert memo["roster_preview"]["seats"][1]["model"] == ("three" if change_preset else "two")
+
+
+async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(monkeypatch):
+    from avui.layout import Axis
+
+    from wairu.cli.commands import council
+
+    args = ["review", "recorded", "refresh", "--against", "1234"]
+    passage = {"source": "rules.md", "start": 0, "end": 16, "text": "Keep café rules."}
+    row = {"seat": "reader", "field": "rationale", "ballot_status": "voted", "needs_review": True,
+           "entry_status": "replaced", "claim_status": "changed", "entry_id": "entry",
+           "quote": {"text": "café", "start": 5, "end": 10},
+           "in_successor": False, "statement": "Keep the old rule.",
+           "original": passage, "proposed": {**passage, "text": "Allow tea instead.\x1b"}}
+    withdrawn = {k: row[k] for k in ("seat", "field", "ballot_status", "needs_review", "entry_id")}
+    withdrawn.update(entry_status="withdrawn", claim_status="withdrawn")
+    snapshot = {"round": 1, "seal_seq": 12, "rows": [row, withdrawn], "refresh_arguments": args,
+                "original_commit": "abcd", "compared_commit": "1234", "comparison_sha256": "digest"}
+    calls = []
+
+    def load(council_id, against, allow_source, number, replace):
+        calls.append((council_id, against, allow_source, number, replace))
+        return snapshot
+
+    monkeypatch.setattr(council, "inspect_sources", load)
+    backend = HeadlessBackend(HeadlessConfig(Size(92, 28)))
+    host = WairuAvui(ReviewSession(), backend)
+    mounted = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("/council inspect recorded --allow-source rules.md")
+        assert host.composer.submit()
+        await wait_for(lambda: "⟦café⟧" in backend.plain_text() and "Allow tea" in backend.plain_text())
+        assert "Allow tea instead.\\x1b" in backend.plain_text()
+        view = host.evidence
+        assert view.panes.axis is Axis.HORIZONTAL and view.selected == 0
+        assert view.original.arranged_rect.origin.y == view.proposed.arranged_rect.origin.y
+        backend.resize(Size(58, 24))
+        await wait_for(lambda: view.panes.axis is Axis.VERTICAL)
+        assert view.selected == 0 and view.original.arranged_rect.origin.y < view.proposed.arranged_rect.origin.y
+        assert view.selection.move_cursor(1)
+        assert view.selection.activate_cursor()
+        await wait_for(lambda: "outside the comparison grants" in backend.plain_text())
+        assert "café" not in backend.plain_text() and "Allow tea" not in backend.plain_text()
+        assert view.selection.move_cursor(1)
+        assert view.selection.activate_cursor()
+        await wait_for(lambda: host.evidence is None and host.composer.value.startswith("/council review"))
+        assert host.composer.value == "/council " + " ".join(args)
+        assert host.turn is None
+        assert calls == [("recorded", "HEAD", ["rules.md"], None, [])]
+    finally:
+        host.app.stop(reason="test complete")
+        await mounted

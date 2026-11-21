@@ -22,8 +22,10 @@ from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog, s
 from wairu.sessions.council_sources import (
     compare_sources,
     freeze_sources,
+    inspect_sources,
     packet_at,
     prepare_comparison,
+    refresh_arguments,
 )
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal
 from wairu.sessions.swarm_reads import read_receipts
@@ -605,6 +607,34 @@ def sources(
     typer.echo(json.dumps(report, ensure_ascii=show_passages, indent=2))
 
 
+@app.command("inspect")
+def inspect_evidence(
+    council_id: str,
+    against: str = typer.Option("HEAD", "--against"),
+    allow_source: list[str] = typer.Option([], "--allow-source", help="Grant each recorded path to compare."),
+    replace: list[str] = typer.Option([], "--replace", help="Set proposed lines with ENTRY_ID=FIRST-LAST."),
+    number: int | None = typer.Option(None, "--round", min=1),
+    json_output: bool = typer.Option(False, "--json", help="Print the same read-only evidence as JSON."),
+) -> None:
+    """Open the sealed round's claim and source comparison in AVUI."""
+    try:
+        snapshot = inspect_sources(council_id, against, allow_source, number, replace)
+        if json_output:
+            typer.echo(json.dumps(snapshot, ensure_ascii=True, indent=2))
+            return
+        from avui import Application
+        from wairu.tui.council_evidence import CouncilEvidence
+
+        viewer = Application(id="wairu-council-evidence", title="Wairu council evidence")
+        evidence = CouncilEvidence(snapshot, lambda: viewer.stop(reason="evidence closed"))
+        viewer.set_root(evidence.root)
+        asyncio.run(viewer.run_until_stopped())
+    except ImportError as exc:
+        raise typer.BadParameter("Council inspection needs AVUI. Use --json for structured output.") from exc
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 def _workspace_reads(batch, member, generation, after, limit):
     return read_receipts(
         default_journal(), str(Path.cwd().resolve()), batch,
@@ -809,6 +839,8 @@ def format_memo(report: dict) -> str:
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")
     if identifier := report.get("council_id"):
         lines.append(f"Council ID · {identifier}")
+        if "source_packet_sha256" in report:
+            lines.append(f"/council inspect {identifier} --allow-source PATH opens evidence in AVUI.")
     if boundary := report.get("boundary"):
         lines.append(
             f"Awaiting owner after round {boundary['round']}. Choose pass, redirect or end."
@@ -825,10 +857,34 @@ def format_memo(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _council_context(tokens):
+    from typer.main import get_command
+
+    verb, *values = tokens
+    cmd = get_command(app).commands.get(verb)
+    if cmd is None:
+        raise ValueError("Use /council run, review, resume, sources, inspect, reads, roles, presets, list or show")
+    try:
+        context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
+    except Exception as exc:
+        # Typer may use its vendored Click. Keep parser diagnostics on the session console.
+        raise ValueError(str(exc)) from exc
+    return verb, context
+
+
+async def council_evidence_snapshot(args: str) -> tuple[dict, bool]:
+    """Read the shared inspect options without taking a model or journal lease."""
+    verb, context = _council_context(shlex.split(args))
+    if verb != "inspect":
+        raise ValueError("Expected the council inspect command")
+    with context:
+        options = dict(context.params)
+    as_json = options.pop("json_output")
+    return await asyncio.to_thread(inspect_sources, **options), as_json
+
+
 async def council_command(session: REPLSession, args: str) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
-
-    from typer.main import get_command
 
     tokens = shlex.split(args)
     if not tokens or tokens in (["help"], ["--help"], ["run", "--help"]):
@@ -837,17 +893,12 @@ async def council_command(session: REPLSession, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council sources ID --allow-source PATH checks it against HEAD. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
-    verb, *values = tokens
-    cmd = get_command(app).commands.get(verb)
-    if cmd is None:
-        raise ValueError("Use /council run, review, resume, sources, reads, roles, presets, list or show")
-    try:
-        context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
-    except Exception as exc:
-        # Typer may use its vendored Click. Keep parser diagnostics on the session console.
-        raise ValueError(str(exc)) from exc
+    if tokens[0] == "inspect":
+        snapshot, _ = await council_evidence_snapshot(args)
+        return json.dumps(snapshot, ensure_ascii=True, indent=2)
+    verb, context = _council_context(tokens)
     with context:
         if verb == "roles":
             return json.dumps(_role_info(session._require_grimoire_runtime(), context.params["role_id"]), ensure_ascii=False, indent=2)
@@ -896,23 +947,9 @@ async def council_command(session: REPLSession, args: str) -> str:
             lines.append("Seats needing review · " + (", ".join(report["review_seats"]) or "none"))
             live = await asyncio.to_thread(recorded_memo, report["council_id"])
             if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
-                command = [
-                    "/council",
-                    "review",
-                    report["council_id"],
-                    "refresh",
-                    "--seal",
-                    str(report["seal_seq"]),
-                    "--revision",
-                    str(report["brief_revision"]),
-                    "--comparison",
-                    report["comparison_sha256"],
-                ]
-                if report["compared_commit"]:
-                    command.extend(("--against", report["compared_commit"]))
-                for flag, key in (("--allow-source", "allow_source"), ("--replace", "replace")):
-                    for value in context.params[key]:
-                        command.extend((flag, value))
+                command = ["/council", *refresh_arguments(
+                    report, context.params["allow_source"], context.params["replace"]
+                )]
                 if all(arg.isprintable() for arg in command):
                     lines.append("To accept at this owner boundary · " + shlex.join(command))
                 else:
