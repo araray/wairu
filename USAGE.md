@@ -164,6 +164,7 @@ results must fit together on the serving route. If a recorded turn reports
 `wairu turn show TURN_ID` lists the required and available input estimates
 under `last_context_preflight`. Resume with the original settings once the
 route can hold the input. Wairu reuses the recorded tool results.
+Protected feedback calls are buffered so llmcore can use the configured pool.
 
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may

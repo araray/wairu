@@ -2487,7 +2487,12 @@ class ToolDispatcher:
                 ):
                     raise RouteEvidenceError("Completion did not confirm the pinned route")
             return text
-        if self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported:
+        # Required feedback uses the buffered route so local refusals can advance
+        # through the pool before a serving adapter is chosen.
+        if (
+            self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported
+            and not kwargs.get("required_tool_result_ids")
+        ):
             chat = self._llmcore.chat
             try:
                 response = await chat(stream=True, **kwargs, **self._provider_trace_options(chat))
@@ -2522,6 +2527,8 @@ class ToolDispatcher:
             try:
                 result = await self._metered_chat(kwargs)
             except TypeError as e:
+                if kwargs.get("required_tool_result_ids"):
+                    raise
                 # Signature mismatch — mirror the stream= fallback pattern.
                 logger.debug("chat_with_usage unsupported by llmcore backend: %s", e)
                 self._usage_unsupported = True
@@ -2530,6 +2537,8 @@ class ToolDispatcher:
                     text, usage = result
                     self._record_usage(usage)
                     return text
+                if kwargs.get("required_tool_result_ids"):
+                    raise ValueError("Protected feedback returned no completion receipt")
                 # Not the (text, usage) contract — e.g. a bare AsyncMock
                 # double auto-creating the attribute.  Treat the backend as
                 # usage-incapable and serve THIS call via plain chat() too.

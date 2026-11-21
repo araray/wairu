@@ -816,3 +816,35 @@ async def test_unresolved_schema_ref_stops_group_before_effects():
     result = await ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True).run_turn("edit", "sys")
     assert "invalid schema" in result.response_text
     handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["exception", "missing_receipt", None])
+async def test_protected_feedback_uses_one_buffered_call_even_with_a_token_callback(failure):
+    sent = []
+
+    class Backend:
+        async def chat(self, **kwargs):
+            pytest.fail("Protected feedback must not fall back to a second call")
+
+        async def chat_with_usage(self, **kwargs):
+            sent.append(kwargs)
+            if failure == "exception":
+                raise TypeError("fixture failed after dispatch")
+            if failure == "missing_receipt":
+                return "ambiguous reply"
+            return "verified", None
+
+    dispatcher = ToolDispatcher(Backend(), "session", on_token=lambda _: None, continuation_instruction="")
+    request = dispatcher._chat(
+        "continue", "system", tools=None, required_tool_result_ids=("receipt",),
+    )
+    if failure == "exception":
+        with pytest.raises(TypeError, match="after dispatch"):
+            await request
+    elif failure == "missing_receipt":
+        with pytest.raises(ValueError, match="no completion receipt"):
+            await request
+    else:
+        assert await request == "verified"
+    [call] = sent
+    assert call["required_tool_result_ids"] == ("receipt",) and "stream" not in call
