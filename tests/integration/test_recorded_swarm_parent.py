@@ -12,8 +12,10 @@ import wairu
 from wairu.sessions.journal import SessionJournal
 
 FAULT_HOST = """
+import asyncio
 import os
 import signal
+from pathlib import Path
 
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
@@ -24,6 +26,10 @@ add = CodingReceipts.add
 record = SwarmReceipts.record
 
 async def coding(self, kind, key, **body):
+    if (cut == 'partial-saved' and kind == 'attempt.settled' and self.category == 'swarm-turn'
+        and self.worker.member != 1 and body['step'] == 1):
+        (Path(os.environ['WAIRU_SWARM_TEST_MARKERS']) / f'worker-saved-{self.worker.member}').touch()
+        await asyncio.Event().wait()
     await add(self, kind, key, **body)
     if (cut in ('slot', 'fork-slot') and kind == 'effect.started' and (body.get('proof') or {}).get('swarm')
         or cut == 'retry-authorized' and kind == 'attempt.owner_retry' and self.category == 'swarm-turn'):
@@ -42,7 +48,8 @@ main()
 
 
 @pytest.mark.parametrize("cut", [
-    "pending", "slot", "fork-slot", "open", "partial", "partial-inline", "partial-changed", "partial-authorized", "sealed",
+    "pending", "slot", "fork-slot", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
+    "partial-saved", "sealed",
 ])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -64,6 +71,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     host.chmod(0o700)
     timeout = 30
     partial = cut.startswith("partial")
+    saved_replies = cut == "partial-saved"
 
     class ParentSwarm(SwarmScript):
         def answer_parent(self, messages, tools):
@@ -72,7 +80,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 answer[2]["fork"] = True
             return answer
 
-    script = InterruptedSwarm("wairu", timeout) if partial else ParentSwarm("wairu", timeout, "fresh")
+    script = InterruptedSwarm("wairu", timeout) if partial and not saved_replies else ParentSwarm("wairu", timeout, "fresh")
     with fixture.serve(script) as base:
         env, _ = fixture.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -81,7 +89,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                "--provider", "deepseek", "--model", fixture.MODEL]
 
         def tty(label, *args, fault=None):
-            options = {**env, "WAIRU_SWARM_TEST_CUT": fault} if fault else env
+            options = {**env, "WAIRU_SWARM_TEST_CUT": fault, "WAIRU_SWARM_TEST_MARKERS": str(tmp_path)} if fault else env
             return Peer([str(host), *run, *args], options, workspace, timeout, tmp_path / f"{label}.log")
 
         def cli(*args):
@@ -111,8 +119,13 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             else:
                 peer.send(b"/allow 1\r")
                 if partial:
-                    assert script.ready.wait(timeout)
                     deadline = time.monotonic() + timeout
+                    if saved_replies:
+                        while not all((tmp_path / f"worker-saved-{member}").exists() for member in (2, 3)):
+                            assert time.monotonic() < deadline
+                            time.sleep(0.05)
+                    else:
+                        assert script.ready.wait(timeout)
                     while True:
                         [entry] = cli("swarm", "list")
                         prior = cli("swarm", "status", entry["id"])["members"]
@@ -131,7 +144,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         requests_at_death = len(script.requests)
         if partial:
             assert requests_at_death == 7
-            script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
+            if not saved_replies:
+                script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
         else:
             assert requests_at_death == (7 if cut == "sealed" else 1)
 
@@ -201,26 +215,29 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert [member["result"]["summary"] for member in roster["members"]] == [
             finding(path, token) for path, token in ITEMS.items()
         ]
-        expected = (requests_at_death + (4 if cut == "partial-changed" else 3)) if partial else 8
+        resumed_requests = {"partial-saved": 1, "partial-changed": 4}.get(cut, 3)
+        expected = requests_at_death + resumed_requests if partial else 8
         assert len(script.requests) == expected and not script.failures
         if partial:
             assert roster["members"][0] == prior[0]
             assert [item["agent_id"] for item in roster["members"]] == [item["agent_id"] for item in prior]
-            retained = PENDING[:-1] if cut == "partial-changed" else PENDING
-            assert all(script.retries[path] == {"read": "retained", "exact": True, "finished": True} for path in retained)
-            if cut == "partial-changed":
-                assert script.retries[PENDING[-1]] == {"read": "repeated", "finished": True}
-                assert roster["members"][2]["stream_origin"] == 3
+            if not saved_replies:
+                retained = PENDING[:-1] if cut == "partial-changed" else PENDING
+                assert all(script.retries[path] == {"read": "retained", "exact": True, "finished": True} for path in retained)
+                if cut == "partial-changed":
+                    assert script.retries[PENDING[-1]] == {"read": "repeated", "finished": True}
+                    assert roster["members"][2]["stream_origin"] == 3
         feedback = fixture.native_feedback(script.requests[-1]["body"]["messages"], "q06_delegate")
         assert len(feedback) == 2
         payload = json.loads(feedback[1][1])
         assert payload["batch_id"] == batch and [m["item"] for m in payload["members"]] == list(ITEMS)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        if cut == "partial-authorized":
+        if cut in {"partial-authorized", "partial-saved"}:
+            kind = "attempt.owner_retry" if cut == "partial-authorized" else "attempt.reconciled"
             for worker in journal.streams(str(workspace), "swarm-turn"):
                 events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
                 member = events[0]["body"]["worker"]["member"]
-                assert sum(event["kind"] == "attempt.owner_retry" for event in events) == (member != 1)
+                assert sum(event["kind"] == kind for event in events) == (member != 1)
         [seal] = [event["body"]["coding_result"] for event in journal.replay(str(workspace), "swarm", batch)
                   if event["kind"] == "batch.closed" and "coding_result" in event["body"]]
         assert feedback[1][1] == json.dumps(seal, indent=2)
