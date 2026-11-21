@@ -439,8 +439,8 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
         await run
 
 
-@pytest.mark.parametrize("reviewed", [False, True])
-def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, monkeypatch, reviewed):
+@pytest.mark.parametrize("mode", ["automatic", "redirect", "sources"])
+def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, monkeypatch, mode):
     import os
     import sys
     from pathlib import Path
@@ -470,22 +470,61 @@ def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, mo
         return recorded_memo(row["id"]).get("brief_revision") == 2
 
     start = b'/council run --preset review --question "Ship?" --option A --option B --record'
+    actions = []
+    finish = b"Recommendation"
+    if mode != "automatic":
+        start += b" --review-between-rounds"
+    if mode == "redirect":
+        actions = [(b"Awaiting owner", redirect)]
+        finish = revised_memo_ready
+    if mode == "sources":
+        pytest.importorskip("semantiscan.indexing.passages")
+        import subprocess
+        from wairu.sessions.council_sources import compare_sources
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *args],
+                           check=True, capture_output=True)
+        git("init", "-q")
+        source = tmp_path / "guide.txt"
+        source.write_text("Use a staged release.\n")
+        git("add", "guide.txt")
+        git("commit", "-qm", "original")
+        def inspect_move():
+            source.write_text("New heading\nUse a staged release.\n")
+            git("commit", "-qam", "move the passage")
+            [row] = recorded_councils()
+            return f"/council sources {row['id']} --allow-source guide.txt".encode()
+        def approve_move():
+            [row] = recorded_councils()
+            view = compare_sources(row["id"], "HEAD", ["guide.txt"], None)
+            assert view["review_seats"] == ["reader"] and view["entries"][0]["status"] == "reanchored"
+            return (f"/council review {row['id']} refresh --seal {view['seal_seq']} --revision 1 "
+                    f"--comparison {view['comparison_sha256']} --allow-source guide.txt").encode()
+        def refreshed():
+            [row] = recorded_councils()
+            return recorded_memo(row["id"]).get("publication") == "source-refresh"
+        start += b" --cite reader=guide.txt:1-1"
+        actions = [(b"Awaiting owner", inspect_move), (b"Seats needing review", approve_move)]
+        finish = refreshed
     run_terminal_case(
         [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg),
          "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
         {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": str(tmp_path / "config"),
          "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
         [(b"Enter sends", b"/council presets review"),
-         (b"5 model calls", start + (b" --review-between-rounds" if reviewed else b"")),
-         *([(b"Awaiting owner", redirect)] if reviewed else []),
-         (revised_memo_ready if reviewed else b"Recommendation", b"/quit")],
+         (b"5 model calls", start), *actions, (finish, b"/quit")],
         cwd=tmp_path, dimensions=(24, 80),
     )
     [row] = recorded_councils()
     memo = recorded_memo(row["id"])
     assert memo["preset"]["revision"] == 2 and memo["preset"]["max_model_calls"] == 5
-    assert memo["facilitation"]["status"] == "published" and memo["recommendation"] == "A"
-    if reviewed:
+    assert memo["recommendation"] == "A"
+    if mode == "sources":
+        assert memo["source_refresh"]["review_seats"] == ["reader"]
+        assert memo["seats"][1]["carried_from"]["round"] == 1
+    else:
+        assert memo["facilitation"]["status"] == "published"
+    if mode == "redirect":
         assert [(r["question"], r["brief_revision"]) for r in memo["rounds"]] == [("Ship?", 1), ("Stage first?", 2)]
         assert memo["owner_decision"]["reason"] == "Limit exposure"
 

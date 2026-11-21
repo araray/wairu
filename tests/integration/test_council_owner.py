@@ -330,6 +330,90 @@ def test_reopened_review_uses_frozen_prompts_and_rejects_a_remapped_roster(works
     assert memo["rounds"][0] == first["rounds"][0]
 
 
+@pytest.mark.parametrize("cut", ["owner.decided", "first-one", "seat.returned", "all-unchanged"])
+def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_carried_seat(
+    workspace, monkeypatch, cut
+):
+    pytest.importorskip("semantiscan.indexing.passages")
+    from wairu.sessions import council_sources
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=test@invalid", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    path = workspace / "rules.md"
+    path.write_text("original rules\n")
+    git("add", "rules.md")
+    git("commit", "-qm", "original")
+    first = invoke([*open_args(), "--cite", "lead=rules.md:1-1"])
+    identifier = first["council_id"]
+    grants = ["--allow-source", "rules.md"]
+    if cut != "all-unchanged":
+        path.write_text("authorized replacement\n")
+        git("commit", "-qam", "replacement")
+        entry = first["seats"][0]["source_delivery"]["entries"][0]
+        grants.extend(["--replace", f"{entry}=1-1"])
+    preview = invoke(["council", "sources", identifier, *grants])
+    cmd = [
+        "council",
+        "review",
+        identifier,
+        "refresh",
+        "--seal",
+        str(first["boundary"]["seal_seq"]),
+        "--revision",
+        "1",
+        "--comparison",
+        preview["comparison_sha256"],
+        *grants,
+    ]
+    if cut == "all-unchanged":
+        monkeypatch.setattr(
+            print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0]
+        )
+        final = invoke(cmd)
+        assert (
+            all(r["carried_from"]["round"] == 1 for r in final["seats"])
+            and len(sent(workspace)) == 2
+        )
+        assert not final["seat_brief_sha256"]
+        return
+    with stopped_command(workspace, cmd, cut):
+        pass
+    path.write_text("newer unapproved replacement\n")
+    git("commit", "-qam", "moved head again")
+
+    def no_git(*args):
+        pytest.fail("an admitted refresh reopened mutable source selection")
+
+    monkeypatch.setattr(council_sources, "_git", no_git)
+    resume = ["council", "resume", identifier]
+    if cut == "seat.returned":
+        monkeypatch.setattr(
+            print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0]
+        )
+    if cut == "first-one":
+        partial = invoke(["council", "show", identifier])
+        assert [r["seat"] for r in partial["unconfirmed"]] == ["lead"]
+        invoke(resume, error="unconfirmed")
+        resume.extend(["--retry-unknown-at", str(partial["through_seq"])])
+    final = invoke(resume)
+    assert final == invoke(cmd) and final["status"] == "advisory"
+    assert (
+        final["rounds"][0] == first["rounds"][0] and final["seats"][1]["carried_from"]["round"] == 1
+    )
+    assert final["source_commit"] == preview["compared_commit"]
+    calls = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
+    assert [row[0] for row in calls[2:]] == (["one", "one"] if cut == "first-one" else ["one"])
+    assert len({row[-1] for row in calls[2:]}) == 1
+    assert "authorized replacement" in calls[-1][-1] and "newer unapproved" not in calls[-1][-1]
+
+
 if __name__ == "__main__":
     boundary, *command = sys.argv[1:]
     create, pause = install_provider(Path.cwd(), boundary)
