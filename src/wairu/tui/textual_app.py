@@ -210,7 +210,6 @@ class WairuTuiApp(App):
         # rendered token-by-token (``None`` between/at the start of turns).
         self._assistant_widget: Optional[Static] = None
         self._assistant_parts: list[str] = []
-        self._streamed_any = False
         # Plain-text mirror of everything rendered into the conversation log,
         # plus the plan/status side panels — inspected by the pilot tests.
         self._log_lines: list[str] = []
@@ -350,7 +349,6 @@ class WairuTuiApp(App):
         """Reset the per-turn streaming state before a chat turn."""
         self._assistant_widget = None
         self._assistant_parts = []
-        self._streamed_any = False
 
     def stream_token(self, delta: str) -> None:
         """Append a streamed assistant delta to the live message widget."""
@@ -360,7 +358,6 @@ class WairuTuiApp(App):
             self._log().mount(self._assistant_widget)
         self._assistant_parts.append(delta)
         self._assistant_widget.update(Text("".join(self._assistant_parts)))
-        self._streamed_any = True
         self._scroll_end()
 
     def _close_assistant_segment(self) -> None:
@@ -387,9 +384,9 @@ class WairuTuiApp(App):
         just freeze it.  Otherwise (plain-chat fallback / Darwin path) render
         the returned text fresh (as markdown when it contains code fences).
         """
-        if self._streamed_any:
-            self._close_assistant_segment()
-        elif text:
+        streamed = "".join(self._assistant_parts)
+        self._close_assistant_segment()
+        if text and streamed.strip() != text.strip():
             self._mount_line(Static(self._render_message(text), classes="assistant"), text)
         self._begin_assistant_turn()
 
@@ -409,6 +406,7 @@ class WairuTuiApp(App):
         self._mount_line(Static(renderable, classes="system"), renderable.plain)
 
     def system_error(self, text: str) -> None:
+        self._close_assistant_segment()
         self._mount_line(Static(Text(str(text), style="bold red"), classes="system"), str(text))
 
     def system_ansi(self, ansi: str) -> None:
@@ -483,6 +481,7 @@ class WairuTuiApp(App):
     # ------------------------------------------------------------------
 
     async def request_approval(self, tool_def: Any, arguments: dict, context: Any = None) -> bool:
+        self._close_assistant_segment()
         name = getattr(tool_def, "name", "?")
         risk = getattr(tool_def, "risk_level", "unknown")
         title = f"Tool '{name}' (risk={risk}) requests to run"

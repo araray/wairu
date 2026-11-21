@@ -312,6 +312,21 @@ stream leaves the original session available for an explicitly authorized
 retry. Resume the retry with streaming enabled. A saved stream can also be
 opened with `--no-tui`.
 
+Recorded interactive coding can also stream native tool rounds on direct Kimi
+and DeepSeek Chat Completions routes. Enable it in the Wairu profile and start
+with `wairu run --engine lite --record-turns --tui-backend avui`.
+
+```toml
+[wairu.protocol]
+stream_tools = true
+```
+
+Only text is shown while the provider assembles a tool call. The whole call
+group must be saved and validated before the first approval or effect. Direct
+feedback rounds reuse the saved calls and provider replay data. Profiles using
+pooled routing, reactive context recovery, or an unsupported adapter keep
+their buffered coding path.
+
 If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
 reports `provider_retry_eligible`, authorize a resend at the displayed
 `through_seq`. The provider may have billed the unanswered attempt. The

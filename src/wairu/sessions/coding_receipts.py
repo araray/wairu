@@ -305,8 +305,11 @@ class CodingReceipts(JournalWriter):
                 completion = body["completion"]
                 if (
                     not self.step_scoped or body["step"] != len(self.steps) or not isinstance(completion, dict)
-                    or set(completion) - {"stream"} != {"key", "session", "store", "runtime"}
+                    or set(completion) - {"stream", "tool_stream"} != {"key", "session", "store", "runtime"}
                     or ("stream" in completion and completion["stream"] is not True)
+                    or ("tool_stream" in completion and (
+                        completion["tool_stream"] is not True or completion.get("stream") is not True
+                    ))
                     or not all(isinstance(completion[k], str) and completion[k] for k in ("key", "store", "runtime"))
                     or not isinstance(completion["session"], dict)
                     or (body["step"] == 0 and (
@@ -450,18 +453,27 @@ class CodingReceipts(JournalWriter):
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            model_attempt = self.provider_attempt or {}
+            completion = model_attempt.get("completion", {})
+            finish = body.get("stream_finish_reason")
+            if completion.get("tool_stream") and (
+                model_attempt["step"] != body["step"] or finish not in ("stop", "length", "tool_calls")
+                or (body["calls"] and finish != "tool_calls")
+            ):
+                raise ValueError("Invalid settled native stream")
             if kind == "attempt.reconciled":
                 attempt = self.recoverable_provider_attempt
                 step, assistant = body["step"], body.get("assistant_id")
-                finish = body.get("stream_finish_reason")
                 if (
                     not attempt or step in self.steps or step != attempt["step"]
                     or body.get("attempt_sequence") != attempt["sequence"]
                     or body["runtime"] != attempt["completion"]["runtime"]
                     or not isinstance(assistant, str) or not assistant
                     or (body["calls"] and body.get("request_id") != assistant)
-                    or (finish not in ("stop", "length") or body["calls"]
-                        if attempt["completion"].get("stream") else "stream_finish_reason" in body)
+                    or (not completion.get("tool_stream") and (
+                        (finish not in ("stop", "length") or body["calls"])
+                        if completion.get("stream") else "stream_finish_reason" in body
+                    ))
                 ):
                     raise ValueError("Invalid reconciled model step")
                 self.reconciled_attempts[step] = {

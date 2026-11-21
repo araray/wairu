@@ -76,10 +76,11 @@ class WairuAvui:
             self.model.block(self.streaming_block) if self.streaming_block is not None else None
         )
         self._settle_stream(TranscriptStatus.COMPLETE)
-        if streamed is None or streamed.content != text:
+        if streamed is None or streamed.content.strip() != text.strip():
             self._append(TranscriptRole.ASSISTANT, text)
 
     def tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
+        self._settle_stream(TranscriptStatus.COMPLETE)
         self._append(TranscriptRole.SYSTEM, f"{tool_name} · {status}")
 
     def system(self, markup: str) -> None:
@@ -107,6 +108,7 @@ class WairuAvui:
     async def approve(self, tool_def: Any, arguments: dict, context: Any = None) -> bool:
         if self.pending is not None:
             return False
+        self._settle_stream(TranscriptStatus.COMPLETE)
         self.decision_id += 1
         future = self.pending = asyncio.get_running_loop().create_future()
         prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"

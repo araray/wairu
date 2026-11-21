@@ -1032,6 +1032,7 @@ class REPLSession:
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
+                stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
                 moderation=self._moderation_guard,
                 # Interactive chat: answer the user directly with the tool

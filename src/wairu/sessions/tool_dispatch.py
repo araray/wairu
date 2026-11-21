@@ -1054,6 +1054,7 @@ class ToolDispatcher:
         hooks: Optional["HookRunner"] = None,
         tool_role: str = "auto",
         coding_loop: bool = False,
+        stream_tools: bool = False,
         recorder: Optional["TraceRecorder"] = None,
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
@@ -1156,6 +1157,8 @@ class ToolDispatcher:
         # re-inspect get_last_raw_response() (it would re-execute the
         # previous round's tool calls).
         self._last_response_streamed = False
+        self._stream_tools = stream_tools
+        self._stream_completion = None
         # SF-1: optional two-stage moderation guard (None = disabled, the
         # default byte-identical path).  When set, run_turn moderates the turn
         # input BEFORE the first chat() and the model output BEFORE executing
@@ -1686,16 +1689,17 @@ class ToolDispatcher:
                 response_text = cached["text"]
             tool_calls = []
             request_id = None
+            reply = saved or (self._stream_completion if not cached else None)
             if (
                 _round < max_tool_rounds
-                and not self._last_response_streamed
+                and (cached is not None or not self._last_response_streamed or reply is not None)
                 and (not self.coding_loop or llmcore_tools)
             ):
                 strict = self.coding_loop or bool(exclusive) or peers is not None
                 try:
                     raw_response = None
-                    if saved:
-                        raw_response = {"message": {"tool_calls": saved.assistant.tool_calls}}
+                    if reply:
+                        raw_response = {"message": {"tool_calls": reply.assistant.tool_calls}}
                     elif not cached:
                         raw_response = await self._get_last_raw_response()
                     tool_calls = cached["calls"] if cached else extract_tool_calls(raw_response, strict=strict)
@@ -1735,12 +1739,13 @@ class ToolDispatcher:
             if receipts and not cached:
                 binding = {}
                 history = None
-                if saved:
-                    history = await self._confirmed_completion_history(saved)
-                    binding = {"attempt_sequence": recovered[0]["sequence"], "assistant_id": saved.assistant.id}
-                    if finish := getattr(saved, "stream_finish_reason", None):
+                if reply:
+                    history = await self._confirmed_completion_history(reply)
+                    if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
-                elif tool_calls:
+                if saved:
+                    binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
+                elif tool_calls and reply is None:
                     history = await self._history_digest()
                 await receipts.add(
                     "attempt.reconciled" if saved else "attempt.settled",
@@ -1757,6 +1762,8 @@ class ToolDispatcher:
                     if self._recorder:
                         self._recorder.receipt("attempt.reconciled", receipts.tail)
                     self._record_usage(saved.usage, trace_usage=False)
+                    if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
+                        await self._emit_token(response_text)
             if not tool_calls:
                 break
 
@@ -1930,7 +1937,7 @@ class ToolDispatcher:
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
             ):
                 raise UnsettledTurn("history_changed", "The pinned session input for the authorized resend changed")
-            if retired and completion.get("stream") != retired.get("stream"):
+            if retired and any(completion.get(mode) != retired.get(mode) for mode in ("stream", "tool_stream")):
                 raise UnsettledTurn("provider_retry_changed", "Resume with the streaming mode originally used for this request")
             if initial is not None or completion is not None:
                 from llmcore.sessions import SessionInputPin
@@ -1961,6 +1968,7 @@ class ToolDispatcher:
                         request_text, system_prompt,
                         **prepared_options,
                         **({"completion_key": completion["key"]} if completion else {}),
+                        **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),
                         **({"single_attempt": True} if owner_retry or (completion and completion.get("stream")) else {}),
                     )
             except RequiredContextOverflow as exc:
@@ -2022,6 +2030,8 @@ class ToolDispatcher:
         binding = attempt["completion"]
         if binding.get("stream") and getattr(self._llmcore, "supports_saved_text_streams", False) is not True:
             raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore stream completion support")
+        if binding.get("tool_stream") and not callable(getattr(self._llmcore, "can_record_tool_stream", None)):
+            raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore native tool streaming")
         try:
             pin = SessionInputPin(**binding["session"])
             if self._session_id != pin.session_id or storage_binding(self._llmcore) != binding["store"]:
@@ -2050,7 +2060,8 @@ class ToolDispatcher:
         return history_receipt(session.messages)["digest"]
 
     async def _bind_saved_completion(self, receipts, step, initial, options, runtime):
-        streams = self._can_stream_chat(options)
+        tool_stream = self._can_stream_recorded_tools(options)
+        streams = tool_stream or self._can_stream_chat(options)
         if (
             not self._can_pin_provider_input(receipts) or not self._supports_chat_field("completion_key")
             or not callable(getattr(self._llmcore, "get_saved_chat_completion", None))
@@ -2082,7 +2093,18 @@ class ToolDispatcher:
         return {
             "key": uuid.uuid4().hex, "session": pin, "store": store, "runtime": runtime,
             **({"stream": True} if streams else {}),
+            **({"tool_stream": True} if tool_stream else {}),
         }
+
+    def _can_stream_recorded_tools(self, options: dict[str, Any]) -> bool:
+        preview = getattr(self._llmcore, "can_record_tool_stream", None)
+        return (
+            self._stream_tools and self.coding_loop and self._on_token is not None and not self._stream_unsupported
+            and self._member_route is None and self._request_schedule is None and self._spend_guard is None
+            and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))
+            and "context_recovery" not in options and self._retains_tool_requests()
+            and callable(preview) and preview(options.get("provider") or self._provider) is True
+        )
 
     async def _initial_provider_input(self, receipts):
         recorded = receipts.initial_input
@@ -2929,6 +2951,7 @@ class ToolDispatcher:
         context_recovery: Any = None,
         session_input_pin: Any = None,
         completion_key: str | None = None,
+        recorded_tool_stream: bool = False,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -2977,6 +3000,7 @@ class ToolDispatcher:
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
                 **({"completion_key": completion_key} if completion_key is not None else {}),
+                **({"recorded_tool_stream": True} if recorded_tool_stream else {}),
             )
 
         if single_attempt or required_tool_result_ids or any(
@@ -3009,14 +3033,13 @@ class ToolDispatcher:
         context_recovery: Any = None,
         session_input_pin: Any = None,
         completion_key: str | None = None,
+        recorded_tool_stream: bool = False,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
-        Streaming is attempted only when an ``on_token`` callback is set AND
-        no tool schemas are being sent: llmcore's tool-call detection relies
-        on ``get_last_raw_response``, which is populated by non-streaming
-        ``chat()`` calls only, and streamed chunks carry text deltas only —
-        tools + streaming do not combine.  A backend that raises
+        An admitted native tool stream reads its complete reply from the
+        persistent session. Other streamed calls are text-only.
+        A legacy backend that raises
         ``TypeError`` on ``stream=`` (e.g. simple test doubles) permanently
         disables streaming for this dispatcher; a backend that ignores
         ``stream=True`` and returns a plain string is treated as
@@ -3072,13 +3095,15 @@ class ToolDispatcher:
         if (tools or extra_messages) and self._retains_tool_requests():
             kwargs["retain_tool_requests"] = True
 
+        stream_options = {"recorded_tool_stream": True} if recorded_tool_stream else {}
         if self._recorder is not None:
             with self._recorder.attempt(len(tools or []), len(extra_messages or []), len(staged or [])):
-                return await self._send_chat_request(kwargs)
-        return await self._send_chat_request(kwargs)
+                return await self._send_chat_request(kwargs, **stream_options)
+        return await self._send_chat_request(kwargs, **stream_options)
 
-    async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
+    async def _send_chat_request(self, kwargs: dict[str, Any], *, recorded_tool_stream: bool = False) -> str:
         self._last_response_streamed = False
+        self._stream_completion = None
         self._observed_results = ()
         self.last_service = None
         self._assistant_message_id = None
@@ -3106,9 +3131,8 @@ class ToolDispatcher:
                 ):
                     raise RouteEvidenceError("Completion did not confirm the pinned route")
             return text
-        # Required feedback uses the buffered route so local refusals can advance
-        # through the pool before a serving adapter is chosen.
-        if self._can_stream_chat(kwargs):
+        # Native feedback may stream when the turn selected a direct route.
+        if recorded_tool_stream or self._can_stream_chat(kwargs):
             chat = self._llmcore.chat
             keyed = "completion_key" in kwargs
             try:
@@ -3129,11 +3153,11 @@ class ToolDispatcher:
                                 "provider_outcome_unknown", "The recorded model stream did not finish",
                             ) from exc
                         raise
-                    # F12: streamed chats bypass chat_with_usage (it is
-                    # non-streaming only); llmcore populates the per-session
-                    # introspection cache after the stream drains, so usage
-                    # is read back from there.
-                    await self._record_usage_from_context_info()
+                    if recorded_tool_stream:
+                        self._stream_completion = await self._read_stream_completion(kwargs, text)
+                        self._record_usage(self._stream_completion.usage)
+                    else:
+                        await self._record_usage_from_context_info()
                     return text
                 # Backend ignored stream=True → full non-streamed response.
                 if keyed:
@@ -3141,6 +3165,19 @@ class ToolDispatcher:
                 await self._record_usage_from_context_info()
                 return response
         return await self._chat_nonstreaming(kwargs)
+
+    async def _read_stream_completion(self, kwargs, text):
+        from llmcore.exceptions import LLMCoreError, SessionInputChanged
+
+        try:
+            saved = await self._llmcore.get_saved_chat_completion(kwargs["session_input_pin"], kwargs["completion_key"])
+        except SessionInputChanged as exc:
+            raise UnsettledTurn("history_changed", "The native stream no longer matches the saved session") from exc
+        except LLMCoreError as exc:
+            raise UnsettledTurn("history_unavailable", "The saved native stream could not be checked") from exc
+        if saved is None or saved.stream_finish_reason is None or saved.assistant.content != text:
+            raise UnsettledTurn("provider_outcome_unknown", "The native stream has no verified completed reply")
+        return saved
 
     def _can_stream_chat(self, options: dict[str, Any]) -> bool:
         return (

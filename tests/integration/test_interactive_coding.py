@@ -61,7 +61,39 @@ def _interactive_host(root, command, crash, reached, output, initial):
         if (root / "archived-prefix").exists():
             original = next(m for m in context if m.role == "user" and m.content == PROMPT)
             context = context[context.index(original):]
-        return await respond(context=context, **kwargs)
+        response = await respond(context=context, **kwargs)
+        if not kwargs.get("stream"):
+            return response
+
+        def event(delta, finish=None):
+            return {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+        async def tool_stream():
+            message = response["message"]
+            calls = message.get("tool_calls") or []
+            if not calls:
+                yield event({"content": message.get("content", "")}, "stop")
+                return
+            yield event({"content": "Preparing a tool call. "})
+            for index, call in enumerate(calls):
+                name = call["function"]["name"]
+                arguments = call["function"]["arguments"]
+                if (root / "invalid-stream-schema").is_file():
+                    arguments = '{"path": 1}'
+                split = len(arguments) // 2
+                yield event({"tool_calls": [{
+                    "index": index, "id": call["id"], "type": "function",
+                    "function": {"name": name, "arguments": arguments[:split]},
+                }]})
+                if crash == "tool-stream-fragment":
+                    reached.set()
+                    await asyncio.Event().wait()
+                yield event({"tool_calls": [{
+                    "index": index, "function": {"arguments": arguments[split:]},
+                }]})
+            yield event({}, "tool_calls")
+
+        return tool_stream()
 
     provider.chat_completion.side_effect = reply
     if crash == "fork":
@@ -308,15 +340,22 @@ def test_interactive_pending_preview_survives_death_and_rejects_changed_file(wor
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
-def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch):
+@pytest.mark.parametrize("stream_tools", [False, True])
+def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch, stream_tools):
     from llmcore.api import LLMCore
 
     if not hasattr(LLMCore, "get_saved_chat_completion"):
         pytest.skip("requires llmcore saved completions")
+    if stream_tools and not hasattr(LLMCore, "can_record_tool_stream"):
+        pytest.skip("requires llmcore native tool streaming")
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     _seed_conversation(workspace)
-    profile = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    if stream_tools:
+        _configure_tool_streams(workspace)
+        (workspace / "reuse-ids").touch()
+    display = [] if stream_tools else ["--no-tui"]
+    profile = ["run", "--engine", "lite", *display, "--record-turns", "--session", "owner"]
     process, marker, output = _start(workspace, profile, crash="response-saved/1", initial=True)
     try:
         _eventually(process, output, marker.is_set)
@@ -327,7 +366,11 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch)
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
-    profile = ["run", "--engine", "lite", "--no-tui", "--resume-turn", turn.id]
+    if stream_tools:
+        assert turn.provider_attempt["completion"]["tool_stream"] is True
+        assert turn.steps[0]["stream_finish_reason"] == "tool_calls"
+
+    profile = ["run", "--engine", "lite", *display, "--resume-turn", turn.id]
     process, _, output = _start(workspace, profile)
     try:
         pending = _eventually(process, output, lambda: _pending(workspace))
@@ -335,6 +378,8 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch)
         assert request["tool"] == "patch_file" and request["step"] == 1
         [reconciled] = pending.status()["reconciled_model_steps"]
         assert reconciled["step"] == 1 and reconciled["sequence"] < request["sequence"]
+        if stream_tools:
+            assert reconciled["stream_finish_reason"] == "tool_calls"
         assert (workspace / "answer.py").read_text() == "value = 1\n"
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
         decide_interactive_approval(
@@ -347,6 +392,42 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch)
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    if stream_tools:
+        turn.load()
+        assert [s["stream_finish_reason"] for s in turn.steps.values()] == ["tool_calls"] * 3 + ["stop"]
+        assert len({step["request_id"] for step in turn.steps.values() if step["calls"]}) == 3
+
+
+def _configure_tool_streams(workspace):
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\nstream_tools=true\n")
+
+
+@pytest.mark.parametrize("case", ["hard-kill", "schema"])
+def test_streamed_tool_proposals_need_a_complete_valid_group(workspace, case):
+    from llmcore.api import LLMCore
+
+    if not hasattr(LLMCore, "can_record_tool_stream"):
+        pytest.skip("requires llmcore native tool streaming")
+    _configure_tool_streams(workspace)
+    command = ["run", "--engine", "lite", "--record-turns", "--session", "owner"]
+    if case == "schema":
+        (workspace / "invalid-stream-schema").touch()
+        assert "Tool round rejected" in _complete(workspace, command, initial=True)
+        assert _turn(workspace).closed
+    else:
+        process, marker, output = _start(workspace, command, crash="tool-stream-fragment", initial=True)
+        try:
+            _eventually(process, output, marker.is_set)
+        finally:
+            _stop(process, output)
+        turn = _turn(workspace)
+        assert turn.inflight == 0 and not turn.steps
+        assert not (workspace / "sessions/owner.json").exists()
+        assert "provider_outcome_unknown" in _complete(workspace, ["run", "--resume-turn", turn.id])
+    assert not _turn(workspace).requests
+    assert not (workspace / "handlers").exists()
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
 
 
 @pytest.mark.parametrize(("cut", "expected"), [

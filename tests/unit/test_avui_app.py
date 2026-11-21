@@ -23,7 +23,6 @@ class ReviewSession:
 
     async def _chat(self, prompt):
         self.ui.token("Checking.")
-        self.ui.assistant_message("Checking.")
         decision = await self.ui.approve(SimpleNamespace(name="patch_file"), {"path": prompt})
         self.ui.assistant_message("Approved." if decision else "Denied.")
 
@@ -49,6 +48,7 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
         await wait_for(lambda: "Earlier message" in backend.plain_text())
         await submit("parser.py")
         await wait_for(lambda: "/allow 1" in backend.plain_text())
+        assert host.streaming_block is None
         await submit("/swarm status")
         await wait_for(lambda: "Local swarm unavailable." in backend.plain_text())
         assert not host.pending.done()

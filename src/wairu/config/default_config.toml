@@ -208,6 +208,9 @@ tool_role = "auto"
 # has no tools. "legacy" preserves the original feedback-only request.
 tool_loop = "legacy"
 
+# Stream recorded interactive coding turns on supported direct native routes.
+# stream_tools = true
+
 # -----------------------------------------------------------------------------
 # Content moderation (SF-1): two-stage gateway on the tool dispatcher
 # -----------------------------------------------------------------------------
