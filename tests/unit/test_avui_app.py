@@ -100,13 +100,19 @@ async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path):
         await run
 
 
-def test_real_terminal_shows_a_recorded_provider_failure(tmp_path):
+@pytest.mark.parametrize(("subcommand", "expected"), [
+    ('"provider trace.jsonl"', "HTTP 429"),
+    ('diff "provider trace.jsonl" 1 2', "schema changed"),
+])
+def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected):
     import os
     import sys
 
     from tests.unit.test_trace import write_provider_trace
+    from tests.unit.test_trace_context import write_context_trace
 
-    write_provider_trace(tmp_path / "provider trace.jsonl")
+    fixture = write_context_trace if subcommand.startswith("diff ") else write_provider_trace
+    fixture(tmp_path / "provider trace.jsonl")
     program = """import asyncio
 from wairu.tui.avui_app import WairuAvui
 
@@ -121,7 +127,7 @@ asyncio.run(WairuAvui(Session()).run())
 """
     run_terminal_case(
         [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color"},
-        [(b"Enter sends", b'/trace "provider trace.jsonl"'), (b"HTTP 429", b"/quit")],
+        [(b"Enter sends", f"/trace {subcommand}".encode()), (expected.encode(), b"/quit")],
         cwd=tmp_path, dimensions=(26, 92),
     )
 

@@ -8,6 +8,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shlex
 import threading
 import time
@@ -16,6 +17,12 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
+from wairu.sessions.trace_context import (
+    PUBLIC_TOOLS,
+    compare_contexts,
+    format_context_diff,
+    manifest_fields,
+)
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 
 logger = logging.getLogger(__name__)
@@ -81,29 +88,6 @@ _KINDS = frozenset(
         "effect.failed",
     }
 )
-# Source and model material never enter the capture queue. Arbitrary tool names
-# from a remote catalog are also outside the local metadata contract.
-_BUILTINS = frozenset(
-    {
-        "read_file",
-        "read_file_lines",
-        "write_file",
-        "patch_file",
-        "edit_file",
-        "list_dir",
-        "glob",
-        "grep",
-        "run_command",
-        "search_code",
-        "index_code",
-        "get_context",
-        "task",
-        "batch_task",
-        "agent_swarm",
-    }
-)
-
-
 class TraceRecorder:
     """One ordered producer on the host loop and one private file writer."""
 
@@ -115,6 +99,7 @@ class TraceRecorder:
         turn_id: str | None = None,
         council_id: str | None = None,
         provider_attempts: bool = False,
+        trace_context: bool = False,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
@@ -125,6 +110,9 @@ class TraceRecorder:
             _PROVIDER_SCHEMA if provider_attempts else
             _COUNCIL_SCHEMA if self.council_id else _TURN_SCHEMA if turn else _SCHEMA
         )
+        if trace_context and not provider_attempts:
+            raise ValueError("Context comparison requires provider attempt tracing")
+        self._context_key = secrets.token_bytes(32) if trace_context else None
         self._file = os.fdopen(
             os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
             "w",
@@ -147,6 +135,7 @@ class TraceRecorder:
             unix_time_ns=time.time_ns(),
             **({"turn": turn} if turn else {}),
             **({"council": self.council_id} if self.council_id else {}),
+            **({"context_comparison": True} if trace_context else {}),
         )
 
     def _record(self, kind, **fields):
@@ -207,21 +196,34 @@ class TraceRecorder:
             return {}
         context = validate_scope(scope or {"attempt": self._attempt})
         try:
-            supported = "attempt_observer" in inspect.signature(method).parameters
+            parameters = inspect.signature(method).parameters
         except (ValueError, TypeError):
-            supported = False
-        if not supported:
+            parameters = {}
+        if "attempt_observer" not in parameters:
             self._event("provider.unavailable", **context)
             return {}
+        policy = None
+        if self._context_key is not None and "attempt_context" in parameters:
+            try:
+                from llmcore.routing.context_manifest import AttemptContextPolicy
+            except ImportError:
+                pass
+            else:
+                policy = AttemptContextPolicy(self._context_key, PUBLIC_TOOLS)
 
         def observe(observation):
             try:
                 fields = provider_fields(observation)
             except ValueError:
                 return False
+            if policy is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
+                try:
+                    fields["context_manifest"] = manifest_fields(manifest)
+                except (AttributeError, TypeError, ValueError):
+                    pass  # Preserve attempt metadata even if optional evidence is malformed.
             return self._event("provider.observation", **context, **fields)
 
-        return {"attempt_observer": observe}
+        return {"attempt_observer": observe, **({"attempt_context": policy} if policy else {})}
 
     def round_rejected(self) -> None:
         self._event("round.rejected", attempt=self._attempt)
@@ -232,7 +234,7 @@ class TraceRecorder:
             "call.proposed",
             attempt=self._attempt,
             call=self._call,
-            tool=name if name in _BUILTINS else "other",
+            tool=name if name in PUBLIC_TOOLS else "other",
         )
         return self._call
 
@@ -290,7 +292,7 @@ class TraceRecorder:
         self._thread.join()
 
 
-def inspect_trace(path: Path) -> dict:
+def inspect_trace(path: Path, *, include_context: bool = False) -> dict:
     """Summarize a partial or closed run without echoing untrusted file contents."""
     kinds: Counter = Counter()
     seq = gaps = 0
@@ -299,6 +301,7 @@ def inspect_trace(path: Path) -> dict:
     outcomes: Counter = Counter()
     participants: dict[tuple[int, int, int], dict] = {}
     provider_projection = ProviderProjection()
+    context_comparison = False
     schema = _SCHEMA
     with path.open("rb") as stream:
         while line := stream.readline(8193):
@@ -318,6 +321,7 @@ def inspect_trace(path: Path) -> dict:
                     row.get("kind") != "run.started" or ("turn" in row and "council" in row)
                 ):
                     raise ValueError("Invalid provider trace header")
+                context_comparison = schema == _PROVIDER_SCHEMA and row.get("context_comparison") is True
                 if schema == _TURN_SCHEMA or (schema == _PROVIDER_SCHEMA and "turn" in row):
                     turn_id = row.get("turn")
                     if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
@@ -366,6 +370,8 @@ def inspect_trace(path: Path) -> dict:
             if kind in _PROVIDER_KINDS:
                 if ("participant" in row) != bool(council_id):
                     raise ValueError("Invalid provider trace host")
+                if "context_manifest" in row and (not context_comparison or kind != "provider.observation"):
+                    raise ValueError("Context manifest requires an opted-in provider trace")
                 provider_projection.accept(row)
             if council_id and kind in {
                 "seat.started",
@@ -436,19 +442,22 @@ def inspect_trace(path: Path) -> dict:
         "closed": closed,
         "missing_events": gaps,
         "counts": dict(kinds),
-        **(provider_projection.result() if schema == _PROVIDER_SCHEMA else {}),
+        **(provider_projection.result(include_context=include_context) if schema == _PROVIDER_SCHEMA else {}),
+        **({"context_comparison": True} if context_comparison else {}),
     }
 
 
 def format_trace(summary: dict) -> str:
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
-    for attempt in summary.get("provider_attempts", ()):
+    for number, attempt in enumerate(summary.get("provider_attempts", ()), 1):
         if role := attempt.get("participant"):
             position = f" {attempt['seat']}" if role == "seat" else ""
             host = f"Round {attempt['round']} · {role}{position} · attempt {attempt['attempt']}"
         else:
             host = f"Step {attempt['attempt']}"
+        if summary.get("context_comparison"):
+            host = f"Attempt {number} · {host}"
         instance = attempt["configured_instance"] or attempt["provider"] or "unknown provider"
         target = f"{instance}/{attempt['model']}" if attempt["model"] else instance
         timing = f" · {attempt['duration_ns'] / 1_000_000:.1f} ms" if attempt["duration_ns"] is not None else ""
@@ -467,6 +476,12 @@ def format_trace(summary: dict) -> str:
                 details.append(f"{attempt[key]} {label}")
         if details:
             lines.append("  " + " · ".join(details))
+        if summary.get("context_comparison"):
+            if manifest := attempt.get("context"):
+                lines.append(f"  Prepared context · {manifest['messages']['observed']} messages and "
+                             f"{manifest['tools']['observed']} tools observed")
+            else:
+                lines.append("  Prepared context unavailable")
     capture = summary.get("provider_capture")
     if capture is None:
         lines.append("This trace predates provider observations.")
@@ -482,6 +497,9 @@ def format_trace(summary: dict) -> str:
 
 def inspect_trace_command(args: str) -> str:
     parts = shlex.split(args)
+    if len(parts) == 4 and parts[0] == "diff":
+        _, path, left, right = parts
+        return format_context_diff(compare_contexts(inspect_trace(Path(path).expanduser(), include_context=True), left, right))
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE")
+        raise ValueError("Usage: /trace FILE or /trace diff FILE LEFT RIGHT")
     return format_trace(inspect_trace(Path(parts[0]).expanduser()))

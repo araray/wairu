@@ -1,0 +1,132 @@
+"""Compare private manifest evidence without mistaking omitted blocks for edits."""
+
+import json
+
+import pytest
+
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_context import compare_contexts, validate_manifest
+
+
+def manifest(messages, tools, *, total=None, omitted=None, budget=None, truncated=None):
+    return validate_manifest({
+        "version": 1,
+        "messages": {
+            "total": len(messages) if total is None else total,
+            "blocks": messages,
+            "omitted": omitted or [],
+        },
+        "tools": {"total": len(tools), "blocks": tools, "omitted": []},
+        "estimated_budget": budget or {},
+        "truncation_observed": truncated,
+    })
+
+
+def report(before, after):
+    return {
+        "context_comparison": True,
+        "provider_attempts": [
+            {"provider_attempt": identifier * 32, "configured_instance": "review",
+             "model": "inference", "context_manifest": evidence}
+            for identifier, evidence in zip("ab", (before, after), strict=True)
+        ],
+    }
+
+
+def test_comparison_matches_occurrences_and_separates_relative_order_from_shift():
+    first = manifest(
+        [[1, "system", "1" * 32, "a" * 32, None],
+         [2, "user", "2" * 32, "b" * 32, None],
+         [3, "assistant", "3" * 32, "c" * 32, None],
+         [4, "tool", "4" * 32, "d" * 32, 3],
+         [5, "user", "5" * 32, "e" * 32, None]],
+        [[1, "read_file", "6" * 32, "0" * 32], [2, None, "7" * 32, "d" * 32]],
+        budget={"max_tokens_for_model": 8192, "safety_margin_tokens": 120},
+    )
+    second = manifest(
+        [[1, "user", "2" * 32, "4" * 32, None],
+         [2, "system", "1" * 32, "a" * 32, None],
+         [3, "user", "0" * 32, "e" * 32, None]],
+        [[1, "read_file", "6" * 32, "9" * 32]],
+        budget={"max_tokens_for_model": 4096},
+    )
+    diff = compare_contexts(report(first, second), "1", "b" * 32)
+    assert diff["boundary"] == "normalized_adapter_input"
+    move, edited, gone, feedback = diff["messages"]["changes"]
+    assert move["before"] == 1 and move["after"] == 2 and move["changes"] == ["reordered"]
+    assert edited["before"] == 2 and edited["changes"] == ["content_changed", "reordered"]
+    assert gone["label"] == "assistant" and gone["changes"] == ["removed"]
+    assert feedback["label"] == "tool" and feedback["paired_before"] == gone["before"]
+    assert diff["messages"]["unchanged_matches"] == 1  # Retained content with a regenerated ID.
+    schema, private_tool = diff["tools"]["changes"]
+    assert schema["label"] == "read_file" and schema["changes"] == ["schema_changed"]
+    assert private_tool["label"] is None and private_tool["changes"] == ["removed"]
+    assert diff["estimated_budget_changes"]["max_tokens_for_model"]["delta"] == -4096
+    assert diff["estimated_budget_changes"]["safety_margin_tokens"]["delta"] is None
+    assert "9" * 32 not in json.dumps(diff)
+
+
+def test_incomplete_capture_limits_comparison_claims():
+    before = manifest(
+        [[i, "user", f"{i:032x}", f"{i + 100:032x}" if i != 1 else None, None]
+         for i in range(1, 34) if i != 17],
+        [], total=33, omitted=[17, 17],
+    )
+    after = manifest(
+        [[1, "user", f"{1:032x}", f"{101:032x}", None],
+         [2, "user", f"{36:032x}", f"{136:032x}", None]],
+        [],
+    )
+    diff = compare_contexts(report(before, after), "1", "2")
+    assert diff["messages"]["before"]["omitted"] == [17, 17]
+    assert diff["messages"]["changes"][0]["changes"] == ["equality_unavailable"]
+    assert diff["messages"]["changes"][-1]["changes"] == ["only_observed_after"]
+    with pytest.raises(ValueError, match="attempt number or ID"):
+        compare_contexts(report(before, after), "3", "2")
+    original = report(before, after)
+    original["provider_attempts"][1].pop("context_manifest")
+    with pytest.raises(ValueError, match="Both attempts need"):
+        compare_contexts(original, "1", "2")
+
+
+def write_context_trace(path):
+    """Emit a minimal two-attempt file for reader and terminal tests."""
+    first = manifest(
+        [[1, "assistant", "1" * 32, "a" * 32, None],
+         [2, "tool", "2" * 32, "b" * 32, 1]],
+        [[1, "read_file", "3" * 32, "c" * 32]],
+        budget={"max_tokens_for_model": 8192},
+    )
+    second = manifest(
+        [], [[1, "read_file", "3" * 32, "d" * 32]],
+        budget={"max_tokens_for_model": 4096},
+    )
+    records = [{"kind": "run.started", "context_comparison": True}]
+    for number, evidence in enumerate((first, second), 1):
+        records.append({
+            "kind": "provider.observation", "attempt": 1, "phase": "adapter_entered",
+            "streaming": False, "provider_request": "a" * 32, "provider_attempt": f"{number:032x}",
+            "route_ordinal": number, "observation_sequence": number, "observed_ns": number,
+            "dropped_before": 0, "context_manifest": evidence,
+        })
+    records.append({"kind": "run.closed", "dropped": 0})
+    path.write_text("".join(
+        json.dumps({"schema": "wairu.trace.v3", "run": "f" * 32, "seq": n, **row}) + "\n"
+        for n, row in enumerate(records, 1)
+    ))
+
+
+def test_default_inspection_omits_fingerprints_and_rejects_unrequested_capture(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    write_context_trace(path)
+    summary = inspect_trace(path)
+    assert summary["provider_attempts"][0]["context"]["messages"]["fingerprinted"] == 2
+    assert "context_manifest" not in summary["provider_attempts"][0]
+    assert "a" * 32 not in json.dumps(summary["provider_attempts"][0]["context"])
+    full = inspect_trace(path, include_context=True)
+    assert compare_contexts(full, "1", "2")["tools"]["changes"][0]["changes"] == ["schema_changed"]
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[0].pop("context_comparison")
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="opted-in provider trace"):
+        inspect_trace(path)

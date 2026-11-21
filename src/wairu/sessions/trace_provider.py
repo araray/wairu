@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from wairu.sessions.trace_context import context_summary, validate_manifest
+
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _PHASE_ORDER = {
@@ -150,11 +152,23 @@ class ProviderProjection:
         for key in (*_COUNTS, "reported_model", "reservation_id", "status_code"):
             if key in event:
                 item[key] = event[key]
+        if "context_manifest" in row:
+            if phase != "adapter_entered":
+                raise ValueError("Invalid context manifest boundary")
+            item["context_manifest"] = validate_manifest(row["context_manifest"])
         item["producer_dropped_before"] = event["dropped_before"]
 
-    def result(self):
+    def result(self, *, include_context=False):
+        attempts = []
+        for captured in self.attempts.values():
+            attempt = dict(captured)
+            if context := attempt.pop("context_manifest", None):
+                attempt["context"] = context_summary(context)
+                if include_context:
+                    attempt["context_manifest"] = context
+            attempts.append(attempt)
         return {
-            "provider_attempts": list(self.attempts.values()),
+            "provider_attempts": attempts,
             "provider_capture": {
                 "missing_observations": self.missing,
                 "unavailable_calls": self.unavailable,

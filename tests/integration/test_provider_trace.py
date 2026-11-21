@@ -23,12 +23,23 @@ def observations():
         pytest.skip("requires the optional llmcore attempt observer")
 
 
+def require_context_capture():
+    from llmcore.api import LLMCore
+
+    if "attempt_context" not in inspect.signature(LLMCore.chat_with_usage).parameters:
+        pytest.skip("requires the optional llmcore context capture policy")
+
+
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-def test_headless_trace_preserves_failed_and_serving_routes(routes, observations, monkeypatch):
+@pytest.mark.parametrize("capture_context", [False, True])
+def test_headless_trace_preserves_failed_and_serving_routes(routes, observations, monkeypatch, capture_context):
     from llmcore.memory.manager import MemoryManager
+    from llmcore.models import Message
     from llmcore.providers.deepseek_provider import DeepSeekProvider
     from llmcore.providers.kimi_provider import KimiProvider
 
+    if capture_context:
+        require_context_capture()
     config, sends = routes
     with config.open("a") as stream:
         stream.write(
@@ -38,6 +49,23 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
         )
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
     monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    call = Message(role="assistant", content="", tool_calls=[{
+        "id": "fixture-read", "type": "function", "function": {
+            "name": "read_file_lines", "arguments": '{"path":"earlier-private-source.txt"}',
+        },
+    }])
+    feedback = Message(role="tool", content="private earlier result", tool_call_id="fixture-read")
+    prepare = MemoryManager.prepare_context
+
+    async def route_context(self, **kwargs):
+        details = await prepare(self, **kwargs)
+        if kwargs["provider_name"] == "deepseek":
+            details.prepared_messages[-1:-1] = [call, feedback]
+        else:
+            details.max_tokens_for_model = 2048
+        return details
+
+    monkeypatch.setattr(MemoryManager, "prepare_context", route_context)
     original = DeepSeekProvider.chat_completion
 
     async def one_sdk_attempt(self, **kwargs):
@@ -46,7 +74,7 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     monkeypatch.setattr(DeepSeekProvider, "chat_completion", one_sdk_attempt)
     path = config.parent / "attempts.jsonl"
     args = ["--config", str(config), "-p", "pressure-first", "--output-format", "json"]
-    trace_on = cli([*args, "--trace-file", str(path)])
+    trace_on = cli([*args, "--trace-file", str(path), *(["--trace-context"] if capture_context else [])])
     observed_payloads = sends[:]
     sends.clear()
     trace_off = cli(args)
@@ -71,13 +99,32 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     from wairu.cli.main import app
 
     tree = CliRunner().invoke(app, ["trace", "show", str(path), "--tree"])
-    assert tree.exit_code == 0 and "HTTP 429" in tree.stdout and "kimi/kimi-fixture" in tree.stdout
+    assert tree.exit_code == 0 and "HTTP 429" in tree.stdout
+    assert "context_manifest" not in failed
+    if capture_context:
+        assert report["context_comparison"] and "Attempt 2" in tree.stdout
+        assert failed["context"]["native_pairs_observed"] == 1 and returned["context"]["native_pairs_observed"] == 0
+        comparison = cli(["trace", "diff", str(path), "1", returned["provider_attempt"]])
+        removed = [row for row in comparison["messages"]["changes"] if row["changes"] == ["removed"]]
+        assert [row["label"] for row in removed] == ["assistant", "tool"]
+        assert removed[1]["paired_before"] == removed[0]["before"]
+        assert comparison["estimated_budget_changes"]["max_tokens_for_model"]["after"] == 2048
+        tree = CliRunner().invoke(app, ["trace", "diff", str(path), "1", "2", "--tree"])
+        assert tree.exit_code == 0 and "removed" in tree.stdout and "2048 tokens" in tree.stdout
+    else:
+        assert "context_comparison" not in report and "context" not in failed
     capture = path.read_text()
     assert path.stat().st_mode & 0o777 == 0o600
-    assert all(secret not in capture for secret in ("pressure-first", "Checked.", str(config), "offline-fixture"))
+    assert all(secret not in capture for secret in (
+        "pressure-first", "Checked.", str(config), "offline-fixture",
+        "fixture-read", "private earlier result", "earlier-private-source.txt",
+    ))
 
 
-def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observations):
+@pytest.mark.parametrize("capture_context", [False, True])
+def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observations, capture_context):
+    if capture_context:
+        require_context_capture()
     config, sends = routes
     budget = create("0.0002")
     path = config.parent / "council-provider.jsonl"
@@ -86,6 +133,7 @@ def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observati
         "--question", "A private council question", "--option", "A", "--option", "B",
         "--seat", "private-voter=kimi/kimi-fixture", "--seat", "other-voter=deepseek/deepseek-fixture",
         "--budget", budget, "--record", "--trace-file", str(path),
+        *(["--trace-context"] if capture_context else []),
     ])
     assert memo["recommendation"] == "A" and len(sends) == 2
     report = cli(["trace", "show", str(path)])
@@ -98,6 +146,12 @@ def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observati
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert {item["reservation_id"] for item in attempts} == {item["id"] for item in ledger["attempts"]}
     assert all(item["prompt_tokens"] == 8 and item["completion_tokens"] == 3 for item in attempts)
+    if capture_context:
+        assert all(item["context"]["messages"]["observed"] >= 1 for item in attempts)
+        comparison = cli(["trace", "diff", str(path), *(item["provider_attempt"] for item in attempts)])
+        assert comparison["messages"]["unchanged_matches"] >= 1
+    else:
+        assert all("context" not in attempt for attempt in attempts)
     assert all(secret not in path.read_text() for secret in (
         "private-voter", "other-voter", "private council question", "Reader verified", "offline-fixture",
     ))

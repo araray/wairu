@@ -191,6 +191,7 @@ async def consult_options(
     preset: str | None = None,
     council_config: dict | None = None,
     trace_file: Path | None = None,
+    trace_context: bool = False,
     review_between_rounds: bool = False,
     cite: list[str] | None = None,
     cite_read: list[str] | None = None,
@@ -201,7 +202,8 @@ async def consult_options(
     expected_roster: str | None = None,
     seat_role: list[str] | None = None,
 ) -> dict:
-
+    if trace_context and (trace_file is None or preview_only):
+        raise ValueError("--trace-context requires a traced council run")
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -277,6 +279,7 @@ async def consult_options(
             seats,
             writer,
             trace_file,
+            trace_context=trace_context,
             question=brief,
             options=options,
             seat_seconds=seat_seconds,
@@ -303,7 +306,7 @@ def review_owner(session: REPLSession | None) -> str:
     return f"session/{identifier}"
 
 
-async def _drive(session, config, grimoire, seats, writer, trace_file, **round_options) -> dict:
+async def _drive(session, config, grimoire, seats, writer, trace_file, *, trace_context=False, **round_options) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     previous = round_options.get("previous")
@@ -329,6 +332,7 @@ async def _drive(session, config, grimoire, seats, writer, trace_file, **round_o
         if trace_file is not None:
             trace = TraceRecorder(
                 trace_file, council_id=writer.id if writer else uuid.uuid4().hex, provider_attempts=True,
+                trace_context=trace_context,
             )
         report = await deliberate(llm, runtime, seats, writer=writer, trace=trace, **round_options)
         exit_code = council_exit_code(report)
@@ -365,6 +369,7 @@ async def review_options(
     question: str | None,
     reason: str | None,
     trace_file: Path | None,
+    trace_context: bool = False,
     retry_unknown_at: int | None = None,
     comparison: str | None = None,
     against: str | None = None,
@@ -383,7 +388,9 @@ async def review_options(
         if comparison or against or against_index or allow_source or replace:
             raise ValueError("Source comparison options belong to an owner refresh")
         control = pause_decision(action, pause_seq, operation, question, reason, retry_unknown_at)
-        return await _continue_council(council_id, None, None, trace_file, session, config, control)
+        return await _continue_council(
+            council_id, None, None, trace_file, session, config, control, trace_context=trace_context,
+        )
     if seal is None or revision is None:
         raise ValueError("Review requires --seal and --revision")
     intent = owner_decision(
@@ -402,7 +409,7 @@ async def review_options(
     if action == "end" and retry_unknown_at is not None:
         raise ValueError("Retry requires a pass or redirect")
     return await _continue_council(
-        council_id, intent, retry_unknown_at, trace_file, session, config
+        council_id, intent, retry_unknown_at, trace_file, session, config, trace_context=trace_context,
     )
 
 
@@ -411,6 +418,7 @@ async def resume_options(
     council_id: str,
     retry_unknown_at: int | None,
     trace_file: Path | None,
+    trace_context: bool = False,
     pause_seq: int | None = None,
     session=None,
     config=None,
@@ -418,12 +426,15 @@ async def resume_options(
     """Recover the already admitted round, preserving every sealed owner boundary."""
     control = pause_decision("continue", pause_seq, retry=retry_unknown_at) if pause_seq is not None else None
     return await _continue_council(
-        council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control
+        council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
+        trace_context=trace_context,
     )
 
 
-async def _close_council(writer, report, trace_file):
-    trace = TraceRecorder(trace_file, council_id=writer.id, provider_attempts=True) if trace_file else None
+async def _close_council(writer, report, trace_file, *, trace_context=False):
+    trace = TraceRecorder(
+        trace_file, council_id=writer.id, provider_attempts=True, trace_context=trace_context,
+    ) if trace_file else None
     code = 1
     try:
         await writer.record("memo", "council.closed", report)
@@ -441,7 +452,11 @@ async def _close_council(writer, report, trace_file):
     return report
 
 
-async def _continue_council(council_id, intent, retry_unknown_at, trace_file, session, config, control=None):
+async def _continue_council(
+    council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *, trace_context=False,
+):
+    if trace_context and trace_file is None:
+        raise ValueError("--trace-context requires --trace-file")
     parent = review_owner(session)
     writer = JournalWriter(
         default_journal(), str(Path.cwd().resolve()), parent, "council", council_id
@@ -479,7 +494,7 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
 
                             ledger = BudgetLedger(writer.journal, writer.workspace)
                             replay["budget"] = await asyncio.to_thread(ledger.status, budget)
-                        return await _close_council(writer, replay, trace_file)
+                        return await _close_council(writer, replay, trace_file, trace_context=trace_context)
                     return replay
                 accepted = next(
                     (event["body"] for event in saved.pending_events() if event["kind"] == "owner.decided"),
@@ -499,7 +514,7 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 report = saved.report(seals, awaiting=False)
                 if ending:
                     report["ended_by_owner"] = intent
-                return await _close_council(writer, report, trace_file)
+                return await _close_council(writer, report, trace_file, trace_context=trace_context)
             if saved.unconfirmed() and retry_unknown_at is None:
                 raise ValueError(
                     "A council request has an unconfirmed outcome. Inspect it and use --retry-unknown-at to authorize another attempt."
@@ -542,6 +557,7 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 seats,
                 writer,
                 trace_file,
+                trace_context=trace_context,
                 question=redirect["body"]["request"]["question"] if redirect
                 else intent.get("question", last["decision"]["question"])
                 if intent
@@ -619,6 +635,7 @@ def resume(
         help="Authorize fresh attempts for unconfirmed requests at this observed journal cursor.",
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
+    trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
     pause_seq: int | None = typer.Option(None, "--pause-seq", min=1,
                                         help="Continue the brief interrupted by this pause."),
 ) -> None:
@@ -667,6 +684,7 @@ def review(
         [], "--replace", help="Use ENTRY_ID=FIRST-LAST from the compared source."
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
+    trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
 ) -> None:
     """Pass, redirect or end a recorded council at its displayed seal and revision."""
     try:
@@ -841,6 +859,7 @@ def run(
     trace_file: Path | None = typer.Option(
         None, "--trace-file", help="Write a new metadata-only council trace."
     ),
+    trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
     facilitator: str | None = typer.Option(
         None, "--facilitator", help="Nonvoting PROVIDER/MODEL for questions between sealed rounds."
     ),

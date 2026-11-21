@@ -80,6 +80,7 @@ def print_command(
     trace_file: Optional[Path] = None,
     record_turn: bool = False,
     resume_turn: str | None = None,
+    trace_context: bool = False,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -237,6 +238,9 @@ def print_command(
     if trace_file and effective_engine != "lite":
         print("Error: --trace-file currently requires the lite engine.", file=sys.stderr)
         return EXIT_FATAL
+    if trace_context and trace_file is None:
+        print("Error: --trace-context requires --trace-file.", file=sys.stderr)
+        return EXIT_FATAL
     recorder = None
     exit_code = EXIT_FATAL
     try:
@@ -247,7 +251,7 @@ def print_command(
         )
         if trace_file:
             recorder = TraceRecorder(
-                trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
+                trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True, trace_context=trace_context,
             )
         binding = (
             contract_digest(

@@ -863,7 +863,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("trace", help="Inspect a recorded provider trace with /trace FILE")
+    @command("trace", help="Inspect a trace with /trace FILE or compare attempts with /trace diff FILE LEFT RIGHT")
     async def _cmd_trace(self, args: str) -> bool:
         from wairu.sessions.trace import inspect_trace_command
 

@@ -307,6 +307,9 @@ def main_callback(
     trace_file: Optional[Path] = typer.Option(
         None, "--trace-file", help="Record a private metadata trace for a headless lite run."
     ),
+    trace_context: bool = typer.Option(
+        False, "--trace-context", help="Include private context and tool comparison evidence."
+    ),
     output_format: str = typer.Option(
         "text",
         "--output-format",
@@ -378,6 +381,8 @@ def main_callback(
         raise typer.BadParameter("--resume-turn takes its prompt from the journal.")
     if trace_file and print_prompt is None and resume_turn is None:
         raise typer.BadParameter("--trace-file requires --print.")
+    if trace_context and trace_file is None:
+        raise typer.BadParameter("--trace-context requires --trace-file.")
     if print_prompt is not None or resume_turn is not None:
         if ctx.invoked_subcommand is not None:
             console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
@@ -400,6 +405,7 @@ def main_callback(
                 engine=engine,
                 early_config=ctx.obj["early_config"],
                 **({"trace_file": trace_file} if trace_file else {}),
+                **({"trace_context": True} if trace_context else {}),
             )
         )
 
@@ -426,17 +432,25 @@ def main_callback(
 def trace(
     action: str,
     path: Path = typer.Argument(..., exists=True, dir_okay=False),
-    tree: bool = typer.Option(False, "--tree", help="Show provider attempts with their host step or council seat."),
+    left: str | None = typer.Argument(None, help="First attempt number or ID for a comparison."),
+    right: str | None = typer.Argument(None, help="Second attempt number or ID for a comparison."),
+    tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
 ) -> None:
-    """Show local trace health and event counts with wairu trace show FILE."""
+    """Show a local trace or compare two attempts in it."""
     import json
-    from wairu.sessions.trace import format_trace, inspect_trace
 
-    if action != "show":
-        raise typer.BadParameter("Use wairu trace show FILE.")
+    from wairu.sessions.trace import format_trace, inspect_trace
+    from wairu.sessions.trace_context import compare_contexts, format_context_diff
+
     try:
-        summary = inspect_trace(path)
-        typer.echo(format_trace(summary) if tree else json.dumps(summary, indent=2))
+        if action == "show" and left is None and right is None:
+            summary = inspect_trace(path)
+            typer.echo(format_trace(summary) if tree else json.dumps(summary, indent=2))
+        elif action == "diff" and left is not None and right is not None:
+            comparison = compare_contexts(inspect_trace(path, include_context=True), left, right)
+            typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))
+        else:
+            raise ValueError("Use wairu trace show FILE or wairu trace diff FILE LEFT RIGHT.")
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

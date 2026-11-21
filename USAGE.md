@@ -709,6 +709,24 @@ and an attempt without a terminal observation is shown as unconfirmed.
 Older llmcore installations give an explicit unavailable observation.
 In AVUI or the classic terminal, use `/trace FILE` to inspect a saved trace.
 
+To compare the prepared inputs of two provider attempts, opt in when recording.
+Use the attempt numbers from the trace tree or the attempt IDs from its JSON.
+
+```sh
+wairu -p "Fix the test and verify it" --engine lite --trace-file compare.jsonl --trace-context
+wairu trace show compare.jsonl --tree
+wairu trace diff compare.jsonl 1 2 --tree
+```
+
+`wairu trace diff` emits JSON by default. In either terminal composer, use
+`/trace diff FILE LEFT RIGHT`. Both attempts must have reached the adapter
+in the same capture. The report compares ordered message roles, native tool
+request/result links, tool declarations and estimated context budgets.
+Fingerprints are private to one file. Prompt and result bodies, schema text,
+tool arguments and raw message or tool-call IDs stay outside the trace.
+Only allowlisted built-in tool names appear. Incomplete capture is shown
+explicitly, including unobserved positions and unavailable comparisons.
+
 ### Run the AVUI terminal preview
 
 Install the wheel built from the local AVUI checkout into the Python environment
@@ -947,6 +965,9 @@ the round, seat position and attempt number with each route and reservation.
 The trace omits the question, seat names, ballots and worker findings. Adding
 `--record` saves that private material separately and links host observations
 to the matching journal sequence.
+Add `--trace-context` alongside `--trace-file` on `council run`,
+`council resume` or `council review` to compare prepared inputs for the seats
+and facilitator attempts observed in that capture.
 
 To have the council consider an existing swarm, add `--swarm-evidence BATCH_ID`.
 Use `--member 1 --member 3` to send only those members' summaries and states

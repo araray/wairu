@@ -1,0 +1,265 @@
+"""Validate private adapter-input manifests and compare two recorded attempts."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict, deque
+
+# Catalog extensions may carry local or service-specific names.
+PUBLIC_TOOLS = frozenset({
+    "read_file", "read_file_lines", "write_file", "patch_file", "edit_file", "list_dir", "glob", "grep",
+    "run_command", "search_code", "index_code", "get_context", "task", "batch_task", "agent_swarm",
+})
+_ROLES = frozenset({"system", "developer", "user", "assistant", "tool", "other"})
+_BUDGET_LABELS = {
+    "max_tokens_for_model": "context window",
+    "final_token_count": "prepared messages",
+    "reserved_response_tokens": "reserved output",
+    "available_context_tokens": "available context",
+    "tool_schema_tokens": "tool schemas",
+    "safety_margin_tokens": "safety margin",
+}
+_CAP = {"messages": 32, "tools": 16}
+_HASH = re.compile(r"[a-f0-9]{32}")
+
+
+def _count(value):
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def manifest_fields(manifest):
+    if (
+        len(manifest.messages) > _CAP["messages"] or len(manifest.tools) > _CAP["tools"]
+        or len(manifest.estimated_budget) > len(_BUDGET_LABELS)
+    ):
+        raise ValueError("Oversize context manifest")
+    return validate_manifest({
+        "version": 1,
+        "messages": {
+            "total": manifest.messages_total, "omitted": list(manifest.messages_omitted or ()),
+            "blocks": [[m.position, m.role, m.identity, m.fingerprint, m.paired_request] for m in manifest.messages],
+        },
+        "tools": {
+            "total": manifest.tools_total, "omitted": list(manifest.tools_omitted or ()),
+            "blocks": [[t.position, t.label, t.identity, t.fingerprint] for t in manifest.tools],
+        },
+        "estimated_budget": dict(manifest.estimated_budget),
+        "truncation_observed": manifest.truncation_observed,
+    })
+
+
+def _validate_blocks(collection, kind):
+    if not isinstance(collection, dict):
+        raise ValueError("Invalid context block collection")
+    total, blocks, omitted = (collection.get(key) for key in ("total", "blocks", "omitted"))
+    cap = _CAP[kind]
+    if total is not None and not _count(total):
+        raise ValueError("Invalid context block total")
+    if total is None or total <= cap:
+        positions, expected_omission = range(1, (total or 0) + 1), []
+    else:
+        head, tail = cap // 2, total - cap // 2
+        positions, expected_omission = (*range(1, head + 1), *range(tail + 1, total + 1)), [head + 1, tail]
+    if (
+        not isinstance(blocks, list) or len(blocks) != len(positions)
+        or omitted != expected_omission
+        or (expected_omission and not all(type(x) is int for x in omitted))
+    ):
+        raise ValueError("Invalid context block coverage")
+    roles = {}
+    for position, row in zip(positions, blocks, strict=True):
+        if not isinstance(row, list) or len(row) != (5 if kind == "messages" else 4):
+            raise ValueError("Invalid context block shape")
+        recorded, label, identity, fingerprint, *pair = row
+        if not _count(recorded) or recorded != position or any(
+            value is not None and (not isinstance(value, str) or not _HASH.fullmatch(value))
+            for value in (identity, fingerprint)
+        ):
+            raise ValueError("Invalid context block evidence")
+        if kind == "messages":
+            if not isinstance(label, str) or label not in _ROLES:
+                raise ValueError("Invalid context message role")
+            if pair[0] is not None and (
+                label != "tool" or not _count(pair[0]) or roles.get(pair[0]) != "assistant"
+            ):
+                raise ValueError("Invalid context request pairing")
+            roles[position] = label
+        elif label is not None and (not isinstance(label, str) or label not in PUBLIC_TOOLS):
+            raise ValueError("Invalid context tool label")
+    return {"total": total, "blocks": blocks, "omitted": omitted}
+
+
+def validate_manifest(manifest):
+    if not isinstance(manifest, dict) or type(manifest.get("version")) is not int or manifest["version"] != 1:
+        raise ValueError("Invalid context manifest version")
+    budget = manifest.get("estimated_budget")
+    if not isinstance(budget, dict) or set(budget) - _BUDGET_LABELS.keys() or not all(
+        _count(value) for value in budget.values()
+    ):
+        raise ValueError("Invalid context estimate")
+    truncation = manifest.get("truncation_observed")
+    if truncation is not None and type(truncation) is not bool:
+        raise ValueError("Invalid context truncation evidence")
+    return {
+        "version": 1,
+        **{kind: _validate_blocks(manifest.get(kind), kind) for kind in _CAP},
+        "estimated_budget": budget,
+        "truncation_observed": truncation,
+    }
+
+
+def _coverage(collection):
+    return {
+        "total": collection["total"], "omitted": collection["omitted"],
+        "observed": len(collection["blocks"]),
+        "fingerprinted": sum(row[3] is not None for row in collection["blocks"]),
+    }
+
+
+def context_summary(manifest):
+    return {
+        **{kind: _coverage(manifest[kind]) for kind in _CAP},
+        "native_pairs_observed": sum(row[4] is not None for row in manifest["messages"]["blocks"]),
+        "estimated_budget": manifest["estimated_budget"],
+        "truncation_observed": manifest["truncation_observed"],
+    }
+
+
+def _match(left, right, *, messages):
+    available_left, available_right = set(range(len(left))), set(range(len(right)))
+    pairs = []
+    # Prefer a specific occurrence when the same identity was reused. Fall back
+    # to content when preparation regenerated message IDs.
+    for fields in ((2, 3), (2,), (3,)):
+        def key(row):
+            values = tuple(row[field] for field in fields)
+            return (row[1] if messages else None, *values) if all(value is not None for value in values) else None
+
+        buckets = defaultdict(deque)
+        for index in sorted(available_right):
+            if signature := key(right[index]):
+                buckets[signature].append(index)
+        for index in sorted(available_left):
+            if signature := key(left[index]):
+                if candidates := buckets.get(signature):
+                    dest = candidates.popleft()
+                    pairs.append((left[index], right[dest]))
+                    available_left.remove(index)
+                    available_right.remove(dest)
+    return pairs, [left[i] for i in sorted(available_left)], [right[i] for i in sorted(available_right)]
+
+
+def _one_side(row, *, before, other, messages):
+    complete = (
+        other["total"] is not None and not other["omitted"]
+        and all(block[3] is not None for block in other["blocks"] if not messages or block[1] == row[1])
+        and row[3] is not None
+    )
+    disposition = ("removed" if before else "added") if complete else (
+        "only_observed_before" if before else "only_observed_after"
+    )
+    return {
+        "before": row[0] if before else None, "after": None if before else row[0],
+        "label": row[1], "changes": [disposition],
+        **({"paired_before" if before else "paired_after": row[4]} if messages else {}),
+    }
+
+
+def _compare_blocks(before, after, *, messages):
+    pairs, missing, added = _match(before["blocks"], after["blocks"], messages=messages)
+    after_rank = {new[0]: i for i, (_, new) in enumerate(sorted(pairs, key=lambda pair: pair[1][0]))}
+    position_map = {old[0]: new[0] for old, new in pairs}
+    changes = []
+    unchanged = 0
+    for rank, (old, new) in enumerate(sorted(pairs, key=lambda pair: pair[0][0])):
+        kinds = []
+        if old[3] is None or new[3] is None:
+            kinds.append("equality_unavailable")
+        elif old[3] != new[3]:
+            kinds.append("content_changed" if messages else "schema_changed")
+        if rank != after_rank[new[0]]:
+            kinds.append("reordered")
+        if messages and (old[4] is not None or new[4] is not None):
+            if old[4] is None or new[4] is None or old[4] not in position_map:
+                kinds.append("pairing_unavailable")
+            elif position_map[old[4]] != new[4]:
+                kinds.append("pairing_changed")
+        if kinds:
+            changes.append({
+                "before": old[0], "after": new[0], "label": new[1] or old[1], "changes": kinds,
+                **({"paired_before": old[4], "paired_after": new[4]} if messages else {}),
+            })
+        else:
+            unchanged += 1
+    changes.extend(_one_side(row, before=True, other=after, messages=messages) for row in missing)
+    changes.extend(_one_side(row, before=False, other=before, messages=messages) for row in added)
+    changes.sort(key=lambda row: (row["before"] is None, row["before"] or row["after"]))
+    return {
+        "before": _coverage(before), "after": _coverage(after),
+        "unchanged_matches": unchanged, "changes": changes,
+    }
+
+
+def _select_attempt(attempts, selector):
+    if selector.isascii() and selector.isdecimal() and len(selector) <= 10:
+        index = int(selector)
+        if 1 <= index <= len(attempts):
+            return index, attempts[index - 1]
+    if _HASH.fullmatch(selector):
+        for index, attempt in enumerate(attempts, 1):
+            if attempt["provider_attempt"] == selector:
+                return index, attempt
+    raise ValueError("Use an attempt number or ID from this trace")
+
+
+def compare_contexts(report, left, right):
+    attempts = report.get("provider_attempts", ())
+    a_number, a = _select_attempt(attempts, left)
+    b_number, b = _select_attempt(attempts, right)
+    before, after = a.get("context_manifest"), b.get("context_manifest")
+    if not report.get("context_comparison") or before is None or after is None:
+        raise ValueError("Both attempts need context manifests in the same trace")
+    return {
+        "boundary": "normalized_adapter_input",
+        "before": {"number": a_number, **{k: a[k] for k in ("provider_attempt", "configured_instance", "model")}},
+        "after": {"number": b_number, **{k: b[k] for k in ("provider_attempt", "configured_instance", "model")}},
+        **{kind: _compare_blocks(before[kind], after[kind], messages=kind == "messages") for kind in _CAP},
+        "estimated_budget_changes": {
+            key: {"before": old, "after": new, "delta": new - old if old is not None and new is not None else None}
+            for key in _BUDGET_LABELS
+            if (old := before["estimated_budget"].get(key)) != (new := after["estimated_budget"].get(key))
+        },
+        "truncation_observed": {
+            "before": before["truncation_observed"], "after": after["truncation_observed"],
+        },
+    }
+
+
+def format_context_diff(report):
+    a, b = report["before"], report["after"]
+    lines = [f"Prepared context · attempt {a['number']} → {b['number']}"]
+    for kind in ("messages", "tools"):
+        entry = report[kind]
+        before, after = entry["before"], entry["after"]
+        old_total = before["total"] if before["total"] is not None else "unknown"
+        new_total = after["total"] if after["total"] is not None else "unknown"
+        lines.append(f"{kind.capitalize()} · {old_total} → {new_total} · "
+                     f"{entry['unchanged_matches']} unchanged matches")
+        for boundary, coverage in (("before", before), ("after", after)):
+            if gap := coverage["omitted"]:
+                lines.append(f"  {boundary} positions {gap[0]}–{gap[1]} omitted")
+        for row in entry["changes"]:
+            old, new = row["before"] or "—", row["after"] or "—"
+            label = row["label"] or kind.removesuffix("s")
+            changes = ", ".join(item.replace("_", " ") for item in row["changes"])
+            pair = ""
+            if row.get("paired_before") is not None or row.get("paired_after") is not None:
+                pair = f" · request {row.get('paired_before') or '—'} → {row.get('paired_after') or '—'}"
+            lines.append(f"  {label} {old} → {new} · {changes}{pair}")
+    if budget := report["estimated_budget_changes"]:
+        lines.append("Estimated context budget")
+        for field, change in budget.items():
+            old = change["before"] if change["before"] is not None else "unknown"
+            new = change["after"] if change["after"] is not None else "unknown"
+            lines.append(f"  {_BUDGET_LABELS[field]} · {old} → {new} tokens")
+    return "\n".join(lines)
