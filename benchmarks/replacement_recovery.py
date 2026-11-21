@@ -26,6 +26,8 @@ class InterruptedCoding(fixture.CodingScript):
         self.resumed = None
 
     def answer(self, body):
+        if self.interrupted is not None and self.resumed is None and fixture.TITLE not in json.dumps(body["messages"]):
+            self.resumed = body
         answer = super().answer(body)
         if isinstance(answer, tuple) and answer[0] == "q01_3":
             if self.interrupted is None:
@@ -35,7 +37,6 @@ class InterruptedCoding(fixture.CodingScript):
                 self.boundary.set()
                 self.release.wait(self.timeout + 5)
                 return None
-            self.resumed = body
         return answer
 
 
@@ -118,6 +119,8 @@ def reopen_reference(arm, command, flags, env, root, script, killed, timeout):
 
 
 def receipt_identity(arm, outcome):
+    if not outcome[2].strip():
+        return None
     if arm == "wairu":
         return json.loads(outcome[2]).get("turn_id")
     if arm == "kimi":
@@ -156,12 +159,15 @@ def run_arm(arm, command, build, root, timeout):
                 checks["finished"] = (
                     reopened[0] == 0 and not reopened[1] and fixture.final_record(arm, reopened[2]) is not None
                 )
-                checks["original_prompt_preserved"] = fixture.PROMPT in json.dumps(script.resumed["messages"])
+                messages = (script.resumed or {}).get("messages", [])
+                checks["original_prompt_preserved"] = fixture.PROMPT in json.dumps(messages)
+                resumed_edit = fixture.native_feedback(messages, "q01_2")
                 checks["edit_feedback_exact"] = fixture.native_feedback(
                     script.interrupted["messages"], "q01_2"
-                ) == fixture.native_feedback(script.resumed["messages"], "q01_2")
+                ) == resumed_edit
+                checks["edit_pair_retained"] = len(resumed_edit) == 2
                 checks["edit_not_repeated"] = (workspace / "quote.py").stat().st_mtime_ns == edit_mtime
-                checks["verifier_once"] = counter.read_bytes() == b"verified\n"
+                checks["verifier_once"] = counter.is_file() and counter.read_bytes() == b"verified\n"
                 checks["step_sequence"] = tuple(script.checks) == fixture.MAIN_STEPS
                 checks["two_resumed_main_requests"] = len([
                     record for record in script.requests[start_requests:]
