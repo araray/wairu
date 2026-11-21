@@ -24,6 +24,7 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory,
 
 CODING_RECEIPT_VERSION = 2
 INTERACTIVE_RECEIPT_VERSION = 3
+HANDOFF_RECEIPT_VERSION = 4
 OUTPUT_READER_VERSION = 1
 OUTPUT_READER_TOOL = "read_tool_output"
 
@@ -182,24 +183,40 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
-            if body.get("version") not in (1, CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION):
+            version = body.get("version")
+            if version not in (1, CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION):
                 raise ValueError("Unsupported coding turn receipt version")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
+            if version == HANDOFF_RECEIPT_VERSION:
+                pin = body.get("history_handoff")
+                if (
+                    not isinstance(pin, dict) or set(pin) != {"sequence", "proposal"}
+                    or type(pin["sequence"]) is not int or pin["sequence"] < 1
+                    or not isinstance(pin["proposal"], str) or len(pin["proposal"]) != 64
+                    or any(char not in "0123456789abcdef" for char in pin["proposal"])
+                ):
+                    raise ValueError("An admitted handoff requires a valid journal pointer")
+            elif "history_handoff" in body:
+                raise ValueError("Unsupported coding handoff receipt version")
             self.opened = body
         elif kind == "attempt.started":
             self.inflight = body["step"]
         elif kind == "attempt.not_sent":
             step = body.get("step")
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
+            source = body.get("context_source")
             if (
                 type(step) is not int or self.inflight != step
                 or type(required) is not int or type(available) is not int or not 0 <= available < required
+                or (source is not None and (source != "history_handoff" or not self.opened.get("history_handoff")))
             ):
                 raise ValueError("Invalid coding attempt preflight receipt")
             self.rejections[step] = self.rejections.get(step, 0) + 1
             self.inflight = None
             self.last_preflight = {"step": step, "required_input_tokens": required, "available_input_tokens": available}
+            if source:
+                self.last_preflight["context_source"] = source
             if step in self.compact_feedback:
                 self.last_preflight["compacted_feedback"] = True
         elif kind == "feedback.compacted":
@@ -286,26 +303,41 @@ class CodingReceipts(JournalWriter):
                 raise
 
     async def open_interactive(self, **body) -> None:
+        from wairu.sessions.coding_handoff import handoff_pin
+
+        current = body["llmcore_session_id"]
+
+        def read_pin():
+            try:
+                with self.journal.transaction() as db:
+                    return handoff_pin(db, self.workspace, self.parent, current)
+            except (FileNotFoundError, UninitializedJournal):
+                return None
+
+        pin = await asyncio.to_thread(read_pin)
+
         def require_idle(db):
             if pending := _pending_interactive(db, self.workspace, self.parent):
                 raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
-            current = body["llmcore_session_id"]
             archive = _archive_binding(db, self.workspace, self.parent, current)
             if archive and archive["destination_session"] != current:
                 raise JournalConflict("Conversation was archived. Reopen the parent session.")
+            if pin != handoff_pin(db, self.workspace, self.parent, current):
+                raise JournalConflict("A handoff changed during admission. Submit the turn again.")
 
         await self.add(
-            "turn.opened", "", version=INTERACTIVE_RECEIPT_VERSION, parent_session=self.parent,
-            output_reader=OUTPUT_READER_VERSION, before_insert=require_idle, **body,
+            "turn.opened", "", version=HANDOFF_RECEIPT_VERSION if pin else INTERACTIVE_RECEIPT_VERSION,
+            parent_session=self.parent, output_reader=OUTPUT_READER_VERSION, before_insert=require_idle,
+            **({"history_handoff": pin} if pin else {}), **body,
         )
 
     @property
     def interactive(self) -> bool:
-        return self.opened.get("version") == INTERACTIVE_RECEIPT_VERSION
+        return self.opened.get("version") in (INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION)
 
     @property
     def step_scoped(self) -> bool:
-        return self.opened.get("version") in (CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION)
+        return self.opened.get("version") == CODING_RECEIPT_VERSION or self.interactive
 
     def call_key(self, step: int | None, call_id: str) -> str:
         if not self.step_scoped:
@@ -448,6 +480,7 @@ class CodingReceipts(JournalWriter):
             "session_hook": self.session_hook,
             "last_recovery_block": self.blocked,
             **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
+            **({"history_handoff": self.opened["history_handoff"]} if "history_handoff" in self.opened else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **({

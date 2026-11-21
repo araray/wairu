@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sqlite3
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
-from wairu.sessions.coding_receipts import _archive_binding, _pending_interactive
+from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, _pending_interactive
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 CATEGORY = "coding-context"
@@ -119,7 +120,7 @@ def _select_sources(messages, keep_recent):
     return messages[start:end], len(messages) - end
 
 
-async def _propose(client, turn, keep_recent, head, previous):
+async def _propose(client, turn, keep_recent, head, previous, store):
     from llmcore.context import HistoryHandoff, history_handoff_digest
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
     from llmcore.context.messages import sanitize_tool_message_pairs
@@ -158,7 +159,7 @@ async def _propose(client, turn, keep_recent, head, previous):
         raise ValueError("This handoff would not reduce the local token estimate")
     return {
         "policy": POLICY, "source_turn": turn.id, "through_seq": turn.tail, "source_session": source,
-        "storage": storage_binding(client), "previous": contract_digest(previous) if previous else None,
+        "storage": store, "previous": contract_digest(previous) if previous else None,
         "previous_sequence": head, "reviewed_history": history_handoff_digest(messages),
         "source_ids": list(ids), "source_digest": handoff.source_digest, "text": handoff.text,
         "keep_recent": keep_recent, "retained_messages": retained,
@@ -172,27 +173,65 @@ def _handoff(body):
     return HistoryHandoff(tuple(body["source_ids"]), body["source_digest"], body["text"])
 
 
+async def attached_handoff(client, turn, session_id):
+    """Load the exact event admitted for this turn and verify against the current store."""
+    from llmcore.exceptions import LLMCoreError
+
+    pin = turn.opened["history_handoff"]
+    if not supports_handoff(client):
+        raise UnsettledTurn("handoff_unavailable", "The recorded handoff requires a compatible llmcore")
+    from llmcore.context.history_handoff import resolve_history_handoff
+
+    def read():
+        with turn.journal.transaction() as db:
+            db.execute("BEGIN")
+            archive = _archive_binding(db, turn.workspace, turn.parent, session_id)
+            if archive and archive["destination_session"] != session_id:
+                raise ValueError("The source conversation was archived")
+            _, body = _event(db, turn.workspace, turn.parent, session_id, sequence=pin["sequence"])
+            return body
+
+    if session_id != turn.opened["llmcore_session_id"]:
+        raise UnsettledTurn("handoff_changed", "The admitted handoff belongs to a different conversation")
+    try:
+        body = await asyncio.to_thread(read)
+        if (
+            body is None or body.get("source_session") != session_id
+            or body.get("policy") != POLICY or contract_digest(body) != pin["proposal"]
+            or body.get("storage") != storage_binding(client)
+        ):
+            raise ValueError("The saved handoff or session store changed")
+        prepared = _handoff(body)
+        resolve_history_handoff(await client.get_session(session_id), prepared)
+    except (LLMCoreError, KeyError, OSError, ValueError, sqlite3.Error) as exc:
+        raise UnsettledTurn("handoff_changed", "The admitted handoff or its original source is unavailable") from exc
+    return prepared
+
+
 async def _review(client, turn, keep_recent, commit):
     if not supports_handoff(client):
         raise ValueError("Update llmcore to a build that accepts a verified history handoff")
     journal, workspace, parent = turn.journal, turn.workspace, turn.parent
     session_id = turn.opened["llmcore_session_id"]
+    store = storage_binding(client)
     with journal.transaction() as db:
         db.execute("BEGIN")
         if commit:
             seq, existing = _event(db, workspace, parent, session_id, proposal=commit)
             if existing is not None and existing["source_turn"] == turn.id and existing["keep_recent"] == keep_recent:
-                if existing["storage"] != storage_binding(client):
+                if existing["storage"] != store:
                     raise JournalConflict("The reviewed llmcore session store changed")
                 return {"sequence": seq, "proposal": commit, **existing}
         head, previous = _review_state(db, turn)
-    body = await _propose(client, turn, keep_recent, head, previous)
+    if previous is not None and previous["storage"] != store:
+        raise JournalConflict("The previous handoff belongs to a different llmcore session store")
+    body = await _propose(client, turn, keep_recent, head, previous, store)
     proposal = contract_digest(body)
     if not commit:
         return {"proposal": proposal, **body}
     if commit != proposal:
         raise JournalConflict("Stale handoff preview. Review the current conversation again.")
-    if body["storage"] != storage_binding(client):
+    if store != storage_binding(client):
         raise JournalConflict("The reviewed llmcore session store changed")
 
     def check(db):

@@ -2,14 +2,20 @@
 
 import asyncio
 import json
+import multiprocessing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
 
+from tests.integration.test_coding_recovery import install_coding_provider
+from tests.integration.test_coding_recovery import workspace as coding_workspace
+from tests.integration.test_interactive_coding import _eventually, _stop
 from wairu.sessions.coding_receipts import CodingReceipts, history_receipt
 from wairu.sessions.journal import default_journal
+
+workspace = coding_workspace
 
 
 def conversation():
@@ -120,3 +126,157 @@ def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path
     assert extended["previous"] == review["proposal"] and extended["previous_sequence"] == 1
     assert extended["source_ids"] == [*review["source_ids"], "older", "recent"]
     assert _command([*extended_args, "--commit", extended["proposal"]])["sequence"] == 2
+
+
+def _interactive_host(root, command, prompt, cut, reached, output):
+    from wairu.cli.main import app
+    from wairu.repl import session
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    provider = install_coding_provider(root, None, reached)
+    original = ToolDispatcher.run_turn
+
+    if cut == "admitted":
+        async def run_turn(self, *args, receipts=None, **kwargs):
+            assert receipts and receipts.opened["history_handoff"]["sequence"] == 1
+            reached.set()
+            await asyncio.Event().wait()
+            return await original(self, *args, receipts=receipts, **kwargs)
+
+        ToolDispatcher.run_turn = run_turn
+
+    async def response(*, context, **kwargs):
+        with (root / "normalized.jsonl").open("a") as stream:
+            stream.write(json.dumps([
+                message.model_dump(mode="json", exclude={"tokens"}) for message in context
+            ]) + "\n")
+        feedback = [message for message in context if message.role == "tool"]
+        if feedback:
+            assert feedback[-1].tool_call_id == "reusable"
+            assert "value = 1" in feedback[-1].content
+            return {"message": {"role": "assistant", "content": "Verified across the handoff."}}
+        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "reusable", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": '{"path":"answer.py"}',
+            },
+        }]}}
+
+    provider.chat_completion.side_effect = response
+
+    if cut == "legacy":
+        from llmcore.api import LLMCore
+
+        async def legacy_chat(*args, **kwargs):
+            raise AssertionError("An unsupported producer must stop before chat")
+
+        LLMCore.chat = legacy_chat
+
+    if cut == "narrow":
+        from llmcore.memory.manager import MemoryManager
+
+        async def window(*args):
+            return 64
+
+        MemoryManager._get_precise_context_length = window
+
+    class Prompt:
+        def __init__(self, **kwargs):
+            self.prompts = iter((prompt, "/quit") if prompt else ("/quit",))
+
+        async def prompt_async(self, label):
+            return next(self.prompts)
+
+    session.PromptSession = Prompt
+    result = CliRunner().invoke(app, ["--config", "fixture.toml", *command])
+    output.put((result.exit_code, result.output, repr(result.exception)))
+
+
+def _start(root, command, *, prompt=None, cut=None):
+    context = multiprocessing.get_context("spawn")
+    reached, output = context.Event(), context.Queue()
+    process = context.Process(target=_interactive_host, args=(root, command, prompt, cut, reached, output))
+    process.start()
+    return process, reached, output
+
+
+def _complete(root, command, *, cut=None):
+    process, _, output = _start(root, command, cut=cut)
+    try:
+        code, text, exception = output.get(timeout=50)
+        assert code == 0, (text, exception)
+        return text
+    finally:
+        _stop(process, output)
+
+
+def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_source(workspace, monkeypatch):
+    from llmcore.api import LLMCore
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import supports_handoff
+
+    if not supports_handoff(LLMCore):
+        pytest.skip("installed llmcore predates verified handoffs")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    source = conversation()
+    source.messages.insert(-2, Message(
+        id="attachment", role="user", content="See the diagram.",
+        metadata={"inline_images": [{"url": "https://fixture.invalid/diagram.png"}]},
+    ))
+    (workspace / "sessions").mkdir()
+    path = workspace / "sessions/owner.json"
+    path.write_text(source.model_dump_json())
+    closed = _closed_turn(workspace, source.messages)
+    review_args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
+    preview = json.loads(_complete(workspace, review_args))
+    committed = json.loads(_complete(workspace, [*review_args, "--commit", preview["proposal"]]))
+    assert committed["source_ids"] == ["constraint", "request", "result", "older"]
+    assert committed["retained_messages"] == 3
+
+    profile = ["run", "--engine", "lite", "--no-tui"]
+    process, reached, output = _start(
+        workspace, [*profile, "--record-turns", "--session", "owner"],
+        prompt="Read and verify the current file.", cut="admitted",
+    )
+    try:
+        _eventually(process, output, reached.is_set)
+    finally:
+        _stop(process, output)
+    head, _ = closed.journal.streams(closed.workspace, "coding")
+    pinned = _command(["turn", "show", head["id"]])["history_handoff"]
+    assert pinned == {"sequence": 1, "proposal": preview["proposal"]}
+    assert not (workspace / "normalized.jsonl").exists()
+
+    resume = [*profile, "--resume-turn", head["id"]]
+    assert "handoff_unavailable" in _complete(workspace, resume, cut="legacy")
+    assert not (workspace / "normalized.jsonl").exists()
+    changed = source.model_copy(deep=True)
+    changed.messages[3].content = "Tampered source"
+    path.write_text(changed.model_dump_json())
+    assert "handoff_changed" in _complete(workspace, resume)
+    assert not (workspace / "normalized.jsonl").exists()
+    events = _command(["turn", "show", head["id"], "--events"])
+    assert [event["kind"] for event in events] == ["turn.opened", "recovery.blocked", "recovery.blocked"]
+
+    path.write_text(source.model_dump_json())
+    assert "context_handoff_overflow" in _complete(workspace, resume, cut="narrow")
+    status = _command(["turn", "show", head["id"]])
+    assert status["last_context_preflight"]["context_source"] == "history_handoff"
+    assert status["unsettled_model_step"] is None
+    assert not (workspace / "normalized.jsonl").exists()
+
+    assert "Verified across the handoff." in _complete(workspace, resume)
+    initial, follow_up = [
+        json.loads(raw) for raw in (workspace / "normalized.jsonl").read_text().splitlines()
+    ]
+    for message_list in (initial, follow_up):
+        matching = [m for m in message_list if m["content"] == preview["text"]]
+        assert len(matching) == 1 and matching[0]["role"] == "assistant"
+        assert not set(committed["source_ids"]).intersection(m["id"] for m in message_list)
+        attachment = next(m for m in message_list if m["id"] == "attachment")
+        assert attachment["metadata"] == source.messages[-3].metadata
+    assert [m["tool_call_id"] for m in follow_up if m["role"] == "tool"] == ["reusable"]
+    persisted = ChatSession.model_validate_json(path.read_text())
+    assert persisted.messages[:len(source.messages)] == source.messages
+    assert all(message.content != preview["text"] for message in persisted.messages)

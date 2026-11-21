@@ -14,7 +14,7 @@ from wairu.sessions.swarm_history import content_digest
 def storage_binding(client):
     settings = client.get_runtime_config("storage.session")
     if settings.get("path") == ":memory:":
-        raise ValueError("Archiving requires persistent llmcore session storage")
+        raise ValueError("Recorded history requires persistent llmcore session storage")
     return contract_digest(settings)
 
 

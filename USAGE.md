@@ -135,6 +135,33 @@ command. If the archive itself is interrupted, repeat the same command with the
 same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
 the original command with its cursor.
 
+#### Save a conversation handoff
+
+In the same workspace and with the same configuration, select the latest closed
+recorded interactive turn. Preview an extract of older messages. The preview
+includes the exact private handoff text, original message occurrences, retained
+message count and local token estimate. It makes no model request.
+
+```sh
+wairu turn handoff "$turn" --session "$parent" --keep-recent 8
+wairu turn handoff "$turn" --session "$parent" --keep-recent 8 --commit "$proposal"
+wairu run --engine lite --tui-backend avui --record-turns --session "$parent"
+```
+
+Copy `proposal` from the preview after checking the quoted constraints and
+verification results. The cut keeps at least the requested recent messages,
+keeps native tool exchanges whole and stops before inline media or authority
+messages. User text in the cut stays verbatim. Long assistant replies and tool
+results keep their opening and tail. A pending turn, changed transcript or newer
+closed turn requires checking the current conversation again.
+
+Subsequent recorded lite turns use the handoff in provider requests while keeping
+the full saved transcript. `turn show` identifies the exact handoff admitted for
+each turn. A restart checks the original store and source before dispatch.
+If a route cannot fit the required handoff, `last_context_preflight` reports the
+refusal. A handoff belongs to its original conversation, so a recovery fork can
+get a new handoff after a turn in that fork settles.
+
 #### Recover a headless coding turn
 
 Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,
