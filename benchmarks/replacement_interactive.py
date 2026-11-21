@@ -22,7 +22,6 @@ from uuid import uuid4
 
 import replacement as fixture
 
-
 DENIED = "Q02_EDIT_DECLINED"
 PROFILES = {
     "wairu": "recorded lite + AVUI approval commands",
