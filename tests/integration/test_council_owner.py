@@ -414,6 +414,53 @@ def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_c
     assert "authorized replacement" in calls[-1][-1] and "newer unapproved" not in calls[-1][-1]
 
 
+def test_citations_select_the_linked_worktree_even_with_foreign_hook_environment(
+    workspace, monkeypatch
+):
+    pytest.importorskip("semantiscan.indexing.passages")
+
+    def git(directory, *args):
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(directory),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=f@invalid",
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    primary, linked = workspace / "primary", workspace / "linked"
+    primary.mkdir()
+    git(primary, "init", "-q")
+    (primary / "sub").mkdir()
+    (primary / "sub" / "guide").write_text("other checkout only\n")
+    git(primary, "add", "sub/guide")
+    git(primary, "commit", "-qm", "original")
+    git(primary, "worktree", "add", "--detach", str(linked), "HEAD")
+    (linked / "sub" / "guide").write_text("selected workspace only\n")
+    git(linked, "commit", "-qam", "linked revision")
+    expected = git(linked, "rev-parse", "HEAD")
+    # Both directories are real worktrees with the same path at different revisions.
+    monkeypatch.chdir(linked / "sub")
+    monkeypatch.setenv("GIT_DIR", str(primary / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(primary))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(primary / ".git"))
+    first = invoke([*open_args(), "--cite", "lead=guide:1-1"])
+    assert first["source_commit"] == expected
+    viewed = invoke(
+        ["council", "sources", first["council_id"], "--allow-source", "guide", "--show-passages"]
+    )
+    assert viewed["compared_commit"] == expected and viewed["review_seats"] == []
+    assert [p["text"] for p in viewed["passages"].values()] == ["selected workspace only\n"]
+
+
 def test_git_source_admission_and_unsupported_successor_preserve_the_owner_boundary(workspace):
     pytest.importorskip("semantiscan.indexing.passages")
 
