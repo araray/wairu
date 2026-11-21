@@ -189,11 +189,20 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     reached.set()
                     await asyncio.Event().wait()
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
+                if Path("shell-timeout").exists():
+                    args["timeout"] = 1
             elif names[-1] == "run_command":
                 assert names == ["read_file_lines", "patch_file", "run_command"]
                 expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
                 assert [m.tool_call_id for m in feedback] == expected_ids
-                assert "Exit code: 0" in last.content and "file checked" in last.content
+                assert "file checked" in last.content
+                if Path("shell-timeout").exists():
+                    assert "Exit code: -1" in last.content and "Command timed out" in last.content
+                    return {"message": {"role": "assistant", "content": "Verifier timed out."}}
+                if Path("shell-nonzero").exists():
+                    assert "Exit code: 7" in last.content
+                    return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
+                assert "Exit code: 0" in last.content
                 if spill_fixture:
                     assert len(last.content) < 1000 and "tail\n" in last.content
                     assert "Retained 60018 of 60018 bytes" in last.content
@@ -255,10 +264,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         return returned
 
     tool_dispatch.execute_tool = tracked
-    if crash in {"attempt.not_sent", "feedback.compacted"}:
+    if crash in {"attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error"}:
         add = CodingReceipts.add
 
         async def checkpoint(self, kind, *args, **kwargs):
+            if kind == "tool.result" and "shell_completion" in kwargs:
+                if crash == "shell-before-receipt":
+                    reached.set()
+                    await asyncio.Event().wait()
+                if crash == "shell-receipt-error":
+                    raise OSError("Simulated shell receipt write error")
             await add(self, kind, *args, **kwargs)
             if kind == crash:
                 reached.set()
@@ -312,7 +327,7 @@ def run_host(workspace, flags, *, crash=None, legacy_feedback=False):
     )
     child.start()
     try:
-        if crash:
+        if crash and crash != "shell-receipt-error":
             # Poll process liveness too, so a startup error yields the CLI diagnostic immediately.
             for _ in range(300):
                 if reached.wait(0.2):
@@ -388,7 +403,7 @@ def test_shell_spill_read_is_scoped_to_the_settled_turn(workspace, monkeypatch):
 def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     script = workspace / "verify.py"
     script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
-    turn = interrupted(workspace, "run_command")
+    turn = interrupted(workspace, "shell-before-receipt")
     (published,) = turn.output_directory.glob("*.bin")
     assert list(turn.output_records()) == []
     with pytest.raises(ValueError, match="not linked"):
@@ -396,6 +411,64 @@ def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code and outcome["state"] == "outcome_unknown"
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize(
+    ("mode", "returncode", "response"),
+    [("success", 0, "Verified the edit."), ("nonzero", 7, "Verifier exited with code 7."),
+     ("timeout", -1, "Verifier timed out."), ("pre-hook", 0, "Verified the edit.")],
+)
+def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, returncode, response):
+    script = workspace / "verify.py"
+    if mode == "timeout":
+        (workspace / "shell-timeout").touch()
+        script.write_text(script.read_text() + 'import time\nprint("timing out", flush=True)\ntime.sleep(30)\n')
+    elif mode == "nonzero":
+        (workspace / "shell-nonzero").touch()
+        script.write_text(script.read_text() + "raise SystemExit(7)\n")
+    elif mode == "success":
+        script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
+    else:
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write('\n[wairu.hooks]\npre_tool="echo hook >> hooks.log"\n')
+    turn = interrupted(workspace, "run_command")
+    call = next(call for call in turn.status()["calls"] if call["name"] == "run_command")
+    key = turn.call_key(call["step"], call["id"])
+    saved = turn.results[key]
+    assert call["state"] == "settled" and call["shell_completion"] == {
+        "effect_sequence": turn.effect_sequences[key], "result_sequence": saved["sequence"],
+    }
+    result = saved["result"]["result"]
+    assert result["returncode"] == returncode and result["timed_out"] == (mode == "timeout")
+    assert "file checked" in result["stdout"]
+    if mode == "success":
+        record, = turn.output_records()
+        _, tail = turn.read_output(record["artifact_id"], record["retained_bytes"] - 5, 5)
+        assert tail == b"tail\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    trace = workspace / "resumed.jsonl"
+    code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])
+    assert code == 0 and outcome["response"] == response
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    if mode == "pre-hook":
+        assert (workspace / "hooks.log").read_text().splitlines() == ["hook"] * 3
+    events = list(turn.journal.replay(turn.workspace, turn.category, turn.id))
+    assert sum(event["kind"] == "tool.result" and "shell_completion" in event["body"] for event in events) == 1
+    assert any(
+        event.get("kind") == "effect.reconciled" and event.get("journal_seq") == saved["sequence"]
+        for event in map(json.loads, trace.read_text().splitlines())
+    )
+
+
+def test_shell_receipt_storage_failure_does_not_emit_a_tool_result(workspace):
+    code, stopped, _ = run_host(workspace, ["--record-turn", "-p", PROMPT], crash="shell-receipt-error")
+    assert code == 1 and stopped["state"] == "outcome_unknown"
+    code, reopened, _ = run_host(workspace, ["--resume-turn", stopped["turn_id"]])
+    assert code == 1 and reopened["state"] == "outcome_unknown"
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
 @pytest.mark.parametrize("case", ["original", "mixed", "restart", "changed"])
@@ -666,11 +739,16 @@ def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(wo
     "crash,state",
     [
         ("patch_file", "outcome_unknown"),
-        ("run_command", "outcome_unknown"),
+        ("shell-before-receipt", "outcome_unknown"),
+        ("hooked-shell", "outcome_unknown"),
         ("model", "provider_outcome_unknown"),
     ],
 )
 def test_unknown_effects_do_not_repeat(workspace, crash, state):
+    if crash == "hooked-shell":
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write('\n[wairu.hooks]\npost_tool="echo hook >> hooks.log"\n')
+        crash = "run_command"
     turn = interrupted(workspace, crash)
     if crash == "patch_file":
         (workspace / "answer.py").write_text("operator edit\n")

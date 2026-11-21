@@ -297,7 +297,7 @@ def test_interactive_pending_preview_survives_death_and_rejects_changed_file(wor
 
 @pytest.mark.parametrize(("cut", "expected"), [
     ("model", "provider_outcome_unknown"),
-    ("run_command", "outcome_unknown"),
+    ("shell-before-receipt", "outcome_unknown"),
 ])
 def test_interactive_recovery_never_repeats_an_unconfirmed_operation(workspace, cut, expected):
     process, marker, output = _start(
@@ -305,7 +305,7 @@ def test_interactive_recovery_never_repeats_an_unconfirmed_operation(workspace, 
         crash=cut, initial=True,
     )
     try:
-        if cut == "run_command":
+        if cut == "shell-before-receipt":
             turn = _eventually(process, output, lambda: _pending(workspace))
             [request] = turn.status()["pending_approvals"]
             decide_interactive_approval(
@@ -322,7 +322,7 @@ def test_interactive_recovery_never_repeats_an_unconfirmed_operation(workspace, 
     assert expected in _complete(workspace, command)
     assert _turn(workspace).blocked["state"] == expected
     assert (workspace / "requests").read_text().splitlines() == sent
-    if cut == "run_command":
+    if cut == "shell-before-receipt":
         assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     else:
         assert not (workspace / "handlers").exists()
@@ -346,11 +346,11 @@ def _seed_conversation(workspace):
     (workspace / "sessions/owner.json").write_text(source.model_dump_json())
 
 
-@pytest.mark.parametrize("cut", ["model", "run_command"])
+@pytest.mark.parametrize("cut", ["model", "shell-before-receipt"])
 def test_archive_interrupted_turn_reattaches_without_repeating_operations(workspace, monkeypatch, cut):
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
-    has_prefix = cut == "run_command"
+    has_prefix = cut == "shell-before-receipt"
     if has_prefix:
         _seed_conversation(workspace)
     profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner"]

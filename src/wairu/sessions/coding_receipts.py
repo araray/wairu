@@ -201,6 +201,7 @@ class CodingReceipts(JournalWriter):
         self.approval_sequences: dict[str, int] = {}
         self.blocked: dict[str, str] | None = None
         self.effects: dict[str, dict[str, Any]] = {}
+        self.effect_sequences: dict[str, int] = {}
         self.inflight: int | None = None
         self.provider_attempt: dict[str, Any] | None = None
         self.provider_retries: dict[int, dict[str, Any]] = {}
@@ -419,10 +420,29 @@ class CodingReceipts(JournalWriter):
         elif kind == "recovery.blocked":
             self.blocked = body
         elif kind == "effect.started":
-            self.effects[self.call_key(body.get("step"), body["call_id"])] = body
+            key = self.call_key(body.get("step"), body["call_id"])
+            self.effects[key] = body
+            self.effect_sequences[key] = sequence
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if "shell_completion" in body:
+                payload = result.get("result")
+                if (
+                    not self.step_scoped or key in self.results or key not in self.effect_sequences
+                    or body["shell_completion"] != self.effect_sequences[key]
+                    or self.approvals.get(key, {}).get("approved") is not True
+                    or not any(
+                        call["id"] == result["call_id"] and call["name"] == "run_command"
+                        for call in self.steps.get(body["step"], {}).get("calls", ())
+                    )
+                    or body.get("executed") is not True or body.get("pending") is not None
+                    or result.get("tool_name") != "run_command" or result.get("success") is not True
+                    or not isinstance(payload, dict) or type(payload.get("returncode")) is not int
+                    or type(payload.get("timed_out")) is not bool
+                    or not all(isinstance(payload.get(stream), str) for stream in ("stdout", "stderr"))
+                ):
+                    raise ValueError("Invalid recorded shell completion")
             if target := body.get("file_instruction_target"):
                 if (
                     not self.tracks_file_instructions or not isinstance(target, str)
@@ -434,7 +454,7 @@ class CodingReceipts(JournalWriter):
                     "path": target, "step": body["step"], "call_id": result["call_id"],
                     "tool": result["tool_name"], "sequence": sequence,
                 }
-            self.results[key] = body
+            self.results[key] = {**body, "sequence": sequence} if "shell_completion" in body else body
         elif kind == "instructions.activated" and self.tracks_file_instructions:
             key = self.call_key(body["step"], body["call_id"])
             target = self.file_instruction_targets.get(key)
@@ -737,6 +757,11 @@ class CodingReceipts(JournalWriter):
                 item = {"id": call["id"], "name": call["name"], "state": state}
                 if self.step_scoped:
                     item["step"] = step["step"]
+                saved = self.results.get(key, {})
+                if "shell_completion" in saved:
+                    item["shell_completion"] = {
+                        "effect_sequence": saved["shell_completion"], "result_sequence": saved["sequence"],
+                    }
                 calls.append(item)
         outputs = [public_output_record(record) for record in self.output_records()]
         instructions = self.opened.get("workspace_instructions")

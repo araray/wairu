@@ -2035,6 +2035,8 @@ class ToolDispatcher:
                 tools_executed.append(saved["result"])
             if saved["pending"]:
                 pending_approvals.append(saved["pending"])
+            if self._recorder and "shell_completion" in saved:
+                self._recorder.receipt("effect.reconciled", saved["sequence"])
             return saved["result"]
 
         executed: list[dict[str, Any]] = []
@@ -2071,15 +2073,16 @@ class ToolDispatcher:
                 payload = result["result"]
                 if isinstance(payload, dict) and isinstance(path := payload.get("path"), str):
                     instruction_target = {"file_instruction_target": path}
-        await receipts.add_call(
-            "tool.result",
-            step,
-            call_id,
-            result=result,
-            executed=bool(executed),
-            pending=pending[0] if pending else None,
-            **instruction_target,
-        )
+        if key not in receipts.results:
+            await receipts.add_call(
+                "tool.result",
+                step,
+                call_id,
+                result=result,
+                executed=bool(executed),
+                pending=pending[0] if pending else None,
+                **instruction_target,
+            )
         if self._recorder and result.get("recovery") == "post_image_observed":
             self._recorder.receipt("effect.reconciled", receipts.tail)
         tools_executed.extend(executed)
@@ -2273,7 +2276,10 @@ class ToolDispatcher:
                 if tool_source is None else None
             )
             if tool_source is None and receipts and call["name"] == "run_command":
-                exec_result = await self._execute_recorded_shell(tool_def, execution_arguments, receipts, tool_retry)
+                exec_result = await self._execute_recorded_shell(
+                    tool_def, execution_arguments, receipts, tool_retry,
+                    step=step, call_id=call["id"], checkpoint=not (self._hooks and self._hooks.has_post_tool),
+                )
             elif tool_source is None:
                 exec_result = await execute_tool(
                     tool_def,
@@ -2331,21 +2337,54 @@ class ToolDispatcher:
 
     async def _execute_recorded_shell(
         self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,
+        *, step: int, call_id: str, checkpoint: bool,
     ) -> dict[str, Any]:
-        from wairu.plugins.builtin.shell import shell_output_sink
+        from wairu.plugins.builtin.shell import shell_exit_receipt, shell_output_sink
 
         if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
+        key = receipts.call_key(step, call_id)
+        saw_exit = False
+
+        async def record_exit(payload: dict[str, Any]) -> None:
+            nonlocal saw_exit
+            saw_exit = True
+            result = self._with_shell_outputs({"success": True, "result": payload})
+            await receipts.add_call(
+                "tool.result", step, call_id,
+                result={"tool_name": "run_command", "call_id": call_id, **result}, executed=True,
+                pending=None, shell_completion=receipts.effect_sequences[key],
+            )
+
+        eligible = (
+            checkpoint and receipts.step_scoped and getattr(tool, "execution_target", None) != "remote"
+            and receipts.approvals.get(key, {}).get("approved") is True
+        )
         minimum = MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None
         quota = WorkspaceOutputQuota(receipts.journal, receipts.workspace)
         async with ShellOutputSpill(receipts.output_directory, minimum=minimum, quota=quota).open() as spill:
             token = shell_output_sink.set(spill)
+            exit_token = shell_exit_receipt.set(record_exit if eligible else None)
             try:
-                result = await execute_tool(tool, arguments, retry_policy=retry_policy)
+                result = await execute_tool(tool, arguments, retry_policy=retry_policy if not eligible else None)
             finally:
+                shell_exit_receipt.reset(exit_token)
                 shell_output_sink.reset(token)
-        if result["success"] and (outputs := result["result"].pop("output_artifacts", None)):
-            result["output_artifacts"] = outputs
+        if saw_exit:
+            if key not in receipts.results:
+                raise UnsettledTurn("outcome_unknown", "Could not commit the observed shell exit for this call")
+            # Preserve the exact result committed at the shell boundary.
+            return {field: value for field, value in receipts.results[key]["result"].items()
+                    if field not in {"tool_name", "call_id"}}
+        return self._with_shell_outputs(result)
+
+    @staticmethod
+    def _with_shell_outputs(result: dict[str, Any]) -> dict[str, Any]:
+        if result["success"] and (outputs := result["result"].get("output_artifacts")):
+            return {
+                **result, "output_artifacts": outputs,
+                "result": {field: value for field, value in result["result"].items() if field != "output_artifacts"},
+            }
         return result
 
     async def _moderate_input(self, message: str) -> Optional[Any]:

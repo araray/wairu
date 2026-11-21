@@ -292,6 +292,13 @@ or a model request without a response receipt stops recovery with a nonzero exit
 Inspect `last_recovery_block` with `turn show`. Resuming a closed turn prints the
 saved answer, including the original token and tool summaries.
 
+For an approved local built-in shell call, `turn show` can show a
+`shell_completion` on the settled call. The shell capture committed the exit
+status and output before returning to the coding loop. Resume reuses that
+receipt, including a nonzero exit or a timeout, and continues with the saved
+result. A command with a configured post-tool hook settles after the hook.
+An interrupted command without a committed result remains `outcome_unknown`.
+
 After a model request carrying settled native tool feedback loses its response,
 `turn show` reports `provider_retry_eligible` when the request can be reconstructed.
 Once the original process exits, inspect `through_seq` and explicitly authorize a

@@ -19,6 +19,7 @@ import codecs
 import logging
 import os
 import signal
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from threading import Event
 from typing import Any, ClassVar, Protocol
@@ -42,6 +43,9 @@ class ShellOutputSink(Protocol):
 
 
 shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
+shell_exit_receipt: ContextVar[Callable[[dict[str, Any]], Awaitable[None]] | None] = ContextVar(
+    "shell_exit_receipt", default=None,
+)
 
 
 class _OutputPrefix:
@@ -213,14 +217,14 @@ class ShellPlugin(WairuPlugin):
                 await asyncio.wait_for(asyncio.shield(capture.closed), effective_timeout)
             except TimeoutError:
                 await _terminate_command(transport, capture)
-                return capture.result(-1, timeout_diagnostic=f"Command timed out after {effective_timeout}s")
+                result = capture.result(-1, timeout_diagnostic=f"Command timed out after {effective_timeout}s")
             except asyncio.CancelledError:
                 await _terminate_command(transport, capture)
                 raise
+            else:
+                result = capture.result(transport.get_returncode())
             finally:
                 transport.close()
-
-            return capture.result(transport.get_returncode())
 
         except Exception as e:
             logger.error("run_command failed: %s", e)
@@ -230,6 +234,10 @@ class ShellPlugin(WairuPlugin):
                 "stderr": str(e),
                 "timed_out": False,
             }
+
+        if receipt := shell_exit_receipt.get():
+            await receipt(result)
+        return result
 
     @tool(
         description="Read the contents of a file",
