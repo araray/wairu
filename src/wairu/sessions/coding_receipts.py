@@ -197,10 +197,12 @@ def reconcile_edit(
 class CodingReceipts(JournalWriter):
     """Project the last model step and ordered tool receipts while holding a writer lease."""
 
+    stream_category = "coding"
+
     def __init__(
         self, journal: SessionJournal, workspace: str, stream: str | None = None, *, parent: str = "",
     ) -> None:
-        super().__init__(journal, workspace, parent, "coding", stream)
+        super().__init__(journal, workspace, parent, self.stream_category, stream)
         self._reset_projection()
 
     def _reset_projection(self) -> None:

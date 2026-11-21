@@ -87,6 +87,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
+from wairu.sessions.swarm_streams import GuardedWorkerTurn
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.tool_artifacts import (
@@ -1433,6 +1434,14 @@ class ToolDispatcher:
         Returns:
             A :class:`ToolTurnResult`.
         """
+        worker_turn = receipts if isinstance(receipts, GuardedWorkerTurn) else None
+        if worker_turn and (
+            not self.coding_loop or self._request_schedule is None or not self._spend_guard
+            or self._spend_guard.owner != worker_turn.worker.owner(worker_turn.worker.generation)
+            or self._member_route != worker_turn.worker.route
+            or getattr(self._llmcore, "supports_saved_stream_tool_results", False) is not True
+        ):
+            raise UnsettledTurn("contract_changed", "The worker requires its admitted scheduled native stream")
         if receipts and receipts.budget_id and (
             self._spend_guard is None or self._spend_guard.budget != receipts.budget_id
             or self._member_route is None or attachments
@@ -1542,7 +1551,9 @@ class ToolDispatcher:
                 history = await saved_history(self._llmcore, self._session_id, allow_empty=True)
                 if history != receipts.opened["history"]:
                     raise UnsettledTurn("history_changed", "The saved llmcore history changed before dispatch")
-            active_provider = self._llmcore.get_provider(provider or self._provider)
+            active_provider = self._llmcore.get_provider(
+                worker_turn.worker.route.instance if worker_turn else provider or self._provider,
+            )
             runtime = {
                 "provider": active_provider.get_name(),
                 "model": model or self._model or active_provider.default_model,
@@ -1586,11 +1597,13 @@ class ToolDispatcher:
                         raise UnsettledTurn(
                             "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                         )
-                if cached["calls"] and not recovered:
+                if (cached["calls"] or worker_turn) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
-                if receipts.budget_id:
-                    await self._require_coding_settlement(cached["spend"])
+                if worker_turn:
+                    await self.restore_worker_usage(worker_turn)
+                elif receipts.budget_id:
+                    await self._require_coding_settlement(cached["spend"], receipts)
                 self._system_message_sent = True
                 for earlier in range(start):
                     for call in receipts.steps[earlier]["calls"]:
@@ -1620,7 +1633,7 @@ class ToolDispatcher:
 
         pending_reads = {}
         observe_reads = False
-        if isinstance(worker_inbox, WorkerInbox) and verify_owner and _accepts_kwarg(
+        if (worker_turn or isinstance(worker_inbox, WorkerInbox)) and verify_owner and _accepts_kwarg(
             getattr(self._llmcore, "chat_with_usage", None), "observe_tool_results"
         ):
             from wairu.plugins.builtin.files import FilesPlugin
@@ -1701,12 +1714,12 @@ class ToolDispatcher:
                     raise
                 finally:
                     self._observe_result_ids = ()
-                if pending_reads:
+                if pending_reads and not worker_turn:
                     await asyncio.to_thread(
                         confirm_reads, worker_inbox, pending_reads, self._observed_results,
                         self._assistant_message_id, self.last_service,
                     )
-                    pending_reads = {}
+                pending_reads = {}
                 if steered:
                     await asyncio.to_thread(worker_inbox.confirm)
                 response_text = str(response) if response else ""
@@ -1782,23 +1795,29 @@ class ToolDispatcher:
                         "attempt": attempt, "model": reply.usage.reported_model,
                         "prompt_tokens": reply.usage.prompt_tokens, "completion_tokens": reply.usage.completion_tokens,
                     }
-                    await self._require_coding_settlement(spend)
+                    await self._require_coding_settlement(spend, receipts)
                     binding["spend"] = spend
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif tool_calls and reply is None:
                     history = await self._history_digest()
-                await receipts.add(
-                    "attempt.reconciled" if saved else "attempt.settled",
-                    str(_round),
-                    step=_round,
-                    text=response_text,
-                    calls=tool_calls,
-                    **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
-                    runtime=runtime_digest,
-                    history=history if tool_calls else None,
-                    **binding,
-                )
+                try:
+                    await receipts.add(
+                        "attempt.reconciled" if saved else "attempt.settled",
+                        str(_round),
+                        step=_round,
+                        text=response_text,
+                        calls=tool_calls,
+                        **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
+                        **({"before_insert": worker_turn.delivery(reply, binding["spend"])} if worker_turn else {}),
+                        runtime=runtime_digest,
+                        history=history if tool_calls or worker_turn else None,
+                        **binding,
+                    )
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    if not worker_turn:
+                        raise
+                    raise UnsettledTurn("budget_unconfirmed", "The worker could not commit its saved reply and read evidence") from exc
                 if saved:
                     if self._recorder:
                         self._recorder.receipt("attempt.reconciled", receipts.tail)
@@ -1872,7 +1891,11 @@ class ToolDispatcher:
                     tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                 )),
             )
-            if observe_reads and request_id and feedback_messages and not cached:
+            if worker_turn and request_id and feedback_messages:
+                feedback_messages, pending_reads = await asyncio.to_thread(
+                    worker_turn.feedback, _round, request_id, round_results, feedback_messages, observe=observe_reads,
+                )
+            elif observe_reads and request_id and feedback_messages and not cached:
                 pending_reads = await asyncio.to_thread(
                     prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
                 )
@@ -2000,6 +2023,7 @@ class ToolDispatcher:
                 **({"replay_pin": replay_pin} if replay_pin else {}),
                 **({"initial_input": initial} if initial is not None else {}),
                 **({"completion": completion} if completion is not None else {}),
+                **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, GuardedWorkerTurn) else {}),
                 **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
             )
             try:
@@ -2057,13 +2081,29 @@ class ToolDispatcher:
             and callable(getattr(config, "get", None))
         )
 
-    async def _require_coding_settlement(self, spend):
+    async def _require_coding_settlement(self, spend, receipts):
         try:
             if spend["model"] != self._member_route.model:
                 raise ValueError("The settled model differs from the recorded route")
-            await self._spend_guard.require_settled(**spend)
+            if isinstance(receipts, GuardedWorkerTurn):
+                await asyncio.to_thread(receipts.check_spend, self._spend_guard.ledger, spend)
+            else:
+                await self._spend_guard.require_settled(**spend)
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise UnsettledTurn("budget_unconfirmed", "The model step has no matching within-budget settlement") from exc
+
+    async def restore_worker_usage(self, receipts: GuardedWorkerTurn):
+        from llmcore.usage import ChatUsage
+
+        route = receipts.worker.route
+        for saved in receipts.steps.values():
+            spend = saved["spend"]
+            await self._require_coding_settlement(spend, receipts)
+            self._record_usage(ChatUsage(
+                provider=route.instance, configured_instance=route.instance, model=route.model,
+                reported_model=route.model, prompt_tokens=spend["prompt_tokens"],
+                completion_tokens=spend["completion_tokens"],
+            ))
 
     async def _lookup_saved_completion(self, receipts):
         attempt = receipts.recoverable_provider_attempt
@@ -2190,6 +2230,10 @@ class ToolDispatcher:
             if store != recorded["store"] or session != recorded["session"]:
                 raise UnsettledTurn("history_changed", "The session store or input changed after the initial request")
             return recorded
+        if isinstance(receipts, GuardedWorkerTurn):
+            if {"session": session, "store": store} != receipts.opened["input_pin"]:
+                raise UnsettledTurn("history_changed", "The admitted worker input changed before dispatch")
+            return {"session": session, "store": store, "send_system": receipts.opened["send_system"]}
         return {"session": session, "store": store, "send_system": not self._system_message_sent}
 
     def _provider_replay_pin(self, receipts, step, request, runtime, options, initial):
@@ -2463,7 +2507,7 @@ class ToolDispatcher:
                     continue
 
             if receipts and receipts.interactive and receipts.budget_id:
-                await self._require_coding_settlement(receipts.steps[step]["spend"])
+                await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
 
             # F3: the pre_tool hook may veto this execution (its own
             # failures are non-fatal; only a deliberate non-zero exit
@@ -3194,6 +3238,8 @@ class ToolDispatcher:
             return text
         # Native feedback may stream when the turn selected a direct route.
         if recorded_tool_stream or self._can_stream_chat(kwargs):
+            if recorded_tool_stream and self._observe_result_ids:
+                kwargs["observe_tool_results"] = self._observe_result_ids
             chat = self._llmcore.chat
             keyed = "completion_key" in kwargs
             try:

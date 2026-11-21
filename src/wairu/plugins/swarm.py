@@ -47,6 +47,7 @@ from wairu.sessions.swarm_roles import (
 )
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_streams import GUARDED_WORKER_TRANSPORT, GuardedWorker
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake
 
 if TYPE_CHECKING:
@@ -137,6 +138,7 @@ class LocalSwarm:
         self._active_peers = False
         self.route_grants: tuple[str, ...] = ()
         self.budget_id: str | None = None
+        self.guarded_streams = False
         self._history: ParentHistory | None = None
         self._history_error = "No completed parent history was captured for this turn"
         self._running = False
@@ -192,7 +194,13 @@ class LocalSwarm:
         budget_id: str | None = None,
         routes: list[str] | None = None,
         roles: list[str] | None = None,
+        guarded_streams: bool = False,
     ) -> None:
+        if enabled and guarded_streams:
+            if not budget_id or not self._can_guard_workers() or not self._can_stop_members():
+                raise ValueError("Guarded workers require a workspace budget and saved scheduled native streaming support")
+            if allow_peers or peer_group or accept_worker_wakes:
+                raise ValueError("Guarded worker batches currently use the read-only transport without peer or wake tools")
         if enabled and budget_id is not None:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
         for grant in routes or []:
@@ -218,6 +226,7 @@ class LocalSwarm:
         self.accept_worker_wakes = enabled and accept_worker_wakes
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
         self.budget_id = budget_id if enabled else None
+        self.guarded_streams = enabled and guarded_streams
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self.allow_fork = enabled and allow_fork
         self._history = None
@@ -291,6 +300,8 @@ class LocalSwarm:
             lines.append(f"Peer group {self.peer_group}.")
         if self.route_grants:
             lines.append("Granted routes: " + ", ".join(self.route_grants))
+        if self.guarded_streams:
+            lines.append("Guarded native streaming enabled for new batches.")
         if self.allow_fork:
             lines.append("Parent-history forks are enabled for this session.")
         budget_id = self.budget_id
@@ -306,6 +317,8 @@ class LocalSwarm:
             counts = Counter(member["state"] for member in roster["members"])
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
+            if roster.get("worker_transport") == GUARDED_WORKER_TRANSPORT:
+                lines.append("Active batch uses guarded native streaming.")
             pending = [
                 m
                 for m in roster["members"]
@@ -442,7 +455,7 @@ class LocalSwarm:
         return None
 
     def _resolve_routes(
-        self, choices: list, budget_id: str | None, *, inherited: bool = False
+        self, choices: list, budget_id: str | None, *, inherited: bool = False, guarded_stream: bool = False,
     ) -> list[MemberRoute]:
         for grant in choices:
             if not isinstance(grant, str) or (not inherited and grant not in self.route_grants):
@@ -453,19 +466,21 @@ class LocalSwarm:
                 "output_token_limit"
             ]
         resolved = {
-            grant: self.plugin.preview_member_route(grant, limit)
+            grant: self.plugin.preview_member_route(grant, limit, **({"guarded_stream": True} if guarded_stream else {}))
             for grant in dict.fromkeys(choices)
         }
         return [resolved[grant] for grant in choices]
 
     def _check_source_route(
-        self, route: MemberRoute, authority: str, budget_id: str | None
+        self, route: MemberRoute, authority: str, budget_id: str | None, *, guarded_stream: bool = False,
     ) -> MemberRoute:
         if authority == "parent" and not self.allow_fork:
             raise ValueError(
                 "Enable /swarm on --fork to continue a worker with inherited parent history"
             )
-        (resolved,) = self._resolve_routes([route.grant], budget_id, inherited=authority != "grant")
+        (resolved,) = self._resolve_routes(
+            [route.grant], budget_id, inherited=authority != "grant", guarded_stream=guarded_stream,
+        )
         if resolved.provider != route.provider or (
             route.instance and resolved.instance != route.instance
         ):
@@ -494,6 +509,8 @@ class LocalSwarm:
                     )
                 if roster.get("budget_id") and roster["budget_id"] != budget_id:
                     raise ValueError("Continue this worker under its original spending budget")
+                if roster.get("worker_transport") and not self.guarded_streams:
+                    raise ValueError("Enable --guarded-stream to continue a guarded worker")
                 if opened["body"].get("version") == 4 and opened["body"]["reader_catalog"] != reader_catalog(scoped):
                     raise ValueError("Source worker reader schemas differ from the admitted catalog")
                 batches[batch] = roster, continuation_records(opened["body"]), manifest_roles(opened["body"])
@@ -517,7 +534,7 @@ class LocalSwarm:
                 requested["grant"]
                 if requested
                 else f"{service['configured_instance']}/{service['model']}",
-                service["provider"],
+                service.get("adapter_provider", service["provider"]),
                 service["configured_instance"],
             )
             if requested and (
@@ -533,7 +550,7 @@ class LocalSwarm:
             else:
                 authority = "parent" if "fork" in roster else "grant" if requested else "session"
             resolved = await asyncio.to_thread(
-                self._check_source_route, route, authority, budget_id
+                self._check_source_route, route, authority, budget_id, guarded_stream=self.guarded_streams,
             )
             prefix = await self.plugin.review_transcript(result)
             if "transcript" in result and any(
@@ -629,6 +646,11 @@ class LocalSwarm:
         if fork and (not self._history or self._history.session != self.dispatcher.session_id):
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
+        guarded = self.guarded_streams
+        if guarded and items and not fork and not choices:
+            if len(self.route_grants) != 1:
+                return {"ok": False, "error": "Choose an exact granted route for every fresh guarded worker"}
+            choices = [self.route_grants[0]] * len(items)
         self._running = True
         try:
             try:
@@ -645,6 +667,7 @@ class LocalSwarm:
                         [f"{instance}/{model_id}"] * len(items),
                         budget_id,
                         inherited=True,
+                        guarded_stream=guarded,
                     )
                     if (
                         routes[0].provider != service.get("provider")
@@ -652,7 +675,9 @@ class LocalSwarm:
                     ):
                         raise ValueError("Parent route changed before fork admission")
                 elif choices:
-                    routes = await asyncio.to_thread(self._resolve_routes, choices, budget_id)
+                    routes = await asyncio.to_thread(
+                        self._resolve_routes, choices, budget_id, guarded_stream=guarded,
+                    )
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             selected_roles = await asyncio.to_thread(
@@ -687,6 +712,8 @@ class LocalSwarm:
                             check_readers(packet, scoped, ordinal)
                     role_manifest = freeze_roles(packets, base, scoped)
                 schedule = self._can_schedule()
+                if guarded and (not routes or any(route is None or route.instance is None for route in routes)):
+                    raise ValueError("Guarded workers require exact configured routes for every member")
                 history = None
                 if fork:
                     try:
@@ -701,7 +728,7 @@ class LocalSwarm:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
                 deadline = time.time() + GENERATION_SECONDS
                 controls = self._can_stop_members()
-                steering = self._can_steer()
+                steering = not guarded and self._can_steer()
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
                 group = self.peer_group
@@ -734,6 +761,7 @@ class LocalSwarm:
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
+                        **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                         "session_id": receipt.parent,
                         "description": description,
                         "items": items,
@@ -760,6 +788,7 @@ class LocalSwarm:
                     inboxes=inboxes,
                     schedule=schedule,
                     budget_id=budget_id,
+                    stream_origins={ordinal: receipt.generation for ordinal in ordinals} if guarded else None,
                 )
         except (ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
@@ -816,6 +845,9 @@ class LocalSwarm:
                         "This batch requires supported llmcore request scheduling to resume"
                     )
                 budget_id = manifest.get("budget_id")
+                guarded = manifest.get("worker_transport") == GUARDED_WORKER_TRANSPORT
+                if guarded and not self._can_guard_workers():
+                    raise ValueError("This batch requires supported llmcore guarded worker streaming to resume")
                 if self.budget_id is not None and self.budget_id != budget_id:
                     raise ValueError("This batch was admitted under a different budget")
                 if budget_id is not None:
@@ -867,6 +899,7 @@ class LocalSwarm:
                                 MemberRoute(**requested),
                                 authority,
                                 budget_id,
+                                guarded_stream=guarded,
                             )
                             if requested
                             else None
@@ -918,6 +951,7 @@ class LocalSwarm:
                         **({"peer_wake_tools": 1} if native_wakes else {}),
                         **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
                         **({"member_control": 1} if controls else {}),
+                        **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },
                     **({"retry_request": retry_request} if retry_request else {}),
@@ -947,6 +981,8 @@ class LocalSwarm:
                     routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,
+                    stream_origins={m["ordinal"]: m.get("stream_origin", receipt.generation) for m in selected} if guarded else None,
+                    retry_unknown=retry_unknown,
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
@@ -1121,6 +1157,10 @@ class LocalSwarm:
         check = getattr(self.plugin, "supports_request_scheduling", None)
         return callable(check) and check() is True
 
+    def _can_guard_workers(self) -> bool:
+        check = getattr(self.plugin, "supports_guarded_workers", None)
+        return callable(check) and check() is True
+
     async def _launch(
         self,
         receipt: SwarmReceipts,
@@ -1144,6 +1184,8 @@ class LocalSwarm:
         schedule: bool = False,
         history: dict[str, Any] | None = None,
         budget_id: str | None = None,
+        stream_origins: dict[int, int] | None = None,
+        retry_unknown: bool = False,
     ) -> dict[str, Any]:
         state = "failed"
         self._active_batch = (receipt, budget_id)
@@ -1163,7 +1205,10 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__
                     )
-            await receipt.member_event(ordinals[position - 1], result)
+            ordinal = ordinals[position - 1]
+            await receipt.member_event(
+                ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
+            )
 
         async def requested_stops() -> set[int]:
             requests = await asyncio.to_thread(
@@ -1201,6 +1246,13 @@ class LocalSwarm:
                     for src in sources
                 ]
                 histories.extend([None] * (len(items) - len(histories)))
+            guarded_workers = [
+                GuardedWorker(
+                    self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
+                    receipt.generation, stream_origins[ordinal], budget_id, route, retry_unknown,
+                )
+                for ordinal, route in zip(ordinals, routes or (), strict=True)
+            ] if stream_origins else None
             systems = []
             for pos, packet in enumerate(packets or []):
                 if packet:
@@ -1224,6 +1276,7 @@ class LocalSwarm:
                     **({"spend_guards": guards} if guards else {}),
                     **({"member_histories": histories} if histories else {}),
                     **({"history": history} if history else {}),
+                    **({"guarded_workers": guarded_workers} if guarded_workers else {}),
                 ),
                 timeout=max(0, deadline - time.time()),
             )

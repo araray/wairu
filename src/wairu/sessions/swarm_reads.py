@@ -5,15 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_inbox import WorkerInbox, _scope
+
+if TYPE_CHECKING:
+    from wairu.sessions.swarm_streams import GuardedWorker
 
 
 _PAIR_BOUNDARY = "completed_adapter_tool_pair"
 
 
-def prepare_reads(inbox: WorkerInbox, session: str, request: str, results, messages) -> dict:
+def prepare_reads(inbox: WorkerInbox | GuardedWorker, session: str, request: str, results, messages, *, guarded=False) -> dict:
     """Bind successful local read results to the freshly constructed native tool messages."""
     pending = {}
     for result, message in zip(results, messages, strict=True):
@@ -56,7 +60,7 @@ def prepare_reads(inbox: WorkerInbox, session: str, request: str, results, messa
     if not pending:
         return pending
     with inbox.journal.transaction(write=True) as db:
-        admission = _scope(db, inbox.workspace, inbox.parent, inbox.batch)
+        admission = _scope(db, inbox.workspace, inbox.parent, inbox.batch, require_steering=not guarded)
         if (
             admission["generation"] != inbox.generation
             or not db.execute(
@@ -72,7 +76,19 @@ def prepare_reads(inbox: WorkerInbox, session: str, request: str, results, messa
         db.execute(
             "CREATE INDEX IF NOT EXISTS swarm_file_reads_by_batch ON swarm_file_reads(batch,seq)"
         )
-        for record in pending.values():
+        for feedback, record in pending.items():
+            if guarded:
+                previous = db.execute(
+                    """SELECT body FROM swarm_file_reads WHERE batch=? AND member=?
+                    AND json_extract(body,'$.feedback')=? ORDER BY seq LIMIT 1""",
+                    (inbox.batch, inbox.member, feedback),
+                ).fetchone()
+                if previous:
+                    original = json.loads(previous["body"])
+                    if {**record, "id": original["id"], "generation": original["generation"]} != original:
+                        raise ValueError("The replayed worker read differs from its original receipt")
+                    pending[feedback] = original
+                    continue
             db.execute(
                 "INSERT INTO swarm_file_reads(id,batch,member,generation,body) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
                 (record["id"], inbox.batch, inbox.member, inbox.generation, json.dumps(record)),
@@ -80,16 +96,20 @@ def prepare_reads(inbox: WorkerInbox, session: str, request: str, results, messa
     return pending
 
 
-def confirm_reads(inbox, pending, observations, response_id, service):
+def _matching_reads(pending, observations):
     """A completed adapter context must contain the exact message ID, wire ID and result bytes."""
-    matched = [
-        record["id"]
+    return [
+        record
         for observed in observations
         if (record := pending.get(observed.message_id)) is not None
         and record["request"] == getattr(observed, "request_id", None)
         and (record["call"], record["feedback_sha256"])
         == (observed.call_id, observed.content_sha256)
     ]
+
+
+def confirm_reads(inbox, pending, observations, response_id, service):
+    matched = _matching_reads(pending, observations)
     if (
         not matched
         or not response_id
@@ -101,11 +121,37 @@ def confirm_reads(inbox, pending, observations, response_id, service):
         admission = _scope(db, inbox.workspace, inbox.parent, inbox.batch)
         if admission["generation"] != inbox.generation:
             return
-        confirmation = json.dumps({"boundary": _PAIR_BOUNDARY, "response": response_id, **service})
-        db.executemany(
-            "UPDATE swarm_file_reads SET confirmation=? WHERE id=? AND batch=? AND member=? AND generation=? AND confirmation IS NULL",
-            [(confirmation, key, inbox.batch, inbox.member, inbox.generation) for key in matched],
-        )
+        _commit_confirmed_reads(db, inbox, matched, response_id, service)
+
+
+def confirm_guarded_reads(db, worker, feedback_ids, completion, spending):
+    if not feedback_ids or not completion.usage.tool_results:
+        return
+    pending = {}
+    for key in feedback_ids:
+        row = db.execute(
+            """SELECT body FROM swarm_file_reads WHERE batch=? AND member=?
+            AND json_extract(body,'$.feedback')=? ORDER BY seq LIMIT 1""",
+            (worker.batch, worker.member, key),
+        ).fetchone()
+        if row:
+            pending[key] = json.loads(row["body"])
+    matched = _matching_reads(pending, completion.usage.tool_results)
+    _commit_confirmed_reads(db, worker, matched, completion.assistant.id, {
+        "provider": completion.usage.adapter_provider,
+        "configured_instance": completion.usage.configured_instance,
+        "model": completion.usage.model,
+        "reported_model": completion.usage.reported_model,
+        "spend_attempt": spending,
+    })
+
+
+def _commit_confirmed_reads(db, worker, matched, response_id, service):
+    confirmation = json.dumps({"boundary": _PAIR_BOUNDARY, "response": response_id, **service})
+    db.executemany(
+        "UPDATE swarm_file_reads SET confirmation=? WHERE id=? AND batch=? AND member=? AND generation=? AND confirmation IS NULL",
+        [(confirmation, record["id"], worker.batch, worker.member, record["generation"]) for record in matched],
+    )
 
 
 def read_counts(journal, workspace, batch):

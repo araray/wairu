@@ -1,0 +1,266 @@
+"""Exercise the installed swarm and AVUI across a killed native feedback round."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+
+CUT = """
+import asyncio
+import os
+from pathlib import Path
+from llmcore.sessions.manager import SessionManager
+from wairu.cli.main import main
+from wairu.repl import session
+from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_streams import GuardedWorkerTurn
+
+persist = SessionManager.save_session
+add = GuardedWorkerTurn.add
+cut = os.environ['WAIRU_TEST_WORKER_CUT']
+
+async def pause():
+    journal = default_journal()
+    workspace = str(Path.cwd())
+    while True:
+        [batch] = journal.streams(workspace, 'swarm')
+        if read_swarm(journal, workspace, batch['id'])['members'][0]['state'] == 'completed':
+            break
+        await asyncio.sleep(.02)
+    Path('saved-worker-feedback').touch()
+    await asyncio.Future()
+
+async def save(self, conversation):
+    observed = conversation.messages[-1].metadata.get('llmcore_saved_completion', {}).get('version') == 3
+    if observed and cut == 'before-save':
+        await pause()
+    await persist(self, conversation)
+    if observed and cut == 'after-save':
+        await pause()
+
+async def journal_attempt(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if kind == 'attempt.started' and body.get('observe_results'):
+        await pause()
+
+class Prompts:
+    def __init__(self, **kwargs):
+        budget = os.environ['WAIRU_TEST_BUDGET']
+        self.inputs = iter([f'/swarm on --budget {budget} --guarded-stream --route deepseek/deepseek-chat',
+                            'Review the fixture files.'])
+
+    async def prompt_async(self, *args, **kwargs):
+        if args and args[0].startswith('Approve agent_swarm'):
+            return 'y'
+        try:
+            return next(self.inputs)
+        except StopIteration:
+            raise EOFError from None
+
+session.PromptSession = Prompts
+if cut == 'before-dispatch':
+    GuardedWorkerTurn.add = journal_attempt
+else:
+    SessionManager.save_session = save
+main()
+"""
+
+
+@pytest.mark.parametrize("cut", ["after-save", "before-save", "before-dispatch"])
+def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypatch, cut):
+    from llmcore.api import LLMCore
+
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.council_sources import freeze_sources
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_reads import read_receipts
+
+    if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
+        pytest.skip("requires llmcore saved native delivery evidence")
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    passage = pytest.importorskip("semantiscan.indexing.passages").SourcePassage
+    if not hasattr(passage, "from_display_window"):
+        pytest.skip("requires exact Git passage coordinates")
+
+    source = tmp_path / "evidence.py"
+    source.write_text("verified café\n")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=tmp_path, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("add", source.name)
+    git("commit", "-qm", "Test evidence")
+    commit = git("rev-parse", "HEAD")
+    calls = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions"
+            wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(wire)
+            messages = wire["messages"]
+            query = messages[-1]["content"]
+            tools = {tool["function"]["name"] for tool in wire.get("tools", [])}
+            usage = {"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 20}
+            header = {"id": "native", "created": 1, "model": "deepseek-chat"}
+
+            def function(name, arguments):
+                return {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+            if not wire["stream"]:
+                assert query == "Review the fixture files." and "agent_swarm" in tools
+                batch = function("agent_swarm", {"description": "Inspect", "prompt_template": "Review {{item}}",
+                                                "items": ["sibling", "evidence.py"]})
+                response = {**header, "object": "chat.completion", "usage": usage, "choices": [{
+                    "index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [batch]},
+                }]}
+                body, mime = json.dumps(response).encode(), "application/json"
+            else:
+                assert wire["stream_options"] == {"include_usage": True} and wire["max_tokens"] == 100
+                header["object"] = "chat.completion.chunk"
+                feedback = [message for message in messages if message["role"] == "tool"]
+                if feedback:
+                    assert len(feedback) == 1 and json.loads(feedback[0]["content"])["lines"] == ["1|verified café"]
+                    delta, finish = {"content": "Read verified. GOAL_COMPLETE"}, "stop"
+                elif query.endswith("sibling"):
+                    delta, finish = {"content": "Sibling finished. GOAL_COMPLETE"}, "stop"
+                else:
+                    assert query.endswith("evidence.py") and "read_file_lines" in tools
+                    delta = {"tool_calls": [{"index": 0, **function("read_file_lines", {"path": "evidence.py"})}]}
+                    finish = "tool_calls"
+                frames = [
+                    {**header, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]},
+                    {**header, "choices": [], "usage": usage},
+                ]
+                body = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n").encode()
+                mime = "text/event-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    config = tmp_path / "wairu.toml"
+    config.write_text(
+        '[llmcore]\ndefault_provider="deepseek"\ndefault_model="deepseek-chat"\n'
+        f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
+        '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+        f'[providers.deepseek]\ntype="deepseek"\nbase_url="http://127.0.0.1:{server.server_port}/v1"\n'
+        'default_model="deepseek-chat"\napi_key_env_var="WAIRU_TEST_LOCAL_KEY"\nthinking="disabled"\n'
+        '[wairu.protocol]\ntool_loop="coding"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "WAIRU_TEST_LOCAL_KEY": "loopback-only", "HF_HUB_OFFLINE": "1", "TERM": "xterm-256color",
+        "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1",
+        **({"PYTHONPATH": os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else {}),
+    }
+    base = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(config)]
+
+    def cli(*args):
+        done = subprocess.run([*base, *args], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    try:
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        launch = ["run", "--engine", "lite", "--session", "owner", "--provider", "deepseek", "--model", "deepseek-chat"]
+        command = [sys.executable, "-c", CUT, *base[3:], *launch, "--no-tui"]
+        with subprocess.Popen(command, cwd=tmp_path, env={**env, "WAIRU_TEST_BUDGET": budget, "WAIRU_TEST_WORKER_CUT": cut},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as worker:
+            try:
+                deadline = time.monotonic() + 25
+                while not (tmp_path / "saved-worker-feedback").exists():
+                    if worker.poll() is not None:
+                        pytest.fail(worker.stdout.read().decode())
+                    assert time.monotonic() < deadline, cut
+                    time.sleep(.025)
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                worker.wait(timeout=5)
+
+        journal = default_journal()
+        workspace = str(tmp_path)
+        [batch] = journal.streams(workspace, "swarm")
+        ident = batch["id"]
+        initial = cli("swarm", "status", ident)
+        assert [member["state"] for member in initial["members"]] == ["completed", "started"]
+        [pending] = read_receipts(journal, workspace, ident)
+        assert not pending["confirmation"] and pending["generation"] == 1
+        grant = f"reader={ident}/{pending['id']}"
+        with pytest.raises(ValueError, match="no confirmed"):
+            freeze_sources([], ["reader"], commit, [grant])
+        ledger = cli("budget", "show", budget, "--attempts")
+        prior_sends = 3 if cut == "before-dispatch" else 4
+        assert len(calls) == prior_sends and len(ledger["attempts"]) == prior_sends - 1 and ledger["held"] == 0
+        with journal.transaction() as db:
+            [spending] = db.execute("SELECT json_extract(body,'$.completion.key') FROM events "
+                                    "WHERE kind='attempt.started' AND json_array_length(body,'$.observe_results')=1").fetchone()
+
+        resume = [*base, *launch, "--tui-backend", "avui"]
+
+        def reopen(marker=b'"ok": true', *, authorize=False):
+            options = " --retry-unknown" if authorize else ""
+            run_terminal_case(resume, env, [
+                (b"Enter sends", b"/swarm on --route deepseek/deepseek-chat\r"),
+                (b"Local swarm on.", f"/swarm resume {ident} --member 2{options}\r".encode()),
+                (marker, b"/quit\r"),
+            ], cwd=tmp_path, dimensions=(28, 105), line_input=False)
+
+        def set_fixture_spend(state):
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE spend_attempts SET state=? WHERE budget=? AND attempt=?", (state, budget, spending))
+
+        if cut == "after-save":
+            set_fixture_spend("unknown")
+            try:
+                reopen(b"budget_unconfirmed")
+            finally:
+                set_fixture_spend("settled")
+        elif cut == "before-save":
+            reopen(b"provider_outcome_unknown")
+        assert len(calls) == prior_sends and read_receipts(journal, workspace, ident) == [pending]
+        reopen(authorize=cut == "before-save")
+
+        final = cli("swarm", "status", ident)
+        assert final["state"] == "completed" and final["generation"] == (2 if cut == "before-dispatch" else 3)
+        assert final["members"][0] == initial["members"][0]
+        resumed = final["members"][1]
+        assert resumed["result"]["summary"] == "Read verified." and resumed["result"]["tools_used"] == ["read_file_lines"]
+        [confirmed] = read_receipts(journal, workspace, ident)
+        assert confirmed["id"] == pending["id"] and confirmed["generation"] == 1
+        ledger_after = cli("budget", "show", budget, "--attempts")
+        expected = {item["id"] for item in ledger_after["attempts"]}
+        assert confirmed["confirmation"]["spend_attempt"] in expected and ledger_after["held"] == 0
+        assert ledger_after["attempts"][:len(ledger["attempts"])] == ledger["attempts"]
+        assert (confirmed["confirmation"]["spend_attempt"] == spending) == (cut == "after-save")
+        assert "verified café" in json.dumps(freeze_sources([], ["reader"], commit, [grant]), ensure_ascii=False)
+        assert len(calls) == (5 if cut == "before-save" else 4)
+        if cut == "before-save":
+            assert calls[-2] == calls[-1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

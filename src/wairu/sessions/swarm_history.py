@@ -86,13 +86,14 @@ class ParentHistory:
         }
 
 
-async def fork_worker(client: Any, history: dict[str, Any], name: str, instruction: str) -> str:
+async def fork_worker(client: Any, history: dict[str, Any], name: str, instruction: str, *, destination=None) -> str:
     """Verify the copied bytes before a child can make its first provider request."""
     child_id = await client.fork_session(
         history["session_id"],
         new_name=name,
         system_message=instruction,
         include_context_items=False,
+        **({"destination_id": destination} if destination is not None else {}),
     )
     saved = await client.get_session(child_id)
     systems = [m.content for m in saved.messages if m.role == "system"]

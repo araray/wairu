@@ -7,7 +7,7 @@ from typing import Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
-from wairu.sessions.swarm_control import member_stops
+from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peer_wakes import require_wake_tools_on_resume
@@ -17,6 +17,7 @@ from wairu.sessions.swarm_retry import admit_retry, select_retry_members
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_streams import GUARDED_WORKER_TRANSPORT
 from wairu.sessions.swarm_wake import admit_wake
 from wairu.subagents import SubagentResult
 
@@ -34,7 +35,14 @@ class SwarmReceipts(JournalWriter):
         claim = None
         if kind == "batch.opened":
             manifest_roles(body)
-            manifest_routes(body)
+            routes = manifest_routes(body)
+            if "worker_transport" in body and (
+                body["worker_transport"] != GUARDED_WORKER_TRANSPORT or not body.get("budget_id")
+                or body.get("route_schedule") != 1 or body.get("member_control") != 1
+                or not routes or any(route is None or route.instance is None for route in routes)
+                or body.get("steering") or body.get("peer_messages") or body.get("peer_group") or body.get("wake_request")
+            ):
+                raise ValueError("Invalid scheduled guarded worker manifest")
         if kind == "batch.opened" and continuation_records(body):
             claim = partial(
                 claim_sources,
@@ -45,6 +53,13 @@ class SwarmReceipts(JournalWriter):
             )
 
         def admit(db):
+            if kind == "batch.opened" and "worker_transport" in body:
+                ensure_stop_table(db)
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_worker_transport BEFORE INSERT ON events
+                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+                      AND kind='batch.opened' AND json_extract(body,'$.worker_transport') IS NOT NULL
+                      AND json_extract(body,'$.worker_transport') != coalesce(json_extract(NEW.body,'$.worker_transport'),''))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires the original guarded worker transport'); END""")
             if kind == "batch.opened" and "peer_group" in body:
                 if body.get("steering") != 1:
                     raise ValueError("A peer group requires native steering")
@@ -86,9 +101,12 @@ class SwarmReceipts(JournalWriter):
             before_insert=admit if kind in {"batch.opened", "batch.resumed"} else None,
         )
 
-    async def member_event(self, ordinal: int, result: SubagentResult | None) -> None:
+    async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None) -> None:
         if result is None:
-            await self.record(f"start-{ordinal}", "member.started", {"ordinal": ordinal})
+            body = {"ordinal": ordinal}
+            if stream_origin is not None:
+                body["stream_origin"] = stream_origin
+            await self.record(f"start-{ordinal}", "member.started", body)
         else:
             await self.record(
                 f"result-{ordinal}",
@@ -103,6 +121,9 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     if not events or events[0]["kind"] != "batch.opened":
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]
+    transport = opened.get("worker_transport")
+    if transport is not None and transport != GUARDED_WORKER_TRANSPORT:
+        raise ValueError("Unsupported swarm worker transport")
     routes = manifest_routes(opened)
     packets = manifest_roles(opened)
     members = [
@@ -136,6 +157,8 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
+            if body.get("worker_transport") != transport:
+                raise ValueError("The resumed batch changed its worker transport")
             state = "open"
             generation = body["generation"]
             controls = body.get("member_control")
@@ -153,6 +176,11 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             member = members[body["ordinal"] - 1]
             if kind == "member.started":
                 member["state"] = "started"
+                if transport:
+                    origin = body.get("stream_origin")
+                    if type(origin) is not int or not 1 <= origin <= generation:
+                        raise ValueError("Missing guarded worker origin")
+                    member["stream_origin"] = origin
             else:
                 result = body["result"]
                 member["state"] = (
@@ -182,13 +210,15 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                         member["state"] = "stop_unconfirmed"
                     else:
                         member["state"] = "cancelled"
-    if opened.get("steering") == 1:
-        messages = message_receipts(journal, workspace, batch)
+    if opened.get("steering") == 1 or transport:
         counts = read_counts(journal, workspace, batch)
         for member in members:
             for attempt in [member, *member.get("history", [])]:
                 if found := counts.get((member["ordinal"], attempt.get("generation", 1))):
                     attempt["file_reads"] = found
+    if opened.get("steering") == 1:
+        messages = message_receipts(journal, workspace, batch)
+        for member in members:
             receipts = messages.get(member["ordinal"], [])
             if receipts:
                 member["messages"] = receipts
@@ -219,6 +249,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             journal, workspace, opened["session_id"], batch, generation
         )} if "peer_messages" in opened else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
+        **({"worker_transport": transport} if transport else {}),
         **({"wake_request": opened["wake_request"]} if "wake_request" in opened else {}),
         **({"peer_group": opened["peer_group"], "peer_group_revoked": not peer_group_active(
             journal, workspace, opened["session_id"], opened["peer_group"]

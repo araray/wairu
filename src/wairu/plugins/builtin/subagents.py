@@ -306,7 +306,7 @@ class SubagentsPlugin(WairuPlugin):
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
-        *, review: bool = False, inbox=None, system_prompt=None,
+        *, review: bool = False, inbox=None, system_prompt=None, guarded_worker=None,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -323,6 +323,7 @@ class SubagentsPlugin(WairuPlugin):
             review=review,
             system_prompt=system_prompt,
             inbox=inbox,
+            guarded_worker=guarded_worker,
             provider=member_route.provider if member_route else (history or {}).get("provider", self._provider),
             model=member_route.model if member_route else (history or {}).get("model", self._model),
             child_index=self._child_counter,
@@ -331,7 +332,7 @@ class SubagentsPlugin(WairuPlugin):
             on_activity=self._on_child_activity,
         )
 
-    def preview_member_route(self, grant: str, output_limit: int | None) -> MemberRoute:
+    def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> MemberRoute:
         from llmcore.exceptions import ConfigError
 
         instance, model = split_route(grant)
@@ -339,7 +340,10 @@ class SubagentsPlugin(WairuPlugin):
         if not callable(preview):
             raise ValueError("Model selection requires llmcore configured-target preview support")
         try:
-            target = preview(f"{instance}:{model}#{instance}", guarded_output_tokens=output_limit)
+            target = preview(
+                f"{instance}:{model}#{instance}", guarded_output_tokens=output_limit,
+                **({"guarded_stream": True} if guarded_stream else {}),
+            )
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
         from llmcore.usage import ChatUsage
@@ -384,6 +388,15 @@ class SubagentsPlugin(WairuPlugin):
             if not callable(call) or "request_schedule" not in inspect.signature(call).parameters:
                 return False
         return True
+
+    def supports_guarded_workers(self) -> bool:
+        client = self._llmcore
+        return (
+            self.supports_request_scheduling()
+            and getattr(client, "supports_saved_stream_tool_results", False) is True
+            and getattr(client, "supports_scheduled_guarded_streams", False) is True
+            and getattr(client, "supports_saved_guarded_streams", False) is True
+        )
 
     def review_scope(self) -> tuple[list, dict[str, Any]]:
         """Capture the concrete readers, roots and budgets for this admission."""
@@ -436,13 +449,17 @@ class SubagentsPlugin(WairuPlugin):
         member_histories: list[dict | None] | None = None,
         member_systems: list[str | None] | None = None,
         inboxes: list | None = None,
+        guarded_workers: list | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
-            self._runner_from_scope(scoped, self._max_iterations, prefix, guard, schedule, route, review=True, inbox=inbox, system_prompt=system)
-            for _, guard, schedule, route, prefix, inbox, system in zip(
+            self._runner_from_scope(
+                scoped, self._max_iterations, prefix, guard, schedule, route,
+                review=True, inbox=inbox, system_prompt=system, guarded_worker=worker,
+            )
+            for _, guard, schedule, route, prefix, inbox, system, worker in zip(
                 items,
                 spend_guards if spend_guards is not None else [None] * len(items),
                 request_schedules if request_schedules is not None else [None] * len(items),
@@ -450,6 +467,7 @@ class SubagentsPlugin(WairuPlugin):
                 member_histories if member_histories is not None else [history] * len(items),
                 inboxes if inboxes is not None else [None] * len(items),
                 member_systems if member_systems is not None else [None] * len(items),
+                guarded_workers if guarded_workers is not None else [None] * len(items),
                 strict=True,
             )
         ]

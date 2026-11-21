@@ -44,6 +44,7 @@ def routes(tmp_path, monkeypatch, request):
         hold_ballot = None
         scripted_reply = None
         http_failure = None
+        stream_workers = False
 
     calls = Calls()
     calls.hosts = []
@@ -156,6 +157,20 @@ def routes(tmp_path, monkeypatch, request):
             usage = None
         if calls.scripted_reply:
             message = await calls.scripted_reply(payload, message)
+        if calls.stream_workers and payload.get("stream"):
+            header = {"object": "chat.completion.chunk", "model": model, "id": model, "created": 1}
+            delta = {"content": message["content"]}
+            if tools := message.get("tool_calls"):
+                delta = {"tool_calls": [{"index": index, **call} for index, call in enumerate(tools)]}
+            frames = [
+                {**header, "choices": [{"index": 0, "delta": delta}]},
+                {**header, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tools else "stop"}]},
+                {**header, "choices": [], "usage": usage},
+            ]
+            return response_types[type(request)](
+                200, content="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in frames) + "data: [DONE]\n\n",
+                headers={"Content-Type": "text/event-stream"},
+            )
         if payload.get("stream") and text.startswith("{"):
             content = message["content"]
             middle = len(content) // 2
@@ -2275,6 +2290,112 @@ async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_rou
                 assert all(r["confirmation"]["model"] == model for r in pages)
             assert all(marker not in json.dumps(rows, ensure_ascii=False) for marker in markers.values())
         assert len(calls) == 6
+    finally:
+        await client.close()
+
+
+async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapter(pinned_routes):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
+        pytest.skip("requires saved guarded tool-result observations")
+    config, calls = pinned_routes
+    calls.stream_workers = True
+    (config.parent / "example.py").write_text("first café\nsecond réglage\n")
+
+    async def read_or_finish(wire, default):
+        assert wire["stream_options"] == {"include_usage": True}
+        results = [message for message in wire["messages"] if message["role"] == "tool"]
+        if len(results) == 2:
+            assert [json.loads(message["content"])["lines"] for message in results] == [
+                ["1|first café"], ["2|second réglage"],
+            ]
+            return {"role": "assistant", "content": "Two verified reads. GOAL_COMPLETE"}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "same-read", "type": "function", "function": {
+                "name": "read_file_lines",
+                "arguments": json.dumps({"path": "example.py", "offset": len(results) + 1, "limit": 1}),
+            },
+        }]}
+
+    calls.scripted_reply = read_or_finish
+    budget = create("0.001")
+    journal = default_journal()
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, "native-stream-reader", "deepseek", 2)
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=True, routes=[KIMI, DEEP])
+        result = await swarm.run("Inspect", "Review {{item}}", ["one", "two"], member_models=[KIMI, DEEP])
+        assert result["ok"], result.get("error") or [m.get("error") for m in result.get("members", [])]
+        roster = read_swarm(journal, str(config.parent), result["batch_id"])
+        assert roster["worker_transport"] == "guarded-native-v1"
+        assert [member["file_reads"] for member in roster["members"]] == [{"confirmed": 2, "unconfirmed": 0}] * 2
+        reads = read_receipts(journal, str(config.parent), result["batch_id"])
+        assert len(reads) == 4 and all(record["confirmation"]["spend_attempt"] for record in reads)
+        assert len({record["request"] for record in reads}) == 4
+        assert {record["call"] for record in reads} == {"same-read"}
+        assert {record["confirmation"]["provider"] for record in reads} == {"kimi", "deepseek"}
+        assert len(calls) == 6
+    finally:
+        await client.close()
+
+
+async def test_guarded_worker_stop_and_throttle_preserve_sibling_budget_receipts(pinned_routes):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
+        pytest.skip("requires scheduled native worker streams")
+    config, calls = pinned_routes
+    calls.stream_workers = True
+    entered, release = asyncio.Event(), asyncio.Event()
+    started = set()
+
+    async def finish(wire, default):
+        assignment = wire["messages"][-1]["content"].split()[-1]
+        assert assignment in {"active-kimi", "active-deep"}
+        started.add(assignment)
+        if len(started) == 2:
+            entered.set()
+        await release.wait()
+        return default
+
+    def throttle(wire):
+        if wire["messages"][-1]["content"].endswith("rate-limited"):
+            return 429, "rate_limit", {"Retry-After": "5"}
+        return None
+
+    calls.scripted_reply = finish
+    calls.http_failure = throttle
+    budget = create("0.001")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), budget, "mixed-streams", "deepseek", 2)
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=True, routes=[KIMI, DEEP])
+        async with asyncio.TaskGroup() as tasks:
+            worker = tasks.create_task(swarm.run(
+                "Inspect", "Review {{item}}", ["active-kimi", "active-deep", "stop-queued", "rate-limited"],
+                member_models=[KIMI, DEEP, KIMI, DEEP],
+            ))
+            await asyncio.wait_for(entered.wait(), 8)
+            batch = cli(["swarm", "list"])[0]["id"]
+            assert cli(["swarm", "stop", batch, "--member", "3"])["generation"] == 1
+            release.set()
+        result = worker.result()
+        assert [(m["ok"], m.get("cancelled", False)) for m in result["members"]] == [
+            (True, False), (True, False), (False, True), (False, False),
+        ]
+        assert result["members"][3]["error"].startswith("budget_unconfirmed:")
+        assert len(calls) == 3
+        balance = cli(["budget", "show", budget, "--attempts"])
+        states = {a["owner"].rsplit("/", 1)[-1]: a["state"] for a in balance["attempts"]}
+        assert states == {"1": "settled", "2": "settled", "4": "unknown"} and balance["held"] > 0
+        roster = cli(["swarm", "status", batch])
+        assert all(route["active"] == route["queued"] == 0 for route in roster["routes"])
+        assert any(route["model"] == "deepseek-fixture" and route["blocked_until"] > time.time()
+                   for route in roster["routes"]), roster["routes"]
     finally:
         await client.close()
 

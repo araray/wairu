@@ -34,7 +34,7 @@ def select_retry_members(roster, members, retry_unknown):
         member for member in roster["members"]
         if member["state"] in {"queued", "failed", "started"}
         and not member.get("continued_as")
-        and (retry_unknown or not needs_replay_authority(member))
+        and (retry_unknown or roster.get("worker_transport") or not needs_replay_authority(member))
     ]
     if members is not None:
         if (

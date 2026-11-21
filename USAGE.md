@@ -920,6 +920,38 @@ contributes no vote, and the memo still includes the other seats. A valid
 ballot can carry null usage when the provider omits counts. Worker usage
 summaries flag unmetered calls alongside their known token totals.
 
+### Stream budgeted review workers
+
+In the lite REPL or AVUI, enable the guarded transport for a new read-only
+swarm. The route must be a configured Kimi or DeepSeek Chat Completions route
+with a priced model card. One granted route applies when the parent leaves the
+model selection blank. With multiple grants, select a route for each member.
+
+```text
+/swarm on --budget BUDGET_ID --guarded-stream --route deepseek/deepseek-chat
+/swarm status
+```
+
+The same workspace queue admits each model round. A saved provider reply can
+be adopted after a restart without a resend. A worker’s read can be selected
+for council evidence after the saved round proves delivery and its charge is
+verified. The confirmed read keeps its original generation.
+
+Reopen the original parent session and enable its route grants again. The
+batch keeps its recorded transport and budget. Use `wairu swarm status BATCH_ID`
+for the current generation and member ordinals.
+
+```text
+/swarm on --route deepseek/deepseek-chat
+/swarm resume BATCH_ID --member 2
+```
+
+If the original request was admitted and its reply is missing, use
+`--retry-unknown` only to authorize another send at the original input. An
+earlier hold or charge remains in the ledger. The guarded profile currently
+supports file reviews, selected stops and retries. Steering, peer messages and
+worker wakes remain available in the buffered swarm profile.
+
 ### File revision checks
 
 `read_file_lines` can continue within a long line. When the text exceeds the

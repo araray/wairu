@@ -873,7 +873,7 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -989,7 +989,7 @@ class REPLCommandHandler:
             if choice.split()[:1] == ["on"]:
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
-                accept_wakes = False
+                accept_wakes = guarded_streams = False
                 peer_group = None
                 routes, roles = [], []
                 try:
@@ -1007,12 +1007,14 @@ class REPLCommandHandler:
                             accept_wakes = True
                         elif option == "--budget" and budget_id is None and tokens and not tokens[0].startswith("-"):
                             budget_id = tokens.pop(0)
+                        elif option == "--guarded-stream" and not guarded_streams:
+                            guarded_streams = True
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
                             routes.append(tokens.pop(0))
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
                             roles.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]")
+                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route PROVIDER/MODEL] [--role ROLE]")
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
                         **({"routes": routes} if routes else {}),
@@ -1021,6 +1023,7 @@ class REPLCommandHandler:
                         **({"peer_group": peer_group} if peer_group else {}),
                         **({"accept_attached_retries": True} if accept_retries else {}),
                         **({"accept_worker_wakes": True} if accept_wakes else {}),
+                        **({"guarded_streams": True} if guarded_streams else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
@@ -1028,10 +1031,12 @@ class REPLCommandHandler:
             elif choice == "off":
                 swarm.set_enabled(False)
             else:
-                console.print("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE] | off | status", markup=False)
+                console.print("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--guarded-stream] [--route PROVIDER/MODEL] [--role ROLE] | off | status", markup=False)
                 return True
             if swarm.enabled and swarm.budget_id:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)
+            if swarm.enabled and getattr(swarm, "guarded_streams", False) is True:
+                console.print("Guarded native streaming is enabled for new worker batches.", markup=False)
             if swarm.enabled and getattr(swarm, "allow_peers", False) is True:
                 console.print("Running reviewers may exchange peer observations within each new batch.")
             group = getattr(swarm, "peer_group", None)
