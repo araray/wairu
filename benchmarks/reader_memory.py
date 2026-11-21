@@ -9,6 +9,7 @@ import tracemalloc
 from pathlib import Path
 
 from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.builtin.shell import ShellPlugin
 
 
 async def measure(path: Path, continuation: bool) -> dict:
@@ -40,11 +41,28 @@ async def measure(path: Path, continuation: bool) -> dict:
     }
 
 
+async def measure_preview(path: Path) -> dict:
+    plugin = ShellPlugin({"allowed_dirs": [str(path.parent)], "max_read_size": 256})
+    await plugin.initialize()
+    tracemalloc.start()
+    try:
+        preview = await plugin.read_file(str(path))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    with path.open("r", encoding="utf-8", errors="replace") as stream:
+        expected = stream.read(256) + "\n... (truncated at 256 chars)"
+    assert preview == {"size": path.stat().st_size, "content": expected}
+    return {"bytes": preview["size"], "preview_characters": 256, "peak_python_bytes": peak}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shape", choices=("long-line", "short-lines"))
     parser.add_argument("mib", type=int, help="positive input size in MiB")
-    parser.add_argument("--continuation", action="store_true", help="measure the second page")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true", help="measure the plain read_file preview")
+    mode.add_argument("--continuation", action="store_true", help="measure the second page")
     args = parser.parse_args()
     if args.mib < 1:
         parser.error("input size must be positive")
@@ -54,8 +72,11 @@ def main() -> None:
         with path.open("wb") as stream:
             for _ in range(16 * args.mib):
                 stream.write(block)
-        measurement = asyncio.run(measure(path, args.continuation))
-        assert measurement["total_lines"] == (1 if args.shape == "long-line" else args.mib * 16384)
+        if args.preview:
+            measurement = asyncio.run(measure_preview(path))
+        else:
+            measurement = asyncio.run(measure(path, args.continuation))
+            assert measurement["total_lines"] == (1 if args.shape == "long-line" else args.mib * 16384)
         print(json.dumps(measurement))
 
 
