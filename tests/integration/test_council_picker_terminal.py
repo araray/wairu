@@ -10,7 +10,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 
-def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path):
+@pytest.mark.parametrize("with_role", [False, True])
+def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, with_role):
+    if with_role and not hasattr(pytest.importorskip("grimoire").Grimoire, "bind_role"):
+        pytest.skip("requires versioned Grimoire voting roles")
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     pytest.importorskip("llmcore.routing.reservations")
@@ -130,6 +133,16 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path):
                 (b"ab-deep", down + b"\r"),
                 (b"model on", b"\r"),
                 (b"Name the seat", b"critic\r"),
+                *(
+                    [
+                        (b"Use this roster", b"\r"),
+                        (b"Voting role", down + b"\r"),
+                        (b"Independent review", down * 2 + b"\r"),
+                        (b"Assign to reader", b"\r"),
+                    ]
+                    if with_role
+                    else []
+                ),
                 (b"Use this roster", down * 3 + b"\r"),
                 (b"enter question", b"\r"),
                 (b"Decision question", b"Ship the parser?\r"),
@@ -160,6 +173,11 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path):
             ("/west/v1/chat/completions", "deepseek-chat"),
         }
         for _, wire in calls:
+            if with_role:
+                role = memo["voter_roles"]["reader"]
+                assert role["id"] == "wairu/council/roles/skeptic"
+                system = next(m["content"] for m in wire["messages"] if m["role"] == "system")
+                assert (role["instructions"] in system) == (wire["model"] == "moonshot-v1-8k")
             brief = json.loads(wire["messages"][-1]["content"])
             assert brief["question"] == "Ship the parser?" and brief["options"] == ["A", "B"]
         balance = cli("budget", "show", budget, "--attempts")

@@ -22,6 +22,7 @@ from avui.widgets import (
 from wairu.cli.commands.council import preview_roster
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
+from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog
 from wairu.sessions.spending import format_usd
 
 
@@ -49,6 +50,7 @@ class CouncilPicker:
         self.close = close
         self.selected = None
         self.seats = []
+        self.roles = {}
         self.moderator = None
         self.rounds = 1
         self.question = ""
@@ -72,6 +74,7 @@ class CouncilPicker:
 
     def restore(self, prior, reason):
         self.question, self.options = prior.question, list(prior.options)
+        self.roles = dict(prior.roles)
         self.budget, self.pause_rounds = prior.budget, prior.pause_rounds
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         if prior.selected is None:
@@ -176,6 +179,7 @@ class CouncilPicker:
         seat = self.seats[index]
 
         def remove():
+            self.roles.pop(seat.name, None)
             self.seats.pop(index)
             self.custom()
 
@@ -183,9 +187,44 @@ class CouncilPicker:
             f"Edit {seat.name}",
             [
                 ("Change model", partial(self.instances, False, index)),
+                (
+                    "Voting role · " + self.roles.get(seat.name, "independent review"),
+                    partial(self.choose_role, index),
+                ),
                 ("Remove seat", remove),
                 ("Back", self.custom),
             ],
+        )
+
+    def choose_role(self, index):
+        name = self.seats[index].name
+        runtime = self.session._require_grimoire_runtime()
+
+        def apply(role_id=None):
+            if role_id is None:
+                self.roles.pop(name, None)
+            else:
+                self.roles[name] = role_id
+            self.custom()
+
+        def inspect(role_id):
+            role = bind_voter(runtime, role_id, runtime.render_system(BASE_SPELL))
+            self.menu(
+                f"{role['name']} · {role['version']} · {role['layer']}",
+                [
+                    (f"Assign to {name}", partial(apply, role_id)),
+                    ("Back", partial(self.choose_role, index)),
+                ],
+                details=role["instructions"],
+            )
+
+        choices = [
+            (f"{role['name']} · {role['id']}", partial(inspect, role["id"]))
+            for role in role_catalog(runtime)
+        ]
+        self.menu(
+            f"Voting role for {name}",
+            [("Independent review", apply), *choices, ("Back", partial(self.edit_seat, index))],
         )
 
     def instances(self, moderator, index=None):
@@ -242,6 +281,9 @@ class CouncilPicker:
             if index is None:
                 self.seats.append(seat)
             else:
+                previous = self.seats[index].name
+                if previous != name and previous in self.roles:
+                    self.roles[name] = self.roles.pop(previous)
                 self.seats[index] = seat
             self.custom()
 
@@ -360,11 +402,23 @@ class CouncilPicker:
                 args.extend(("--max-rounds", str(rounds)))
                 if moderator:
                     args.extend(("--facilitator", f"{moderator.provider}/{moderator.model}"))
+            selectors = self.selected.roles if self.selected else self.roles
+            if not self.selected:
+                for name, role_id in selectors.items():
+                    args.extend(("--seat-role", f"{name}={role_id}"))
             if rounds > 1 and self.pause_rounds:
                 args.append("--review-between-rounds")
             if self.budget:
                 args.extend(("--budget", self.budget))
-            report = await preview_roster(self.llm, seats, moderator, rounds, self.budget)
+            report = await preview_roster(
+                self.llm,
+                seats,
+                moderator,
+                rounds,
+                self.budget,
+                selectors=selectors,
+                runtime=self.session._require_grimoire_runtime() if selectors else None,
+            )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
             if self.selected:
@@ -395,6 +449,16 @@ class CouncilPicker:
             )
             if rounds > 1 and self.pause_rounds:
                 lines.append("Return to owner after each nonfinal round")
+            for name, role in report.get("voter_roles", {}).items():
+                lines.extend(
+                    [
+                        "",
+                        f"{name} · {role['id']} {role['version']} · {role['layer']}",
+                        role["instructions"],
+                    ]
+                )
+            if selectors:
+                lines.extend(["", "Common voting instructions", report["ballot_instructions"]])
             command = shlex.join(args)
             self.menu(
                 "Review council",
