@@ -166,6 +166,8 @@ class CodingReceipts(JournalWriter):
         self.effects: dict[str, dict[str, Any]] = {}
         self.inflight: int | None = None
         self.rejections: dict[int, int] = {}
+        self.compact_feedback: dict[int, dict[str, str]] = {}
+        self.compact_sequences: dict[int, int] = {}
         self.last_preflight: dict[str, Any] | None = None
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
@@ -191,7 +193,25 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid coding attempt preflight receipt")
             self.rejections[step] = self.rejections.get(step, 0) + 1
             self.inflight = None
-            self.last_preflight = body
+            self.last_preflight = {"step": step, "required_input_tokens": required, "available_input_tokens": available}
+            if step in self.compact_feedback:
+                self.last_preflight["compacted_feedback"] = True
+        elif kind == "feedback.compacted":
+            step = body.get("step")
+            projected = body.get("feedback")
+            if (
+                type(step) is not int or step < 1 or self.inflight is not None or not self.last_preflight
+                or self.last_preflight["step"] != step or step in self.compact_feedback
+                or not isinstance(projected, dict) or not projected
+            ):
+                raise ValueError("Invalid coding feedback projection")
+            for call_id, content in projected.items():
+                saved = self.results.get(self.call_key(step - 1, call_id), {})
+                if not isinstance(content, str) or not saved.get("result", {}).get("output_artifacts"):
+                    raise ValueError("Coding feedback projection lacks a settled source")
+            self.compact_feedback[step] = projected
+            self.compact_sequences[step] = sequence
+            self.last_preflight["compacted_feedback"] = True
         elif kind == "attempt.settled":
             self.steps[body["step"]] = body
             self.inflight = None

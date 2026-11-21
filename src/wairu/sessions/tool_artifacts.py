@@ -18,9 +18,23 @@ RETENTION_SECONDS = 24 * 60 * 60
 _PREVIEW_BYTES = 256
 
 
+def _sync_directory(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _private_directory(path: Path, *, create: bool = False) -> None:
     if create:
-        path.mkdir(mode=0o700, exist_ok=True)
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            _sync_directory(path.parent)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or (
         hasattr(os, "getuid") and info.st_uid != os.getuid()
@@ -77,12 +91,7 @@ class _SpillStream:
             os.utime(self.stage, (published, published))
             os.fsync(self.file.fileno())
             os.replace(self.stage, final)
-            if os.name == "posix":
-                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+            _sync_directory(directory)
         except OSError:
             with suppress(OSError):
                 final.unlink()

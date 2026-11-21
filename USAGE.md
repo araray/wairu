@@ -180,6 +180,13 @@ capture caps are 64 MiB per stream and 128 MiB per turn. The receipt reports
 the number of observed and retained bytes and any storage or quota gap.
 Artifact reads expire after 24 hours.
 
+If preflight proves the entire model request stopped before dispatch, Wairu
+can retry once with a smaller result from that receipt. It preserves the exit
+status and uses the stream's opening and closing excerpts and artifact ID.
+`last_context_preflight.compacted_feedback` identifies this path. An explicit
+resume after a second refusal reuses the saved compact feedback and the
+settled command result.
+
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may
 both be named `call_0` by the provider. Each has its own result, and the edit

@@ -82,7 +82,7 @@ from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
-from wairu.sessions.tool_artifacts import ShellOutputSpill
+from wairu.sessions.tool_artifacts import ShellOutputSpill, read_artifact
 from wairu.sessions.usage import UsageTally
 
 try:
@@ -1389,6 +1389,8 @@ class ToolDispatcher:
         start = 0
         if receipts:
             receipts.check_pending()
+            if receipts.compact_feedback and not self._supports_required_feedback():
+                raise UnsettledTurn("contract_changed", "Saved compact feedback requires a compatible llmcore")
             if receipts.interactive and not receipts.steps:
                 history = await saved_history(self._llmcore, self._session_id, allow_empty=True)
                 if history != receipts.opened["history"]:
@@ -1469,9 +1471,6 @@ class ToolDispatcher:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
             cached = receipts.steps.get(_round) if receipts else None
             if cached is None:
-                attempt_key = receipts.attempt_key(_round) if receipts else ""
-                if receipts:
-                    await receipts.add("attempt.started", attempt_key, step=_round)
                 steered = None
                 if worker_inbox:
                     try:
@@ -1499,25 +1498,15 @@ class ToolDispatcher:
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)
                 try:
-                    response = await self._chat(
-                        request_text,
-                        system_prompt,
-                        tools=llmcore_tools,
-                        provider=provider,
-                        model=model,
-                        **request_options,
+                    chat_options = {
+                        "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
                         **({"single_attempt": True} if steered else {}),
-                    )
+                    }
+                    if receipts:
+                        response = await self._chat_recorded(receipts, _round, request_text, system_prompt, chat_options)
+                    else:
+                        response = await self._chat(request_text, system_prompt, **chat_options)
                 except Exception as exc:
-                    if receipts and isinstance(exc, RequiredFeedbackOverflow):
-                        if exc.request_not_sent:
-                            await receipts.add(
-                                "attempt.not_sent", attempt_key, step=_round,
-                                required_input_tokens=exc.required_input,
-                                available_input_tokens=exc.available_input,
-                            )
-                            raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
-                        raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
                     if (guard and guard.failure_status(exc) == "budget_denied"
                             and guard.admissions == admissions):
                         await asyncio.to_thread(worker_inbox.budget_denied)
@@ -1665,6 +1654,8 @@ class ToolDispatcher:
                         message.id for message in feedback_messages[1:]
                     )
             else:
+                if receipts and _round + 1 in receipts.compact_feedback:
+                    raise UnsettledTurn("contract_changed", "Saved compact feedback requires native tool roles")
                 request_text = results_text
                 request_options = {}
 
@@ -1673,6 +1664,79 @@ class ToolDispatcher:
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
         )
+
+    async def _chat_recorded(
+        self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
+    ) -> Any:
+        """Retry a proved no-send step once with a durable, smaller projection."""
+        projection = receipts.compact_feedback.get(step)
+        refusal = None
+        while True:
+            if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
+                projection = await asyncio.to_thread(self._compact_shell_feedback, receipts, step, options)
+                if projection:
+                    await receipts.add("feedback.compacted", str(step), step=step, feedback=projection)
+            if projection:
+                options = self._project_feedback(options, projection)
+                if self._recorder:
+                    self._recorder.receipt("feedback.compacted", receipts.compact_sequences[step])
+            elif refusal is not None:
+                raise UnsettledTurn("context_feedback_overflow", str(refusal)) from refusal
+            attempt = receipts.attempt_key(step)
+            await receipts.add("attempt.started", attempt, step=step)
+            try:
+                return await self._chat(request_text, system_prompt, **options)
+            except RequiredFeedbackOverflow as exc:
+                if not exc.request_not_sent:
+                    raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
+                await receipts.add(
+                    "attempt.not_sent", attempt, step=step,
+                    required_input_tokens=exc.required_input, available_input_tokens=exc.available_input,
+                )
+                if projection:
+                    raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
+                refusal = exc
+
+    def _compact_shell_feedback(
+        self, receipts: CodingReceipts, step: int, options: dict[str, Any],
+    ) -> dict[str, str]:
+        projected = {}
+        for message in options["extra_messages"][1:]:
+            saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
+            if not (artifacts := saved.get("output_artifacts")):
+                continue
+            command = dict(saved["result"])
+            for name, record in artifacts.items():
+                if "artifact_id" not in record:
+                    continue
+                try:
+                    read_artifact(receipts.output_directory, record, 0, 1)
+                except (OSError, ValueError):
+                    continue
+                command[name] = (
+                    f"{record['head']}\n…\n{record['tail']}\n"
+                    f"[Owner can read artifact {record['artifact_id']}. "
+                    f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
+                )
+            compact = format_tool_result_content({**saved, "result": command})
+            if len(compact.encode("utf-8")) < len(message.content.encode("utf-8")):
+                projected[message.tool_call_id] = compact
+        return projected
+
+    def _project_feedback(self, options: dict[str, Any], projection: dict[str, str]) -> dict[str, Any]:
+        messages = options.get("extra_messages") or []
+        if not options.get("required_tool_result_ids") or not projection.keys() <= {
+            message.tool_call_id for message in messages[1:]
+        }:
+            raise UnsettledTurn("contract_changed", "Saved compact feedback cannot be paired with the active tool step")
+        messages = [messages[0], *(
+            message.model_copy(update={"content": projection[message.tool_call_id]})
+            if message.tool_call_id in projection else message for message in messages[1:]
+        )]
+        return {
+            **options, "extra_messages": messages,
+            "window_record_text": "\n\n".join([*(message.content for message in messages[1:]), self._continuation]),
+        }
 
     async def _history_digest(self) -> str:
         """Bind recovery to the exact messages that will prefix the next model request."""

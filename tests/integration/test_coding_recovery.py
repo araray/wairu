@@ -54,9 +54,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     if crash and (workspace / "historic-reader").exists():
         install_pre_column_reader()
     get_context_window = MemoryManager._get_precise_context_length
+    spill_fixture = (workspace / "feedback-spill").exists()
+    reject_compact = (workspace / "reject-compact").exists()
 
     async def context_window(self, adapter, model):
         actions = workspace / "handlers"
+        if spill_fixture and actions.exists() and "run_command" in actions.read_text():
+            return 512 if reject_compact else 4096
         if (workspace / "feedback-small").exists() and actions.exists() and "patch_file" in actions.read_text():
             return 512
         return await get_context_window(self, adapter, model)
@@ -112,6 +116,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
                 assert [m.tool_call_id for m in feedback] == expected_ids
                 assert "Exit code: 0" in last.content and "file checked" in last.content
+                if spill_fixture:
+                    assert len(last.content) < 1000 and "tail\n" in last.content
+                    assert "Retained 60018 of 60018 bytes" in last.content
                 return {"message": {"role": "assistant", "content": "Verified the edit."}}
         assert name in {tool.name for tool in tools}
         return {
@@ -146,6 +153,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         return returned
 
     tool_dispatch.execute_tool = tracked
+    if crash in {"attempt.not_sent", "feedback.compacted"}:
+        add = CodingReceipts.add
+
+        async def checkpoint(self, kind, *args, **kwargs):
+            await add(self, kind, *args, **kwargs)
+            if kind == crash:
+                reached.set()
+                await asyncio.Event().wait()
+
+        CodingReceipts.add = checkpoint
     return provider
 
 
@@ -277,6 +294,53 @@ def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code and outcome["state"] == "outcome_unknown"
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("cut", [None, "attempt.not_sent", "feedback.compacted", "reject"])
+def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut):
+    from llmcore.api import LLMCore
+
+    if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required feedback preflight")
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    (workspace / "feedback-spill").touch()
+    script = workspace / "verify.py"
+    script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
+    flags = ["--record-turn", "-p", PROMPT]
+    if cut in {"attempt.not_sent", "feedback.compacted"}:
+        open_turn = interrupted(workspace, cut)
+        assert open_turn.inflight is None and open_turn.rejections == {3: 1}
+        assert bool(open_turn.compact_feedback) == (cut == "feedback.compacted")
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+        flags = ["--resume-turn", open_turn.id]
+    elif cut == "reject":
+        sentinel = workspace / "reject-compact"
+        sentinel.touch()
+        code, stopped, _ = run_host(workspace, flags)
+        assert code and stopped["state"] == "context_feedback_overflow"
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+        sentinel.unlink()
+        flags = ["--resume-turn", stopped["turn_id"]]
+    code, completed, _ = run_host(workspace, [*flags, "--trace-file", "compact.jsonl"])
+    assert code == 0 and completed["response"] == "Verified the edit."
+    turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), completed["turn_id"])
+    turn.load()
+    assert turn.rejections == {3: 2 if cut == "reject" else 1}
+    source = turn.results[turn.call_key(2, "run_command")]["result"]
+    assert len(source["result"]["stdout"]) > 50000
+    assert len(turn.compact_feedback[3]["run_command"]) < 1000
+    trace_path = workspace / "compact.jsonl"
+    assert inspect_trace(trace_path)["counts"]["feedback.compacted"] == 1
+    artifact_id = source["output_artifacts"]["stdout"]["artifact_id"]
+    assert artifact_id not in trace_path.read_text()
+    portable = workspace / "portable.jsonl"
+    export_shareable_trace(trace_path, portable)
+    assert "feedback.compacted" in portable.read_text() and artifact_id not in portable.read_text()
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
 def test_resume_context_refusal_reuses_completed_patch_without_another_provider_send(workspace):
