@@ -19,6 +19,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
 
 PROMPT = "Read the file, update the value, and run the verifier."
+WIDE_ROW = "pad" + "word " * 102 + "😀é " + "word " * 7000
 
 
 def install_pre_column_reader(*, revision_aware=False):
@@ -47,6 +48,49 @@ def install_pre_column_reader(*, revision_aware=False):
     FilesPlugin.get_tools = tools
 
 
+def file_feedback_fixture(case, append_line):
+    """One wide read, an optional sibling result and a revision-bound continuation."""
+    def proposal(wire_id, args):
+        return {"id": wire_id, "type": "function", "function": {
+            "name": "read_file_lines", "arguments": json.dumps(args),
+        }}
+
+    async def respond(*, context, tools, **kwargs):
+        append_line("requests", "request")
+        feedback = [m for m in context if m.role == "tool"]
+        if not feedback:
+            calls = [proposal("page", {"path": "wide.txt", "offset": 2, "column_offset": 3, "limit": 2})]
+            if case == "mixed":
+                calls.append(proposal("sibling", {"path": "answer.py"}))
+        elif len([m for m in context if m.tool_calls]) == 1:
+            source = next(m for m in context if m.tool_calls)
+            assert [call["id"] for call in source.tool_calls] == [m.tool_call_id for m in feedback]
+            page = json.loads(feedback[0].content)
+            assert page["compacted"] and page["lines"] == ["2|" + WIDE_ROW[3:513]]
+            if case == "mixed":
+                assert json.loads(feedback[1].content)["lines"] == ["1|value = 1"]
+            after = page["next_read"]
+            assert (after["offset"], after["column_offset"], after["limit"], after["max_chars"]) == (2, 513, 2, 512)
+            assert after["expected_revision"] == page["revision"]
+            schema = next(t.parameters for t in tools if t.name == "read_file_lines")
+            assert "max_chars" in schema["properties"]
+            calls = [proposal("page", after)]
+        else:
+            assert feedback[-1].tool_call_id == "page"
+            continuation = json.loads(feedback[-1].content)
+            if case == "changed":
+                assert list(continuation) == ["error"] and "revision changed" in continuation["error"]
+                assert "new contents" not in feedback[-1].content
+            else:
+                assert continuation["column_offset"] == 513
+                assert continuation["lines"] == ["2|" + WIDE_ROW[513:1023]]
+                assert continuation["next_read"]["max_chars"] == 512
+            return {"message": {"role": "assistant", "content": "Handled the file continuation."}}
+        return {"message": {"role": "assistant", "content": "", "tool_calls": calls}}
+
+    return respond
+
+
 def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False):
     from llmcore.memory.manager import MemoryManager
     from llmcore.providers.base import BaseProvider
@@ -69,6 +113,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reader_config = workspace / "reader-case"
     reader_case = reader_config.read_text() if reader_config.exists() else ""
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
+    file_config = workspace / "file-case"
+    file_case = file_config.read_text() if file_config.exists() else ""
     dispatcher = None
 
     if reader_case == "revoke":
@@ -83,6 +129,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     async def context_window(self, adapter, model):
         actions = workspace / "handlers"
+        if file_case and actions.exists():
+            return 4096
         if (spill_fixture or reader_case == "compact") and actions.exists() and "run_command" in actions.read_text():
             return 512 if reject_compact else 4096
         if (workspace / "feedback-small").exists() and actions.exists() and "patch_file" in actions.read_text():
@@ -186,7 +234,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             }
         }
 
-    provider.chat_completion.side_effect = respond
+    provider.chat_completion.side_effect = file_feedback_fixture(file_case, append_line) if file_case else respond
 
     def load(manager):
         manager._providers["fixture"] = provider
@@ -345,6 +393,44 @@ def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code and outcome["state"] == "outcome_unknown"
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("case", ["original", "mixed", "restart", "changed"])
+def test_compact_file_feedback_resumes_from_a_unicode_column_on_the_same_revision(workspace, case):
+    from llmcore.api import LLMCore
+
+    if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required feedback preflight")
+    path = workspace / "wide.txt"
+    path.write_bytes(("skip this row\r\n" + WIDE_ROW + "\r\nlast row\n").encode())
+    (workspace / "file-case").write_text(case)
+    flags = ["--record-turn", "-p", PROMPT]
+    saved_projection = None
+    if case in {"restart", "changed"}:
+        turn = interrupted(workspace, "feedback.compacted")
+        assert turn.rejections == {1: 1} and turn.inflight is None
+        saved_projection = turn.compact_feedback[1]
+        assert (workspace / "requests").read_text().splitlines() == ["request"]
+        if case == "changed":
+            path.write_text("new contents on a different revision\n")
+        flags = ["--resume-turn", turn.id]
+    code, result, stderr = run_host(workspace, [*flags, "--trace-file", "file-compact.jsonl"])
+    assert code == 0 and result["response"] == "Handled the file continuation.", (result, stderr)
+    turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), result["turn_id"])
+    turn.load()
+    assert turn.rejections == {1: 1} and list(turn.compact_feedback[1]) == ["page"]
+    if saved_projection is not None:
+        assert turn.compact_feedback[1] == saved_projection
+    original = turn.results[turn.call_key(0, "page")]["result"]
+    assert original["file_page"] and len(original["result"]["lines"][0]) > 35_000
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    expected_reads = 3 if case == "mixed" else 2
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * expected_reads
+    from wairu.sessions.trace import inspect_trace
+
+    trace = workspace / "file-compact.jsonl"
+    assert inspect_trace(trace)["counts"]["feedback.compacted"] == 1
+    assert "wide.txt" not in trace.read_text()
 
 
 @pytest.mark.parametrize("case", ["full", "compact", "revoke", "foreign", "restart"])

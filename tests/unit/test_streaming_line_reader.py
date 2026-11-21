@@ -112,6 +112,23 @@ async def test_per_call_character_cap_carries_through_a_revision_bound_continuat
     assert "revision changed" in (await reader.read_file_lines(**next_page["next_read"]))["error"]
 
 
+async def test_compact_file_page_preserves_row_and_original_clip_boundaries(reader, tmp_path):
+    path = tmp_path / "rows"
+    path.write_text("a" * 510 + "\n\nthird\n")
+    reader.max_read_size = 1000
+    original = await reader.read_file_lines(str(path), limit=3)
+    smaller = line_reader.compact_line_page(original)
+    assert smaller["lines"] == original["lines"][:1]
+    assert smaller["next_read"]["offset"] == 2 and smaller["next_read"]["column_offset"] == 0
+    rest = await reader.read_file_lines(**smaller["next_read"])
+    assert rest["lines"] == original["lines"][1:]
+
+    clipped = await reader.read_file_lines(str(path), max_chars=5)
+    unchanged_cursor = line_reader.compact_line_page(clipped)
+    assert unchanged_cursor["lines"] == clipped["lines"]
+    assert unchanged_cursor["next_read"] == clipped["next_read"]
+
+
 @pytest.mark.parametrize("shape", ["one_line", "short_lines"])
 async def test_page_and_continuation_have_bounded_peak_memory(reader, tmp_path, shape):
     path = tmp_path / shape

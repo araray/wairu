@@ -13,6 +13,7 @@ _BLOCK_BYTES = 64 * 1024
 _LINE_ENDS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 _CHANGED = "File changed during read. Start a new read to inspect the current file."
 _COLUMN_ERROR = "Column offset is outside the starting line."
+COMPACT_LINE_PAGE_CHARS = 512
 
 
 class _Page:
@@ -142,3 +143,35 @@ def read_line_page(
     if open_row and page.first <= total <= page.last and not page.error and not page.continuation:
         page.add(total, "", complete=True)
     return page.result(path, revision, total, limit)
+
+
+def compact_line_page(page: dict) -> dict | None:
+    """Project a settled page and point to the first omitted display character."""
+    remaining = COMPACT_LINE_PAGE_CHARS
+    lines = []
+    for line in page["lines"]:
+        if len(line) <= remaining:
+            lines.append(line)
+            remaining -= len(line)
+            continue
+        number, _, text = line.partition("|")
+        row = int(number)
+        keep = max(0, remaining - len(number) - 1)
+        if keep:
+            lines.append(f"{number}|{text[:keep]}")
+        column = page.get("column_offset", 0) if row == page["offset"] else 0
+        last = min(page["total_lines"], page["offset"] + max(1, page["limit"]) - 1)
+        next_read = {
+            "path": page["path"], "expected_revision": page["revision"],
+            "offset": row, "column_offset": column + keep, "limit": last - row + 1,
+        }
+        break
+    else:
+        next_read = page.get("next_read")
+        if next_read is None:
+            return None
+    prior_cap = page.get("next_read", {}).get("max_chars", COMPACT_LINE_PAGE_CHARS)
+    return {
+        **page, "lines": lines, "truncated": True, "compacted": True,
+        "next_read": {**next_read, "max_chars": min(prior_cap, COMPACT_LINE_PAGE_CHARS)},
+    }

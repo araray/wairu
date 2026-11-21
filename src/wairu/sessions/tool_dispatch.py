@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from wairu.sessions.trace import TraceRecorder
     from wairu.sessions.undo import UndoManager
 
+from wairu.plugins.line_reader import compact_line_page
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
     OUTPUT_READER_TOOL,
@@ -380,6 +381,16 @@ def _is_builtin_shell(tool) -> bool:
     return (
         type(getattr(handler, "__self__", None)) is ShellPlugin
         and getattr(handler, "__func__", None) is ShellPlugin.run_command
+    )
+
+
+def _is_builtin_file_reader(tool) -> bool:
+    from wairu.plugins.builtin.files import FilesPlugin
+
+    handler = getattr(tool, "handler", None)
+    return (
+        type(getattr(handler, "__self__", None)) is FilesPlugin
+        and getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
     )
 
 
@@ -1406,6 +1417,8 @@ class ToolDispatcher:
         output_reader = self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
+        reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
+        trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         # F7: hide tools the active persona disallows from the advertised list
         # (the model never sees them).  The FULL entry list is still passed to
         # the execution round so a disallowed tool called anyway resolves to a
@@ -1573,6 +1586,10 @@ class ToolDispatcher:
                             output_reader=bool(output_reader and output_reader.allowed() and any(
                                 tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                             )),
+                            file_reader=trusted_file_reader and self._is_tool_allowed("read_file_lines") and any(
+                                tool.name == "read_file_lines" and "max_chars" in tool.parameters.get("properties", {})
+                                for tool in llmcore_tools or []
+                            ),
                         )
                     else:
                         response = await self._chat(request_text, system_prompt, **chat_options)
@@ -1742,7 +1759,7 @@ class ToolDispatcher:
 
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
-        *, output_reader: bool,
+        *, output_reader: bool, file_reader: bool,
     ) -> Any:
         """Retry a proved no-send step once with a durable, smaller projection."""
         projection = receipts.compact_feedback.get(step)
@@ -1750,7 +1767,8 @@ class ToolDispatcher:
         while True:
             if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
                 projection = await asyncio.to_thread(
-                    self._compact_shell_feedback, receipts, step, options, output_reader=output_reader,
+                    self._compact_recorded_feedback, receipts, step, options,
+                    output_reader=output_reader, file_reader=file_reader,
                 )
                 if projection:
                     await receipts.add("feedback.compacted", str(step), step=step, feedback=projection)
@@ -1775,33 +1793,40 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
 
-    def _compact_shell_feedback(
+    def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
-        *, output_reader: bool,
+        *, output_reader: bool, file_reader: bool,
     ) -> dict[str, str]:
         projected = {}
         for message in options["extra_messages"][1:]:
             saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
-            if not (artifacts := saved.get("output_artifacts")):
-                continue
-            command = dict(saved["result"])
-            for name, record in artifacts.items():
-                if "artifact_id" not in record:
-                    continue
-                try:
-                    read_artifact(receipts.output_directory, record, 0, 1)
-                except (OSError, ValueError):
-                    continue
-                continuation = "Use read_tool_output with" if output_reader else "Owner can read"
-                command[name] = (
-                    f"{record['head']}\n…\n{record['tail']}\n"
-                    f"[{continuation} artifact {record['artifact_id']}. "
-                    f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
-                )
-            compact = format_tool_result_content({**saved, "result": command})
-            if len(compact.encode("utf-8")) < len(message.content.encode("utf-8")):
+            compact = None
+            if saved.get("output_artifacts"):
+                compact = self._compact_shell_result(receipts, saved, output_reader=output_reader)
+            elif file_reader and saved.get("file_page") is True:
+                page = compact_line_page(saved["result"])
+                if page is not None:
+                    compact = json.dumps(page, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if compact is not None and len(compact.encode("utf-8")) < len(message.content.encode("utf-8")):
                 projected[message.tool_call_id] = compact
         return projected
+
+    def _compact_shell_result(self, receipts: CodingReceipts, saved: dict, *, output_reader: bool) -> str:
+        command = dict(saved["result"])
+        for name, record in saved["output_artifacts"].items():
+            if "artifact_id" not in record:
+                continue
+            try:
+                read_artifact(receipts.output_directory, record, 0, 1)
+            except (OSError, ValueError):
+                continue
+            continuation = "Use read_tool_output with" if output_reader else "Owner can read"
+            command[name] = (
+                f"{record['head']}\n…\n{record['tail']}\n"
+                f"[{continuation} artifact {record['artifact_id']}. "
+                f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
+            )
+        return format_tool_result_content({**saved, "result": command})
 
     def _project_feedback(self, options: dict[str, Any], projection: dict[str, str]) -> dict[str, Any]:
         messages = options.get("extra_messages") or []
@@ -2095,6 +2120,11 @@ class ToolDispatcher:
                     call["arguments"],
                     retry_policy=tool_retry,
                 )
+            if (
+                receipts and tool_source is None and call["name"] == "read_file_lines" and _is_builtin_file_reader(tool_def)
+                and exec_result["success"] and exec_result["result"].get("revision")
+            ):
+                exec_result["file_page"] = True
             if undo_snapshot is not None and not _mutation_succeeded(exec_result):
                 # The tool failed (or reported an error): usually nothing
                 # was mutated and the snapshot would make /undo a no-op

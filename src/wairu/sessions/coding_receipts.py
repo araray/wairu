@@ -213,7 +213,10 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid coding feedback projection")
             for call_id, content in projected.items():
                 saved = self.results.get(self.call_key(step - 1, call_id), {})
-                if not isinstance(content, str) or not saved.get("result", {}).get("output_artifacts"):
+                result = saved.get("result", {})
+                if not isinstance(content, str) or not saved.get("executed") or not (
+                    result.get("output_artifacts") or result.get("file_page") is True
+                ):
                     raise ValueError("Coding feedback projection lacks a settled source")
             self.compact_feedback[step] = projected
             self.compact_sequences[step] = sequence

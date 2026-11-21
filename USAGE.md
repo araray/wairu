@@ -191,11 +191,13 @@ New recordings retain streams of at least 4 KiB even when they fit the shell's
 display cap, so a smaller model window can still use a compact result.
 
 If preflight proves the entire model request stopped before dispatch, Wairu
-can retry once with a smaller result from that receipt. It preserves the exit
-status and uses the stream's opening and closing excerpts and artifact ID.
+can retry once with a smaller result from that receipt. For shell output it
+preserves exit status, excerpts and an artifact ID. For a built-in file page
+it keeps the opening rows and supplies bounded `next_read` arguments for
+the original file revision. A later edit causes that continuation to fail.
 `last_context_preflight.compacted_feedback` identifies this path. An explicit
 resume after a second refusal reuses the saved compact feedback and the
-settled command result.
+settled tool result.
 
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may

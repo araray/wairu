@@ -72,9 +72,10 @@ async def host(root, seen=None):
 
 def coordinator(root, seen):
     os.chdir(root)
-    if (root / "historic-reader").exists():
+    historic_reader = root / "historic-reader"
+    if historic_reader.exists():
         from tests.integration.test_coding_recovery import install_pre_column_reader
-        install_pre_column_reader()
+        install_pre_column_reader(revision_aware=historic_reader.read_text() == "revision")
 
     async def run():
         client, swarm = await host(root, seen)
@@ -87,7 +88,7 @@ def coordinator(root, seen):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("historic_reader", [False, True])
+@pytest.mark.parametrize("historic_reader", [None, "column", "revision"])
 async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_path, monkeypatch, historic_reader):
     from llmcore.api import LLMCore
 
@@ -98,7 +99,7 @@ async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     (tmp_path / "notes.txt").write_text("evidence before death")
     if historic_reader:
-        (tmp_path / "historic-reader").touch()
+        (tmp_path / "historic-reader").write_text(historic_reader)
     ctx = multiprocessing.get_context("spawn")
     seen = ctx.Event()
     child = ctx.Process(target=coordinator, args=(tmp_path, seen))
@@ -165,8 +166,9 @@ async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_
         ]
         assert len(steered) == 2 and steered[0] == steered[1]
         properties = steered[1]["reader_parameters"]["properties"]
-        assert ("column_offset" in properties) is not historic_reader
-        assert ("expected_revision" in properties) is not historic_reader
+        assert ("column_offset" in properties) == (historic_reader != "column")
+        assert ("expected_revision" in properties) == (historic_reader != "column")
+        assert ("max_chars" in properties) == (historic_reader is None)
         roles = steered[1]["messages"][-3:]
         assert [m["role"] for m in roles] == ["assistant", "tool", "user"]
         assert "evidence before death" in roles[1]["content"]
