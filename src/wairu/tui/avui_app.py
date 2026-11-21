@@ -141,6 +141,12 @@ class WairuAvui:
                 done(False, "No matching pending decision")
                 return
             self.pending.set_result(command.startswith("/allow "))
+        elif command.split()[:1] == ["/trace"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            _, _, args = command.partition(" ")
+            self.inspection = asyncio.create_task(self._inspect_recorded_trace(args))
         elif command.split()[:2] == ["/council", "inspect"]:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -340,6 +346,16 @@ class WairuAvui:
             self._append(TranscriptRole.SYSTEM, text)
         except Exception as exc:
             self._append(TranscriptRole.SYSTEM, f"Could not stop member: {exc}", TranscriptStatus.FAILED)
+
+    async def _inspect_recorded_trace(self, args: str) -> None:
+        from wairu.sessions.trace import inspect_trace_command
+
+        try:
+            text = await asyncio.to_thread(inspect_trace_command, args)
+        except (OSError, ValueError) as exc:
+            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+        else:
+            self._append(TranscriptRole.SYSTEM, text)
 
     async def _inspect_swarm(self) -> None:
         # Read receipts directly. Capturing the shared REPL console during a

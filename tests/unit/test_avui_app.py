@@ -69,6 +69,63 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path):
+    from tests.unit.test_trace import write_provider_trace
+
+    path = tmp_path / "provider trace.jsonl"
+    write_provider_trace(path)
+    session = ReviewSession()
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(98, 24))))
+    run = asyncio.create_task(host.run())
+
+    async def submit(text):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(text)
+        assert host.composer.submit()
+
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        await submit("parser.py")
+        await wait_for(lambda: host.pending is not None)
+        await submit(f'/trace "{path}"')
+        await wait_for(lambda: any("HTTP 429" in block.content for block in host.model.blocks))
+        detail = next(block.content for block in host.model.blocks if "HTTP 429" in block.content)
+        assert "review-seat/review" in detail and "fallback-seat/review" in detail
+        assert "unconfirmed" in detail and "1 missing provider observations" in detail
+        assert not host.pending.done()
+        await submit("/deny 1")
+        await wait_for(lambda: any("Denied." in block.content for block in host.model.blocks))
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
+def test_real_terminal_shows_a_recorded_provider_failure(tmp_path):
+    import os
+    import sys
+
+    from tests.unit.test_trace import write_provider_trace
+
+    write_provider_trace(tmp_path / "provider trace.jsonl")
+    program = """import asyncio
+from wairu.tui.avui_app import WairuAvui
+
+class Session:
+    def get_transcript(self):
+        return []
+
+    def attach_ui(self, ui):
+        self.ui = ui
+
+asyncio.run(WairuAvui(Session()).run())
+"""
+    run_terminal_case(
+        [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color"},
+        [(b"Enter sends", b'/trace "provider trace.jsonl"'), (b"HTTP 429", b"/quit")],
+        cwd=tmp_path, dimensions=(26, 92),
+    )
+
+
 async def test_inspection_reports_durable_workers_and_funds_during_a_running_turn(
     tmp_path, monkeypatch
 ):

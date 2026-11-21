@@ -691,14 +691,23 @@ Existing-file writes still have a compare/write race with independent processes.
 ```sh
 wairu -p "Fix the test and verify it" --engine lite --trace-file run.jsonl
 wairu trace show run.jsonl
+wairu trace show run.jsonl --tree
 ```
 
 The recorder exclusively creates a private file. Numbered records correlate each
 model call observed at the Wairu boundary with tool proposals, decisions and
-outcomes. They omit prompts, tool arguments, file contents and provider responses.
-The final record reports queue losses. A capture interrupted before closure can
-still be inspected. The counter for model calls describes Wairu's calls into
-llmcore. Provider-internal retries and wire traffic require a separate observer.
+outcomes. With llmcore's optional attempt observer, a step lists every resolved
+route that reached the scheduler or adapter, including a failed route followed
+by a response from its fallback. The trace shows configured and reported model
+identities, message and tool counts, reported token and cache counts, and guarded
+SDK entry and reservation IDs. These are metadata from named boundaries.
+Prompts, tool arguments, file contents, provider response bodies, and HTTP
+headers stay outside the trace.
+
+The final record reports queue losses. An interrupted trace remains inspectable,
+and an attempt without a terminal observation is shown as unconfirmed.
+Older llmcore installations give an explicit unavailable observation.
+In AVUI or the classic terminal, use `/trace FILE` to inspect a saved trace.
 
 ### Run the AVUI terminal preview
 
@@ -933,9 +942,11 @@ Use a fresh `--trace-file` on each command you want to observe.
 For timings and outcomes, pass `--trace-file council.jsonl` and read it with
 `wairu trace show council.jsonl`. The trace identifies seats by roster position.
 Inspection shows each observed round and seat, facilitator outcomes, durations
-when both observations survived, and capture gaps. The trace omits the question,
-ballots, route names and worker findings. Adding `--record` saves that private
-material separately and links trace events to the matching journal sequence.
+when both observations survived, and capture gaps. Provider observations keep
+the round, seat position and attempt number with each route and reservation.
+The trace omits the question, seat names, ballots and worker findings. Adding
+`--record` saves that private material separately and links host observations
+to the matching journal sequence.
 
 To have the council consider an existing swarm, add `--swarm-evidence BATCH_ID`.
 Use `--member 1 --member 3` to send only those members' summaries and states

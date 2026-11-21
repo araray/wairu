@@ -863,6 +863,16 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
+    @command("trace", help="Inspect a recorded provider trace with /trace FILE")
+    async def _cmd_trace(self, args: str) -> bool:
+        from wairu.sessions.trace import inspect_trace_command
+
+        try:
+            console.print(await asyncio.to_thread(inspect_trace_command, args), markup=False, highlight=False)
+        except (OSError, ValueError) as exc:
+            console.print(str(exc), markup=False, highlight=False)
+        return True
+
     @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
