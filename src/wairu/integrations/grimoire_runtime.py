@@ -102,6 +102,9 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     RequiredSpell("wairu/subagents/peer_assignment", {
         "member": "1", "generation": "1", "positions": "2", "assignment": "Review the schema."
     }),
+    RequiredSpell("wairu/subagents/guarded_peer_assignment", {
+        "member": "1", "positions": "2", "assignment": "Review the schema.",
+    }),
     RequiredSpell("wairu/subagents/peer_observation", {"envelope": '{"member":2,"observation":"File checked"}'}),
     RequiredSpell("wairu/subagents/cross_peer_assignment", {"worker": "reviewer", "assignment": "Review"}),
     RequiredSpell(

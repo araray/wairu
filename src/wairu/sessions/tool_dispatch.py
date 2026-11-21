@@ -87,7 +87,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
-from wairu.sessions.swarm_streams import STEERING_GUIDANCE, GuardedWorkerTurn
+from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, GuardedWorkerTurn
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.tool_artifacts import (
@@ -1305,7 +1305,7 @@ class ToolDispatcher:
         """
         self._sources.append(source)
 
-    def _aggregate_tools(self) -> list[tuple[Any, Optional["ToolSource"]]]:
+    def _aggregate_tools(self, *, guarded_peers: bool = False) -> list[tuple[Any, Optional["ToolSource"]]]:
         """Aggregate tool definitions from the direct list and all sources.
 
         W3 seam: when a :class:`~wairu.plugins.rune_catalog.RuneCatalog` is
@@ -1332,7 +1332,10 @@ class ToolDispatcher:
         for source in self._sources:
             label = getattr(source, "name", None) or type(source).__name__
             try:
-                definitions = source.get_tool_definitions()
+                definitions = (
+                    source.admitted_tool_definitions() if guarded_peers and isinstance(source, PeerMessenger)
+                    else source.get_tool_definitions()
+                )
             except Exception as e:
                 logger.warning("Tool source %s failed to list tools: %s", label, e)
                 continue
@@ -1493,7 +1496,10 @@ class ToolDispatcher:
         # (e.g. an MCP spawn + handshake, up to its connect timeout), and
         # blocking here would freeze the REPL and every other task sharing
         # the loop (fly/daemon heartbeats, monitors) for the whole connect.
-        tool_entries = await asyncio.to_thread(self._aggregate_tools)
+        guarded_peers = bool(worker_turn and worker_turn.worker.peer_effects)
+        tool_entries = await asyncio.to_thread(
+            self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
+        )
         output_reader = self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
@@ -1645,11 +1651,23 @@ class ToolDispatcher:
             )
             observe_reads = getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
         peers = worker_inbox.peers if worker_inbox else None
+        if guarded_peers and peers is None:
+            raise UnsettledTurn("contract_changed", "The guarded worker's peer scope is unavailable")
         for _round in range(start, max(0, max_tool_rounds) + 1):
+            peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
-                current = {tool.name for tool in await asyncio.to_thread(peers.get_tool_definitions)}
+                current = (
+                    set(peer_input["tools"]) if peer_input is not None
+                    else {tool.name for tool in await asyncio.to_thread(peers.get_tool_definitions)}
+                )
                 withdrawn = peers.tool_names - current
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
+            if guarded_peers:
+                names = [tool.name for tool in llmcore_tools or [] if tool.name in peers.tool_names]
+                if peer_input is not None and peer_input["tools"] != names:
+                    raise UnsettledTurn("contract_changed", "The saved peer tool catalog changed")
+                if peer_input is None:
+                    peer_input = {"tools": names, "generation": worker_turn.worker.generation}
             cached = receipts.steps.get(_round) if receipts else None
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
             if saved:
@@ -1661,7 +1679,7 @@ class ToolDispatcher:
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
                 steered = None
-                if worker_inbox:
+                if worker_inbox and not worker_turn:
                     try:
                         steered = await worker_inbox.prepare(
                             self._llmcore, self._session_id, system_prompt, request_text,
@@ -1697,6 +1715,7 @@ class ToolDispatcher:
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest,
+                            **({"peer_input": peer_input} if peer_input is not None else {}),
                             output_reader=bool(output_reader and output_reader.allowed() and any(
                                 tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                             )),
@@ -1959,7 +1978,7 @@ class ToolDispatcher:
 
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
-        *, output_reader: bool, file_reader: bool, runtime_digest: str,
+        *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
         projection = receipts.compact_feedback.get(step)
@@ -1990,14 +2009,28 @@ class ToolDispatcher:
             prepared_options = options
             attempt_text = request_text
             guarded_input = None
+            worker_guidance = []
             if isinstance(receipts, GuardedWorkerTurn) and receipts.worker.steering:
                 guarded_input, instruction = await asyncio.to_thread(receipts.steering_input, step)
                 if instruction is not None:
-                    if options.get("request_guidance"):
-                        raise UnsettledTurn("contract_changed", "Guarded steering requires its own request guidance")
-                    prefix = f"{request_text}\n\n" if request_text else ""
-                    attempt_text = f"{prefix}Operator instruction:\n{instruction}"
-                    prepared_options = {**options, "request_guidance": STEERING_GUIDANCE}
+                    if source := instruction.get("source"):
+                        from wairu.integrations.grimoire_runtime import bundled_runtime
+
+                        envelope = {**source, "observation": instruction["text"], "sequence": instruction["sequence"]}
+                        text = bundled_runtime().render(
+                            "wairu/subagents/peer_observation", envelope=json.dumps(envelope, ensure_ascii=False),
+                        )
+                        worker_guidance.append(PEER_GUIDANCE)
+                    else:
+                        text = "Operator instruction:\n" + json.dumps(instruction, ensure_ascii=False)
+                        worker_guidance.append(STEERING_GUIDANCE)
+                    attempt_text = f"{request_text}\n\n{text}" if request_text else text
+            if peer_input and "send_peer_message" in peer_input["tools"]:
+                worker_guidance.append(f"The addressable generation for same-batch messages is {peer_input['generation']}.")
+            if worker_guidance:
+                if options.get("request_guidance"):
+                    raise UnsettledTurn("contract_changed", "Guarded steering requires its own request guidance")
+                prepared_options = {**options, "request_guidance": " ".join(worker_guidance)}
             if reactive:
                 request = request_fingerprint(request_text, runtime_digest, options)
                 prepared_options = await recovery_options(self._llmcore, receipts, step, request, options)
@@ -2037,6 +2070,7 @@ class ToolDispatcher:
                 **({"completion": completion} if completion is not None else {}),
                 **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, GuardedWorkerTurn) else {}),
                 **({"guarded_input": guarded_input} if guarded_input is not None else {}),
+                **({"peer_input": peer_input} if peer_input is not None else {}),
                 **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
             )
             try:
@@ -2346,8 +2380,19 @@ class ToolDispatcher:
 
         executed: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
-        if key in receipts.effects:
-            definition, source = self._resolve_tool(call["name"], tool_entries)
+        definition, source = self._resolve_tool(call["name"], tool_entries)
+        if (
+            isinstance(receipts, GuardedWorkerTurn) and receipts.worker.peer_effects
+            and isinstance(source, PeerMessenger) and moderation_reason is None
+            and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
+        ):
+            if getattr(definition, "requires_approval", False) or (
+                self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+            ):
+                raise UnsettledTurn("contract_changed", "Guarded peer tools require their admitted execution policy")
+            result = await self._recorded_peer_call(receipts, step, call, source)
+            executed.append(result)
+        elif key in receipts.effects:
             if (
                 moderation_reason
                 or source is not None
@@ -2393,6 +2438,30 @@ class ToolDispatcher:
         tools_executed.extend(executed)
         pending_approvals.extend(pending)
         return result
+
+    async def _recorded_peer_call(self, receipts, step, call, source):
+        name, call_id, arguments = call["name"], call["id"], call["arguments"]
+        if receipts.call_key(step, call_id) not in receipts.effects:
+            await receipts.add_call("effect.started", step, call_id, call_id=call_id, proof=None)
+        await self._emit_tool_activity(name, arguments, "start")
+        try:
+            payload = await source.send(
+                self._llmcore, self._session_id, call_id, arguments,
+                expected_request_id=receipts.steps[step]["request_id"], tool_name=name,
+                guarded=receipts.peer_invocation(step),
+            )
+        except StopBeforeDispatch:
+            raise asyncio.CancelledError(MEMBER_STOP) from None
+        except UnsettledTurn:
+            raise
+        except ValueError as exc:
+            result = {"success": False, "result": None, "error": str(exc)}
+        except (OSError, sqlite3.Error) as exc:
+            raise UnsettledTurn("outcome_unknown", "Could not verify the guarded peer invocation") from exc
+        else:
+            result = {"success": True, "result": payload}
+        await self._emit_tool_activity(name, arguments, "success" if result["success"] else "error")
+        return {"tool_name": name, "call_id": call_id, **result}
 
     async def _execute_tool_round(
         self,

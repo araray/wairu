@@ -144,9 +144,13 @@ def _sender_head(db, source, group, worker):
     _live(db, batch, member, source.generation, admission)
 
 
-def discover_peer_workers(source, group, worker):
+def discover_peer_workers(source, group, worker, *, guarded=None):
     with source.journal.transaction() as db:
         db.execute("BEGIN")
+        if guarded:
+            guarded.require_spend(db)
+            if guarded.generation != source.generation:
+                raise ValueError("Discover peers in the current generation")
         _group(db, source.workspace, source.parent, group, active=True)
         _sender_head(db, source, group, worker)
         recipients = []
@@ -169,17 +173,18 @@ def discover_peer_workers(source, group, worker):
         return {"group_id": group, "recipients": recipients}
 
 
-def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enabled):
+def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enabled, *, guarded=None):
     recipient, target, generation, text = (
         arguments[key] for key in ("worker", "target", "generation", "text")
     )
     identity = contract_digest({
         "group": group, "worker": worker, "batch": source.batch, "member": source.member,
-        "generation": source.generation, "request": request_id, "call": wire_id,
+        "generation": guarded.generation if guarded else source.generation, "request": request_id, "call": wire_id,
     })
     digest = contract_digest(arguments)
     message_id = f"cross-peer:{identity}"
-    with source.journal.transaction(write=True) as db:
+
+    def require_live_grant(db):
         _group(db, source.workspace, source.parent, group, active=True)
         if not enabled():
             raise ValueError("Peer group is inactive in this coordinator")
@@ -189,6 +194,12 @@ def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enab
             (group, worker, recipient),
         ).fetchone():
             raise ValueError("Peer recipient is outside the directed grant")
+
+    with source.journal.transaction(write=True) as db:
+        if guarded:
+            guarded.require_spend(db)
+        else:
+            require_live_grant(db)
         prior = db.execute(
             """SELECT p.digest,m.seq,m.batch,m.member,m.origin FROM swarm_cross_peer_messages p
                JOIN swarm_messages m ON m.seq=p.message WHERE p.invocation=?""",
@@ -199,6 +210,10 @@ def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enab
                 raise JournalConflict("Conflicting replay of a cross-batch peer invocation")
             seq, batch, member, generation = (prior[k] for k in ("seq", "batch", "member", "origin"))
         else:
+            if guarded:
+                if guarded.generation != source.generation:
+                    raise ValueError("The cross-batch send belongs to an earlier generation")
+                require_live_grant(db)
             batch, member, admission = _enrolled_head(db, source.workspace, source.parent, group, recipient)
             if batch == source.batch:
                 raise ValueError("Cross-batch delivery requires a worker in another batch")
@@ -233,5 +248,5 @@ def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enab
         "batch_id": batch, "member": member, "generation": generation, "sequence": seq,
         "message_id": message_id, "worker_id": recipient, "target": f"{batch}/{member}",
         "sender": {"worker_id": worker, "batch_id": source.batch,
-                   "member": source.member, "generation": source.generation},
+                   "member": source.member, "generation": guarded.generation if guarded else source.generation},
     }

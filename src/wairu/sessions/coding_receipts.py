@@ -439,11 +439,14 @@ class CodingReceipts(JournalWriter):
             step = body.get("step")
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
             source = body.get("context_source")
+            attempt = self.provider_attempt or {}
             valid_source = (
                 source is None or (source == "history_handoff" and self.active_handoff)
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
-                    or (self.stream_category == "swarm-turn" and (self.provider_attempt or {}).get("guarded_input"))
+                    or (self.stream_category == "swarm-turn" and (
+                        attempt.get("guarded_input") or "send_peer_message" in (attempt.get("peer_input") or {}).get("tools", ())
+                    ))
                 ))
             )
             if (

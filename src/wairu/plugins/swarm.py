@@ -47,7 +47,12 @@ from wairu.sessions.swarm_roles import (
 )
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
-from wairu.sessions.swarm_streams import GUARDED_WORKER_INPUTS, GUARDED_WORKER_TRANSPORT, GuardedWorker
+from wairu.sessions.swarm_streams import (
+    GUARDED_PEER_EFFECTS,
+    GUARDED_WORKER_INPUTS,
+    GUARDED_WORKER_TRANSPORT,
+    GuardedWorker,
+)
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake
 
 if TYPE_CHECKING:
@@ -199,8 +204,8 @@ class LocalSwarm:
         if enabled and guarded_streams:
             if not budget_id or not self._can_guard_workers() or not self._can_stop_members():
                 raise ValueError("Guarded workers require a workspace budget and saved scheduled native streaming support")
-            if allow_peers or peer_group or accept_worker_wakes:
-                raise ValueError("Guarded worker batches currently use the read-only transport without peer or wake tools")
+            if accept_worker_wakes:
+                raise ValueError("Guarded worker batches cannot accept parked worker wakes")
         if enabled and budget_id is not None:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
         for grant in routes or []:
@@ -647,6 +652,8 @@ class LocalSwarm:
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
+        if guarded and _wake_request:
+            return {"ok": False, "error": "Guarded worker batches cannot admit parked worker wakes"}
         if guarded and items and not fork and not choices:
             if len(self.route_grants) != 1:
                 return {"ok": False, "error": "Choose an exact granted route for every fresh guarded worker"}
@@ -732,13 +739,15 @@ class LocalSwarm:
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
                 group = self.peer_group
+                guarded_peers = bool(guarded and (peers or group))
+                native_wakes = bool(group) and not guarded
                 if group and not steering:
                     raise ValueError("Peer group requires native steering")
                 if _wake_request and not steering:
                     raise ValueError("Worker wakes require native steering support")
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
-                    wake=bool(_wake_request), native_wakes=bool(group),
+                    wake=bool(_wake_request), native_wakes=native_wakes,
                 ) if steering else None
                 await receipt.record(
                     "open",
@@ -757,12 +766,14 @@ class LocalSwarm:
                         "generation_deadline": deadline,
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
-                        **({"peer_group": group, "peer_wake_tools": 1} if group else {}),
+                        **({"peer_group": group} if group else {}),
+                        **({"peer_wake_tools": 1} if native_wakes else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded else {}),
+                        **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         "session_id": receipt.parent,
                         "description": description,
                         "items": items,
@@ -791,6 +802,7 @@ class LocalSwarm:
                     budget_id=budget_id,
                     stream_origins={ordinal: receipt.generation for ordinal in ordinals} if guarded else None,
                     guarded_steering=guarded,
+                    guarded_peers=guarded_peers,
                 )
         except (ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
@@ -849,6 +861,7 @@ class LocalSwarm:
                 budget_id = manifest.get("budget_id")
                 guarded = manifest.get("worker_transport") == GUARDED_WORKER_TRANSPORT
                 guarded_steering = manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS
+                guarded_peers = manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS
                 if guarded and not self._can_guard_workers():
                     raise ValueError("This batch requires supported llmcore guarded worker streaming to resume")
                 if self.budget_id is not None and self.budget_id != budget_id:
@@ -957,6 +970,7 @@ class LocalSwarm:
                         **({"member_control": 1} if controls else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
+                        **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },
                     **({"retry_request": retry_request} if retry_request else {}),
@@ -989,6 +1003,7 @@ class LocalSwarm:
                     stream_origins={m["ordinal"]: m.get("stream_origin", receipt.generation) for m in selected} if guarded else None,
                     retry_unknown=retry_unknown,
                     guarded_steering=guarded_steering,
+                    guarded_peers=guarded_peers,
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
@@ -1010,7 +1025,7 @@ class LocalSwarm:
         return rows[0] if rows else None
 
     def start_peer_wakes(self) -> None:
-        if not self.enabled or not self.peer_group:
+        if not self.enabled or not self.peer_group or self.guarded_streams:
             return
         if self._wake_parent:
             self._wake_parent.start_peer_wakes()
@@ -1193,11 +1208,12 @@ class LocalSwarm:
         stream_origins: dict[int, int] | None = None,
         retry_unknown: bool = False,
         guarded_steering: bool = False,
+        guarded_peers: bool = False,
     ) -> dict[str, Any]:
         state = "failed"
         self._active_batch = (receipt, budget_id)
         self._active_peers = bool(inboxes and inboxes[0].peers and inboxes[0].peers.grant)
-        if self._wake_parent is None:
+        if self._wake_parent is None and not stream_origins:
             self.start_peer_wakes()
 
         async def member_event(position, result):
@@ -1257,7 +1273,8 @@ class LocalSwarm:
                 GuardedWorker(
                     self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                     receipt.generation, stream_origins[ordinal], budget_id, route,
-                    retry_unknown=retry_unknown, forked=prefix is not None, steering=guarded_steering,
+                    retry_unknown=retry_unknown, forked=prefix is not None,
+                    steering=guarded_steering, peer_effects=guarded_peers,
                 )
                 for ordinal, route, prefix in zip(ordinals, routes or (), histories or [history] * len(items), strict=True)
             ] if stream_origins else None

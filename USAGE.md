@@ -962,8 +962,24 @@ wairu swarm steer BATCH_ID 'Review the changed range.' \
 Wairu confirms an instruction when its model reply and charge are verified.
 A correction queued after dispatch waits for the next round, even when the
 current reply signals completion. Batches opened with the original guarded
-transport before steering was added retain their original policy. Peer
-messages and worker wakes remain available in the buffered swarm profile.
+transport before steering was added retain their original policy.
+
+Add `--peer-messages` when opening a guarded batch to let its running members
+exchange observations. Add `--peer-group ID` to enroll in a directed group
+with other batches. Repeat the original peer options when reopening the
+batch. A recipient sees each queued observation at its next model boundary
+with the sender's identity. Its budgeted reply confirms delivery.
+
+```text
+/swarm on --peer-messages --budget BUDGET_ID --guarded-stream --route deepseek/deepseek-chat
+/swarm revoke-peers CURRENT_GENERATION
+```
+
+Revoking same-batch messaging withdraws the grant for the rest of that
+guarded batch, including resumed generations. A reopened sender can still
+recover the receipt for an observation already queued. Check both sides of
+the delivery with `wairu swarm status BATCH_ID`. Parked worker wakes use the
+buffered swarm profile.
 
 ### File revision checks
 

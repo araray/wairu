@@ -498,12 +498,17 @@ class SubagentRunner:
             peers = self._inbox.peers
             runtime = bundled_runtime()
             if peers.grant:
-                positions = (str(n) for n in peers.grant["members"] if n != self._inbox.member)
-                message = runtime.render(
-                    "wairu/subagents/peer_assignment", member=str(self._inbox.member),
-                    generation=str(self._inbox.generation), positions=", ".join(positions),
-                    assignment=message,
-                )
+                variables = {
+                    "member": str(self._inbox.member),
+                    "positions": ", ".join(str(n) for n in peers.grant["members"] if n != self._inbox.member),
+                    "assignment": message,
+                }
+                if self._guarded_worker:
+                    message = runtime.render("wairu/subagents/guarded_peer_assignment", **variables)
+                else:
+                    message = runtime.render(
+                        "wairu/subagents/peer_assignment", generation=str(self._inbox.generation), **variables,
+                    )
             if peers.group:
                 message = runtime.render(
                     "wairu/subagents/cross_peer_assignment", worker=peers.worker_id, assignment=message,
@@ -679,7 +684,9 @@ class SubagentRunner:
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None)
-            result = await dispatcher.run_turn(prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts)
+            result = await dispatcher.run_turn(
+                prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
+            )
             output = asdict(await self._llmcore.get_session_input_pin(self._guarded_worker.session))
             await receipts.add("turn.closed", "", response=result.response_text, output_pin=output)
             return result, output

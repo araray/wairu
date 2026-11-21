@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import contract_digest
@@ -15,6 +17,14 @@ from wairu.sessions.swarm_peer_groups import (
     peer_group_active,
 )
 from wairu.sessions.swarm_peer_wakes import WAKE_PEER_TOOL, discover_parked_peers, queue_peer_wake
+
+
+@dataclass(frozen=True)
+class GuardedPeerInvocation:
+    """Original dispatch generation and a check for its settled native round."""
+
+    generation: int
+    require_spend: Callable
 
 
 def peer_grant(members):
@@ -38,11 +48,11 @@ def enable_peers(db):
         BEGIN SELECT RAISE(ABORT,'This batch requires the original peer messaging contract'); END""")
 
 
-def _revoked(db, batch, generation):
+def _revoked(db, batch, generation, *, inherit=False):
     return (
         db.execute(
-            "SELECT 1 FROM swarm_peer_revocations WHERE batch=? AND generation=?",
-            (batch, generation),
+            "SELECT 1 FROM swarm_peer_revocations WHERE batch=? AND generation<=? AND (generation=? OR ?)",
+            (batch, generation, generation, inherit),
         ).fetchone()
         is not None
     )
@@ -67,7 +77,7 @@ def peer_revoked(journal, workspace, parent, batch, generation):
         return (
             admission["generation"] != generation
             or not admission.get("peer_messages")
-            or _revoked(db, batch, generation)
+            or _revoked(db, batch, generation, inherit=bool(admission.get("guarded_peer_effects")))
         )
 
 
@@ -152,10 +162,17 @@ class PeerMessenger:
                 tools.extend((self.parked_tool, self.wake_tool))
         return tools
 
+    def admitted_tool_definitions(self):
+        """Describe the original schemas for verifying a saved guarded proposal."""
+        tools = [self.tool] if self.grant else []
+        if self.group:
+            tools.extend((self.discover_tool, self.cross_tool))
+        return tools
+
     async def execute(self, tool_name, arguments):
         raise ValueError("Peer delivery requires the worker's persisted native tool request")
 
-    async def send(self, client, session_id, wire_id, arguments, *, expected_request_id=None, tool_name=None):
+    async def send(self, client, session_id, wire_id, arguments, *, expected_request_id=None, tool_name=None, guarded=None):
         tool_name = tool_name or self.tool.name
         discovery = tool_name in {self.discover_tool.name, self.parked_tool.name}
         if tool_name == self.tool.name:
@@ -167,7 +184,7 @@ class PeerMessenger:
         elif tool_name in {self.discover_tool.name, self.cross_tool.name, self.parked_tool.name, self.wake_tool.name}:
             if not self.group or not expected_request_id:
                 raise ValueError("Cross-batch peers require a bound group and native request")
-            if tool_name in {self.parked_tool.name, self.wake_tool.name} and not self.on_wake:
+            if tool_name in {self.parked_tool.name, self.wake_tool.name} and (guarded or not self.on_wake):
                 raise ValueError("This batch lacks native wake authority")
             if discovery:
                 if arguments:
@@ -203,7 +220,10 @@ class PeerMessenger:
             if not self.group_enabled():
                 raise ValueError("Peer group is inactive in this coordinator")
             inspect_workers = discover_parked_peers if tool_name == self.parked_tool.name else discover_peer_workers
-            return await asyncio.to_thread(inspect_workers, self.inbox, self.group, self.worker_id)
+            return await asyncio.to_thread(
+                inspect_workers, self.inbox, self.group, self.worker_id,
+                **({"guarded": guarded} if guarded else {}),
+            )
         if tool_name == self.wake_tool.name:
             receipt = await asyncio.to_thread(
                 queue_peer_wake, self.inbox, self.group, self.worker_id,
@@ -215,32 +235,39 @@ class PeerMessenger:
         if tool_name == self.cross_tool.name:
             receipt = await asyncio.to_thread(
                 admit_cross_peer, self.inbox, self.group, self.worker_id,
-                request.id, wire_id, arguments, self.group_enabled,
+                request.id, wire_id, arguments, self.group_enabled, **({"guarded": guarded} if guarded else {}),
             )
         else:
-            receipt = await asyncio.to_thread(self.admit, request.id, wire_id, member, generation, text)
+            receipt = await asyncio.to_thread(
+                self.admit, request.id, wire_id, member, generation, text, **({"guarded": guarded} if guarded else {}),
+            )
         self.last_receipt = f"peer message {receipt['sequence']}"
         return receipt
 
-    def admit(self, request_id, wire_id, member, generation, text):
+    def admit(self, request_id, wire_id, member, generation, text, *, guarded=None):
         sender = self.inbox
+        original_generation = guarded.generation if guarded else sender.generation
         message_id = "peer:" + contract_digest(
             {
                 "sender": sender.member,
-                "generation": sender.generation,
+                "generation": original_generation,
                 "request": request_id,
                 "call": wire_id,
             }
         )
         with sender.journal.transaction(write=True) as db:
+            if guarded:
+                guarded.require_spend(db)
+                if prior := self._previous_send(db, message_id, member, generation, text):
+                    return prior
             admission = _scope(db, sender.workspace, sender.parent, sender.batch)
             if (
                 admission.get("peer_messages") != self.grant
                 or not self.enabled()
-                or _revoked(db, sender.batch, sender.generation)
+                or _revoked(db, sender.batch, sender.generation, inherit=bool(guarded))
             ):
                 raise ValueError("Peer messaging grant is inactive")
-            if sender.generation != generation or admission["generation"] != generation:
+            if not sender.generation == admission["generation"] == original_generation == generation:
                 raise ValueError(
                     f"Stale peer generation. Current generation is {admission['generation']}"
                 )
@@ -248,49 +275,47 @@ class PeerMessenger:
                 self.grant["members"]
             ):
                 raise ValueError("Choose a different reviewer covered by this peer grant")
-            prior = db.execute(
-                "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?",
-                (sender.batch, message_id),
+            if not guarded and (prior := self._previous_send(db, message_id, member, generation, text)):
+                return prior
+            for ordinal in (sender.member, member):
+                _active(db, sender.batch, ordinal, generation, admission)
+                if not db.execute(
+                    "SELECT 1 FROM events WHERE stream=? AND command=? AND kind='member.started'",
+                    (sender.batch, f"{generation}:start-{ordinal}"),
+                ).fetchone():
+                    raise ValueError(f"Member {ordinal} has not started")
+            total, pending = db.execute(
+                """SELECT count(*) FILTER(WHERE origin=?),
+                count(*) FILTER(WHERE member=? AND NOT EXISTS(
+                  SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq AND d.delivered=1))
+                FROM swarm_messages m WHERE batch=? AND peer_sender IS NOT NULL""",
+                (generation, member, sender.batch),
             ).fetchone()
-            if prior:
-                if (prior["peer_sender"], prior["member"], prior["text"]) != (
-                    sender.member,
-                    member,
-                    text,
-                ):
-                    raise ValueError("Conflicting replay of a peer invocation")
-                seq = prior["seq"]
-            else:
-                for ordinal in (sender.member, member):
-                    _active(db, sender.batch, ordinal, generation, admission)
-                    if not db.execute(
-                        "SELECT 1 FROM events WHERE stream=? AND command=? AND kind='member.started'",
-                        (sender.batch, f"{generation}:start-{ordinal}"),
-                    ).fetchone():
-                        raise ValueError(f"Member {ordinal} has not started")
-                # A transferred position has a terminal result and cannot pass _active.
-                total, pending = db.execute(
-                    """SELECT count(*) FILTER(WHERE origin=?),
-                    count(*) FILTER(WHERE member=? AND NOT EXISTS(
-                      SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq AND d.delivered=1))
-                    FROM swarm_messages m WHERE batch=? AND peer_sender IS NOT NULL""",
-                    (generation, member, sender.batch),
-                ).fetchone()
-                if (
-                    total >= self.grant["generation_limit"]
-                    or pending >= self.grant["pending_limit"]
-                ):
-                    raise ValueError("Peer message quota reached")
-                seq = db.execute(
-                    """INSERT INTO swarm_messages(batch,member,origin,message_id,text,peer_sender)
-                    VALUES(?,?,?,?,?,?)""",
-                    (sender.batch, member, generation, message_id, text, sender.member),
-                ).lastrowid
+            if total >= self.grant["generation_limit"] or pending >= self.grant["pending_limit"]:
+                raise ValueError("Peer message quota reached")
+            seq = db.execute(
+                """INSERT INTO swarm_messages(batch,member,origin,message_id,text,peer_sender)
+                VALUES(?,?,?,?,?,?)""",
+                (sender.batch, member, generation, message_id, text, sender.member),
+            ).lastrowid
+        return self._receipt(message_id, seq, member, generation)
+
+    def _previous_send(self, db, message_id, member, generation, text):
+        row = db.execute(
+            "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (self.inbox.batch, message_id),
+        ).fetchone()
+        if row is None:
+            return None
+        if (row["peer_sender"], row["member"], row["origin"], row["text"]) != (self.inbox.member, member, generation, text):
+            raise ValueError("Conflicting replay of a peer invocation")
+        return self._receipt(message_id, row["seq"], member, generation)
+
+    def _receipt(self, message_id, seq, member, generation):
         return {
-            "batch_id": sender.batch,
+            "batch_id": self.inbox.batch,
             "member": member,
             "generation": generation,
             "sequence": seq,
             "message_id": message_id,
-            "sender": sender.member,
+            "sender": self.inbox.member,
         }
