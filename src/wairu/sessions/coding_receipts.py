@@ -206,8 +206,9 @@ class CodingReceipts(JournalWriter):
         self.provider_attempt: dict[str, Any] | None = None
         self.provider_retries: dict[int, dict[str, Any]] = {}
         self.pending_provider_retry: dict[str, Any] | None = None
+        self.reconciled_attempts: dict[int, dict[str, Any]] = {}
         self.initial_input: dict[str, Any] | None = None
-        self.initial_input_refusals = 0
+        self.input_refusals: dict[int, int] = {}
         self.rejections: dict[int, int] = {}
         self.compact_feedback: dict[int, dict[str, str]] = {}
         self.compact_sequences: dict[int, int] = {}
@@ -300,6 +301,18 @@ class CodingReceipts(JournalWriter):
                 self.initial_input = initial
             elif body["step"] == 0 and self.initial_input is not None:
                 raise ValueError("Missing recorded initial model input")
+            if "completion" in body:
+                completion = body["completion"]
+                if (
+                    not self.step_scoped or body["step"] != len(self.steps) or not isinstance(completion, dict)
+                    or set(completion) != {"key", "session", "store", "runtime"}
+                    or not all(isinstance(completion[k], str) and completion[k] for k in ("key", "store", "runtime"))
+                    or not isinstance(completion["session"], dict)
+                    or (body["step"] == 0 and (
+                        not initial or any(completion[k] != initial[k] for k in ("session", "store"))
+                    ))
+                ):
+                    raise ValueError("Invalid saved completion binding")
             if self.opened.get("compaction") and (
                 not self.context_pressure or body.get("pressure_sequence") != self.context_pressure["sequence"]
             ):
@@ -327,11 +340,15 @@ class CodingReceipts(JournalWriter):
             self.provider_retries[body["observed_sequence"]] = retry
             self.pending_provider_retry = retry
             self.inflight = None
-        elif kind == "attempt.input_changed":
+        elif kind in {"attempt.input_changed", "attempt.feedback_input_changed"}:
             attempt = self.provider_attempt or {}
-            if self.inflight != 0 or body.get("step") != 0 or not attempt.get("initial_input"):
-                raise ValueError("Invalid initial input refusal receipt")
-            self.initial_input_refusals += 1
+            step = body.get("step")
+            if self.inflight is None or step != self.inflight or (
+                not (kind == "attempt.input_changed" and step == 0 and attempt.get("initial_input"))
+                and not (kind == "attempt.feedback_input_changed" and step > 0 and attempt.get("completion"))
+            ):
+                raise ValueError("Invalid model input refusal receipt")
+            self.input_refusals[step] = self.input_refusals.get(step, 0) + 1
             self.inflight = None
             retry = self.last_provider_retry
             if retry and attempt.get("owner_retry_sequence") == retry["sequence"]:
@@ -431,7 +448,22 @@ class CodingReceipts(JournalWriter):
             self.compact_feedback[step] = projected
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
-        elif kind == "attempt.settled":
+        elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if kind == "attempt.reconciled":
+                attempt = self.recoverable_provider_attempt
+                step, assistant = body["step"], body.get("assistant_id")
+                if (
+                    not attempt or step in self.steps or step != attempt["step"]
+                    or body.get("attempt_sequence") != attempt["sequence"]
+                    or body["runtime"] != attempt["completion"]["runtime"]
+                    or not isinstance(assistant, str) or not assistant
+                    or (body["calls"] and body.get("request_id") != assistant)
+                ):
+                    raise ValueError("Invalid reconciled model step")
+                self.reconciled_attempts[step] = {
+                    "step": step, "sequence": sequence, "attempt_sequence": attempt["sequence"],
+                }
+                self.pending_provider_retry = None
             self.steps[body["step"]] = body
             self.inflight = None
         elif kind == "approval.decided":
@@ -694,16 +726,26 @@ class CodingReceipts(JournalWriter):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    def check_pending(self) -> None:
+    def check_pending(self, *, allow_saved_completion: bool = False) -> None:
         if self.context_retry_stop:
             raise UnsettledTurn("context_recovery_stopped", self.context_retry_stop["reason"])
-        if self.inflight is not None:
+        if self.inflight is not None and not (allow_saved_completion and self.recoverable_provider_attempt):
             raise UnsettledTurn(
                 "provider_outcome_unknown",
                 f"Model step {self.inflight + 1} started without a response receipt",
             )
         if self.session_hook == "session_hook.started":
             raise UnsettledTurn("outcome_unknown", "Session hook started without a result receipt")
+
+    @property
+    def recoverable_provider_attempt(self) -> dict[str, Any] | None:
+        attempt = self.provider_attempt
+        if not attempt or not attempt.get("completion") or self.closed or self.archive_request:
+            return None
+        retry = self.pending_provider_retry
+        if self.inflight == attempt["step"] or (retry and retry["attempt_sequence"] == attempt["sequence"]):
+            return attempt
+        return None
 
     @property
     def provider_retry_eligible(self) -> bool:
@@ -741,7 +783,7 @@ class CodingReceipts(JournalWriter):
     def attempt_key(self, step: int) -> str:
         generation = (
             self.rejections.get(step, 0) + self.context_rejections.get(step, 0)
-            + (self.initial_input_refusals if step == 0 else 0)
+            + self.input_refusals.get(step, 0)
         )
         key = f"{step}/{generation}" if generation else str(step)
         retry = self.last_provider_retry
@@ -807,6 +849,7 @@ class CodingReceipts(JournalWriter):
             "closed": self.closed is not None,
             "model_steps_settled": len(self.steps),
             "unsettled_model_step": self.inflight,
+            **({"reconciled_model_steps": list(self.reconciled_attempts.values())} if self.reconciled_attempts else {}),
             **({"provider_retry_eligible": self.provider_retry_eligible}
                if self.inflight is not None else {}),
             **({"provider_retry": {

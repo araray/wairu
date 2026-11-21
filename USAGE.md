@@ -287,8 +287,8 @@ Supply the original provider, model and approval settings when resuming. Wairu c
 the effective tool policy, prompt, catalog and saved llmcore history. A settled call
 keeps its result. If an approved built-in file edit has started and the file matches
 its expected post-image, feedback includes `recovery: post_image_observed`. This
-describes the bytes Wairu found on restart. A changed file, a command without a result,
-or a model request without a response receipt stops recovery with a nonzero exit.
+describes the bytes Wairu found on restart. An unexplained change to the saved
+session, a changed file or an interrupted command without a result stops recovery.
 Inspect `last_recovery_block` with `turn show`. Resuming a closed turn prints the
 saved answer, including the original token and tool summaries.
 
@@ -299,13 +299,15 @@ receipt, including a nonzero exit or a timeout, and continues with the saved
 result. A command with a configured post-tool hook settles after the hook.
 An interrupted command without a committed result remains `outcome_unknown`.
 
-After an initial model request or a request carrying settled native tool feedback
-loses its response, `turn show` reports `provider_retry_eligible` when the turn
-has a verified input to retry. First-request recovery requires llmcore session
-input pins.
-Once the original process exits, inspect `through_seq` and explicitly authorize a
-resend. The provider may have billed the unanswered attempt. The authorization
-commits locally and makes no model request.
+After a crash, try ordinary resume first. With compatible llmcore, Wairu can
+recover a buffered reply saved for the exact recorded attempt. Any tools in
+the reply still go through catalog validation and the original turn's approval
+policy. `turn show` lists these recoveries in `reconciled_model_steps`.
+
+If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
+reports `provider_retry_eligible`, authorize a resend at the displayed
+`through_seq`. The provider may have billed the unanswered attempt. The
+authorization commits locally and makes no model request.
 
 ```bash
 wairu turn show TURN_ID
@@ -317,9 +319,8 @@ For a recorded REPL or AVUI turn, use `wairu run --resume-turn TURN_ID` after
 authorizing. Recovery reuses the settled tool results and verifies the recorded
 history, tool catalog, input and provider configuration before sending. If the
 resend also loses its response, inspect the new cursor before deciding again.
-A first request verifies the original session slot before provider routing. If
-llmcore already saved the response, Wairu stops with `history_changed` and
-preserves that session.
+An older reply or a session change without matching completion evidence stops
+with `history_changed` and leaves the session intact.
 
 With a compatible llmcore, the current native assistant request and its tool
 results must fit together on the serving route. If a recorded turn reports

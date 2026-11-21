@@ -70,7 +70,9 @@ _COUNCIL_STATUSES = frozenset(
         "ended",
     }
 )
-_RECEIPT_KINDS = frozenset({"effect.reconciled", "feedback.compacted", "turn.replayed", "turn.suspended"})
+_RECEIPT_KINDS = frozenset({
+    "attempt.reconciled", "effect.reconciled", "feedback.compacted", "turn.replayed", "turn.suspended",
+})
 _KINDS = frozenset(
     {
         "run.started",

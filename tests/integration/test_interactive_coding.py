@@ -298,6 +298,47 @@ def test_interactive_pending_preview_survives_death_and_rejects_changed_file(wor
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
+def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch):
+    from llmcore.api import LLMCore
+
+    if not hasattr(LLMCore, "get_saved_chat_completion"):
+        pytest.skip("requires llmcore saved completions")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    _seed_conversation(workspace)
+    profile = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    process, marker, output = _start(workspace, profile, crash="response-saved/1", initial=True)
+    try:
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+    turn = _turn(workspace)
+    assert turn.inflight == 1 and len(turn.steps) == 1 and not turn.requests
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+
+    profile = ["run", "--engine", "lite", "--no-tui", "--resume-turn", turn.id]
+    process, _, output = _start(workspace, profile)
+    try:
+        pending = _eventually(process, output, lambda: _pending(workspace))
+        [request] = pending.status()["pending_approvals"]
+        assert request["tool"] == "patch_file" and request["step"] == 1
+        [reconciled] = pending.status()["reconciled_model_steps"]
+        assert reconciled["step"] == 1 and reconciled["sequence"] < request["sequence"]
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+        decide_interactive_approval(
+            pending.journal, str(workspace), turn.id, turn.parent, request["request_id"], pending.tail, True,
+        )
+        code, result, error = output.get(timeout=50)
+        assert code == 0 and "Verified the edit." in result, (result, error)
+    finally:
+        _stop(process, output)
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
 @pytest.mark.parametrize(("cut", "expected"), [
     ("model", "provider_outcome_unknown"),
     ("shell-before-receipt", "outcome_unknown"),

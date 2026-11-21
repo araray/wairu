@@ -60,6 +60,7 @@ from wairu.sessions.coding_receipts import (
     CodingReceipts,
     RecordedOutputReader,
     UnsettledTurn,
+    history_receipt,
     local_edit,
     reconcile_edit,
     request_fingerprint,
@@ -1436,12 +1437,16 @@ class ToolDispatcher:
                 raise UnsettledTurn("instructions_unavailable", "Recorded instructions require compatible llmcore preparation")
             guidance = instructions["text"] or None
 
+        recovered = await self._lookup_saved_completion(receipts) if receipts else None
+        if receipts:
+            receipts.check_pending(allow_saved_completion=recovered is not None)
+
         # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.
         # A BLOCK stops the turn here with a typed, user-visible result and
         # zero cost — no chat(), no tools.  Disabled (the default) is a no-op.
         blocked = await self._moderate_input(message)
         if blocked is not None:
-            if receipts and receipts.steps:
+            if receipts and (receipts.steps or recovered):
                 raise UnsettledTurn("policy_blocked", "Current moderation blocks the saved turn")
             return ToolTurnResult(
                 response_text=f"Blocked by moderation: {blocked.reason}",
@@ -1508,10 +1513,9 @@ class ToolDispatcher:
         runtime_digest = ""
         start = 0
         if receipts:
-            receipts.check_pending()
             if receipts.compact_feedback and not self._supports_required_feedback():
                 raise UnsettledTurn("contract_changed", "Saved compact feedback requires a compatible llmcore")
-            if receipts.interactive and not receipts.steps:
+            if receipts.interactive and not receipts.steps and not recovered:
                 history = await saved_history(self._llmcore, self._session_id, allow_empty=True)
                 if history != receipts.opened["history"]:
                     raise UnsettledTurn("history_changed", "The saved llmcore history changed before dispatch")
@@ -1556,7 +1560,7 @@ class ToolDispatcher:
                         raise UnsettledTurn(
                             "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                         )
-                if cached["calls"]:
+                if cached["calls"] and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
                 self._system_message_sent = True
@@ -1570,6 +1574,8 @@ class ToolDispatcher:
                             tools_executed.append(settled["result"])
                         if settled["pending"]:
                             pending_approvals.append(settled["pending"])
+            if recovered and recovered[0]["completion"]["runtime"] != runtime_digest:
+                raise UnsettledTurn("contract_changed", "The runtime contract for the saved model reply changed")
 
         if receipts and receipts.opened.get("compaction") and receipts.context_pressure is None:
             from wairu.sessions.automatic_compaction import record_context_pressure
@@ -1604,7 +1610,13 @@ class ToolDispatcher:
                 withdrawn = peers.tool_names - current
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
             cached = receipts.steps.get(_round) if receipts else None
-            if cached is None:
+            saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
+            if saved:
+                response_text = saved.assistant.content
+                self._assistant_message_id = saved.assistant.id
+                self._last_response_streamed = False
+                self._system_message_sent = True
+            elif cached is None:
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
                 steered = None
@@ -1681,7 +1693,11 @@ class ToolDispatcher:
             ):
                 strict = self.coding_loop or bool(exclusive) or peers is not None
                 try:
-                    raw_response = None if cached else await self._get_last_raw_response()
+                    raw_response = None
+                    if saved:
+                        raw_response = {"message": {"tool_calls": saved.assistant.tool_calls}}
+                    elif not cached:
+                        raw_response = await self._get_last_raw_response()
                     tool_calls = cached["calls"] if cached else extract_tool_calls(raw_response, strict=strict)
                     if strict and tool_calls:
                         ids = [call["id"] for call in tool_calls]
@@ -1717,16 +1733,28 @@ class ToolDispatcher:
                     response_text = f"Tool round rejected: {exc}."
                     tool_calls = []
             if receipts and not cached:
+                binding = {}
+                history = None
+                if saved:
+                    history = await self._confirmed_completion_history(saved)
+                    binding = {"attempt_sequence": recovered[0]["sequence"], "assistant_id": saved.assistant.id}
+                elif tool_calls:
+                    history = await self._history_digest()
                 await receipts.add(
-                    "attempt.settled",
+                    "attempt.reconciled" if saved else "attempt.settled",
                     str(_round),
                     step=_round,
                     text=response_text,
                     calls=tool_calls,
                     **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
                     runtime=runtime_digest,
-                    history=await self._history_digest() if tool_calls else None,
+                    history=history if tool_calls else None,
+                    **binding,
                 )
+                if saved:
+                    if self._recorder:
+                        self._recorder.receipt("attempt.reconciled", receipts.tail)
+                    self._record_usage(saved.usage, trace_usage=False)
             if not tool_calls:
                 break
 
@@ -1858,7 +1886,7 @@ class ToolDispatcher:
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str,
     ) -> Any:
-        """Retry a proved no-send step once with a durable, smaller projection."""
+        """Admit an exact request, using a smaller projection after a proved no-send."""
         projection = receipts.compact_feedback.get(step)
         refusal = None
         reactive = receipts.reactive_context
@@ -1894,11 +1922,18 @@ class ToolDispatcher:
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
             owner_retry = receipts.pending_provider_retry
             initial = await self._initial_provider_input(receipts) if step == 0 else None
-            if initial is not None:
-                from llmcore.exceptions import SessionInputChanged
+            completion = await self._bind_saved_completion(receipts, step, initial, prepared_options, runtime_digest)
+            retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
+            if retired and (
+                not completion or any(completion[field] != retired[field] for field in ("session", "store"))
+            ):
+                raise UnsettledTurn("history_changed", "The pinned session input for the authorized resend changed")
+            if initial is not None or completion is not None:
                 from llmcore.sessions import SessionInputPin
 
-                prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**initial["session"])}
+                source = initial if initial is not None else completion
+                prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**source["session"])}
+            if initial is not None:
                 self._system_message_sent = not initial["send_system"]
             replay_pin = self._provider_replay_pin(receipts, step, request_text, runtime_digest, prepared_options, initial)
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
@@ -1910,6 +1945,7 @@ class ToolDispatcher:
                 **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
                 **({"replay_pin": replay_pin} if replay_pin else {}),
                 **({"initial_input": initial} if initial is not None else {}),
+                **({"completion": completion} if completion is not None else {}),
                 **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
             )
             try:
@@ -1919,7 +1955,9 @@ class ToolDispatcher:
                 ):
                     return await self._chat(
                         request_text, system_prompt,
-                        **{**prepared_options, **({"single_attempt": True} if owner_retry else {})},
+                        **prepared_options,
+                        **({"completion_key": completion["key"]} if completion else {}),
+                        **({"single_attempt": True} if owner_retry else {}),
                     )
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
@@ -1940,9 +1978,13 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:
-                if initial is not None and isinstance(exc, SessionInputChanged):
-                    await receipts.add("attempt.input_changed", attempt, step=step)
-                    raise UnsettledTurn("history_changed", str(exc)) from exc
+                if initial is not None or completion is not None:
+                    from llmcore.exceptions import SessionInputChanged
+
+                    if isinstance(exc, SessionInputChanged):
+                        kind = "attempt.input_changed" if step == 0 else "attempt.feedback_input_changed"
+                        await receipts.add(kind, attempt, step=step)
+                        raise UnsettledTurn("history_changed", str(exc)) from exc
                 if reactive and isinstance(exc, ContextRequestRejected):
                     await receipts.add(
                         "attempt.context_rejected", attempt, step=step, request=request, rejection=asdict(exc.receipt),
@@ -1958,6 +2000,77 @@ class ToolDispatcher:
             receipts.step_scoped and self._context_window is None
             and self._spend_guard is None and callable(getattr(config, "get", None))
         )
+
+    async def _lookup_saved_completion(self, receipts):
+        attempt = receipts.recoverable_provider_attempt
+        if attempt is None:
+            return None
+        receipts.check_pending(allow_saved_completion=True)
+        lookup = getattr(self._llmcore, "get_saved_chat_completion", None)
+        if not callable(lookup):
+            raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore saved completion support")
+
+        from llmcore.exceptions import LLMCoreError, SessionInputChanged
+        from llmcore.sessions import SessionInputPin
+
+        from wairu.sessions.coding_archive import storage_binding
+
+        binding = attempt["completion"]
+        try:
+            pin = SessionInputPin(**binding["session"])
+            if self._session_id != pin.session_id or storage_binding(self._llmcore) != binding["store"]:
+                raise UnsettledTurn("history_changed", "The saved model reply belongs to a different session or store")
+            saved = await lookup(pin, binding["key"])
+        except SessionInputChanged as exc:
+            raise UnsettledTurn("history_changed", "The saved session differs from the input and the recorded attempt") from exc
+        except UnsettledTurn:
+            raise
+        except (ValueError, LLMCoreError) as exc:
+            raise UnsettledTurn("history_unavailable", "The saved model reply could not be checked") from exc
+        return (attempt, saved) if saved else None
+
+    async def _confirmed_completion_history(self, saved) -> str:
+        from llmcore.exceptions import LLMCoreError
+        from llmcore.sessions import SessionInputPin
+
+        try:
+            session = await self._llmcore.get_session(self._session_id)
+        except LLMCoreError as exc:
+            raise UnsettledTurn("history_unavailable", "The saved completion disappeared during recovery") from exc
+        if saved.output_pin != SessionInputPin.from_session(self._session_id, session):
+            raise UnsettledTurn("history_changed", "The saved model reply changed during recovery")
+        return history_receipt(session.messages)["digest"]
+
+    async def _bind_saved_completion(self, receipts, step, initial, options, runtime):
+        if (
+            not self._can_pin_provider_input(receipts) or not self._supports_chat_field("completion_key")
+            or not callable(getattr(self._llmcore, "get_saved_chat_completion", None))
+            or self._can_stream_chat(options)
+            or (options.get("tools") and not self._retains_tool_requests())
+        ):
+            return None
+        if step == 0:
+            if initial is None:
+                return None
+            store, pin = initial["store"], initial["session"]
+        else:
+            from llmcore.exceptions import LLMCoreError
+            from llmcore.sessions import SessionInputPin
+
+            from wairu.sessions.coding_archive import storage_binding
+
+            try:
+                store = storage_binding(self._llmcore)
+            except ValueError:
+                return None
+            try:
+                session = await self._llmcore.get_session(self._session_id)
+            except LLMCoreError as exc:
+                raise UnsettledTurn("history_unavailable", "The prior saved tool request disappeared") from exc
+            if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
+                raise UnsettledTurn("history_changed", "The saved session changed before sending tool feedback")
+            pin = asdict(SessionInputPin.from_session(self._session_id, session))
+        return {"key": uuid.uuid4().hex, "session": pin, "store": store, "runtime": runtime}
 
     async def _initial_provider_input(self, receipts):
         recorded = receipts.initial_input
@@ -2803,6 +2916,7 @@ class ToolDispatcher:
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
+        completion_key: str | None = None,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -2850,6 +2964,7 @@ class ToolDispatcher:
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
+                **({"completion_key": completion_key} if completion_key is not None else {}),
             )
 
         if single_attempt or required_tool_result_ids or any(
@@ -2881,6 +2996,7 @@ class ToolDispatcher:
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
+        completion_key: str | None = None,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -2939,6 +3055,8 @@ class ToolDispatcher:
             kwargs["context_recovery"] = context_recovery
         if session_input_pin is not None:
             kwargs["session_input_pin"] = session_input_pin
+        if completion_key is not None:
+            kwargs["completion_key"] = completion_key
         if (tools or extra_messages) and self._retains_tool_requests():
             kwargs["retain_tool_requests"] = True
 
@@ -2978,12 +3096,7 @@ class ToolDispatcher:
             return text
         # Required feedback uses the buffered route so local refusals can advance
         # through the pool before a serving adapter is chosen.
-        if (
-            self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported
-            and not kwargs.get("required_tool_result_ids") and "history_handoff" not in kwargs
-            and "request_guidance" not in kwargs
-            and "context_recovery" not in kwargs
-        ):
+        if self._can_stream_chat(kwargs):
             chat = self._llmcore.chat
             try:
                 response = await chat(stream=True, **kwargs, **self._provider_trace_options(chat))
@@ -3003,6 +3116,15 @@ class ToolDispatcher:
                 await self._record_usage_from_context_info()
                 return response
         return await self._chat_nonstreaming(kwargs)
+
+    def _can_stream_chat(self, options: dict[str, Any]) -> bool:
+        return (
+            self._on_token is not None and options["tools"] is None and not self._stream_unsupported
+            and not options.get("required_tool_result_ids")
+            and not any(key in options for key in (
+                "history_handoff", "request_guidance", "context_recovery", "completion_key",
+            ))
+        )
 
     async def _chat_nonstreaming(self, kwargs: dict[str, Any]) -> Any:
         """Non-streaming chat, preferring llmcore's usage-returning API (F12).
@@ -3058,7 +3180,7 @@ class ToolDispatcher:
     def _provider_trace_options(self, method):
         return self._recorder.provider_options(method) if self._recorder else {}
 
-    def _record_usage(self, usage: Any) -> None:
+    def _record_usage(self, usage: Any, *, trace_usage: bool = True) -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).
 
         Duck-typed (``prompt_tokens`` / ``completion_tokens`` / ``provider``
@@ -3074,7 +3196,7 @@ class ToolDispatcher:
         }
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
-        if self._recorder is not None:
+        if self._recorder is not None and trace_usage:
             self._recorder.usage(prompt, completion)
         if prompt is None and completion is None:
             self._usage_tally.record_unmetered()

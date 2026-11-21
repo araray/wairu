@@ -265,13 +265,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     tool_dispatch.execute_tool = tracked
     load_race = workspace / "initial-load-race"
-    if load_race.exists() or crash in {
-        "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "initial-response-saved",
-    }:
+    feedback_race = workspace / "feedback-load-race"
+    saved_step = int(crash.split("/")[1]) if crash and crash.startswith("response-saved/") else None
+    if load_race.exists() or feedback_race.exists() or crash in {
+        "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
+    } or saved_step is not None:
         add = CodingReceipts.add
 
         async def checkpoint(self, kind, *args, **kwargs):
-            if crash == "initial-response-saved" and kind == "attempt.settled" and kwargs["step"] == 0:
+            if saved_step is not None and kind == "attempt.settled" and kwargs["step"] == saved_step:
                 reached.set()
                 await asyncio.Event().wait()
             if kind == "tool.result" and "shell_completion" in kwargs:
@@ -287,6 +289,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 session_id = f"headless-{self.id}"
                 (workspace / "sessions" / f"{session_id}.json").write_text(ChatSession(id=session_id).model_dump_json())
                 load_race.unlink()
+            if feedback_race.exists() and kind == "attempt.started" and kwargs.get("owner_retry_sequence"):
+                session_file = workspace / "sessions" / f"headless-{self.id}.json"
+                stored = json.loads(session_file.read_text())
+                stored["metadata"]["out_of_band"] = True
+                session_file.write_text(json.dumps(stored))
+                feedback_race.unlink()
             if kind == crash:
                 reached.set()
                 await asyncio.Event().wait()
@@ -793,14 +801,14 @@ def test_changed_authority_and_modified_history_stop_before_pending_verifier(wor
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file"]
 
 
-@pytest.mark.parametrize("case", ["unchanged", "saved-response", "empty-session", "load-race"])
+@pytest.mark.parametrize("case", ["unchanged", "empty-session", "load-race"])
 def test_owner_can_retry_only_the_original_initial_model_input(workspace, case):
     from llmcore.api import LLMCore
     from llmcore.models import ChatSession
 
     if not hasattr(LLMCore, "get_session_input_pin"):
         pytest.skip("requires llmcore session input pins")
-    turn = interrupted(workspace, "initial-response-saved" if case == "saved-response" else "model")
+    turn = interrupted(workspace, "model")
     assert turn.provider_retry_eligible and turn.inflight == 0 and not turn.steps
     assert turn.initial_input["session"] == {"session_id": f"headless-{turn.id}", "digest": None}
     assert turn.initial_input["send_system"] is True
@@ -828,12 +836,7 @@ def test_owner_can_retry_only_the_original_initial_model_input(workspace, case):
         assert not (workspace / "handlers").exists()
         turn.load()
         assert turn.status()["provider_retry"] == {**receipt, "pending": True}
-        assert turn.initial_input_refusals == (1 if case == "load-race" else 0)
-        if case == "saved-response":
-            saved = ChatSession.model_validate_json(session_path.read_text()).messages
-            assert [message.role for message in saved] == ["system", "user", "assistant"]
-            assert saved[-1].tool_calls[0]["function"]["name"] == "read_file_lines"
-            return
+        assert turn.input_refusals.get(0, 0) == (1 if case == "load-race" else 0)
         session_path.unlink()
 
     code, settled, _ = run_host(workspace, resume)
@@ -845,3 +848,109 @@ def test_owner_can_retry_only_the_original_initial_model_input(workspace, case):
     assert len([message for message in saved if message.role == "user" and message.content == PROMPT]) == 1
     turn.load()
     assert turn.closed == settled and turn.pending_provider_retry is None
+
+
+@pytest.mark.parametrize(("step", "authorized"), [(0, False), (1, True), (3, False)])
+def test_recover_a_saved_model_reply_without_resending_or_repeating_tools(workspace, step, authorized):
+    from llmcore.api import LLMCore
+    from llmcore.models import ChatSession
+
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    if not hasattr(LLMCore, "get_saved_chat_completion"):
+        pytest.skip("requires llmcore saved completions")
+    turn = interrupted(workspace, f"response-saved/{step}")
+    assert turn.inflight == step and step not in turn.steps
+    assert len((workspace / "requests").read_text().splitlines()) == step + 1
+    session_file = workspace / "sessions" / f"headless-{turn.id}.json"
+    assistant_id = ChatSession.model_validate_json(session_file.read_text()).messages[-1].id
+    if authorized:
+        assert run_host(workspace, ["turn", "retry-provider", turn.id, "--at", str(turn.tail)])[0] == 0
+
+    resume = ["--resume-turn", turn.id]
+    if step == 0:
+        # Lose the successor immediately after it commits the adopted reply.
+        run_host(workspace, [*resume, "--trace-file", "after-adoption.jsonl"], crash="attempt.reconciled")
+        assert not (workspace / "handlers").exists()
+        turn.load()
+        assert turn.steps[0]["request_id"] == assistant_id
+    code, settled, stderr = run_host(workspace, [*resume, "--trace-file", "resume.jsonl"])
+    assert code == 0 and settled["response"] == "Verified the edit.", (settled, stderr)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    saved = ChatSession.model_validate_json(session_file.read_text()).messages
+    assert sum(message.role == "user" and message.content == PROMPT for message in saved) == 1
+    assert sum(message.id == assistant_id for message in saved) == 1
+    turn.load()
+    [receipt] = turn.status()["reconciled_model_steps"]
+    assert receipt["step"] == step and turn.steps[step]["assistant_id"] == assistant_id
+    assert turn.closed == settled and turn.pending_provider_retry is None
+    assert run_host(workspace, resume)[:2] == (0, settled)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    if step:
+        trace = workspace / "resume.jsonl"
+        assert inspect_trace(trace)["counts"]["attempt.reconciled"] == 1
+        export = export_shareable_trace(trace, workspace / "share.jsonl")
+        [adopted] = [event for event in export["events"] if event["kind"] == "attempt.reconciled"]
+        assert set(adopted) == {"kind", "sequence"}
+
+
+@pytest.mark.parametrize("change", ["unmarked", "edited", "advanced"])
+def test_different_saved_history_never_releases_model_tools(workspace, change):
+    from llmcore.api import LLMCore
+    from llmcore.models import ChatSession, Role
+
+    if not hasattr(LLMCore, "get_saved_chat_completion"):
+        pytest.skip("requires llmcore saved completions")
+    turn = interrupted(workspace, "response-saved/0")
+    session_file = workspace / "sessions" / f"headless-{turn.id}.json"
+    session = ChatSession.model_validate_json(session_file.read_text())
+    if change == "unmarked":
+        session.messages[-1].metadata.pop("llmcore_saved_completion")
+    elif change == "edited":
+        session.messages[-1].tool_calls[0]["function"]["arguments"] = '{"path":"different.py"}'
+    else:
+        session.add_message("A different turn", Role.USER)
+    session_file.write_text(session.model_dump_json())
+    resume = ["--resume-turn", turn.id]
+    code, payload, _ = run_host(workspace, resume)
+    assert code == 1 and payload["state"] == "history_changed"
+    turn.load()
+    assert run_host(workspace, ["turn", "retry-provider", turn.id, "--at", str(turn.tail)])[0] == 0
+    code, payload, _ = run_host(workspace, resume)
+    assert code == 1 and payload["state"] == "history_changed"
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
+    assert not (workspace / "handlers").exists()
+    turn.load()
+    assert not turn.steps and turn.closed is None
+
+
+def test_authorized_feedback_resend_fences_a_concurrent_session_change(workspace):
+    from llmcore.api import LLMCore
+
+    if not hasattr(LLMCore, "get_saved_chat_completion"):
+        pytest.skip("requires llmcore saved completions")
+    turn = interrupted(workspace, "provider-feedback")
+    assert turn.inflight == 2 and turn.provider_retry_eligible
+    assert run_host(workspace, ["turn", "retry-provider", turn.id, "--at", str(turn.tail)])[0] == 0
+    session_file = workspace / "sessions" / f"headless-{turn.id}.json"
+    original = session_file.read_bytes()
+    (workspace / "feedback-load-race").touch()
+    resume = ["--resume-turn", turn.id]
+    code, stopped, _ = run_host(workspace, resume)
+    assert code == 1 and stopped["state"] == "history_changed"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    assert not (workspace / "checks").exists()
+    turn.load()
+    assert turn.input_refusals == {2: 1} and turn.pending_provider_retry
+    code, stopped, _ = run_host(workspace, resume)
+    assert code == 1 and stopped["state"] == "history_changed"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    session_file.write_bytes(original)
+    code, settled, _ = run_host(workspace, resume)
+    assert code == 0 and settled["response"] == "Verified the edit."
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text() == "file checked\n"

@@ -293,7 +293,7 @@ def print_command(
                             "contract_changed",
                             "Resume with the original configuration, route and approval policy",
                         )
-                    receipts.check_pending()
+                    receipts.check_pending(allow_saved_completion=True)
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:

@@ -748,7 +748,7 @@ class REPLSession:
             root, chain = await asyncio.to_thread(instruction_scope, Path.cwd())
             if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
                 raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
-        receipts.check_pending()
+        receipts.check_pending(allow_saved_completion=True)
         with dispatcher.capture(recorder) if recorder else nullcontext():
             turn = await dispatcher.run_turn(
                 opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
