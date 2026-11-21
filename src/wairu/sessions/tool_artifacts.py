@@ -14,6 +14,8 @@ from uuid import UUID, uuid4
 STREAM_LIMIT = 64 * 1024 * 1024
 TURN_LIMIT = 128 * 1024 * 1024
 RANGE_LIMIT = 16 * 1024
+MODEL_RANGE_LIMIT = 4 * 1024
+MODEL_SPILL_MINIMUM = 4 * 1024
 RETENTION_SECONDS = 24 * 60 * 60
 _PREVIEW_BYTES = 256
 
@@ -118,8 +120,9 @@ class _SpillStream:
 class ShellOutputSpill:
     """One command's two sinks. The recorded turn lease serializes publishers."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, minimum: int | None = None) -> None:
         self.directory = directory
+        self.minimum = minimum
         self.streams = {1: _SpillStream(), 2: _SpillStream()}
         self.remaining = 0
 
@@ -158,7 +161,9 @@ class ShellOutputSpill:
         return {
             name: self.streams[descriptor].publish(self.directory, int(time.time()) + RETENTION_SECONDS)
             for descriptor, name in ((1, "stdout"), (2, "stderr"))
-            if truncated[descriptor - 1]
+            if truncated[descriptor - 1] or (
+                self.minimum is not None and self.streams[descriptor].observed >= self.minimum
+            )
         }
 
     def __exit__(self, *_exc) -> None:

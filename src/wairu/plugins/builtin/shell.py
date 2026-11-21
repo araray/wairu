@@ -92,8 +92,10 @@ class _CommandCapture(asyncio.SubprocessProtocol):
             "stderr": "\n".join(filter(None, (stderr, timeout_diagnostic))),
             "timed_out": bool(timeout_diagnostic),
         }
-        if self.sink is not None and (self.stdout.truncated or self.stderr.truncated):
-            result["output_artifacts"] = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
+        if self.sink is not None:
+            outputs = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
+            if outputs:
+                result["output_artifacts"] = outputs
         return result
 
     def connection_lost(self, exc: Exception | None) -> None:

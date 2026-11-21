@@ -54,7 +54,9 @@ if TYPE_CHECKING:
 
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
+    OUTPUT_READER_TOOL,
     CodingReceipts,
+    RecordedOutputReader,
     UnsettledTurn,
     local_edit,
     reconcile_edit,
@@ -82,7 +84,7 @@ from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
-from wairu.sessions.tool_artifacts import ShellOutputSpill, read_artifact
+from wairu.sessions.tool_artifacts import MODEL_SPILL_MINIMUM, ShellOutputSpill, read_artifact
 from wairu.sessions.usage import UsageTally
 
 try:
@@ -340,6 +342,16 @@ def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
     return sorted(
         [(td.name, td.parameters, str(td.risk_level), td.requires_approval) for td in definitions],
         key=lambda item: item[0],
+    )
+
+
+def _is_builtin_shell(tool) -> bool:
+    from wairu.plugins.builtin.shell import ShellPlugin
+
+    handler = getattr(tool, "handler", None)
+    return (
+        type(getattr(handler, "__self__", None)) is ShellPlugin
+        and getattr(handler, "__func__", None) is ShellPlugin.run_command
     )
 
 
@@ -1287,6 +1299,25 @@ class ToolDispatcher:
                 return td, source
         return None, None
 
+    def _output_reader(self, receipts: CodingReceipts | None, entries: list) -> RecordedOutputReader | None:
+        if not receipts or not receipts.output_reader_enabled or not self._retains_tool_requests():
+            return None
+        if any(tool.name == OUTPUT_READER_TOOL for tool, _ in entries):
+            return None
+        shell, source = self._resolve_tool("run_command", entries)
+        if source is not None or not _is_builtin_shell(shell):
+            return None
+        session = self._session_id
+
+        def allowed() -> bool:
+            return (
+                self._session_id == session
+                and self._is_tool_allowed("run_command") and self._is_tool_allowed(OUTPUT_READER_TOOL)
+                and next((tool for tool in self._tools if tool.name == "run_command"), None) is shell
+            )
+
+        return RecordedOutputReader(receipts, allowed) if allowed() else None
+
     async def run_turn(
         self,
         message: str,
@@ -1344,6 +1375,9 @@ class ToolDispatcher:
         # blocking here would freeze the REPL and every other task sharing
         # the loop (fly/daemon heartbeats, monitors) for the whole connect.
         tool_entries = await asyncio.to_thread(self._aggregate_tools)
+        output_reader = self._output_reader(receipts, tool_entries)
+        if output_reader:
+            tool_entries.append((output_reader.definition(), None))
         # F7: hide tools the active persona disallows from the advertised list
         # (the model never sees them).  The FULL entry list is still passed to
         # the execution round so a disallowed tool called anyway resolves to a
@@ -1503,7 +1537,12 @@ class ToolDispatcher:
                         **({"single_attempt": True} if steered else {}),
                     }
                     if receipts:
-                        response = await self._chat_recorded(receipts, _round, request_text, system_prompt, chat_options)
+                        response = await self._chat_recorded(
+                            receipts, _round, request_text, system_prompt, chat_options,
+                            output_reader=bool(output_reader and output_reader.allowed() and any(
+                                tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
+                            )),
+                        )
                     else:
                         response = await self._chat(request_text, system_prompt, **chat_options)
                 except Exception as exc:
@@ -1632,10 +1671,15 @@ class ToolDispatcher:
             if self.coding_loop and _round + 1 < max_tool_rounds:
                 llmcore_tools = [
                     tool for tool in llmcore_tools or [] if self._is_tool_allowed(tool.name)
+                    and (tool.name != OUTPUT_READER_TOOL or output_reader is None or output_reader.allowed())
                 ] or None
             else:
                 llmcore_tools = None
-            feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
+            feedback_messages = self._build_tool_feedback_messages(
+                tool_calls, round_results, output_reader=bool(output_reader and any(
+                    tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
+                )),
+            )
             if observe_reads and request_id and feedback_messages and not cached:
                 pending_reads = await asyncio.to_thread(
                     prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
@@ -1667,13 +1711,16 @@ class ToolDispatcher:
 
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
+        *, output_reader: bool,
     ) -> Any:
         """Retry a proved no-send step once with a durable, smaller projection."""
         projection = receipts.compact_feedback.get(step)
         refusal = None
         while True:
             if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
-                projection = await asyncio.to_thread(self._compact_shell_feedback, receipts, step, options)
+                projection = await asyncio.to_thread(
+                    self._compact_shell_feedback, receipts, step, options, output_reader=output_reader,
+                )
                 if projection:
                     await receipts.add("feedback.compacted", str(step), step=step, feedback=projection)
             if projection:
@@ -1699,6 +1746,7 @@ class ToolDispatcher:
 
     def _compact_shell_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
+        *, output_reader: bool,
     ) -> dict[str, str]:
         projected = {}
         for message in options["extra_messages"][1:]:
@@ -1713,9 +1761,10 @@ class ToolDispatcher:
                     read_artifact(receipts.output_directory, record, 0, 1)
                 except (OSError, ValueError):
                     continue
+                continuation = "Use read_tool_output with" if output_reader else "Owner can read"
                 command[name] = (
                     f"{record['head']}\n…\n{record['tail']}\n"
-                    f"[Owner can read artifact {record['artifact_id']}. "
+                    f"[{continuation} artifact {record['artifact_id']}. "
                     f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
                 )
             compact = format_tool_result_content({**saved, "result": command})
@@ -1933,7 +1982,14 @@ class ToolDispatcher:
             # F3: the pre_tool hook may veto this execution (its own
             # failures are non-fatal; only a deliberate non-zero exit
             # blocks — see wairu.sessions.hooks).
-            if receipts:
+            handler_owner = getattr(getattr(tool_def, "handler", None), "__self__", None)
+            has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+            # A scoped read can restart before its result receipt if no external hook ran.
+            pure_output_read = (
+                tool_source is None and type(handler_owner) is RecordedOutputReader
+                and handler_owner.turn is receipts and not has_tool_hooks
+            )
+            if receipts and not pure_output_read:
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = None
@@ -1941,9 +1997,7 @@ class ToolDispatcher:
                     tool_source is None
                     and expected_post
                     and local_edit(tool_def)
-                    and not (
-                        self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
-                    )
+                    and not has_tool_hooks
                 ):
                     proof = {
                         "path": execution_arguments["path"],
@@ -2041,14 +2095,12 @@ class ToolDispatcher:
     async def _execute_recorded_shell(
         self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,
     ) -> dict[str, Any]:
-        from wairu.plugins.builtin.shell import ShellPlugin, shell_output_sink
+        from wairu.plugins.builtin.shell import shell_output_sink
 
-        handler = tool.handler
-        if type(getattr(handler, "__self__", None)) is not ShellPlugin or (
-            getattr(handler, "__func__", None) is not ShellPlugin.run_command
-        ):
+        if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
-        with ShellOutputSpill(receipts.output_directory) as spill:
+        minimum = MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None
+        with ShellOutputSpill(receipts.output_directory, minimum=minimum) as spill:
             token = shell_output_sink.set(spill)
             try:
                 result = await execute_tool(tool, arguments, retry_policy=retry_policy)
@@ -2362,6 +2414,7 @@ class ToolDispatcher:
         self,
         tool_calls: list[dict[str, Any]],
         round_results: list[dict[str, Any]],
+        *, output_reader: bool = False,
     ) -> Optional[list[Any]]:
         """Build the native tool-role feedback turn, or ``None`` (R-2).
 
@@ -2395,10 +2448,18 @@ class ToolDispatcher:
                 Message(role=Role.ASSISTANT, content="", tool_calls=calls_payload)
             ]
             for tr in round_results:
+                content = format_tool_result_content(tr)
+                if output_reader:
+                    for name, record in tr.get("output_artifacts", {}).items():
+                        if artifact_id := record.get("artifact_id"):
+                            content += (
+                                f"\n[Use read_tool_output with artifact {artifact_id} for {name}. "
+                                f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
+                            )
                 messages.append(
                     Message(
                         role=Role.TOOL,
-                        content=format_tool_result_content(tr),
+                        content=content,
                         tool_call_id=str(tr.get("call_id", "")),
                     )
                 )

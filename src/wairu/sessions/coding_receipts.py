@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator
+from base64 import b64encode
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
+from wairu.plugins.base import ToolDefinition
 from wairu.plugins.text_edits import file_revision
 from wairu.sessions.journal import (
     JournalConflict,
@@ -18,10 +20,12 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import mutation_target_path
-from wairu.sessions.tool_artifacts import artifact_directory, read_artifact
+from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 
 CODING_RECEIPT_VERSION = 2
 INTERACTIVE_RECEIPT_VERSION = 3
+OUTPUT_READER_VERSION = 1
+OUTPUT_READER_TOOL = "read_tool_output"
 
 
 class UnsettledTurn(ValueError):
@@ -180,6 +184,8 @@ class CodingReceipts(JournalWriter):
         if kind == "turn.opened":
             if body.get("version") not in (1, CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION):
                 raise ValueError("Unsupported coding turn receipt version")
+            if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
+                raise ValueError("Unsupported recorded tool output reader")
             self.opened = body
         elif kind == "attempt.started":
             self.inflight = body["step"]
@@ -287,7 +293,7 @@ class CodingReceipts(JournalWriter):
 
         await self.add(
             "turn.opened", "", version=INTERACTIVE_RECEIPT_VERSION, parent_session=self.parent,
-            before_insert=require_idle, **body,
+            output_reader=OUTPUT_READER_VERSION, before_insert=require_idle, **body,
         )
 
     @property
@@ -397,6 +403,10 @@ class CodingReceipts(JournalWriter):
     def output_directory(self) -> Path:
         return artifact_directory(self.journal.path, self.id)
 
+    @property
+    def output_reader_enabled(self) -> bool:
+        return self.step_scoped and self.opened.get("output_reader") == OUTPUT_READER_VERSION
+
     def output_records(self) -> Iterator[dict[str, Any]]:
         for event in self.results.values():
             result = event["result"]
@@ -452,6 +462,58 @@ class CodingReceipts(JournalWriter):
 def public_output_record(record: dict[str, Any]) -> dict[str, Any]:
     """Expose locations and byte counts in status without command output text."""
     return {k: v for k, v in record.items() if k not in {"head", "tail"}}
+
+
+class RecordedOutputReader:
+    """A read-only native tool bound to one live dispatcher and its turn receipts."""
+
+    def __init__(self, turn: CodingReceipts, allowed: Callable[[], bool]) -> None:
+        self.turn = turn
+        self.allowed = allowed
+
+    def definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=OUTPUT_READER_TOOL,
+            description="Read verified bytes from a settled shell output artifact in the current turn.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "artifact_id": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
+                },
+                "required": ["artifact_id"],
+                "additionalProperties": False,
+            },
+            handler=self.read,
+            idempotent=True,
+        )
+
+    async def read(self, artifact_id: str, offset: int = 0, limit: int = 1024) -> dict[str, Any]:
+        if not self.allowed():
+            raise ValueError("Shell output access was withdrawn")
+        if type(offset) is not int or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
+            raise ValueError("Invalid tool output page size or offset")
+        try:
+            record, data = await asyncio.to_thread(self.turn.read_output, artifact_id, offset, limit)
+        except OSError:
+            raise ValueError("Stored tool output is unavailable") from None
+        if not self.allowed():
+            raise ValueError("Shell output access was withdrawn")
+        try:
+            content = data.decode()
+            encoding = "utf-8"
+        except UnicodeDecodeError:
+            content = b64encode(data).decode("ascii")
+            encoding = "base64"
+        end = offset + len(data)
+        return {
+            "artifact_id": artifact_id, "stream": record["stream"], "start": offset, "end": end,
+            "encoding": encoding, "data": content,
+            "next_offset": end if end < record["retained_bytes"] else None,
+            "retained_bytes": record["retained_bytes"], "observed_bytes": record["observed_bytes"],
+            **({"gap": record["gap"]} if "gap" in record else {}),
+        }
 
 
 def decide_interactive_approval(journal, workspace, turn_id, parent, request_id, cursor, approved):

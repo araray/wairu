@@ -180,6 +180,13 @@ capture caps are 64 MiB per stream and 128 MiB per turn. The receipt reports
 the number of observed and retained bytes and any storage or quota gap.
 Artifact reads expire after 24 hours.
 
+New recorded turns can also advertise `read_tool_output` to the model when its
+current persona allows both that reader and `run_command`. The reader accepts
+an artifact ID and a byte range of up to 4 KiB. It uses the current turn and
+returns a continuation offset plus UTF-8 text or base64 for a binary range.
+New recordings retain streams of at least 4 KiB even when they fit the shell's
+display cap, so a smaller model window can still use a compact result.
+
 If preflight proves the entire model request stopped before dispatch, Wairu
 can retry once with a smaller result from that receipt. It preserves the exit
 status and uses the stream's opening and closing excerpts and artifact ID.

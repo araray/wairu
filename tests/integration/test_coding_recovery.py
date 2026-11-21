@@ -5,6 +5,7 @@ import inspect
 import json
 import multiprocessing
 import os
+import re
 import shlex
 import sys
 from base64 import b64decode
@@ -56,10 +57,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     reject_compact = (workspace / "reject-compact").exists()
+    reader_config = workspace / "reader-case"
+    reader_case = reader_config.read_text() if reader_config.exists() else ""
+    foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
+    dispatcher = None
+
+    if reader_case == "revoke":
+        init = tool_dispatch.ToolDispatcher.__init__
+
+        def remember_dispatcher(self, *args, **kwargs):
+            nonlocal dispatcher
+            init(self, *args, **kwargs)
+            dispatcher = self
+
+        tool_dispatch.ToolDispatcher.__init__ = remember_dispatcher
 
     async def context_window(self, adapter, model):
         actions = workspace / "handlers"
-        if spill_fixture and actions.exists() and "run_command" in actions.read_text():
+        if (spill_fixture or reader_case == "compact") and actions.exists() and "run_command" in actions.read_text():
             return 512 if reject_compact else 4096
         if (workspace / "feedback-small").exists() and actions.exists() and "patch_file" in actions.read_text():
             return 512
@@ -111,7 +126,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert "post_image_observed" in last.content or '"replaced": 1' in last.content
                 assert names == ["read_file_lines", "patch_file"]
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
-            else:
+            elif names[-1] == "run_command":
                 assert names == ["read_file_lines", "patch_file", "run_command"]
                 expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
                 assert [m.tool_call_id for m in feedback] == expected_ids
@@ -119,7 +134,31 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if spill_fixture:
                     assert len(last.content) < 1000 and "tail\n" in last.content
                     assert "Retained 60018 of 60018 bytes" in last.content
-                return {"message": {"role": "assistant", "content": "Verified the edit."}}
+                if not reader_case:
+                    return {"message": {"role": "assistant", "content": "Verified the edit."}}
+                name = "read_tool_output"
+                schema = next(t.parameters for t in tools if t.name == name)
+                assert set(schema["properties"]) == {"artifact_id", "offset", "limit"}
+                assert schema["properties"]["limit"]["maximum"] == 4096 and not schema["additionalProperties"]
+                artifact_id = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", last.content)[1]
+                if reader_case == "compact":
+                    assert len(last.content) < 1000 and "tail\n" in last.content
+                    assert "MID" not in last.content
+                if reader_case == "revoke":
+                    dispatcher.set_tool_allowlist({"read_file_lines", "patch_file", "read_tool_output"})
+                args = {"artifact_id": foreign_id or artifact_id, "offset": 6013, "limit": 4}
+            else:
+                assert reader_case and names[-1] == "read_tool_output"
+                if reader_case == "revoke":
+                    assert "access was withdrawn" in last.content
+                elif reader_case == "foreign":
+                    assert "not linked to a settled result in this turn" in last.content
+                else:
+                    page = json.loads(last.content)
+                    assert page["stream"] == "stdout" and page["encoding"] == "base64"
+                    assert (page["start"], page["end"], page["next_offset"]) == (6013, 6017, 6017)
+                    assert b64decode(page["data"]) == b"\xffMID"
+                return {"message": {"role": "assistant", "content": "Inspected shell output."}}
         assert name in {tool.name for tool in tools}
         return {
             "message": {
@@ -294,6 +333,49 @@ def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code and outcome["state"] == "outcome_unknown"
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("case", ["full", "compact", "revoke", "foreign", "restart"])
+def test_model_reads_only_settled_shell_output_with_current_turn_authority(workspace, case):
+    from llmcore.api import LLMCore
+
+    if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required feedback preflight")
+    script = workspace / "verify.py"
+    script.write_text(script.read_text() + (
+        'import sys\nsys.stdout.flush()\n'
+        'sys.stdout.buffer.write(b"x " * 3000 + b"\\xffMID" + b"x " * 3000 + b"tail\\n")\n'
+    ))
+    opening = ["--record-turn", "-p", PROMPT]
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    if case == "foreign":
+        code, previous, _ = run_host(workspace, opening)
+        assert code == 0
+        original = CodingReceipts(journal, str(workspace), previous["turn_id"])
+        original.load()
+        (other,) = original.output_records()
+        (workspace / "foreign-id").write_text(other["artifact_id"])
+        (workspace / "answer.py").write_text("value = 1\n")
+        for name in ("checks", "handlers", "requests"):
+            (workspace / name).unlink()
+    (workspace / "reader-case").write_text(case)
+    if case == "restart":
+        open_turn = interrupted(workspace, "read_tool_output")
+        key = open_turn.call_key(3, "read_tool_output")
+        assert key not in open_turn.effects and key not in open_turn.results
+        opening = ["--resume-turn", open_turn.id]
+    code, completed, _ = run_host(workspace, opening)
+    assert code == 0 and completed["response"] == "Inspected shell output."
+    turn = CodingReceipts(journal, str(workspace), completed["turn_id"])
+    turn.load()
+    close = turn.results[turn.call_key(3, "read_tool_output")]["result"]
+    assert close["success"] == (case not in {"revoke", "foreign"})
+    assert turn.rejections == ({3: 1} if case == "compact" else {})
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+    assert (workspace / "checks").read_text() == "file checked\n"
+    report = turn.results[turn.call_key(2, "run_command")]["result"]
+    assert "truncated" not in report["result"]["stdout"]
+    assert report["output_artifacts"]["stdout"]["retained_bytes"] == 12022
 
 
 @pytest.mark.parametrize("cut", [None, "attempt.not_sent", "feedback.compacted", "reject"])
