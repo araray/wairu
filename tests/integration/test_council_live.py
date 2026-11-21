@@ -194,3 +194,26 @@ def test_pause_accepts_the_observed_unknown_retry_as_part_of_continuation(worksp
     assert sealed == invoke(resume)
     assert sent(workspace).count("one") == 2
     assert sealed["seats"][0]["attempt"] == 2
+
+
+def test_closing_a_revised_paused_round_keeps_prior_recommendation_in_history(workspace, monkeypatch):
+    first = invoke(open_args())
+    identifier = first["council_id"]
+    assert first["recommendation"] == "A"
+    seal = str(first["boundary"]["seal_seq"])
+    redirect = [
+        "council", "review", identifier, "redirect", "--seal", seal, "--revision", "1",
+        "--question", "Defer?", "--reason", "New check",
+    ]
+    with stopped_command(workspace, redirect, "owner.decided"):
+        pause = invoke([
+            "council", "pause", identifier, "--round", "2", "--revision", "2", "--seal", seal,
+        ])
+    monkeypatch.setattr(print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0])
+    end = ["council", "review", identifier, "end", "--pause-seq", str(pause["pause_seq"])]
+    trace = workspace / "close.jsonl"
+    memo = invoke([*end, "--trace-file", str(trace)])
+    assert memo == invoke(end) and memo["rounds"][0] == first["rounds"][0]
+    assert memo["question"] == "Defer?" and memo["brief_revision"] == 2
+    assert memo["status"] == "ended" and memo["recommendation"] is None and len(sent(workspace)) == 2
+    assert inspect_trace(trace)["counts"]["council.closed"] == 1

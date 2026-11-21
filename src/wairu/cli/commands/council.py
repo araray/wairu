@@ -471,6 +471,11 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
             if control:
                 if replay := await saved.resolve_pause(writer, control):
                     if replay.get("ended_by_pause") == control and saved.events[-1]["kind"] != "council.closed":
+                        if budget := saved.opened.get("budget_id"):
+                            from wairu.sessions.spending import BudgetLedger
+
+                            ledger = BudgetLedger(writer.journal, writer.workspace)
+                            replay["budget"] = await asyncio.to_thread(ledger.status, budget)
                         return await _close_council(writer, replay, trace_file)
                     return replay
                 accepted = next(

@@ -212,6 +212,16 @@ class CouncilReview:
             }
         return {"round": 1, "brief_revision": 1, "seal_seq": 0, "resume_seq": resume}
 
+    def active_question(self) -> str:
+        if redirect := self.live_redirect:
+            return redirect["body"]["request"]["question"]
+        if self.seals:
+            for event in self.pending_events():
+                if event["kind"] == "owner.decided" and event["body"]["action"] == "redirect":
+                    return event["body"]["question"]
+            return self.seals[-1]["body"]["decision"]["question"]
+        return self.opened["question"]
+
     def pause_receipt(self, event) -> dict:
         return {"council_id": self.council_id, "pause_seq": event["seq"], **event["body"]}
 
@@ -251,32 +261,25 @@ class CouncilReview:
         pending = self.unconfirmed()
         boundary = self.active_boundary()
         if action == "end":
-            report = self.report(self.seals, awaiting=False) if self.seals else {
-                "council_id": self.council_id, "status": "ended", "rounds": [],
-                "seats": [], "question": self.opened["question"], "recommendation": None,
-            }
-            report.update(
-                ended_by_pause=request,
-                interrupted_round={
+            return {
+                "council_id": self.council_id, "status": "ended",
+                "rounds": [event["body"]["decision"] for event in self.seals],
+                "seats": [], "question": self.active_question(), "options": self.opened["options"],
+                "brief_revision": boundary["brief_revision"], "recommendation": None,
+                **({"voter_roles": self.opened["voter_roles"]} if "voter_roles" in self.opened else {}),
+                "ended_by_pause": request,
+                "interrupted_round": {
                     **boundary, "unconfirmed": pending, "through_seq": writer.tail,
                     **self.paused_slots(),
                 },
-            )
-            return report
+            }
         retry = request.get("retry_unknown_at")
         if pending and retry is None:
             raise ValueError("A council request is unconfirmed. Use --retry-unknown-at with the current journal cursor.")
         if retry is not None and (retry != writer.tail or not pending):
             raise ValueError("Stale retry cursor or no unconfirmed requests")
         if action == "redirect":
-            prior = self.live_redirect or next(
-                (event for event in self.pending_events() if event["kind"] == "owner.decided"),
-                None,
-            )
-            active_question = prior["body"].get("request", prior["body"]).get("question") if prior else None
-            if active_question is None:
-                active_question = self.seals[-1]["body"]["decision"]["question"] if self.seals else self.opened["question"]
-            if request["question"] == active_question:
+            if request["question"] == self.active_question():
                 raise ValueError("A redirect must change the question")
             boundary["brief_revision"] += 1
         body = {**boundary, "request": request, "requests": pending}
