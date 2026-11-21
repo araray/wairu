@@ -38,6 +38,21 @@ from wairu.sessions.tool_dispatch import ToolDispatcher
 _MARKER_RE = re.compile(r"^\[(\d+) older turns elided\]$")
 
 
+async def test_recorded_watermark_requires_native_context_preparation(tmp_path):
+    from wairu.sessions.automatic_compaction import compaction_policy
+    from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+    from wairu.sessions.journal import SessionJournal
+
+    turn = CodingReceipts(SessionJournal(tmp_path), str(tmp_path), parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner", compaction=compaction_policy({"auto": "literal"}))
+    dispatcher = ToolDispatcher(object(), "owner", context_window=ContextWindowPolicy())
+
+    with pytest.raises(UnsettledTurn, match="requires native session preparation"):
+        await dispatcher.run_turn("Check.", "", receipts=turn)
+
+    assert turn.context_pressure is None and turn.active_handoff is None
+
+
 def _role_value(role: Any) -> str:
     """Normalise a Message.role (enum or str) to its string value."""
     return str(getattr(role, "value", role))
