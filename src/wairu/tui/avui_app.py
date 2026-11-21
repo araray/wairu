@@ -156,7 +156,10 @@ class WairuAvui:
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
-        elif command.split()[:2] in (["/swarm", "steer"], ["/swarm", "revoke-peers"]):
+        elif command.split()[:2] in (
+            ["/swarm", "steer"], ["/swarm", "revoke-peers"],
+            ["/swarm", "address"], ["/swarm", "steer-worker"],
+        ):
             tokens = command.split(maxsplit=3)
             swarm = getattr(self.session, "_swarm", None)
             try:
@@ -166,6 +169,15 @@ class WairuAvui:
                     if len(tokens) != 3 or not tokens[2].isascii() or not tokens[2].isdecimal():
                         raise ValueError("Usage: /swarm revoke-peers GENERATION")
                     request = swarm.revoke_active_peers(int(tokens[2]))
+                elif tokens[1] == "address":
+                    if len(tokens) != 3:
+                        raise ValueError("Usage: /swarm address WORKER")
+                    request = swarm.worker_address(tokens[2])
+                elif tokens[1] == "steer-worker":
+                    from wairu.sessions.swarm_addresses import worker_message_args
+
+                    payload = command.split(maxsplit=2)
+                    request = swarm.steer_worker(*worker_message_args(payload[2] if len(payload) == 3 else ""))
                 else:
                     if len(tokens) != 4 or not tokens[2].isascii() or not tokens[2].isdecimal():
                         raise ValueError("Usage: /swarm steer MEMBER TEXT")
@@ -286,6 +298,17 @@ class WairuAvui:
             return
         if receipt.get("peer_messages") == "revoked":
             text = f"Peer messaging revoked for generation {receipt['generation']}."
+        elif "accepts_messages" in receipt:
+            availability = receipt.get("reason", "accepting messages")
+            text = (
+                f"Worker {receipt['worker_id']} · {receipt['target']} "
+                f"· generation {receipt['generation']} · {availability}"
+            )
+        elif "worker_id" in receipt:
+            text = (
+                f"Queued message {receipt['sequence']} · {receipt['target']} "
+                f"· generation {receipt['generation']} · ID {receipt['message_id']}"
+            )
         else:
             text = f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}."
         self._append(TranscriptRole.SYSTEM, text)

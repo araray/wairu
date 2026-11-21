@@ -168,8 +168,9 @@ async def test_operator_steers_stable_worker_after_transfer_and_reopens_original
         assistant, reply, instruction = messages[-3:]
         assert assistant["tool_calls"][0]["id"] == reply["tool_call_id"] == "read-current"
         assert "current evidence" in reply["content"] and instruction["role"] == "user"
-        assert all(not any((m["content"] or "").endswith("Use the new reading") for m in wire) for wire in seen
-                   if wire[-1]["content"] == "Task: Review gamma")
+        [sibling] = [wire for wire in seen if wire[-1]["content"].endswith("Review gamma")]
+        assert "Use the new reading" not in json.dumps(sibling)
+        assert "current evidence" not in json.dumps(sibling) and "read-current" not in json.dumps(sibling)
         final = await successor.run("third batch", resume_agent_ids={worker: "Summarize outcomes"})
         assert final["ok"], final
         new_address = await cli("address", worker, "--parent", "parent")

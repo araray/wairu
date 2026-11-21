@@ -26,6 +26,7 @@ from avui.widgets import (
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message, worker_message_args
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_peers import revoke_peers
@@ -66,8 +67,11 @@ def _summary(record: dict) -> str:
         attempts = ", ".join(f"g{a['generation']} {a['state']}" for a in msg["attempts"])
         source = msg.get("source", {}).get("member")
         origin = f"member {source}" if source else "operator"
-        lines.append(f"Message {msg['sequence']} · from {origin} · {msg['message_id']} · {msg['state']}" +
+        identity = msg.get("client_message_id", msg["message_id"])
+        lines.append(f"Message {msg['sequence']} · from {origin} · {identity} · {msg['state']}" +
                      (f" · {attempts}" if attempts else ""))
+        if "worker_id" in msg:
+            lines.append(f"Addressed {msg['worker_id']} at {msg['target']}")
     lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
     return "\n".join(lines)
 
@@ -133,7 +137,23 @@ class SwarmInspector(AgentTaskActionService):
             generation, cursor, *members = map(int, tokens)
             self._enqueue_retry(generation, cursor, members, unknown, done)
             return
-        if parts[:1] == ["/revoke-peers"]:
+        if parts[:1] == ["/address"]:
+            if len(parts) != 2:
+                done(False, "Enter /address WORKER")
+                return
+            target = parts[1]
+            operation = inspect_worker_address
+            arguments = (target,)
+        elif parts[:1] == ["/steer-worker"]:
+            try:
+                payload = draft.split(maxsplit=1)[1] if len(parts) > 1 else ""
+                worker, target, generation, text = worker_message_args(payload)
+            except ValueError as exc:
+                done(False, str(exc))
+                return
+            operation = submit_worker_message
+            arguments = (worker, target, generation, uuid.uuid4().hex, text)
+        elif parts[:1] == ["/revoke-peers"]:
             if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal():
                 done(False, "Enter /revoke-peers GENERATION")
                 return
@@ -143,8 +163,8 @@ class SwarmInspector(AgentTaskActionService):
                     or generation != self.last_roster["generation"]):
                 done(False, "No peer grant in that generation")
                 return
-            request = asyncio.to_thread(revoke_peers, self.journal, self.workspace, parent,
-                                        self.batch, generation)
+            operation = revoke_peers
+            arguments = (self.batch, generation)
         else:
             if len(parts) != 3 or not all(p.isascii() and p.isdecimal() for p in parts[:2]):
                 done(False, "Enter GENERATION MEMBER MESSAGE")
@@ -154,18 +174,27 @@ class SwarmInspector(AgentTaskActionService):
             if self.eligible.get(target) != (member, generation) or target in self.pending:
                 done(False, "Member is unavailable in that generation")
                 return
-            request = asyncio.to_thread(submit_message, self.journal, self.workspace, parent,
-                                        self.batch, member, generation, uuid.uuid4().hex, parts[2])
+            operation = submit_message
+            arguments = (self.batch, member, generation, uuid.uuid4().hex, parts[2])
+
+        if target in self.pending:
+            done(False, "Another action is pending for that worker")
+            return
 
         async def send():
             try:
-                receipt = await request
+                receipt = await asyncio.to_thread(
+                    operation, self.journal, self.workspace, parent, *arguments,
+                )
             except (ValueError, OSError, sqlite3.Error) as exc:
                 self.status.set_text(str(exc))
                 done(False, str(exc))
             else:
                 if receipt.get("peer_messages") == "revoked":
-                    self.status.set_text(f"Peer messaging revoked for generation {generation}")
+                    self.status.set_text(f"Peer messaging revoked for generation {receipt['generation']}")
+                elif "accepts_messages" in receipt:
+                    phase = "open" if receipt["accepts_messages"] else "unavailable"
+                    self.status.set_text(f"Head {receipt['target']} · generation {receipt['generation']} · {phase}")
                 else:
                     self.status.set_text(f"Queued message {receipt['sequence']} for member {receipt['member']}")
                 done(True, "")
@@ -378,10 +407,12 @@ class SwarmInspector(AgentTaskActionService):
                     (
                         f"Member {ordinal} · generation {attempt} · {display}",
                         f"Requested {member['requested_route']['grant']}" if "requested_route" in member else "",
-                        f"Agent {member['agent_id']}" if member.get("source_id") else "",
+                        f"Agent {member['agent_id']}" if member.get("agent_id") else "",
+                        f"Head {owner} · generation {attempt}" if member.get("agent_id") and not member.get("continued_as") else "",
                         (f"Continues {member['source_id']} · generation {member['source_generation']}"
                          if member.get("source_id") else ""),
                         f"Continued in {member['continued_as']}" if member.get("continued_as") else "",
+                        f"/address {member['agent_id']}" if member.get("continued_as") else "",
                         self._read_detail(member, ordinal),
                         retry_hint,
                         routes.get(ordinal),
@@ -428,7 +459,10 @@ class SwarmInspector(AgentTaskActionService):
         if self.last_roster is None:
             self.graph.tree_view.expand(self.batch)
         self.last_roster = roster
-        if self.composer is None and (roster.get("steering") == 1 or self.retryable):
+        if self.composer is None and (
+            roster.get("steering") == 1 or self.retryable
+            or any(member.get("continued_as") for member in roster["members"])
+        ):
             self._show_composer()
 
     async def _refresh(self) -> None:

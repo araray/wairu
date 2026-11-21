@@ -863,7 +863,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|revoke-peers GENERATION|accept REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|accept REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -882,6 +882,21 @@ class REPLCommandHandler:
                 info = await asyncio.to_thread(swarm.inspect_roles, tokens[1] if len(tokens) == 2 else None)
                 console.print(json.dumps(info, ensure_ascii=False, indent=2), markup=False, highlight=False)
             except (ValueError, OSError) as exc:
+                console.print(str(exc), markup=False)
+        elif choice.split()[:1] in (["address"], ["steer-worker"]):
+            from wairu.sessions.swarm_addresses import worker_message_args
+
+            operation, *values = args.split(maxsplit=1)
+            payload = values[0] if values else ""
+            try:
+                if operation == "address":
+                    if len(payload.split()) != 1:
+                        raise ValueError("Usage: /swarm address WORKER")
+                    receipt = await swarm.worker_address(payload.strip())
+                else:
+                    receipt = await swarm.steer_worker(*worker_message_args(payload))
+                console.print(json.dumps(receipt, ensure_ascii=False), markup=False, highlight=False)
+            except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["steer"]:
             parts = args.split(maxsplit=2)

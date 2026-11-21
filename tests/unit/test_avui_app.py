@@ -509,6 +509,20 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
                 raise ValueError("Member already closed")
             return {"member": member, "generation": 3, "sequence": 5}
 
+        async def worker_address(self, worker):
+            assert worker == "original/2"
+            return {
+                "worker_id": worker, "target": "successor/1", "generation": 3,
+                "accepts_messages": True,
+            }
+
+        async def steer_worker(self, worker, target, generation, text):
+            assert (worker, target, generation, text) == ("original/2", "successor/1", 3, "Review again")
+            return {
+                "worker_id": worker, "target": target, "generation": generation,
+                "sequence": 6, "message_id": "operator-id",
+            }
+
     session = ReviewSession()
     session._swarm = Swarm()
     host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(80, 24))))
@@ -535,10 +549,56 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
             await wait_for(lambda: not host.composer.submission_pending)
             assert host.composer.value == ("" if gen == 3 else command)
         assert any("Peer messaging revoked for generation 3" in b.content for b in host.model.blocks)
+        for command, expect in [
+            ("/swarm address original/2", "Worker original/2 · successor/1"),
+            ("/swarm steer-worker original/2 successor/1 3 Review again", "ID operator-id"),
+        ]:
+            host.composer.set_text(command)
+            assert host.composer.submit()
+            await wait_for(lambda: not host.composer.submission_pending)
+            assert host.composer.value == "" and not host.turn.done()
+            assert any(expect in b.content for b in host.model.blocks)
     finally:
         admitted.set()
         host.app.stop(reason="test complete")
         await run
+
+
+async def test_historical_graph_addresses_a_successor_in_a_real_terminal(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from tests.unit.test_swarm_addresses import continuation, open_batch
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_addresses import read_worker_message
+    from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal, workspace, parent = default_journal(), str(tmp_path), "owner"
+    source = await open_batch(journal, workspace, parent)
+    await source.member_event(1, SubagentResult(ok=True))
+    worker = f"{source.id}/1"
+    successor = SwarmReceipts(journal, workspace, parent)
+    await successor.record("open", "batch.opened", continuation(source, worker))
+    target = f"{successor.id}/1"
+    command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", source.id]
+
+    await asyncio.to_thread(
+        run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
+        [(b"Tab to steer", f"\t/address {worker}\r".encode()),
+         (f"Head {target}".encode(), f"/steer-worker {worker} {target} 1 Review again\r".encode()),
+         (b"Queued message", b"\x11")],
+        cwd=tmp_path, dimensions=(27, 82), line_input=False,
+    )
+    original = read_swarm(journal, workspace, source.id)
+    assert "messages" not in original["members"][0]
+    current = read_swarm(journal, workspace, successor.id)
+    [stored] = current["members"][0]["messages"]
+    receipt = read_worker_message(journal, workspace, parent, worker, stored["client_message_id"])
+    assert receipt["state"] == "queued" and receipt["target"] == target
+    assert receipt["text"] == "Review again"
 
 
 @pytest.mark.parametrize("mode", ["automatic", "redirect", "sources"])

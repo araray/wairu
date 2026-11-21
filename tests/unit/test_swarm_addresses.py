@@ -55,6 +55,9 @@ async def test_message_identity_is_scoped_to_worker_and_repeated_submissions_com
     assert left == duplicate and left["sequence"] != right["sequence"]
     with pytest.raises(JournalConflict, match="different addressed submission"):
         await queue(first, "changed")
+    with pytest.raises(JournalConflict, match="generation 1"):
+        submit_worker_message(journal, batch.workspace, batch.parent, first, first, 2,
+                              "wrong-generation", "must not queue")
     roster = read_swarm(journal, batch.workspace, batch.id)
     for member, text in zip(roster["members"], ("one", "two"), strict=True):
         [message] = member["messages"]

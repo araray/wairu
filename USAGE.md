@@ -438,6 +438,28 @@ sender that already influenced another worker, or dispatching a recipient
 whose last request has an unknown outcome, requires `--retry-unknown`.
 The original receipt and its attempts stay visible.
 
+### Steer a reviewer by its stable worker ID
+
+Copy the reviewer's `agent_id` and parent session from the swarm roster. A
+continued reviewer keeps its ID when it moves to another batch. Inspect the
+current `target` and `generation`, then use those values to send. Reuse the
+same message ID and observed address to retrieve the original receipt.
+
+```sh
+wairu swarm address "$worker" --parent "$parent"
+wairu swarm steer-worker "$worker" "Review the revised evidence" --parent "$parent" \
+  --target "$target" --generation "$generation" --message-id revised-evidence
+wairu swarm worker-message "$worker" revised-evidence --parent "$parent"
+```
+
+In the parent composer use `/swarm address WORKER` and
+`/swarm steer-worker WORKER TARGET GENERATION MESSAGE`. In an attached graph,
+Tab opens the composer for the same commands without the `/swarm` prefix.
+This works from an older batch in the same parent. A move or new generation
+after inspection returns a stale-address error with the current target.
+Inspect it before sending again. A settled worker can be continued with a
+new assignment before receiving another message.
+
 ### Stop one swarm member while the others finish
 
 In the active AVUI composer, enter `/swarm status` to see member numbers and
