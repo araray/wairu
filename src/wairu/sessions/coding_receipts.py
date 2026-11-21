@@ -28,9 +28,11 @@ HANDOFF_RECEIPT_VERSION = 4
 INSTRUCTION_RECEIPT_VERSION = 5
 FILE_INSTRUCTION_RECEIPT_VERSION = 6
 COMPACTION_RECEIPT_VERSION = 7
+REACTIVE_CONTEXT_RECEIPT_VERSION = 8
+_COMPACTION_VERSIONS = (COMPACTION_RECEIPT_VERSION, REACTIVE_CONTEXT_RECEIPT_VERSION)
 _INSTRUCTION_VERSIONS = (INSTRUCTION_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION)
 _INTERACTIVE_VERSIONS = (
-    INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, *_INSTRUCTION_VERSIONS, COMPACTION_RECEIPT_VERSION,
+    INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, *_INSTRUCTION_VERSIONS, *_COMPACTION_VERSIONS,
 )
 OUTPUT_READER_VERSION = 1
 OUTPUT_READER_TOOL = "read_tool_output"
@@ -202,6 +204,10 @@ class CodingReceipts(JournalWriter):
         self.instruction_activations: dict[str, dict[str, Any]] = {}
         self.instruction_sequence: int | None = None
         self.context_pressure: dict[str, Any] | None = None
+        self.context_rejections: dict[int, int] = {}
+        self.last_context_rejection: dict[str, Any] | None = None
+        self.context_retry: dict[str, Any] | None = None
+        self.context_retry_stop: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
@@ -212,22 +218,26 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported coding turn receipt version")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
-            if version == COMPACTION_RECEIPT_VERSION:
+            if version in _COMPACTION_VERSIONS:
                 from wairu.sessions.automatic_compaction import compaction_policy
 
-                if not isinstance(body.get("compaction"), dict) or compaction_policy(body["compaction"]) != body["compaction"]:
+                policy = body.get("compaction")
+                if (
+                    not isinstance(policy, dict) or compaction_policy(policy) != policy
+                    or bool(policy.get("reactive")) != (version == REACTIVE_CONTEXT_RECEIPT_VERSION)
+                ):
                     raise ValueError("Invalid recorded compaction policy")
             elif "compaction" in body:
                 raise ValueError("Unsupported automatic compaction receipt version")
             if version == HANDOFF_RECEIPT_VERSION or (
-                version in (*_INSTRUCTION_VERSIONS, COMPACTION_RECEIPT_VERSION) and "history_handoff" in body
+                version in (*_INSTRUCTION_VERSIONS, *_COMPACTION_VERSIONS) and "history_handoff" in body
             ):
                 if not _valid_handoff_pin(body.get("history_handoff")):
                     raise ValueError("An admitted handoff requires a valid journal pointer")
             elif "history_handoff" in body:
                 raise ValueError("Unsupported coding handoff receipt version")
             if version in _INSTRUCTION_VERSIONS or (
-                version == COMPACTION_RECEIPT_VERSION and "workspace_instructions" in body
+                version in _COMPACTION_VERSIONS and "workspace_instructions" in body
             ):
                 if "workspace_instructions" not in body:
                     raise ValueError("Missing recorded workspace instruction scope")
@@ -253,7 +263,39 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The model step did not bind the recorded context decision")
             if self.tracks_file_instructions and body.get("instruction_sequence") != self.instruction_sequence:
                 raise ValueError("The model step did not bind the admitted instruction scope")
+            if self.reactive_context and (
+                self.context_retry_stop
+                or body.get("context_retry_sequence") != (self.context_retry or {}).get("sequence")
+            ):
+                raise ValueError("The model step did not bind the recorded context retry")
             self.inflight = body["step"]
+        elif kind == "attempt.context_rejected" and self.reactive_context:
+            step = body.get("step")
+            if type(step) is not int or step != self.inflight or not isinstance(body.get("rejection"), dict):
+                raise ValueError("Invalid native context rejection receipt")
+            self.context_rejections[step] = self.context_rejections.get(step, 0) + 1
+            self.last_context_rejection = {**body, "sequence": sequence}
+            self.inflight = None
+        elif kind == "context.retry.prepared" and self.reactive_context:
+            rejected = self.last_context_rejection
+            proposal = body.get("handoff")
+            if (
+                self.inflight is not None or not rejected or self.context_retry or self.context_retry_stop
+                or body.get("rejection_sequence") != rejected["sequence"] or body.get("step") != rejected["step"]
+                or not isinstance(proposal, dict) or proposal.get("source_session") != self.opened["llmcore_session_id"]
+            ):
+                raise ValueError("Invalid recorded context retry")
+            self.context_retry = {**body, "sequence": sequence}
+        elif kind == "context.retry.stopped" and self.reactive_context:
+            if (
+                not self.last_context_rejection or self.context_retry_stop
+                or body.get("step") != self.last_context_rejection["step"]
+                or not isinstance(body.get("reason"), str)
+                or (self.inflight is not None and (self.inflight != body["step"] or not body.get("not_sent")))
+            ):
+                raise ValueError("Invalid context retry stop receipt")
+            self.context_retry_stop = {**body, "sequence": sequence}
+            self.inflight = None
         elif kind == "attempt.not_sent":
             step = body.get("step")
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
@@ -416,7 +458,9 @@ class CodingReceipts(JournalWriter):
                 return None
 
         pin = await asyncio.to_thread(read_pin)
-        if "compaction" in body:
+        if body.get("compaction", {}).get("reactive"):
+            version = REACTIVE_CONTEXT_RECEIPT_VERSION
+        elif "compaction" in body:
             version = COMPACTION_RECEIPT_VERSION
         elif "workspace_instructions" in body:
             version = FILE_INSTRUCTION_RECEIPT_VERSION
@@ -448,9 +492,13 @@ class CodingReceipts(JournalWriter):
 
     @property
     def tracks_file_instructions(self) -> bool:
-        return self.opened.get("version") in (FILE_INSTRUCTION_RECEIPT_VERSION, COMPACTION_RECEIPT_VERSION) and (
+        return self.opened.get("version") in (FILE_INSTRUCTION_RECEIPT_VERSION, *_COMPACTION_VERSIONS) and (
             "workspace_instructions" in self.opened
         )
+
+    @property
+    def reactive_context(self) -> bool:
+        return self.opened.get("version") == REACTIVE_CONTEXT_RECEIPT_VERSION
 
     @property
     def active_handoff(self) -> dict | None:
@@ -546,6 +594,8 @@ class CodingReceipts(JournalWriter):
             await asyncio.gather(task, return_exceptions=True)
 
     def check_pending(self) -> None:
+        if self.context_retry_stop:
+            raise UnsettledTurn("context_recovery_stopped", self.context_retry_stop["reason"])
         if self.inflight is not None:
             raise UnsettledTurn(
                 "provider_outcome_unknown",
@@ -555,7 +605,7 @@ class CodingReceipts(JournalWriter):
             raise UnsettledTurn("outcome_unknown", "Session hook started without a result receipt")
 
     def attempt_key(self, step: int) -> str:
-        generation = self.rejections.get(step, 0)
+        generation = self.rejections.get(step, 0) + self.context_rejections.get(step, 0)
         return f"{step}/{generation}" if generation else str(step)
 
     @property
@@ -614,6 +664,14 @@ class CodingReceipts(JournalWriter):
             **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
             **({"history_handoff": self.active_handoff} if self.active_handoff else {}),
             **({"context_pressure": self.context_pressure} if self.context_pressure else {}),
+            **({"last_context_rejection": {
+                key: value for key, value in self.last_context_rejection.items() if key != "request"
+            }} if self.last_context_rejection else {}),
+            **({"context_retry": {
+                **{key: self.context_retry[key] for key in ("step", "sequence", "rejection_sequence")},
+                "estimate": self.context_retry["handoff"]["estimate"],
+            }} if self.context_retry else {}),
+            **({"context_retry_stop": self.context_retry_stop} if self.context_retry_stop else {}),
             **({"workspace_instructions": {key: instructions[key] for key in ("scope", "sources")}}
                if instructions else {}),
             **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}

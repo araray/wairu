@@ -1,0 +1,136 @@
+"""Prepare one recorded history retry from a definitive provider rejection."""
+
+from __future__ import annotations
+
+import inspect
+
+from wairu.sessions.coding_archive import storage_binding, verified_prefix
+from wairu.sessions.coding_handoff import (
+    CATEGORY, KIND, POLICY, _event, _handoff, _literal_extract, _local_estimate,
+    _select_sources, handoff_stream,
+)
+from wairu.sessions.coding_receipts import UnsettledTurn, _pending_interactive
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+
+
+def require_reactive_context(client):
+    try:
+        from llmcore.context import ContextRecovery
+
+        if all("context_recovery" in inspect.signature(getattr(client, name)).parameters
+               for name in ("chat", "chat_with_usage")):
+            return ContextRecovery
+    except (ImportError, AttributeError, TypeError, ValueError):
+        pass
+    raise UnsettledTurn("context_recovery_unavailable", "Reactive compaction requires llmcore native context recovery")
+
+
+def request_fingerprint(request, runtime, options):
+    return contract_digest({
+        "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
+        "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
+                   for m in options.get("extra_messages") or ()],
+    })
+
+
+async def stop_context_retry(receipts, step, reason, *, not_sent=False):
+    await receipts.add("context.retry.stopped", str(step), step=step, reason=reason, not_sent=not_sent)
+    raise UnsettledTurn("context_recovery_stopped", reason)
+
+
+async def _candidate(client, receipts, rejection, active):
+    from llmcore.context import history_handoff_digest
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.exceptions import ContextError
+    from llmcore.tokens import LocalMessageCounter
+
+    source = receipts.opened["llmcore_session_id"]
+    session = await client.get_session(source)
+    prefix = verified_prefix(session.messages, receipts.opened)
+    covered, _ = _select_sources(prefix, receipts.opened["compaction"]["keep_recent"])
+    if not covered:
+        raise ValueError("No eligible settled history precedes the retained messages")
+    ids = [m.id for m in covered]
+    replaced = covered
+    if active:
+        resolved = resolve_history_handoff(session, active)
+        count = len(active.source_message_ids)
+        if tuple(ids[:count]) != active.source_message_ids:
+            raise ValueError("The candidate cannot preserve the admitted history interval")
+        replaced = [resolved.message, *covered[count:]]
+    try:
+        text, _ = _literal_extract(covered, MAX_HANDOFF_BYTES, head_chars=96, tail_chars=192)
+    except ValueError:
+        raise ValueError("The eligible history cannot fit a bounded handoff") from None
+    tokens = await LocalMessageCounter().count_message_tokens(replaced)
+    estimate = await _local_estimate(covered, text, source_tokens=tokens)
+    if estimate["handoff_tokens"] >= tokens:
+        raise ValueError("No smaller settled history handoff is available")
+    prior = receipts.active_handoff
+    result = {
+        "policy": POLICY, "source_turn": receipts.id, "through_seq": rejection["sequence"],
+        "source_session": source, "storage": storage_binding(client),
+        "previous": prior["proposal"] if prior else None, "previous_sequence": prior["sequence"] if prior else 0,
+        "source_ids": ids, "source_digest": history_handoff_digest(covered), "text": text,
+        "estimate": estimate,
+    }
+    try:
+        resolve_history_handoff(session, _handoff(result))
+    except ContextError:
+        raise ValueError("The retry would change a protected history boundary") from None
+    return result
+
+
+async def recovery_options(client, receipts, step, request, options):
+    from llmcore.context import ChatInputRejection
+
+    policy = require_reactive_context(client)
+    rejected = receipts.last_context_rejection
+    retry = receipts.context_retry
+    proof = None
+    if rejected and rejected["step"] == step:
+        if retry and retry["rejection_sequence"] != rejected["sequence"]:
+            await stop_context_retry(receipts, step, "The recorded turn exhausted its context retry")
+        if request != rejected["request"]:
+            await stop_context_retry(receipts, step, "The coding request changed after the context rejection")
+        if not retry:
+            try:
+                handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
+            except ValueError as exc:
+                await stop_context_retry(receipts, step, str(exc))
+            await receipts.add(
+                "context.retry.prepared", str(step), step=step, rejection_sequence=rejected["sequence"],
+                handoff=handoff,
+            )
+            retry = receipts.context_retry
+        proof = ChatInputRejection(**rejected["rejection"])
+    if retry:
+        if retry["handoff"]["storage"] != storage_binding(client):
+            raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
+        options = {**options, "history_handoff": _handoff(retry["handoff"])}
+    return {**options, "context_recovery": policy(retry_after=proof)}
+
+
+async def publish_recovered_handoff(client, receipts):
+    from llmcore.context.history_handoff import resolve_history_handoff
+
+    retry = receipts.context_retry
+    if retry["step"] not in receipts.steps:
+        return
+    body = retry["handoff"]
+    source = body["source_session"]
+    if body["storage"] != storage_binding(client):
+        raise UnsettledTurn("handoff_changed", "The recovered conversation store changed")
+    resolve_history_handoff(await client.get_session(source), _handoff(body))
+    writer = JournalWriter(receipts.journal, receipts.workspace, receipts.parent, CATEGORY,
+                           handoff_stream(receipts.workspace, receipts.parent, source))
+    writer.tail = body["previous_sequence"]
+
+    def check(db):
+        if _pending_interactive(db, receipts.workspace, receipts.parent) != receipts.id:
+            raise JournalConflict("The recovered turn changed before handoff publication")
+        _, previous = _event(db, receipts.workspace, receipts.parent, source)
+        if (contract_digest(previous) if previous else None) != body["previous"]:
+            raise JournalConflict("The conversation handoff changed before recovery settled")
+
+    await writer.record(f"handoff/{contract_digest(body)}", KIND, body, before_insert=check)

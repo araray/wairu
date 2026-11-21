@@ -43,7 +43,7 @@ import logging
 import uuid
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 if TYPE_CHECKING:
@@ -1642,6 +1642,7 @@ class ToolDispatcher:
                     if receipts:
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
+                            runtime_digest=runtime_digest,
                             output_reader=bool(output_reader and output_reader.allowed() and any(
                                 tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                             )),
@@ -1782,6 +1783,11 @@ class ToolDispatcher:
                 ] or None
             else:
                 llmcore_tools = None
+            if receipts and receipts.reactive_context:
+                # The journal sorts object keys. Render the same arguments and
+                # results before and after reopening a provider-rejected step.
+                tool_calls = json.loads(json.dumps(tool_calls, sort_keys=True))
+                round_results = json.loads(json.dumps(round_results, sort_keys=True))
             feedback_messages = self._build_tool_feedback_messages(
                 tool_calls, round_results, output_reader=bool(output_reader and any(
                     tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
@@ -1849,11 +1855,20 @@ class ToolDispatcher:
 
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
-        *, output_reader: bool, file_reader: bool,
+        *, output_reader: bool, file_reader: bool, runtime_digest: str,
     ) -> Any:
         """Retry a proved no-send step once with a durable, smaller projection."""
         projection = receipts.compact_feedback.get(step)
         refusal = None
+        reactive = receipts.reactive_context
+        if reactive:
+            from wairu.sessions.reactive_compaction import (
+                recovery_options, request_fingerprint, require_reactive_context, stop_context_retry,
+            )
+
+            require_reactive_context(self._llmcore)
+            from llmcore.context import ContextRequestRejected, ContextRetryRefused
+
         while True:
             if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
                 projection = await asyncio.to_thread(
@@ -1868,19 +1883,26 @@ class ToolDispatcher:
                     self._recorder.receipt("feedback.compacted", receipts.compact_sequences[step])
             elif refusal is not None:
                 raise UnsettledTurn("context_feedback_overflow", str(refusal)) from refusal
+            prepared_options = options
+            if reactive:
+                request = request_fingerprint(request_text, runtime_digest, options)
+                prepared_options = await recovery_options(self._llmcore, receipts, step, request, options)
+            retry = receipts.context_retry
+            retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
             await receipts.add(
                 "attempt.started", attempt, step=step,
                 **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
                 **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
+                **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
             )
             try:
                 with (
-                    self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence)
+                    self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence, retry_sequence)
                     if self._recorder and (receipts.tracks_file_instructions or pressure_sequence) else nullcontext()
                 ):
-                    return await self._chat(request_text, system_prompt, **options)
+                    return await self._chat(request_text, system_prompt, **prepared_options)
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
@@ -1891,12 +1913,23 @@ class ToolDispatcher:
                     required_input_tokens=exc.required_input, available_input_tokens=exc.available_input,
                     **({} if feedback else {"context_source": source}),
                 )
+                if reactive and retry and retry["step"] == step:
+                    await stop_context_retry(receipts, step, "The smaller history retry still exceeded mandatory input")
                 if not feedback:
                     state = "context_instructions_overflow" if source == "request_guidance" else "context_handoff_overflow"
                     raise UnsettledTurn(state, str(exc)) from exc
                 if projection:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
+            except Exception as exc:
+                if reactive and isinstance(exc, ContextRequestRejected):
+                    await receipts.add(
+                        "attempt.context_rejected", attempt, step=step, request=request, rejection=asdict(exc.receipt),
+                    )
+                    continue
+                if reactive and isinstance(exc, ContextRetryRefused):
+                    await stop_context_retry(receipts, step, exc.detail, not_sent=True)
+                raise
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
@@ -2659,6 +2692,7 @@ class ToolDispatcher:
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: Any = None,
         request_guidance: str | None = None,
+        context_recovery: Any = None,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -2704,9 +2738,12 @@ class ToolDispatcher:
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
+                **({"context_recovery": context_recovery} if context_recovery is not None else {}),
             )
 
-        if single_attempt or required_tool_result_ids or history_handoff is not None or request_guidance is not None:
+        if single_attempt or required_tool_result_ids or any(
+            value is not None for value in (history_handoff, request_guidance, context_recovery)
+        ):
             response = await _do_chat()
         else:
             response = await retry_call(
@@ -2731,6 +2768,7 @@ class ToolDispatcher:
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: Any = None,
         request_guidance: str | None = None,
+        context_recovery: Any = None,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -2785,6 +2823,8 @@ class ToolDispatcher:
             kwargs["history_handoff"] = history_handoff
         if request_guidance is not None:
             kwargs["request_guidance"] = request_guidance
+        if context_recovery is not None:
+            kwargs["context_recovery"] = context_recovery
         if (tools or extra_messages) and self._retains_tool_requests():
             kwargs["retain_tool_requests"] = True
 
@@ -2828,6 +2868,7 @@ class ToolDispatcher:
             self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported
             and not kwargs.get("required_tool_result_ids") and "history_handoff" not in kwargs
             and "request_guidance" not in kwargs
+            and "context_recovery" not in kwargs
         ):
             chat = self._llmcore.chat
             try:
@@ -2860,7 +2901,7 @@ class ToolDispatcher:
         ``chat()`` with best-effort usage from the introspection cache.
         """
         required_context = kwargs.get("required_tool_result_ids") or (
-            "history_handoff" in kwargs or "request_guidance" in kwargs
+            any(key in kwargs for key in ("history_handoff", "request_guidance", "context_recovery"))
         )
         if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
             try:

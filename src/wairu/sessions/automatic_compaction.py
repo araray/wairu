@@ -27,7 +27,12 @@ _MEDIA_RESERVE = 16_384
 
 def compaction_policy(settings):
     mode = settings.get("auto")
+    reactive = settings.get("reactive", False)
+    if type(reactive) is not bool:
+        raise ValueError("wairu.compaction.reactive must be a boolean")
     if mode is None or mode is False:
+        if reactive:
+            raise ValueError("Reactive history compaction requires an automatic compaction mode")
         return None
     threshold = settings.get("threshold", 0.8)
     keep = settings.get("keep_recent", DEFAULT_KEEP_RECENT)
@@ -38,6 +43,8 @@ def compaction_policy(settings):
     if type(keep) is not int or keep < 1:
         raise ValueError("wairu.compaction.keep_recent must be a positive message count")
     policy = {"auto": mode, "threshold": float(threshold), "keep_recent": keep}
+    if reactive:
+        policy["reactive"] = True
     if mode == "model":
         target, budget = settings.get("summary_route"), settings.get("summary_budget")
         if not isinstance(target, str) or not target.strip():

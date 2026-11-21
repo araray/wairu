@@ -190,10 +190,11 @@ class TraceRecorder:
                         failed = True
 
     @contextmanager
-    def bind_context_sequences(self, instructions: int | None, pressure: int | None):
+    def bind_context_sequences(self, instructions: int | None, pressure: int | None, retry: int | None = None):
         previous = self._context_sequences
         self._context_sequences = {
-            f"{kind}_sequence": at for kind, at in (("instruction", instructions), ("pressure", pressure))
+            f"{kind}_sequence": at
+            for kind, at in (("instruction", instructions), ("pressure", pressure), ("context_retry", retry))
             if at is not None
         }
         try:
@@ -341,7 +342,7 @@ def inspect_trace(
     participants: dict[tuple[int, int, int], dict] = {}
     provider_projection = ProviderProjection(include_context=include_context)
     context_comparison = False
-    context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}}
+    context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}, "context_retry": {}}
     schema = _SCHEMA
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         while line := stream.readline(_RECORD_LIMIT + 1):
@@ -514,6 +515,7 @@ def format_trace(summary: dict) -> str:
             lines.append("Turn suspended. Inspect the recorded turn for details.")
     instructions = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("instruction_bindings", ())}
     pressure = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("pressure_bindings", ())}
+    retries = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("context_retry_bindings", ())}
     for number, attempt in enumerate(summary.get("provider_attempts", ()), 1):
         if role := attempt.get("participant"):
             position = f" {attempt['seat']}" if role == "seat" else ""
@@ -530,6 +532,8 @@ def format_trace(summary: dict) -> str:
             lines.append(f"  Workspace instructions · journal sequence {at}")
         if at := pressure.get(attempt["attempt"]):
             lines.append(f"  Context pressure · journal sequence {at}")
+        if at := retries.get(attempt["attempt"]):
+            lines.append(f"  Context retry · journal sequence {at}")
         details = []
         if reported := attempt.get("reported_model"):
             if reported != attempt["model"]:

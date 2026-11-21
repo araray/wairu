@@ -666,6 +666,10 @@ class REPLSession:
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
             compaction = compaction_policy(self._wairu_config_section("compaction"))
+            if compaction and compaction.get("reactive"):
+                from wairu.sessions.reactive_compaction import require_reactive_context
+
+                require_reactive_context(self._llmcore)
             instruction_options = {}
             if self._scoped_recorded_instructions():
                 from wairu.workspace_instructions import capture_workspace_instructions
@@ -744,6 +748,10 @@ class REPLSession:
             turn = await dispatcher.run_turn(
                 opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
             )
+        if receipts.context_retry:
+            from wairu.sessions.reactive_compaction import publish_recovered_handoff
+
+            await publish_recovered_handoff(self._llmcore, receipts)
         response = clean_assistant_text(turn.response_text)
         await receipts.add(
             "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,

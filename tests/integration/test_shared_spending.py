@@ -41,6 +41,7 @@ def routes(tmp_path, monkeypatch, request):
     class Calls(list):
         pause_on = None
         scripted_reply = None
+        http_failure = None
 
     calls = Calls()
     calls.hosts = []
@@ -56,6 +57,11 @@ def routes(tmp_path, monkeypatch, request):
         model = payload["model"]
         if budgeted:
             assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 25
+        if calls.http_failure and (failure := calls.http_failure(payload)):
+            status, code = failure
+            return response_types[type(request)](
+                status, json={"error": {"code": code, "message": "maximum context length"}},
+            )
         text = payload["messages"][-1]["content"]
         if calls.pause_on and text.endswith(calls.pause_on[0]):
             entered, release = calls.pause_on[1:]

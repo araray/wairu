@@ -93,7 +93,7 @@ def _review_state(db, turn, *, admission=None):
     return _event(db, turn.workspace, turn.parent, source_session)
 
 
-def _literal_extract(sources, byte_limit):
+def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -105,8 +105,9 @@ def _literal_extract(sources, byte_limit):
         if message.role == "user" and len(content) > remaining:
             raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
         quote = {"source": message.id, "role": message.role}
-        if message.role != "user" and len(content) > 768:
-            quote.update(head=content[:256], tail=content[-512:], omitted_chars=len(content) - 768)
+        if message.role != "user" and len(content) > head_chars + tail_chars:
+            quote.update(head=content[:head_chars], tail=content[-tail_chars:],
+                         omitted_chars=len(content) - head_chars - tail_chars)
         else:
             quote["text"] = content
         line = json_line(quote)
