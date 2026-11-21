@@ -231,8 +231,9 @@ def _indexed_entry(span, key, selected):
     }
 
 
-def freeze_index_sources(specs: list[str], seats: list[str]) -> dict:
+def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) -> dict:
     from wairu.sessions.council_index import RegisteredIndex
+    from wairu.sessions.council_search import selected_searches
 
     references = []
     seen = set()
@@ -247,6 +248,13 @@ def freeze_index_sources(specs: list[str], seats: list[str]) -> dict:
             raise ValueError("Duplicate indexed passage for the same seat")
         seen.add((seat, key))
         references.append((seat, identifier, key))
+    hits = selected_searches(search_specs, seats)
+    for seat, hit in hits:
+        key = hit["chunk_id"]
+        if (seat, key) in seen:
+            raise ValueError("Duplicate indexed passage for the same seat")
+        seen.add((seat, key))
+        references.append((seat, hit["index"]["id"], key))
     identifiers = {identifier for _, identifier, _ in references}
     if len(identifiers) != 1:
         raise ValueError("Select one registered index generation per council")
@@ -266,13 +274,22 @@ def freeze_index_sources(specs: list[str], seats: list[str]) -> dict:
         by_key[chunk.chunk_id] = row["entry_id"]
     for seat, _, key in references:
         grants[seat].append(by_key[key])
-    return _packet(None, list(entries), entries, grants, index=index.provenance())
+    search_origins = {}
+    for seat, hit in hits:
+        row = entries[by_key[hit["chunk_id"]]]
+        if hit["index"] != index.provenance() or any(
+            row[key] != hit[key] for key in ("source", "revision", "content_sha256")
+        ) or hit["bytes"] != row["end"] - row["start"]:
+            raise ValueError("Ranked evidence differs from the registered chunk")
+        search_origins.setdefault(seat, {}).setdefault(row["entry_id"], []).append(hit)
+    return _packet(None, list(entries), entries, grants, index=index.provenance(),
+                   search_hits=search_origins)
 
 
-def freeze_evidence(cite, cite_read, cite_index, seats, source_ref):
+def freeze_evidence(cite, cite_read, cite_index, seats, source_ref, cite_search=None):
     """Resolve both sources before any provider or council admission."""
     git = freeze_sources(cite or [], seats, source_ref, cite_read) if cite or cite_read else None
-    indexed = freeze_index_sources(cite_index, seats) if cite_index else None
+    indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
     if git is None:
         return indexed
     if indexed is None:
@@ -283,10 +300,11 @@ def freeze_evidence(cite, cite_read, cite_index, seats, source_ref):
                for packet in (git, indexed) for k, v in packet["entries"].items()}
     seat_entries = {seat: [*git["seats"][seat], *indexed["seats"][seat]] for seat in seats}
     return _packet(git["commit"], [*git["order"], *indexed["order"]], entries, seat_entries,
-                   git.get("worker_reads"), index=indexed["index"], schema=MIXED_SCHEMA)
+                   git.get("worker_reads"), index=indexed["index"], schema=MIXED_SCHEMA,
+                   search_hits=indexed.get("search_hits"))
 
 
-def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None):
+def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None, search_hits=None):
     body = {
         "schema": schema or (INDEX_SCHEMA if index else GIT_SCHEMA),
         "commit": commit,
@@ -295,6 +313,7 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
         "seats": seats,
         **({"worker_reads": origins} if origins else {}),
         **({"index": index} if index else {}),
+        **({"search_hits": search_hits} if search_hits else {}),
     }
     if len(json.dumps(body, ensure_ascii=False).encode()) > 65_536:
         raise ValueError("Selected source packet exceeds 64 KiB")
@@ -313,7 +332,7 @@ def packet_at(events, through):
             break
     version = events[0]["body"].get("version")
     expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA}.get(version)
-    if expected or (packet and packet.get("schema") in {INDEX_SCHEMA, MIXED_SCHEMA}):
+    if version == 9 or expected or (packet and packet.get("schema") in {INDEX_SCHEMA, MIXED_SCHEMA}):
         body = {key: value for key, value in (packet or {}).items() if key != "sha256"}
         schema = body.get("schema")
         if (schema not in {INDEX_SCHEMA, MIXED_SCHEMA}
@@ -542,6 +561,9 @@ def _evidence_row(seat, record, role, entry, passages):
         reads = record.get("source_basis_reads", delivery.get("worker_reads", {}))
         if key in reads:
             row["worker_reads"] = reads[key]
+        hits = record.get("source_basis_searches", delivery.get("search_hits", {}))
+        if key in hits:
+            row["search_hits"] = hits[key]
     return row
 
 
@@ -813,15 +835,21 @@ def prepare_comparison(
         seat: [comparisons[key]["status"] for key in ids if key not in mapping]
         for seat, ids in packet["seats"].items()
     }
-    origins = {}
-    for seat, records in packet.get("worker_reads", {}).items():
-        for key, reads in records.items():
-            if comparisons[key]["status"] in {"unchanged", "reanchored"}:
-                origins.setdefault(seat, {}).setdefault(mapping[key], []).extend(reads)
+    origins = _carried_origins(packet.get("worker_reads", {}), comparisons, mapping)
+    hits = _carried_origins(packet.get("search_hits", {}), comparisons, mapping)
     return report, {
         "packet": _packet(commit, order, successor_entries, seat_entries, origins,
-                          index=current_index or packet.get("index"), schema=packet["schema"]),
+                          index=current_index or packet.get("index"), schema=packet["schema"], search_hits=hits),
         "mapping": mapping,
         "removed": removed,
         "review_seats": report["review_seats"],
     }
+
+
+def _carried_origins(records, comparisons, mapping):
+    result = {}
+    for seat, by_entry in records.items():
+        for key, rows in by_entry.items():
+            if comparisons[key]["status"] in {"unchanged", "reanchored"}:
+                result.setdefault(seat, {}).setdefault(mapping[key], []).extend(rows)
+    return result

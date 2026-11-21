@@ -19,6 +19,7 @@ from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview, owner_decision
 from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog, seat_roles, voter_roles
+from wairu.sessions.council_search import revoke_search, search_index
 from wairu.sessions.council_sources import (
     compare_sources,
     freeze_evidence,
@@ -191,6 +192,7 @@ async def consult_options(
     cite: list[str] | None = None,
     cite_read: list[str] | None = None,
     cite_index: list[str] | None = None,
+    cite_search: list[str] | None = None,
     source_ref: str | None = None,
     preview_only: bool = False,
     expected_roster: str | None = None,
@@ -250,8 +252,9 @@ async def consult_options(
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     source_packet = (
         await asyncio.to_thread(
-            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD"
-        ) if cite or cite_read or cite_index else None
+            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
+            cite_search=cite_search,
+        ) if cite or cite_read or cite_index or cite_search else None
     )
     parent = (
         review_owner(session)
@@ -693,6 +696,35 @@ def reads(
     typer.echo(json.dumps(rows, ensure_ascii=True, indent=2))
 
 
+@app.command("index-search")
+def index_search(
+    ctx: typer.Context,
+    index_id: str,
+    allow_source: list[str] = typer.Option(..., "--allow-source", help="Grant each source path to search."),
+    top_k: int = typer.Option(8, "--top-k", min=1, max=24),
+    query: str | None = typer.Option(None, "--query", help="Send this query to the selected embedding model."),
+    vector_file: Path | None = typer.Option(None, "--vector-file", exists=True, dir_okay=False,
+                                          help="Read a JSON array of numbers for an offline search."),
+    embedding_model: str | None = typer.Option(None, "--embedding-model", help="Explicit model declared by the generation."),
+) -> None:
+    """Rank verified chunks in granted paths and record the hit identities."""
+    try:
+        report = asyncio.run(search_index(**ctx.params, config=(ctx.obj or {}).get("config_path")))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
+@app.command("index-search-revoke")
+def index_search_revoke(search_id: str) -> None:
+    """Prevent new council admissions using this search receipt."""
+    try:
+        report = revoke_search(search_id)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
 @app.command("run")
 def run(
     ctx: typer.Context,
@@ -708,6 +740,9 @@ def run(
     ),
     cite_index: list[str] = typer.Option(
         [], "--cite-index", help="Send SEAT=INDEX_ID/CHUNK_ID from a registered exact generation."
+    ),
+    cite_search: list[str] = typer.Option(
+        [], "--cite-search", help="Send SEAT=SEARCH_ID/RANK from an active ranked search receipt."
     ),
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Git revision for all selected passages. Defaults to HEAD."
@@ -864,6 +899,12 @@ def format_memo(report: dict) -> str:
                         f"  Worker {read['member']} · generation {read['generation']} · "
                         f"{read['batch']}/{read['id']} · passage {entry}"
                     )
+            hits = row.get("source_basis_searches") or (delivery or {}).get("search_hits", {})
+            for entry, ranks in hits.items():
+                for hit in ranks:
+                    lines.append(
+                        f"  Search rank {hit['rank']} · {hit['search_id']} · passage {entry}"
+                    )
             for claim in row.get("source_citations", []):
                 lines.append(
                     f"  Cited {claim['field']} · {claim['entry_id']} · bytes [{claim['start']}, {claim['end']})"
@@ -912,7 +953,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, review, resume, sources, inspect, reads, roles, presets, list or show")
+        raise ValueError("Use /council run, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -942,7 +983,7 @@ async def council_command(session: REPLSession, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0] == "index-register":
         raise ValueError("Run wairu council index-register from the workspace terminal")
@@ -951,6 +992,12 @@ async def council_command(session: REPLSession, args: str) -> str:
         return json.dumps(snapshot, ensure_ascii=True, indent=2)
     verb, context = _council_context(tokens)
     with context:
+        if verb == "index-search":
+            report = await search_index(**context.params, session=session)
+            return json.dumps(report, ensure_ascii=True, indent=2)
+        if verb == "index-search-revoke":
+            report = await asyncio.to_thread(revoke_search, context.params["search_id"])
+            return json.dumps(report, ensure_ascii=True, indent=2)
         if verb == "roles":
             return json.dumps(_role_info(session._require_grimoire_runtime(), context.params["role_id"]), ensure_ascii=False, indent=2)
         if verb == "list":

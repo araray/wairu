@@ -2643,6 +2643,238 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
         await client.close()
 
 
+@pytest.fixture
+def ranked_council(pinned_routes):
+    from dataclasses import asdict
+    from pathlib import Path
+
+    chromadb = pytest.importorskip("chromadb")
+    semantiscan = pytest.importorskip("semantiscan")
+    if not hasattr(semantiscan, "search_exact_chunks"):
+        pytest.skip("requires the Semantiscan exact search build")
+    from chromadb.config import Settings
+    from semantiscan import ExactIndexChunk, ExactIndexGeneration, index_exact_generation
+    from semantiscan.adapters import open_local_chroma
+    from semantiscan.adapters.standalone import SimpleEmbedder
+
+    config, calls = pinned_routes
+    base = ["--config", str(config), "council"]
+    store_path = config.parent / "ranked-vectors"
+    chroma = chromadb.PersistentClient(path=str(store_path), settings=Settings(anonymized_telemetry=False))
+    store = open_local_chroma(store_path)
+    embedder = SimpleEmbedder(dim=8)
+    generation = ExactIndexGeneration(
+        (
+            ExactIndexChunk("lead", "Vérifier la quittance\r\n", {
+                "source": "receipt.md", "source_revision": "ledger/3",
+            }),
+            ExactIndexChunk("backup", "Second choice\n", {
+                "source": "receipt.md", "source_revision": "ledger/3",
+            }),
+            ExactIndexChunk("outside", "Vérifier la quittance\r\n", {
+                "source": "hidden.md", "source_revision": "ledger/3",
+            }),
+        ),
+        {"embedding_model": "fixture:search-v1"},
+    )
+    receipt = asyncio.run(index_exact_generation(
+        "ranked-decisions", generation, storage=store, embedder=embedder,
+    ))
+    export = Path("ranked.json")
+    export.write_text(json.dumps({"receipt": asdict(receipt), "manifest": generation.manifest}))
+    index_id = cli([*base, "index-register", str(export), "--store", str(store_path)])["index_id"]
+    [vector] = asyncio.run(embedder.embed([generation.chunks[0].content]))
+    vector_file = Path("query.json")
+    vector_file.write_text(json.dumps(vector))
+    search = [*base, "index-search", index_id, "--allow-source", "receipt.md", "--top-k", "2"]
+    consult = [*base, "run", "--question", "Proceed?", "--option", "A", "--option", "B",
+               "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}",
+               "--review-between-rounds", "--max-rounds", "2"]
+    return SimpleNamespace(
+        base=base, consult=consult, search=search, vector=vector, vector_file=vector_file,
+        store=store, collection=chroma.get_collection(receipt.collection), receipt=receipt,
+        index_id=index_id, calls=calls, workspace=config.parent, generation=generation,
+        store_path=store_path, embedder=embedder,
+    )
+
+
+def test_ranked_citations_verify_scope_content_and_revocation_before_open(ranked_council, monkeypatch):
+    from wairu.cli.commands import council as command
+    from wairu.sessions.council_search import revoke_search
+
+    fixture = ranked_council
+    base, consult, search = fixture.base, fixture.consult, fixture.search
+    vector_args = ["--vector-file", str(fixture.vector_file)]
+    output = cli([*search, *vector_args])
+    identifier = output["search_id"]
+    first, second = output["candidates"]
+    assert [first["chunk_id"], second["chunk_id"]] == ["lead", "backup"]
+    assert first["score"] > second["score"]
+    assert first["snippet"] == "Vérifier la quittance\r\n"
+    [observation] = default_journal().replay(str(fixture.workspace), "council-index-search", identifier)
+    body = observation["body"]
+    assert body["allowed_sources"] == ["receipt.md"] and body["index"]["id"] == fixture.index_id
+    assert "outside" not in json.dumps(body) and "snippet" not in json.dumps(body)
+    assert "quittance" not in json.dumps(body)
+    assert body["candidates"][0]["content_sha256"] == first["content_sha256"]
+
+    async def generate_embeddings(texts, *, model_identifier):
+        assert texts == ["query sent only to the embedder"] and model_identifier == "fixture:search-v1"
+        return [fixture.vector]
+
+    session = SimpleNamespace(_llmcore=SimpleNamespace(
+        _embedding_manager=SimpleNamespace(generate_embeddings=generate_embeddings),
+    ))
+    from shlex import join
+    slash = [*search[3:], "--query", "query sent only to the embedder",
+             "--embedding-model", "fixture:search-v1"]
+    same_ranking = json.loads(asyncio.run(command.council_command(session, join(slash))))
+    assert same_ranking["ranking_sha256"] == output["ranking_sha256"]
+    assert same_ranking["search_id"] != identifier
+
+    budget = create("0.0005")
+    consult += ["--budget", budget]
+    cite = ["--cite-search", f"reader={identifier}/1"]
+
+    def fail(args, detail):
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 2 and detail in result.output, (result.output, result.exception)
+
+    fail([*search, "--query", "wrong model", "--embedding-model", "different"], "must match")
+    fail([*search, *vector_args, "--allow-source", "nonexistent.md"], "paths present")
+    fail([*consult, "--cite-search", f"reader={identifier}/3"], "outside the recorded search")
+    fail([*consult, *cite, "--cite-index", f"reader={fixture.index_id}/lead"], "Duplicate indexed")
+
+    other = fixture.workspace / "different-workspace"
+    other.mkdir()
+    with monkeypatch.context() as ctx:
+        ctx.chdir(other)
+        fail([*base, "index-search-revoke", identifier], "Unknown stream in this workspace")
+        fail([*consult, *cite], "Unknown stream in this workspace")
+
+    # A changed document keeps the collection count and marker, but breaks the exact selector.
+    fixture.collection.update(ids=["lead"], documents=["changed after rank"], embeddings=[fixture.vector])
+    fail([*consult, *cite], "Indexed source is unverifiable")
+    fixture.collection.update(ids=["lead"], documents=[first["snippet"]], embeddings=[fixture.vector])
+
+    freeze = command.freeze_evidence
+
+    def cut_between_freeze_and_admission(*args, **kwargs):
+        packet = freeze(*args, **kwargs)
+        revoke_search(identifier)
+        return packet
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(command, "freeze_evidence", cut_between_freeze_and_admission)
+        fail([*consult, *cite], "revoked before council admission")
+    fail([*consult, *cite], "ranked search grant was revoked")
+    assert cli([*base, "index-search-revoke", identifier])["status"] == "revoked"
+    assert not [body for path, body in fixture.calls if path.endswith("/chat/completions")]
+    assert cli([*base, "list"]) == []
+    assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_admitted_ranked_evidence_survives_host_death_revocation_and_index_retirement(ranked_council):
+    from tests.integration.test_council_owner import stopped_command
+    from wairu.cli.commands.council import format_memo
+
+    fixture = ranked_council
+    base = fixture.base
+    result = cli([*fixture.search, "--vector-file", str(fixture.vector_file)])
+    observed = result["search_id"]
+    consultation = [*fixture.consult, "--cite-search", f"reader={observed}/1",
+                    "--cite-index", f"critic={fixture.index_id}/backup"]
+
+    with stopped_command(fixture.workspace, consultation, "council.opened"):
+        [opening] = cli([*base, "list"])
+        council_id = opening["id"]
+        [event] = default_journal().replay(str(fixture.workspace), "council", council_id)
+        assert event["body"]["version"] == 9
+        assert set(event["body"]["source_packet"]["search_hits"]) == {"reader"}
+        assert not (fixture.workspace / "calls").exists()
+
+    cli([*base, "index-search-revoke", observed])
+    asyncio.run(fixture.store.delete_collection(fixture.receipt.collection))
+
+    async def vote(payload, default):
+        brief = json.loads(payload["messages"][-1]["content"])
+        [passage] = brief["source_passages"]
+        reader = payload["model"] == "kimi-fixture"
+        assert passage["chunk_id"] == ("lead" if reader else "backup")
+        assert passage["text"] == ("Vérifier la quittance\r\n" if reader else "Second choice\n")
+        assert observed not in json.dumps(brief) and "ranking_sha256" not in json.dumps(brief)
+        ballot = json.loads(default["content"])
+        ballot["citations"] = [{
+            "field": "rationale", "entry_id": passage["entry_id"],
+            "quote": "quittance" if reader else "Second",
+        }]
+        return {"role": "assistant", "content": json.dumps(ballot)}
+
+    fixture.calls.scripted_reply = vote
+    first = cli([*base, "resume", council_id])
+    assert first["status"] == "awaiting_owner"
+    assert len([body for path, body in fixture.calls if path.endswith("/chat/completions")]) == 2
+    reader, critic = first["seats"]
+    [hits] = reader["source_delivery"]["search_hits"].values()
+    assert hits[0]["search_id"] == observed and hits[0]["rank"] == 1
+    assert "search_hits" not in critic["source_delivery"]
+    assert "Search rank 1" in format_memo(first)
+    inspect = [*base, "inspect", council_id, "--recorded", "--json"]
+    hidden = cli(inspect)
+    assert all("search_hits" not in row and "quote" not in row for row in hidden["rows"])
+    archive = cli([*inspect, "--allow-source", "receipt.md"])
+    assert [row["quote"]["text"] for row in archive["rows"]] == ["quittance", "Second"]
+    assert archive["rows"][0]["search_hits"] == hits and "search_hits" not in archive["rows"][1]
+    sent = len(fixture.calls)
+    assert cli([*base, "show", council_id]) == first and len(fixture.calls) == sent
+
+
+def test_ranked_origins_follow_unchanged_bytes_but_not_replacements(ranked_council):
+    from dataclasses import asdict, replace
+    from pathlib import Path
+
+    from semantiscan import index_exact_generation
+
+    fixture = ranked_council
+    base = fixture.base
+    observation = cli([*fixture.search, "--vector-file", str(fixture.vector_file)])["search_id"]
+    budget = create("0.0005")
+    first = cli([*fixture.consult, "--budget", budget, "--cite-search", f"reader={observation}/1",
+                 "--cite-search", f"critic={observation}/2"])
+    identifier = first["council_id"]
+    updated = replace(fixture.generation, chunks=tuple(
+        replace(chunk, content="Updated option\n", metadata={**chunk.metadata, "source_revision": "ledger/4"})
+        if chunk.chunk_id == "backup" else chunk
+        for chunk in fixture.generation.chunks
+    ))
+    receipt = asyncio.run(index_exact_generation(
+        "ranked-successor", updated, storage=fixture.store, embedder=fixture.embedder,
+    ))
+    export = Path("successor.json")
+    export.write_text(json.dumps({"receipt": asdict(receipt), "manifest": updated.manifest}))
+    successor = cli([*base, "index-register", str(export), "--store", str(fixture.store_path)])["index_id"]
+    inspect = [*base, "inspect", identifier, "--allow-source", "receipt.md", "--json"]
+    compare = [*inspect, "--against-index", successor]
+    before = cli(compare)
+    assert before["review_seats"] == ["critic"]
+    changed = next(row["entry_id"] for row in before["rows"] if row["seat"] == "critic")
+    draft = cli([*compare, "--replace", f"{changed}=1-1"])["refresh_arguments"]
+    cli([*base, "index-search-revoke", observation])
+    final = cli([*base, *draft])
+    reader, critic = final["seats"]
+    assert reader["carried_from"]["round"] == 1
+    assert critic["source_delivery"]["index"]["id"] == successor
+    assert len(fixture.calls) == 3
+    [old_hits] = reader["source_basis_searches"].values()
+    assert old_hits[0]["index"]["id"] == fixture.index_id
+    assert "search_hits" not in critic["source_delivery"]
+    archived = cli([*inspect, "--recorded"])
+    assert archived["original_index"]["id"] == successor
+    assert archived["rows"][0]["search_hits"] == old_hits
+    assert "search_hits" not in archived["rows"][1]
+
+
 def test_council_pins_index_chunks_and_recovers_after_selected_generation_disappears(pinned_routes, monkeypatch):
     from dataclasses import asdict
     from pathlib import Path

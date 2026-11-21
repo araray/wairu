@@ -97,7 +97,8 @@ class CouncilEvidence:
             field = _FIELDS.get(row.get("field"), "Passage")
             outcome = row.get("claim_status", row["entry_status"])
             origin = {"git": "Git", "index": "Index"}.get(row.get("origin"))
-            label = " · ".join(part for part in (row["seat"], origin, field, outcome) if part)
+            rank = ", ".join(f"rank {hit['rank']}" for hit in row.get("search_hits", []))
+            label = " · ".join(part for part in (row["seat"], origin, field, outcome, rank) if part)
             items.append({"id": index, "label": _display(label)})
         if draft and snapshot["refresh_arguments"]:
             self.actions.append(
@@ -155,6 +156,9 @@ class CouncilEvidence:
                 f"Worker {read['member']} · generation {read['generation']} · "
                 f"{read['batch']}/{read['id']}"
             )
+        for hit in row.get("search_hits", []):
+            details.append(f"Search rank {hit['rank']} · {hit['search_id']}")
+            details.append(f"Search index {hit['index']['id']}")
         if original := row.get("original"):
             if original.get("chunk_id") is not None:
                 details.append(f"Index chunk {original['chunk_id']}")

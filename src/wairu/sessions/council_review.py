@@ -56,7 +56,7 @@ def owner_decision(
     return {**intent, "operation": operation if operation is not None else contract_digest(intent)}
 
 
-OWNER_VERSIONS = frozenset({3, 4, 5, 6, 7, 8})
+OWNER_VERSIONS = frozenset({3, 4, 5, 6, 7, 8, 9})
 
 
 @dataclass
@@ -71,8 +71,10 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
-        if self.opened["version"] in {7, 8}:
-            packet_at(self.events, self.events[0]["seq"])
+        if self.opened["version"] in {7, 8, 9}:
+            opening_packet = packet_at(self.events, self.events[0]["seq"])
+            if self.opened["version"] == 9 and not opening_packet.get("search_hits"):
+                raise ValueError("Recorded ranked evidence packet has no search origins")
         if self.opened["version"] == 6 or self.opened.get("voter_roles"):
             roles = self.opened.get("voter_roles")
             base = self.opened.get("voter_system")

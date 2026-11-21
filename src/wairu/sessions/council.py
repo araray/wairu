@@ -10,11 +10,13 @@ import re
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
+from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
     MIXED_SCHEMA, bind_citations, granted_references, passage_type, scoped_material, source_origin,
 )
@@ -402,15 +404,22 @@ async def deliberate(
                 if row["seat"] in review_seats:
                     continue
                 basis = row.get("source_basis", row["source_delivery"]["entries"])
-                seat_origins = source_packet.get("worker_reads", {}).get(row["seat"], {})
-                basis_reads = {
-                    successor: seat_origins[successor]
-                    for key in basis
-                    if (successor := source_refresh["mapping"].get(key)) in seat_origins
-                }
+                mapped_basis = [
+                    source_refresh["mapping"][key] for key in basis
+                    if key in source_refresh["mapping"]
+                ]
+                origins = {}
+                for packet_key, record_key in (
+                    ("worker_reads", "source_basis_reads"), ("search_hits", "source_basis_searches"),
+                ):
+                    by_entry = source_packet.get(packet_key, {}).get(row["seat"], {})
+                    mapped = {key: by_entry[key] for key in mapped_basis if key in by_entry}
+                    if mapped:
+                        origins[record_key] = mapped
                 carried[row["seat"]] = {
-                    **{k: v for k, v in row.items() if k != "source_basis_reads"},
-                    **({"source_basis_reads": basis_reads} if basis_reads else {}),
+                    **{k: v for k, v in row.items()
+                       if k not in {"source_basis_reads", "source_basis_searches"}},
+                    **origins,
                     "usage": None,
                     "carried_from": {"round": seal["round"], "seal_seq": intent["seal_seq"]},
                     "source_delivery": {"status": "carried", "entries": []},
@@ -419,11 +428,7 @@ async def deliberate(
                         for claim in row.get("source_citations", [])
                         if claim["entry_id"] in source_refresh["mapping"]
                     ],
-                    "source_basis": [
-                        source_refresh["mapping"][key]
-                        for key in basis
-                        if key in source_refresh["mapping"]
-                    ],
+                    "source_basis": mapped_basis,
                 }
         else:
             material["previous_round"] = ballot_projection(decision["seats"])
@@ -465,7 +470,14 @@ async def deliberate(
                 if attempt > 1:
                     command += f":attempt-{attempt}"
         if writer:
-            await writer.record(command, kind, body)
+            if kind == "council.opened" and source_packet and source_packet.get("search_hits"):
+                await writer.record(
+                    command, kind, body,
+                    before_insert=partial(check_search_grants, workspace=writer.workspace,
+                                          packet=source_packet),
+                )
+            else:
+                await writer.record(command, kind, body)
         if trace:
             record = body.get("record", body)
             usage = record.get("usage") or {}
@@ -495,6 +507,8 @@ async def deliberate(
             review_version = 6
         if source_packet and source_packet.get("index"):
             review_version = 8 if source_packet["schema"] == MIXED_SCHEMA else 7
+        if source_packet and source_packet.get("search_hits"):
+            review_version = 9
         await publish(
             "open",
             "council.opened",
@@ -599,9 +613,9 @@ async def deliberate(
                     record["source_delivery"].update(
                         granted_references(source_packet, admitted.values())
                     )
-                reads = source_packet.get("worker_reads", {}).get(seat.name)
-                if reads and "response" in reply:
-                    record["source_delivery"]["worker_reads"] = reads
+                    for key in ("worker_reads", "search_hits"):
+                        if origins := source_packet.get(key, {}).get(seat.name):
+                            record["source_delivery"][key] = origins
             if review_between_rounds:
                 record["attempt"] = attempt
             if writer or trace:

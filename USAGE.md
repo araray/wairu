@@ -823,6 +823,41 @@ Use `--recorded` to reopen the originally delivered bytes with current path
 grants, including after the store has disappeared. This view has no refresh
 command. Index receipts describe observations under Semantiscan's API custody.
 
+### Cite a ranked search hit
+
+Search a registered generation with one or more exact workspace-relative
+source paths. Use a JSON file containing one query vector from the generation's
+embedder for a local search.
+
+```sh
+wairu council index-search "$index" --allow-source migration.md \
+  --allow-source rollback.md --vector-file query-vector.json --top-k 6
+```
+
+For a text query, use `--query 'Where are rollback checks described?'` and
+`--embedding-model PROVIDER:MODEL` in place of `--vector-file`. The embedding
+model must match the generation manifest's `embedding_model` field. The selected
+embedding provider receives the query. The local receipt records its vector
+digest, the allowed paths, and the ranked chunk identities. Search prints a
+short preview and a `search_id`.
+
+Use the returned rank and ID to grant a hit to a seat. Combine ranked hits
+with `--cite-index` for the same generation or with `--cite` for Git evidence.
+
+```sh
+wairu council run --question 'Can we ship the migration?' \
+  --option ship --option defer --max-rounds 2 --review-between-rounds \
+  --seat analyst=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL \
+  --cite-search "analyst=$search/1" --cite-index "verifier=$index/rollback"
+wairu council index-search-revoke "$search"
+```
+
+Wairu rereads the chosen chunk before granting it to the seat. Revocation
+blocks future council admissions. A previously admitted council keeps its frozen
+passage, and the evidence view shows the rank and original search receipt.
+The search, consultation, revocation and inspection commands also work with
+`/council` inside Wairu.
+
 ### Compare Git and indexed evidence in one council
 
 Combine `--cite` or `--cite-read` with `--cite-index` on the same council.

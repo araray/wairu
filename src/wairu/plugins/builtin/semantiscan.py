@@ -306,6 +306,9 @@ class SemantiscanPlugin(WairuPlugin):
                     "start_line": chunk.start_line,
                     "end_line": chunk.end_line,
                 }
+                chunk_id = getattr(chunk, "chunk_id", None)
+                if isinstance(chunk_id, str) and chunk_id:
+                    result_item["chunk_id"] = chunk_id
                 chunk_type = getattr(chunk, "chunk_type", None)
                 if chunk_type:
                     result_item["chunk_type"] = chunk_type
