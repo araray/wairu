@@ -602,3 +602,37 @@ if __name__ == "__main__":
         run_cli_with_fixture_provider()
     else:
         asyncio.run(WairuAvui(ReviewSession()).run())
+
+
+def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path, monkeypatch):
+    import os
+    import sys
+    from pathlib import Path
+
+    from wairu.cli.commands.council import recorded_councils, recorded_memo
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = tmp_path / "wairu.toml"
+    cfg.write_text(
+        '[llmcore]\ndefault_provider="fixture"\ndefault_model="model"\n'
+        '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+        f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
+        '[wairu.council.presets.pair]\nrevision=2\nseats=["reader=fixture/one","critic=fixture/two"]\n'
+    )
+    down = b"\x1b[B"
+    run_terminal_case(
+        [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg),
+         "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+        {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": str(tmp_path / "config")},
+        [(b"Enter sends", b"/council\r"), (b"Preset", b"\r"), (b"brief", b"\r"),
+         (b"Decision question", b"Ship the parser?\r"), (b"brief", down + b"\r"),
+         (b"option", b"A\r"), (b"brief", down * 2 + b"\r"),
+         (b"option", b"B\r"), (b"brief", down * 5 + b"\r"),
+         (b"Start recorded vote", down + b"\r"), (b"Recommendation", b"/quit\r")],
+        cwd=tmp_path, dimensions=(24, 80), line_input=False,
+    )
+    [row] = recorded_councils()
+    memo = recorded_memo(row["id"])
+    assert memo["question"] == "Ship the parser?" and memo["recommendation"] == "A"
+    assert memo["preset"]["name"] == "pair"

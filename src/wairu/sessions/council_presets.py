@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from wairu.sessions.council import Seat, parse_seats
+from wairu.sessions.council import CouncilRosterChanged, Seat, parse_seats
 from wairu.sessions.journal import contract_digest
 
 
@@ -46,6 +46,8 @@ def resolve_preset(section: dict, selector: str) -> CouncilPreset:
     if not re.fullmatch(r"[\w.-]+", name) or (sep and not re.fullmatch(r"[0-9a-f]{64}", digest)):
         raise ValueError("Choose a council preset by NAME or NAME@SHA256")
     if name not in preset_names(section):
+        if sep:
+            raise CouncilRosterChanged(f"Inspected council preset {name!r} is no longer available.")
         raise ValueError(f"Unknown council preset {name!r}")
     entry = section["presets"][name]
     fields = {"revision", "seats", "max_rounds", "facilitator"}
@@ -69,5 +71,5 @@ def resolve_preset(section: dict, selector: str) -> CouncilPreset:
         facilitator = Seat.from_spec("facilitator=" + value)
     preset = CouncilPreset(name, revision, seats, rounds, facilitator)
     if sep and preset.snapshot()["sha256"] != digest:
-        raise ValueError("Council preset changed since inspection. Inspect the current roster.")
+        raise CouncilRosterChanged("Council preset changed since inspection. Inspect the current roster.")
     return preset

@@ -82,7 +82,7 @@ class CouncilReview:
         last = seals[-1]
         history = [e["body"]["decision"] for e in seals]
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
-        for key in ("preset", "review_evidence"):
+        for key in ("preset", "roster_preview", "review_evidence"):
             if key in self.opened:
                 result[key] = self.opened[key]
         if "budget" in last["body"]:

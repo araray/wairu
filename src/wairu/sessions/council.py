@@ -61,7 +61,17 @@ def parse_seats(specs: list[str]) -> list[Seat]:
     return seats
 
 
-def council_roster(llm, seats, facilitator, rounds, budget_id, output_limit):
+class CouncilRosterChanged(ValueError):
+    """Admission failed before dispatch because the inspected roster is no longer available."""
+
+
+TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
+
+
+def council_roster(
+    llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
+    rounds: int, budget_id: str | None, output_limit: int | None,
+) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
 
@@ -73,7 +83,7 @@ def council_roster(llm, seats, facilitator, rounds, budget_id, output_limit):
     ):
         get_card = getattr(llm, "get_model_card", None)
         card = get_card(seat.adapter, seat.model) if get_card else None
-        if card and card.model_type not in {"chat", "completion", "code", "multimodal"}:
+        if card and card.model_type not in TEXT_COUNCIL_TYPES:
             raise ValueError(f"{seat.target} has a {card.model_type} card and cannot vote in a text council")
         try:
             quote = SpendQuote.from_card(seat.adapter, seat.model, card, output_limit or 1200)
@@ -326,11 +336,14 @@ async def deliberate(
         if budget_id:
             require_guarded_chat(llm)
         if expected_roster is not None:
-            seats, facilitator, preview = council_roster(
-                llm, seats, facilitator, rounds, budget_id, output_limit
-            )
+            try:
+                seats, facilitator, preview = council_roster(
+                    llm, seats, facilitator, rounds, budget_id, output_limit
+                )
+            except ValueError as exc:
+                raise CouncilRosterChanged(f"Could not confirm the inspected roster. {exc}") from exc
             if preview["sha256"] != expected_roster:
-                raise ValueError("Council routes or prices changed. Preview the roster again.")
+                raise CouncilRosterChanged("Council routes or prices changed. Preview the roster again.")
         elif preset or review_between_rounds:
             pinned = [
                 seat.pin(llm, output_limit) if seat.name in review_seats else seat for seat in seats
@@ -660,6 +673,8 @@ async def deliberate(
         history.append(decision)
         material["previous_round"] = ballot_projection(records)
     report = dict(history[-1])
+    if expected_roster is not None:
+        report["roster_preview"] = preview
     if preset is not None:
         report["preset"] = preset
     if len(history) > 1:

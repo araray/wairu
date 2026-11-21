@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from avui import Application
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
@@ -40,7 +41,10 @@ class WairuAvui:
         self.status = Label("Enter sends a message · /cancel interrupts · /quit exits")
         self.root = Stack(self.transcript, self.status, self.composer)
         self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(3)])
-        self.app.set_root(self.root)
+        self.surface = Stack(self.root, id="wairu-workspace")
+        self.surface.set_tracks([Length.fill()])
+        self.app.set_root(self.surface)
+        self.picker = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -119,8 +123,13 @@ class WairuAvui:
         if command == "/quit":
             self.app.stop(reason="operator quit")
         elif command == "/cancel":
-            if self.turn is not None:
+            if self.picker is not None:
+                self._close_picker(None)
+            elif self.turn is not None:
                 self.turn.cancel()
+        elif self.picker is not None:
+            done(False, "Finish or close the council picker")
+            return
         elif command.split()[:1] in (["/allow"], ["/deny"]):
             if (
                 self.pending is None
@@ -177,10 +186,52 @@ class WairuAvui:
         elif self.turn is not None and not self.turn.done():
             done(False, "Turn in progress")
             return
+        elif command in ("/council", "/council pick"):
+            self.turn = asyncio.create_task(self._open_picker())
         elif command:
             self._append(TranscriptRole.USER, draft)
             self.turn = asyncio.create_task(self._process(draft))
         done(True, "")
+
+    async def _open_picker(self, prior=None, reason=None) -> None:
+        from wairu.cli.main import _load_toml_config
+        from wairu.tui.council_picker import CouncilPicker
+
+        try:
+            config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
+            section = config.get("wairu", {}).get("council", {})
+            picker = CouncilPicker(self.session, section, self._close_picker)
+            if prior is not None:
+                picker.restore(prior, reason)
+            tree = self.surface.tree
+            tree.mount(self.surface, picker.root)
+            self.picker = picker
+            self.surface.set_tracks([Length.cells(0), Length.fill()])
+            tree.focus_manager.request_focus(picker.list, "open-council")
+            self.root.set_visibility(Visibility.HIDDEN)
+        except Exception as exc:
+            self.error(f"Could not open council picker. {exc}")
+
+    def _close_picker(self, command: str | None, *, draft: bool = False) -> None:
+        if self.picker is not None:
+            # Leave the current list or editor's input dispatch before removing its widgets.
+            asyncio.get_running_loop().call_soon(self._finish_picker, self.picker, command, draft)
+
+    def _finish_picker(self, picker, command, draft) -> None:
+        if self.picker is not picker or self.surface.tree is None:
+            return
+        self.picker = None
+        picker.cancel()
+        tree = self.surface.tree
+        self.root.set_visibility(Visibility.VISIBLE)
+        tree.focus_manager.request_focus(self.composer, "close-council")
+        tree.unmount(picker.root.identifier)
+        self.surface.set_tracks([Length.fill()])
+        if draft:
+            self.composer.set_text(command)
+        elif command:
+            self._append(TranscriptRole.USER, f"Consult council · {picker.question}")
+            self.turn = asyncio.create_task(self._council(command, picker))
 
     async def _report_message(self, request, done) -> None:
         try:
@@ -216,13 +267,18 @@ class WairuAvui:
                 TranscriptRole.SYSTEM, f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED
             )
 
-    async def _council(self, command: str) -> None:
+    async def _council(self, command: str, picker=None) -> None:
         from wairu.cli.commands.council import council_command
+        from wairu.sessions.council import CouncilRosterChanged
 
         try:
             parts = command.split(maxsplit=1)
             text = await council_command(self.session, parts[1] if len(parts) == 2 else "")
             self._append(TranscriptRole.SYSTEM, text)
+        except CouncilRosterChanged as exc:
+            self.error(str(exc))
+            if picker is not None:
+                await self._open_picker(picker, exc)
         except Exception as exc:
             self._append(TranscriptRole.SYSTEM, f"Council command failed. {exc}", TranscriptStatus.FAILED)
 
@@ -259,6 +315,8 @@ class WairuAvui:
         try:
             await self.app.run_until_stopped()
         finally:
+            if self.picker is not None:
+                self.picker.cancel()
             if self.pending is not None and not self.pending.done():
                 self.pending.set_result(False)
             if self.turn is not None:

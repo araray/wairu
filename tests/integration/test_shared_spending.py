@@ -2244,4 +2244,101 @@ def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatc
     report = cli([*args, "--expect-roster", preview["sha256"]])
     assert len(calls) == 5
     record = cli(["council", "show", report["council_id"]])
-    assert record["status"] == "completed" or record["recommendation"] == "A"
+    assert record["recommendation"] == "A" and record["roster_preview"]["sha256"] == preview["sha256"]
+
+
+async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft(pinned_routes):
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.tui.avui_app import WairuAvui
+
+    config, calls = pinned_routes
+    budget = create("0.0002")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    session = SimpleNamespace(config_path=config, _llmcore=client, llmcore_session_id="chooser",
+                              _require_grimoire_runtime=bundled_runtime, get_transcript=lambda: [],
+                              attach_ui=lambda _: None)
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+
+    async def until(check):
+        async with asyncio.timeout(10):
+            while not check():
+                await asyncio.sleep(.01)
+
+    async def chat(text):
+        await until(lambda: host.composer.tree and not host.composer.submission_pending)
+        host.composer.set_text(text)
+        assert host.composer.submit()
+
+    async def choose(label):
+        await until(lambda: host.picker is not None)
+        menu = host.picker.list
+        matches = [i for i in range(len(menu.model)) if menu.model.at(i)["label"] == label]
+        assert len(matches) == 1, [menu.model.at(i)["label"] for i in range(len(menu.model))]
+        menu.move_cursor_edge(False)
+        if matches[0]:
+            menu.move_cursor(matches[0])
+        assert menu.activate_cursor()
+
+    async def fill(value):
+        editor = host.picker.editor
+        await until(lambda: not editor.submission_pending)
+        editor.set_text(value)
+        assert editor.submit()
+        await until(lambda: not editor.submission_pending)
+
+    try:
+        await chat("/council")
+        await choose("Return to chat")
+        await until(lambda: host.picker is None)
+        assert host.composer.tree.focused_widget is host.composer
+        await chat("/council pick")
+        await choose("Build a custom roster")
+        for provider, name in [("kimi", "reader"), ("deepseek", "critic")]:
+            await choose("Add voting seat")
+            await choose(provider)
+            await choose(provider + "-fixture")
+            await fill(name)
+        await choose("Use this roster")
+        await choose("Question · enter question")
+        question = """Ship the parser's "--seat" change?"""
+        await fill(question)
+        for option in ("A", "B"):
+            await choose("Add decision option")
+            await fill(option)
+        await choose("Budget · none")
+        await fill(budget)
+        await choose("Preview council")
+        await until(lambda: host.picker.title.text == "Review council")
+        await until(lambda: "deepseek-fixture" in backend.plain_text())
+        backend.resize(Size(62, 18))
+        await until(lambda: "Start recorded vote" in backend.plain_text())
+        backend.resize(Size(100, 30))
+        await until(lambda: "$0.000016434" in backend.plain_text())
+        assert calls == [] and cli(["council", "list"]) == []
+        await choose("Edit run command in chat")
+        await until(lambda: host.picker is None)
+        import shlex
+        args = shlex.split(host.composer.value)
+        assert args[args.index("--question") + 1] == question
+        assert args[args.index("--budget") + 1] == budget
+        assert len(args[args.index("--expect-roster") + 1]) == 64
+        assert host.composer.tree.focused_widget is host.composer and not calls
+        assert host.composer.submit()
+        await until(lambda: any("Recommendation" in b.content for b in host.model.blocks))
+        [row] = cli(["council", "list"])
+        memo = cli(["council", "show", row["id"]])
+        assert memo["question"] == question and memo["options"] == ["A", "B"]
+        preview = memo["roster_preview"]
+        assert preview["budget_id"] == budget and preview["one_attempt_total_nusd"] == 16434
+        assert [s["instance"] for s in preview["seats"]] == ["kimi", "deepseek"]
+        assert len(calls) == 2 and memo["budget"]["held"] == 0
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+        await client.close()
