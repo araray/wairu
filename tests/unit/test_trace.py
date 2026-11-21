@@ -21,13 +21,16 @@ def test_lagging_writer_accounts_for_each_dropped_event(tmp_path, monkeypatch):
     path = tmp_path / "trace"
     sink = TraceRecorder(path, capacity=1)
     try:
+        head = inspect_trace(path)
+        assert head["counts"] == {"run.started": 1} and not head["closed"]
         for _ in range(10):
             sink.propose("private-tool-name")
     finally:
         gate.set()
         sink.close(0)
     info = inspect_trace(path)
-    assert info["missing_events"] == 10 and info["closed"]
+    assert info["missing_events"] == 9 and info["closed"]
+    assert info["counts"]["call.proposed"] == 1
     assert "private-tool-name" not in path.read_text()
     with pytest.raises(FileExistsError):
         TraceRecorder(path)

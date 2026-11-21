@@ -132,9 +132,7 @@ class TraceRecorder:
         self._dropped = 0
         self._run = uuid.uuid4().hex
         self._start = time.monotonic_ns()
-        self._thread = threading.Thread(target=self._write, name="wairu-trace", daemon=True)
-        self._thread.start()
-        self._event(
+        header = self._record(
             "run.started",
             boundary="model_council" if self.council_id else "lite_dispatcher",
             fidelity="semantic",
@@ -143,6 +141,14 @@ class TraceRecorder:
             **({"council": self.council_id} if self.council_id else {}),
             **({"context_comparison": True} if trace_context else {}),
         )
+        self._thread = threading.Thread(target=self._write, name="wairu-trace", daemon=True)
+        try:
+            # Publish the identity before the host can dispatch or be interrupted.
+            self._file.write(json.dumps(header, separators=(",", ":")) + "\n")
+            self._thread.start()
+        except BaseException:
+            self._file.close()
+            raise
 
     def _record(self, kind, **fields):
         self._seq += 1
@@ -471,12 +477,18 @@ def inspect_trace(
 def format_trace(summary: dict) -> str:
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
+    if turn_id := summary.get("turn_id"):
+        lines.append(f"Recorded turn {turn_id}")
+        if summary["counts"].get("turn.replayed"):
+            lines.append("Reopened the saved answer.")
+        if summary["counts"].get("turn.suspended"):
+            lines.append("Turn suspended. Inspect the recorded turn for details.")
     for number, attempt in enumerate(summary.get("provider_attempts", ()), 1):
         if role := attempt.get("participant"):
             position = f" {attempt['seat']}" if role == "seat" else ""
             host = f"Round {attempt['round']} · {role}{position} · attempt {attempt['attempt']}"
         else:
-            host = f"Step {attempt['attempt']}"
+            host = f"Model call {attempt['attempt']}"
         if summary.get("context_comparison"):
             host = f"Attempt {number} · {host}"
         instance = attempt["configured_instance"] or attempt["provider"] or "unknown provider"
