@@ -477,7 +477,10 @@ def test_git_source_admission_and_unsupported_successor_preserve_the_owner_bound
     path.write_text("initial evidence\n")
     (workspace / "alias").symlink_to(path)
     (workspace / "binary").write_bytes(b"prefix\0suffix")
-    git("add", "source.md", "alias", "binary")
+    (workspace / "invalid").write_bytes(b"selected\n" + b"x" * 65535 + b"\xe2\x82")
+    with (workspace / "too-large").open("wb") as blob:
+        blob.truncate(8 * 1024 * 1024 + 1)
+    git("add", "source.md", "alias", "binary", "invalid", "too-large")
     git("commit", "-qm", "base")
     for selector, reason in (
         ("lead=../outside:1-1", "relative"),
@@ -485,6 +488,8 @@ def test_git_source_admission_and_unsupported_successor_preserve_the_owner_bound
         ("lead=source.md:2-2", "exceeds"),
         ("lead=alias:1-1", "regular Git file"),
         ("lead=binary:1-1", "text file"),
+        ("lead=invalid:1-1", "UTF-8 text"),
+        ("lead=too-large:1-1", "exceeds 8 MiB"),
         ("lead=typo:1-1", "Missing"),
     ):
         invoke([*open_args(), "--cite", selector], error=reason)

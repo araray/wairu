@@ -89,7 +89,12 @@ def _blob(commit: str, source: str) -> tuple[bytes | None, str | None]:
         raise UnsupportedSource(f"Cited file exceeds 8 MiB: {source}")
     content = _git("cat-file", "blob", revision)
     try:
-        content.decode("utf-8")
+        from semantiscan.indexing.passages import validate_utf8_source
+    except ImportError:
+        # Earlier source-passage producers can still qualify a bounded Git blob.
+        validate_utf8_source = bytes.decode
+    try:
+        validate_utf8_source(content)
     except UnicodeDecodeError as exc:
         raise UnsupportedSource(f"Citation requires UTF-8 text in {source}") from exc
     if b"\0" in content:
