@@ -1670,7 +1670,10 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     async def respond(payload, default):
         material = json.loads(payload["messages"][-1]["content"])
         ballot = json.loads(default["content"])
-        ballot["rationale"] = " ".join(e["text"] for e in material["source_passages"])
+        packet = material["source_passages"]
+        ballot["rationale"] = " ".join(e["text"] for e in packet)
+        ballot["citations"] = [{"field": "rationale", "entry_id": packet[0]["entry_id"],
+                                "quote": packet[0]["text"].strip()}]
         return {"role": "assistant", "content": json.dumps(ballot)}
 
     calls.scripted_reply = respond
@@ -1687,6 +1690,10 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     preview = cli(sources + selection + path_grants)
     assert preview["review_seats"] == ["reader"]
     assert preview["entries"][0]["status"] == "replaced"
+    old_claim = preview["seats"][0]["cited_claims"][0]
+    assert old_claim["status"] == "changed" and not old_claim["in_successor"]
+    other_claim = preview["seats"][1]["cited_claims"][0]
+    assert other_claim["status"] == "unchanged" and other_claim["in_successor"]
     Path("private.md").write_text("a different change\nshift\n")
     commit("raced owner")
     admission = [*ref(first), "--comparison", preview["comparison_sha256"], *selection, *path_grants]
@@ -1717,6 +1724,9 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     monkeypatch.setattr(council_sources, "_blob", public_only)
     withdrawn = cli(sources + allow_public)
     assert withdrawn["review_seats"] == ["reader"]
+    assert withdrawn["seats"][0]["cited_claims"] == [
+        {"field": "rationale", "entry_id": second["seats"][0]["source_citations"][0]["entry_id"],
+         "status": "withdrawn", "in_successor": False}]
     final_cmd = [*refresh, *ref(second), "--comparison", withdrawn["comparison_sha256"], *allow_public]
     final = cli(final_cmd)
     assert len(calls) == 4 and final["recommendation"] == "A"
@@ -1728,3 +1738,55 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     assert cli(accepted) == second and cli(final_cmd) == final and len(calls) == 4
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert ledger["settled"] == 44 and ledger["held"] == 0 and len(ledger["attempts"]) == 4
+
+def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipient(pinned_routes):
+    import subprocess
+    from pathlib import Path
+    pytest.importorskip("semantiscan.indexing.passages")
+    config, calls = pinned_routes
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *args],
+                       check=True, capture_output=True)
+    git("init", "-q")
+    Path("guide[1].md").write_text("é keep the verifier running\nsecond part\n")
+    Path("secret.md").write_text("unshared rationale\n")
+    git("add", "guide[1].md", "secret.md")
+    git("commit", "-qm", "sources")
+    budget = create("0.0005")
+    base = ["--config", str(config), "council"]
+    args = ["run", "--question", "Ship?", "--option", "A", "--option", "B", "--seat", f"reader={KIMI}",
+            "--seat", f"critic={DEEP}", "--budget", budget, "--facilitator", DEEP, "--max-rounds", "2",
+            "--cite", "reader=guide[1].md:1-2", "--cite", "critic=secret.md:1-1", "--cite", "critic=guide[1].md:1-2"]
+    responses = []
+    async def respond(payload, default):
+        wire = payload["messages"][-1]["content"]
+        material = json.loads(wire)
+        if "source_round" in material:
+            assert "unshared rationale" not in wire
+            assert [e["source"] for e in material["source_passages"]] == ["guide[1].md"]
+            assert material["previous_round"][1] == {"seat":"critic", "status":"withheld", "ballot":None}
+            return {"role":"assistant","content":json.dumps({"challenges":[{"source":"reader", "target":"critic",
+                      "field":"verification", "question":"Run the verifier?"}]})}
+        passage = material["source_passages"][0]
+        ballot = json.loads(default["content"])
+        ballot["rationale"] = passage["text"]
+        quote = "verifier" if passage["source"].startswith("guide") else "unshared"
+        ballot["citations"] = [{"field":"rationale", "entry_id":passage["entry_id"], "quote":quote}]
+        if "previous_round" in material and payload["model"] == "kimi-fixture":
+            # This field references a sibling's private admission rather than the reviewer's own evidence.
+            ballot["citations"][0]["entry_id"] = "f" * 64
+        responses.append(wire)
+        return {"role":"assistant","content":json.dumps(ballot)}
+    calls.scripted_reply = respond
+    memo = cli(base + args)
+    assert len(calls) == 5 and memo["facilitation"]["status"] == "published"
+    assert memo["rounds"][0]["seats"][0]["source_citations"][0]["start"] == len("é keep the ".encode())
+    assert memo["seats"][0]["status"] == "invalid_ballot" and memo["recommendation"] is None
+    assert "facilitator_question" in json.loads(next(w for w in responses if "Run the verifier?" in w))
+    Path("guide[1].md").write_text("é keep the verifier running\nchanged ending\n")
+    git("commit", "-qam", "edit outside the quote")
+    checked = cli([*base, "sources", memo["council_id"], "--round", "1",
+                   "--allow-source", "guide[1].md", "--allow-source", "secret.md"])
+    assert checked["review_seats"] == ["reader","critic"]
+    claim = checked["seats"][0]["cited_claims"][0]
+    assert claim["status"] == "unchanged" and not claim["in_successor"]

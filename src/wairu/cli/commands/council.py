@@ -680,6 +680,10 @@ def format_memo(report: dict) -> str:
                 lines.append(
                     f"  Source passages · {len(delivery['entries'])} · {delivery['status']}"
                 )
+            for claim in row.get("source_citations", []):
+                lines.append(
+                    f"  Cited {claim['field']} · {claim['entry_id']} · bytes [{claim['start']}, {claim['end']})"
+                )
             if ballot:
                 lines.extend(
                     (
@@ -747,6 +751,9 @@ async def council_command(session: REPLSession, args: str) -> str:
                     f"{entry.get('source', 'Withheld source')} · {entry['status']}{location}"
                 )
                 lines.append(f"  Entry · {entry['entry_id']}")
+            for seat in report["seats"]:
+                for claim in seat["cited_claims"]:
+                    lines.append(f"{seat['seat']} · {claim['field']} · {claim['status']}")
             lines.append(f"Comparison · {report['comparison_sha256']}")
             lines.append("Seats needing review · " + (", ".join(report["review_seats"]) or "none"))
             if report["brief_revision"] is not None:

@@ -12,13 +12,15 @@ from pathlib import Path, PurePosixPath
 from wairu.sessions.journal import contract_digest, default_journal
 
 
-def _passage_type():
+def passage_type():
     try:
         from semantiscan.indexing.passages import SourcePassage
     except ImportError as exc:
         raise ValueError(
             "Council citations require Semantiscan with source passage support"
         ) from exc
+    if not callable(getattr(SourcePassage, "locate_quote", None)):
+        raise ValueError("Council citations require Semantiscan with exact source quote support")
     return SourcePassage
 
 
@@ -58,11 +60,18 @@ def _blob(commit: str, source: str) -> tuple[bytes | None, str | None]:
     revision = oid.decode("ascii")
     if int(_git("cat-file", "-s", revision)) > 8 * 1024 * 1024:
         raise UnsupportedSource(f"Cited file exceeds 8 MiB: {source}")
-    return _git("cat-file", "blob", revision), revision
+    content = _git("cat-file", "blob", revision)
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UnsupportedSource(f"Citation requires UTF-8 text in {source}") from exc
+    if b"\0" in content:
+        raise UnsupportedSource(f"Citation requires a text file in {source}")
+    return content, revision
 
 
 def freeze_sources(specs: list[str], seats: list[str], ref: str) -> dict:
-    passage_type = _passage_type()
+    span_type = passage_type()
     commit = _commit(ref)
     by_source = {}
     grants = {seat: [] for seat in seats}
@@ -89,7 +98,7 @@ def freeze_sources(specs: list[str], seats: list[str], ref: str) -> dict:
             raise ValueError(f"Missing cited source {source}")
         for selection in ranges:
             _, first, last = selection
-            span = passage_type.from_lines(source, revision, content, first, last)
+            span = span_type.from_lines(source, revision, content, first, last)
             entry_id = span.entry_id
             ranges[selection] = entry_id
             fields = {**asdict(span), "entry_id": entry_id, "content_sha256": span.content_sha256}
@@ -145,6 +154,46 @@ def scoped_material(material: dict, packet: dict, allowed: list[str]) -> dict:
     return scoped
 
 
+def _restore(row):
+    return passage_type()(
+        **{key: row[key] for key in ("source", "revision", "start", "end", "text")}
+    )
+
+
+def bind_citations(items, entries):
+    """Validate the model's claim references against this seat's actual input."""
+    if not isinstance(items, list) or len(items) > 12:
+        raise ValueError("A ballot accepts up to twelve citations")
+    validated = []
+    for item in items:
+        if not isinstance(item, dict) or set(item) not in (
+            {"field", "entry_id", "quote"},
+            {"field", "entry_id", "quote", "offset"},
+        ):
+            raise ValueError("Invalid citation fields")
+        field, entry_id = item["field"], item["entry_id"]
+        if (
+            field not in ("rationale", "strongest_objection", "verification")
+            or not isinstance(entry_id, str)
+            or entry_id not in entries
+        ):
+            raise ValueError("Citation names an unavailable field or source passage")
+        if "offset" in item and type(item["offset"]) is not int:
+            raise ValueError("Citation offset must be an integer")
+        excerpt = _restore(entries[entry_id]).locate_quote(item["quote"], offset=item.get("offset"))
+        receipt = {
+            "field": field,
+            "entry_id": entry_id,
+            "start": excerpt.start,
+            "end": excerpt.end,
+            "quote_sha256": excerpt.content_sha256,
+        }
+        if receipt in validated:
+            raise ValueError("Duplicate citation")
+        validated.append(receipt)
+    return validated
+
+
 def compare_sources(
     council_id: str,
     against: str,
@@ -155,6 +204,48 @@ def compare_sources(
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
     report, _ = prepare_comparison(council_id, events, against, allow_source, number, replace or [])
     return report
+
+
+def _replacements(selectors, packet, grants):
+    replacements = {}
+    for selector in selectors:
+        match = re.fullmatch(r"([0-9a-f]{64})=([0-9]+)-([0-9]+)", selector)
+        if not match:
+            raise ValueError("Use --replace ENTRY_ID=FIRST-LAST")
+        key, first, last = match.groups()
+        if (
+            key in replacements
+            or key not in packet["entries"]
+            or packet["entries"][key]["source"] not in grants
+        ):
+            raise ValueError("Replacement requires a unique entry and a current source grant")
+        replacements[key] = (int(first), int(last))
+    return replacements
+
+
+def _inspect_claim(span, claim, content, revision, granted, unsupported, successor):
+    start, end = claim["start"], claim["end"]
+    quote = span.text.encode()[start - span.start : end - span.start].decode()
+    excerpt = span.locate_quote(quote, offset=start - span.start)
+    if excerpt.content_sha256 != claim["quote_sha256"]:
+        raise ValueError("Stored claim quote differs from its admitted passage")
+    observed = (
+        {"status": "unverifiable"}
+        if unsupported
+        else excerpt.compare(granted=granted, current=content, revision=revision)
+    )
+    return {
+        "field": claim["field"],
+        "entry_id": claim["entry_id"],
+        "status": observed["status"],
+        **{k: observed[k] for k in ("revision", "start", "end") if k in observed},
+        "in_successor": bool(
+            successor
+            and "start" in observed
+            and successor.start <= observed["start"]
+            and observed["end"] <= successor.end
+        ),
+    }
 
 
 def prepare_comparison(council_id, events, against, allow_source, number, replace):
@@ -181,23 +272,16 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
     grants = set(allow_source)
     if grants.difference(row["source"] for row in packet["entries"].values()):
         raise ValueError("A comparison grant names a source outside the recorded packet")
-    replacements = {}
-    for selector in replace:
-        match = re.fullmatch(r"([0-9a-f]{64})=([0-9]+)-([0-9]+)", selector)
-        if not match:
-            raise ValueError("Use --replace ENTRY_ID=FIRST-LAST")
-        key, first, last = match.groups()
-        if (
-            key in replacements
-            or key not in packet["entries"]
-            or packet["entries"][key]["source"] not in grants
-        ):
-            raise ValueError("Replacement requires a unique entry and a current source grant")
-        replacements[key] = (int(first), int(last))
+    replacements = _replacements(replace, packet, grants)
     commit = _commit(against) if grants else None
-    passage_type = _passage_type()
+    span_type = passage_type()
     comparisons = {}
     successor_entries, mapping = {}, {}
+    claim_checks = {seat: [] for seat in results}
+    claims_by_entry = {}
+    for seat, record in results.items():
+        for claim in record.get("source_citations", []):
+            claims_by_entry.setdefault(claim["entry_id"], []).append((seat, claim))
     by_source = {}
     for key, row in packet["entries"].items():
         by_source.setdefault(row["source"], []).append((key, row))
@@ -210,9 +294,7 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
             except UnsupportedSource:
                 unsupported = True
         for key, row in rows:
-            span = passage_type(
-                **{k: row[k] for k in ("source", "revision", "start", "end", "text")}
-            )
+            span = _restore(row)
             comparisons[key] = (
                 {"entry_id": key, "status": "unverifiable"}
                 if unsupported
@@ -227,10 +309,10 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
                     raise ValueError(
                         "Replacement needs a readable regular Git file at the compared revision"
                     )
-                successor = passage_type.from_lines(source, revision, content, *replacements[key])
+                successor = span_type.from_lines(source, revision, content, *replacements[key])
                 item.update(status="replaced", start=successor.start, end=successor.end)
             elif item["status"] in {"unchanged", "reanchored"}:
-                successor = passage_type(source, revision, item["start"], item["end"], span.text)
+                successor = span_type(source, revision, item["start"], item["end"], span.text)
             if successor:
                 next_id = successor.entry_id
                 item.update(successor_id=next_id, content_sha256=successor.content_sha256)
@@ -240,6 +322,12 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
                     "content_sha256": successor.content_sha256,
                 }
                 mapping[key] = next_id
+            for seat, claim in claims_by_entry.get(key, []):
+                claim_checks[seat].append(
+                    _inspect_claim(
+                        span, claim, content, revision, source in grants, unsupported, successor
+                    )
+                )
     seats = []
     for member in events[0]["body"]["roster"]:
         seat = member["seat"]
@@ -251,6 +339,7 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
                 "seat": seat,
                 "ballot_status": record["status"],
                 "basis": basis,
+                "cited_claims": claim_checks[seat],
                 "affected": affected,
                 "needs_review": bool(affected) and record["status"] in {"voted", "abstained"},
             }

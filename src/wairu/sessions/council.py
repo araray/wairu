@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.sessions.council_review import CouncilReview
-from wairu.sessions.council_sources import scoped_material
+from wairu.sessions.council_sources import bind_citations, passage_type, scoped_material
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.trace import TraceRecorder
@@ -74,10 +74,11 @@ def _read_object(text: str) -> dict:
     return obj
 
 
-def _ballot(text: str, options: list[str]) -> dict[str, Any]:
+def _ballot(text: str, options: list[str], *, with_sources: bool = False) -> dict[str, Any]:
     ballot = _read_object(text)
     required = ("rationale", "strongest_objection", "verification")
-    if set(ballot) != {"choice", *required}:
+    fields = set(ballot) - ({"citations"} if with_sources else set())
+    if fields != {"choice", *required}:
         raise ValueError("invalid ballot fields")
     if ballot["choice"] is not None and ballot["choice"] not in options:
         raise ValueError("choice outside the supplied options")
@@ -147,17 +148,21 @@ async def _ask(
     return {**record, "status": "returned"}
 
 
-def _vote(record: dict, options: list[str]) -> dict:
+def _vote(record: dict, options: list[str], entries: dict | None = None) -> dict:
     if record["status"] != "returned":
         return record
     try:
-        ballot = _ballot(record["response"], options)
+        ballot = _ballot(record["response"], options, with_sources=entries is not None)
+        citations = (
+            bind_citations(ballot.pop("citations", []), entries) if entries is not None else None
+        )
     except (TypeError, ValueError, RecursionError):
         return {**record, "status": "invalid_ballot"}
     return {
         **record,
         "status": "abstained" if ballot["choice"] is None else "voted",
         "ballot": ballot,
+        **({"source_citations": citations} if citations is not None else {}),
     }
 
 
@@ -278,6 +283,8 @@ async def deliberate(
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
     if not replay_only and review_seats:
+        if source_packet:
+            passage_type()
         if "target" not in inspect.signature(llm.chat).parameters or not callable(
             getattr(llm, "chat_with_usage", None)
         ):
@@ -317,6 +324,11 @@ async def deliberate(
                     "usage": None,
                     "carried_from": {"round": seal["round"], "seal_seq": intent["seal_seq"]},
                     "source_delivery": {"status": "carried", "entries": []},
+                    "source_citations": [
+                        {**claim, "entry_id": source_refresh["mapping"][claim["entry_id"]]}
+                        for claim in row.get("source_citations", [])
+                        if claim["entry_id"] in source_refresh["mapping"]
+                    ],
                     "source_basis": [
                         source_refresh["mapping"][key]
                         for key in basis
@@ -466,7 +478,10 @@ async def deliberate(
                     },
                 )
             reply = await _ask(llm, seat, brief, system, seat_seconds, guard)
-            record = {"seat": seat.name, **_vote(reply, options)}
+            admitted = (
+                {k: source_packet["entries"][k] for k in source_ids} if source_packet else None
+            )
+            record = {"seat": seat.name, **_vote(reply, options, admitted)}
             if source_packet:
                 record["source_delivery"] = {
                     "status": "returned"
