@@ -766,3 +766,106 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
     finally:
         host.app.stop(reason="test complete")
         await mounted
+
+
+async def test_competing_claims_use_the_same_grants_after_keyboard_selection_and_resize(monkeypatch):
+    from avui.layout import Axis
+    from avui.runtime import Event
+
+    from wairu.cli.commands import council
+
+    git_text = "Keep café."
+    index_text = "Use tea." + "\nIndex context" * 20 + "\n\x1b[2J"
+
+    def make_row(seat, origin, text, quote, stance):
+        encoded = text.encode()
+        start = encoded.index(quote.encode())
+        passage = {
+            "source": "rules.md", "revision": origin + "-revision",
+            "start": 0, "end": len(encoded), "text": text,
+        }
+        if origin == "index":
+            passage.update(chunk_id="private-chunk", selection_sha256="private-selection")
+        return {
+            "seat": seat, "origin": origin, "field": "rationale",
+            "entry_id": origin, "claim_id": origin, "claim_status": "recorded",
+            "needs_review": False, "ballot_status": "voted", "entry_status": "recorded",
+            "original": passage, "stance": stance, "statement": text.splitlines()[0],
+            "quote": {"text": quote, "start": start, "end": start + len(quote.encode())},
+            "in_successor": False,
+        }
+
+    git = make_row("reader", "git", git_text, "café", "A")
+    indexed = make_row("critic", "index", index_text, "tea", "B")
+    withheld = {
+        key: value for key, value in indexed.items()
+        if key not in {"original", "quote", "stance", "statement"}
+    }
+    withheld.update(entry_status="withdrawn", claim_status="withdrawn")
+    opened = []
+
+    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index):
+        opened.append(tuple(allow_source))
+        return {
+            "round": 1, "seal_seq": 9, "rows": [git, indexed if "index:rules.md" in allow_source else withheld],
+            "refresh_arguments": None, "recorded_only": True, "mixed_sources": True,
+            "original_commit": "git-revision", "comparison_sha256": None,
+            "original_index": {"id": "private-registration", "seal_scope": "api-custody"},
+        }
+
+    monkeypatch.setattr(council, "inspect_sources", load)
+    backend = HeadlessBackend(HeadlessConfig(Size(96, 26)))
+    host = WairuAvui(ReviewSession(), backend)
+    mounted = asyncio.create_task(host.run())
+
+    async def open_evidence(flags):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text("/council inspect sealed --recorded --allow-source git:rules.md " + flags)
+        assert host.composer.submit()
+        await wait_for(lambda: host.evidence is not None)
+        return host.evidence
+
+    def press(key):
+        backend.push_event(Event("input.key.pressed", source="backend:headless", payload={"key": key}))
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        paired = await open_evidence("--allow-source index:rules.md")
+        assert paired.claim_pair is None
+        await wait_for(lambda: "Space pin/clear" in backend.plain_text())
+        assert host.surface.tree.focused_widget is paired.selection
+        assert paired.selection.cursor_key == 0
+        backend.push_event(Event("input.text", source="backend:headless", payload={"text": " "}))
+        await wait_for(lambda: paired.pinned_claim == "git")
+        press("Down")
+        press("Enter")
+        await wait_for(lambda: paired.claim_pair == ("git", "index") and "Quote [4, 7) · tea" in backend.plain_text())
+        assert "reader · Rationale · A" in backend.plain_text()
+        assert "critic · Rationale · B" in backend.plain_text()
+        assert paired.panes.axis is Axis.HORIZONTAL
+        host.surface.tree.focus_manager.request_focus(paired.counterpart, "scroll-claim")
+        paired.counterpart.scroll_document(True)
+        assert paired.counterpart.scroll_line > paired.original.scroll_line
+        backend.resize(Size(58, 24))
+        await wait_for(lambda: paired.panes.axis is Axis.VERTICAL)
+        assert host.surface.tree.focused_widget is paired.counterpart
+        assert paired.claim_pair == ("git", "index")
+        assert paired.original.arranged_rect.origin.y < paired.counterpart.arranged_rect.origin.y
+        # Return through the list, then reopen the archived seal under narrower grants.
+        host.surface.tree.focus_manager.request_focus(paired.selection, "select-claim")
+        press("End")
+        press("Enter")
+        await wait_for(lambda: host.evidence is None)
+        narrowed = await open_evidence("")
+        assert narrowed.pinned_claim is None and narrowed.claim_pair is None
+        press("End")
+        press("Enter")
+        await wait_for(lambda: host.evidence is None)
+        narrowed = await open_evidence("--claim index --claim git")
+        await wait_for(lambda: narrowed.claim_pair == ("index", "git") and "withdrawn" in backend.plain_text())
+        assert "café" in backend.plain_text() and "Use tea" not in backend.plain_text()
+        assert "private-chunk" not in backend.plain_text() and "private-registration" not in backend.plain_text()
+        assert opened == [("git:rules.md", "index:rules.md"), ("git:rules.md",), ("git:rules.md",)]
+    finally:
+        host.app.stop(reason="test complete")
+        await mounted

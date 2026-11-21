@@ -502,8 +502,14 @@ def inspect_sources(
             claim = citations[key][index]
             entry = entries[key]
             row = _evidence_row(seat, record, roles.get(name), entry, passages)
-            row.update(field=claim["field"], claim_status=check["status"],
-                       in_successor=check["in_successor"])
+            claim_id = contract_digest({
+                "council_id": council_id, "seal_seq": report["seal_seq"], "seat": name,
+                "entry_id": key, "field": claim["field"], "ordinal": index + 1,
+            })
+            row.update(
+                claim_id=claim_id, claim_ordinal=index + 1, field=claim["field"],
+                claim_status=check["status"], in_successor=check["in_successor"],
+            )
             if original := row.get("original"):
                 excerpt = _claim_excerpt(_restore(original), claim)
                 row["quote"] = {
@@ -514,6 +520,7 @@ def inspect_sources(
                     row["proposed_quote"] = {k: check[k] for k in ("start", "end")}
                 if can_show_statement:
                     row["statement"] = record["ballot"][claim["field"]]
+                    row["stance"] = record["ballot"]["choice"]
             rows.append(row)
         for key in basis:
             if key not in citations:
@@ -537,6 +544,18 @@ def inspect_sources(
         "rows": rows,
         "refresh_arguments": refresh,
     }
+
+
+def select_claim_pair(snapshot: dict, claims: list[str]) -> dict:
+    """Select two rows from the already grant-filtered snapshot in operator order."""
+    if not claims:
+        return snapshot
+    if len(claims) != 2 or claims[0] == claims[1]:
+        raise ValueError("Supply two distinct --claim IDs from council inspect --json")
+    available = {row["claim_id"]: row for row in snapshot["rows"] if "claim_id" in row}
+    if any(identifier not in available for identifier in claims):
+        raise ValueError("A claim ID is outside the selected council round")
+    return {**snapshot, "rows": [available[identifier] for identifier in claims], "claim_pair": claims}
 
 
 def _evidence_row(seat, record, role, entry, passages):
@@ -634,6 +653,10 @@ def _inspect_claim(span, claim, content, revision, granted, unsupported, success
 
 
 def _sealed_ballots(events, number, seal_seq):
+    seal = next(event for event in events if event["seq"] == seal_seq)
+    if decision := seal["body"].get("decision"):
+        return {row["seat"]: row for row in decision["seats"]}
+    # Early automatic councils kept seat returns beside a metadata-only seal.
     return {
         e["body"]["record"]["seat"]: e["body"]["record"]
         for e in events

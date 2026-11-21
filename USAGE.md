@@ -974,6 +974,25 @@ On a live owner boundary, press End in the claim list to reach the actions.
 In the running session, **Draft source refresh** returns the pinned command
 to the composer. Review it there and submit when ready.
 
+To compare two citations, press Space on the first claim to pin it. Move to
+another claim and press Enter to see both seats' stances, quotes and source
+revisions. Tab moves between the independently scrollable panes. Enter on
+the pinned row opens its original and proposed passages. Space on that row
+clears the pin.
+
+For a script, read the `claim_id` fields in `council inspect --json` for the
+same seal. Supply two different IDs in display order. Existing source grants
+still apply. A pair can include a withdrawn row, which shows its outcome.
+
+```sh
+wairu council inspect "$id" --round "$round" --recorded --json \
+  --allow-source migration.md --allow-source rollback.md \
+  --claim "$left" --claim "$right"
+```
+
+Omit `--json` to open the selected pair directly in AVUI. `--recorded` reads
+the sealed passages after a source store is retired.
+
 A unique moved passage gets new coordinates. A changed, missing or ambiguous passage drops out of the proposed packet. To select replacement text, add `--replace ENTRY_ID=FIRST-LAST` to **both** the preview and the approval. An unreadable file type must be resolved or its grant withdrawn before the refresh. Review the preview, then approve the exact comparison at the owner boundary.
 
 ```sh

@@ -29,6 +29,7 @@ from wairu.sessions.council_sources import (
     packet_at,
     prepare_comparison,
     refresh_arguments,
+    select_claim_pair,
 )
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, default_journal
 from wairu.sessions.swarm_reads import read_receipts
@@ -736,6 +737,7 @@ def inspect_evidence(
     number: int | None = typer.Option(None, "--round", min=1),
     json_output: bool = typer.Option(False, "--json", help="Print the same read-only evidence as JSON."),
     recorded_only: bool = typer.Option(False, "--recorded", help="Show the archived passages without opening the source store."),
+    claims: list[str] = typer.Option([], "--claim", help="Select two claim IDs from this sealed round, in display order."),
 ) -> None:
     """Open the sealed round's claim and source comparison in AVUI."""
     try:
@@ -743,6 +745,7 @@ def inspect_evidence(
             council_id, against, allow_source, number, replace, recorded_only=recorded_only,
             against_index=against_index,
         )
+        snapshot = select_claim_pair(snapshot, claims)
         if json_output:
             typer.echo(json.dumps(snapshot, ensure_ascii=True, indent=2))
             return
@@ -1083,7 +1086,9 @@ async def council_evidence_snapshot(args: str) -> tuple[dict, bool]:
     with context:
         options = dict(context.params)
     as_json = options.pop("json_output")
-    return await asyncio.to_thread(inspect_sources, **options), as_json
+    claims = options.pop("claims")
+    snapshot = await asyncio.to_thread(inspect_sources, **options)
+    return select_claim_pair(snapshot, claims), as_json
 
 
 async def council_command(session: REPLSession, args: str) -> str:

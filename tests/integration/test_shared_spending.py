@@ -3129,10 +3129,14 @@ def test_mixed_council_seals_both_revisions_and_preserves_seat_grants(pinned_rou
                 {"field": "rationale", "entry_id": r["entry_id"], "quote": text}
                 for r, text in ((private, git_quote), (indexed, index_quote), (public, "vérifié"))
             ]
+            choice["citations"].append({
+                "field": "rationale", "entry_id": indexed["entry_id"], "quote": "résumé",
+            })
         else:
             [public] = entries
             assert "source_index" not in brief and "résumé" not in json.dumps(brief, ensure_ascii=False)
             assert public["source"] == "decision.md" and brief["source_commit"] == old_commit
+            choice["choice"] = "B"
             choice["citations"] = [{"field": "rationale", "entry_id": public["entry_id"], "quote": "vérifié"}]
         return {"role": "assistant", "content": json.dumps(choice)}
 
@@ -3166,9 +3170,9 @@ def test_mixed_council_seals_both_revisions_and_preserves_seat_grants(pinned_rou
         git_only = cli([*query, "--allow-source", "git:decision.md"])
         assert git_only["compared_index"] is None
         hidden = [r for r in git_only["rows"] if r["origin"] == "index"]
-        assert len(hidden) == 1 and hidden[0]["entry_status"] == "withdrawn"
-        assert not {"statement", "quote", "original", "proposed"} & hidden[0].keys()
-        assert all("statement" not in r for r in git_only["rows"] if r["seat"] == "analyst")
+        assert len(hidden) == 2 and all(row["entry_status"] == "withdrawn" for row in hidden)
+        assert all(not {"statement", "stance", "quote", "original", "proposed"} & row.keys() for row in hidden)
+        assert all("statement" not in r and "stance" not in r for r in git_only["rows"] if r["seat"] == "analyst")
     with monkeypatch.context() as scope:
         scope.setattr(council_sources, "_blob", forbidden)
         indexed_only = cli([*query, "--allow-source", "index:decision.md"])
@@ -3180,15 +3184,34 @@ def test_mixed_council_seals_both_revisions_and_preserves_seat_grants(pinned_rou
     grants = ["--allow-source", "git:decision.md", "--allow-source", "git:private.md",
               "--allow-source", "index:decision.md"]
     differences = cli([*query, *grants])
-    changed = [r for r in differences["rows"] if r["entry_status"] == "changed"]
-    assert {r["origin"] for r in changed} == {"git", "index"}
-    index_entry = next(row for row in changed if row["origin"] == "index")
+    changed = {r["entry_id"]: r for r in differences["rows"] if r["entry_status"] == "changed"}
+    assert {r["origin"] for r in changed.values()} == {"git", "index"}
+    indexed_claims = [row for row in differences["rows"] if row["origin"] == "index"]
+    claim, other_excerpt = indexed_claims
+    assert [row["claim_ordinal"] for row in indexed_claims] == [1, 2]
+    assert claim["entry_id"] == other_excerpt["entry_id"] and claim["claim_id"] != other_excerpt["claim_id"]
+    assert [row["claim_id"] for row in hidden] == [row["claim_id"] for row in indexed_claims]
+    verifier = next(row for row in differences["rows"] if row["seat"] == "verifier")
+    claim_args = ["--claim", claim["claim_id"], "--claim", verifier["claim_id"]]
     invalid = CliRunner().invoke(app, [*query, "--allow-source", "git:decision.md", "--replace",
-                                       index_entry["entry_id"] + "=1-1"])
+                                       claim["entry_id"] + "=1-1"])
     assert invalid.exit_code != 0 and "Replacement requires" in invalid.output
-    replacements = [part for row in changed for part in ("--replace", row["entry_id"] + "=1-1")]
+    replacements = [part for identifier in changed for part in ("--replace", identifier + "=1-1")]
     preview = cli([*query, *grants, *replacements])
     args = preview["refresh_arguments"]
+    pair = cli([*query, *grants, *replacements, *claim_args])
+    assert pair["claim_pair"] == claim_args[1::2]
+    assert [row["stance"] for row in pair["rows"]] == ["A", "B"]
+    assert [row["original"]["source"] for row in pair["rows"]] == ["decision.md", "decision.md"]
+    assert pair["rows"][0]["proposed"]["text"] == new_index_text + "\r\n"
+    assert pair["refresh_arguments"] == args and pair["comparison_sha256"] == preview["comparison_sha256"]
+    with monkeypatch.context() as scope:
+        scope.setattr(RegisteredIndex, "read", forbidden)
+        withheld = cli([*query, "--allow-source", "git:decision.md", *claim_args])
+        assert withheld["rows"][0] == hidden[0] and withheld["rows"][1]["stance"] == "B"
+        assert "résumé" not in json.dumps(withheld, ensure_ascii=False)
+    repeated = CliRunner().invoke(app, [*query, *grants, *claim_args[:2], *claim_args[:2]])
+    assert repeated.exit_code != 0 and "two distinct --claim IDs" in repeated.output
     assert args[args.index("--against") + 1] == new_commit
     assert args[args.index("--against-index") + 1] == new
     assert preview["review_seats"] == ["analyst"] and len(calls) == 2
@@ -3211,6 +3234,19 @@ def test_mixed_council_seals_both_revisions_and_preserves_seat_grants(pinned_rou
     assert archived["mixed_sources"] and archived["original_commit"] == new_commit
     assert archived["original_index"]["id"] == new and archived["refresh_arguments"] is None
     assert any(row.get("quote", {}).get("text") == new_index_text for row in archived["rows"])
+    recorded = [*base, "inspect", identifier, "--recorded", "--json", *grants]
+    wrong_seal = CliRunner().invoke(app, [*recorded, *claim_args])
+    assert wrong_seal.exit_code != 0 and "outside the selected council round" in wrong_seal.output
+    older = cli([*recorded, "--round", "1", *claim_args])
+    assert older["rows"][0]["quote"]["text"] == old_index_text
+    [latest_index, _] = [r for r in archived["rows"] if r["origin"] == "index"]
+    latest_git = next(r for r in archived["rows"] if r["seat"] == "verifier")
+    paired_archive = cli([*recorded, "--claim", latest_git["claim_id"], "--claim", latest_index["claim_id"]])
+    assert [r["quote"]["text"] for r in paired_archive["rows"]] == ["vérifié", new_index_text]
+    assert [r["stance"] for r in paired_archive["rows"]] == ["B", "A"]
+    assert paired_archive["refresh_arguments"] is None
+    stale = CliRunner().invoke(app, [*base, *args, "--operation", "stale-claim-refresh"])
+    assert stale.exit_code != 0 and "Stale council seal" in stale.output
     assert "unapproved Git text" not in json.dumps(archived) and len(calls) == 3
     assert cli(["budget", "show", budget, "--attempts"])["settled"] == 33
     # Withdraw the retired index after resuming. The remaining Git grant
