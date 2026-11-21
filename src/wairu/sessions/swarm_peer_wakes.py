@@ -86,19 +86,23 @@ def require_wake_tools_on_resume(db):
         BEGIN SELECT RAISE(ABORT,'This batch requires its original guarded wake tools'); END""")
 
 
-def next_peer_wake(journal, workspace, parent, group):
+def next_peer_wake(journal, workspace, parent, group, *, guarded_transport):
     try:
         with journal.transaction() as db:
             if not _exists(db):
                 return None
             row = db.execute(
-                """SELECT w.id,g.budget,w.source FROM swarm_wakes w JOIN swarm_peer_wakes p ON p.wake=w.sequence
+                """SELECT w.id,g.budget,json_extract(e.body,'$.worker_transport') AS transport
+                   FROM swarm_wakes w JOIN swarm_peer_wakes p ON p.wake=w.sequence
                    JOIN swarm_peer_wake_grants g ON g.id=p.grant_id
+                   JOIN events e ON e.stream=w.source AND e.kind='batch.opened'
                    WHERE w.workspace=? AND w.parent=? AND g.group_id=? AND w.destination IS NULL AND w.detail IS NULL
+                   AND (json_extract(e.body,'$.worker_transport') IS NULL
+                        OR json_extract(e.body,'$.worker_transport') = ?)
                    ORDER BY w.sequence LIMIT 1""",
-                (workspace, parent, group),
+                (workspace, parent, group, guarded_transport),
             ).fetchone()
-            return {**row, "transport": _source_manifest(db, row["source"]).get("worker_transport")} if row else None
+            return dict(row) if row else None
     except (FileNotFoundError, UninitializedJournal):
         return None
 

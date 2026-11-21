@@ -215,10 +215,16 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
         assert grant["budget_id"] != sender_budget and grant["budget_id"] == target_budget
         continued = asyncio.create_task(sender.run("continue source", resume_agent_ids={source: "Review continued sender"}))
         if sender_lost:
+            from wairu.sessions.swarm_peer_wakes import next_peer_wake
+            from wairu.sessions.swarm_streams import GUARDED_WORKER_TRANSPORT
+
             interrupted = await continued
             assert not interrupted["ok"] and "outcome_unknown" in interrupted["members"][0]["error"]
             [pending] = [row for row in list_wakes(journal, workspace, parent) if "sender" in row]
             assert pending["state"] == "queued" and pending["destination"] is None
+            assert next_peer_wake(journal, workspace, parent, group, guarded_transport=None) is None
+            eligible = next_peer_wake(journal, workspace, parent, group, guarded_transport=GUARDED_WORKER_TRANSPORT)
+            assert eligible["id"] == pending["id"]
             coordinator = await make_guarded_swarm(config, sender_client, journal, target_budget, parent, "kimi")
             coordinator.dispatcher.coding_loop = True
             coordinator.set_enabled(

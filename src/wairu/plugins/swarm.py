@@ -1052,7 +1052,10 @@ class LocalSwarm:
             while (self.enabled and self.peer_group == group and self.dispatcher.session_id == parent
                    and str(Path.cwd().resolve()) == workspace):
                 self._peer_wake_requested = False
-                request = await asyncio.to_thread(next_peer_wake, self.journal, workspace, parent, group)
+                transport = GUARDED_WORKER_TRANSPORT if self._can_guard_workers() and self._can_stop_members() else None
+                request = await asyncio.to_thread(
+                    next_peer_wake, self.journal, workspace, parent, group, guarded_transport=transport,
+                )
                 if request is None:
                     if self._peer_wake_requested:
                         continue
