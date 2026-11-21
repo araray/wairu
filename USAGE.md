@@ -607,6 +607,8 @@ printf '%s\n' "$changes" | jq '{entries, seats, review_seats}'
 
 Each seat lists the passages in its vote’s evidence basis and any literal quotes it cited. The host checks a quote’s wording, field and position against the passage the seat received. You can see when a larger passage changed but a quoted sentence still matches. Voting eligibility after a refresh considers every passage that reached the seat, including passages the model did not cite.
 
+Add `--show-passages` to inspect the exact original and proposed text before you approve. The CLI returns a `passages` object keyed by the entry IDs in the comparison. The REPL and AVUI show each pair with its byte offsets. Missing, withdrawn and unreadable files contribute no text. The same comparison digest applies with either display.
+
 A unique moved passage gets new coordinates. A changed, missing or ambiguous passage drops out of the proposed packet. To select replacement text, add `--replace ENTRY_ID=FIRST-LAST` to **both** the preview and the approval. An unreadable file type must be resolved or its grant withdrawn before the refresh. Review the preview, then approve the exact comparison at the owner boundary.
 
 ```sh

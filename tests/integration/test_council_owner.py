@@ -449,6 +449,9 @@ def test_git_source_admission_and_unsupported_successor_preserve_the_owner_bound
     identifier = first["council_id"]
     report = invoke(["council", "sources", identifier, "--allow-source", "source.md"])
     assert report["entries"][0]["status"] == "unverifiable"
+    assert invoke(
+        ["council", "sources", identifier, "--allow-source", "source.md", "--show-passages"]
+    ) == {**report, "passages": {}}
     invoke(
         [
             "council",

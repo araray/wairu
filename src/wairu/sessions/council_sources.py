@@ -200,9 +200,25 @@ def compare_sources(
     allow_source: list[str],
     number: int | None,
     replace: list[str] | None = None,
+    show_passages: bool = False,
 ) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
-    report, _ = prepare_comparison(council_id, events, against, allow_source, number, replace or [])
+    report, successor = prepare_comparison(
+        council_id, events, against, allow_source, number, replace or []
+    )
+    if show_passages:
+        original = packet_at(events, report["seal_seq"])
+        passages = {}
+        for entry in report["entries"]:
+            if entry["status"] in {"withdrawn", "missing", "unverifiable"}:
+                continue
+            key = entry["entry_id"]
+            passages[key] = original["entries"][key]
+            if key := entry.get("successor_id"):
+                passages[key] = successor["packet"]["entries"][key]
+        # The comparison already binds the exact bytes through their entry IDs.
+        # A local display choice must never require a different owner approval.
+        report["passages"] = passages
     return report
 
 

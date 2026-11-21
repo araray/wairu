@@ -1640,9 +1640,11 @@ def test_git_passages_follow_only_their_voters_and_compare_without_generation(pi
 
 
 def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(pinned_routes, monkeypatch):
+    import shlex
     import subprocess
     from pathlib import Path
     pytest.importorskip("semantiscan.indexing.passages")
+    from wairu.cli.commands.council import council_command
     from wairu.sessions import council_sources
 
     config, calls = pinned_routes
@@ -1683,13 +1685,23 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     refresh = [*base, "review", identifier, "refresh"]
     ref = lambda result: ["--seal", str(result["boundary"]["seal_seq"]), "--revision", "1"]
     path_grants = ["--allow-source", "private.md", "--allow-source", "shared.md"]
-    Path("private.md").write_text("preamble\nreplacement-only-marker\n")
+    replacement = "replacement-only-marker \x1b[0m révisé\n"
+    Path("private.md").write_text("preamble\n" + replacement)
     new = commit("changed")
     old_id = first["seats"][0]["source_delivery"]["entries"][0]
     selection = ["--replace", f"{old_id}=2-2"]
     preview = cli(sources + selection + path_grants)
     assert preview["review_seats"] == ["reader"]
     assert preview["entries"][0]["status"] == "replaced"
+    inspected = cli([*sources, *selection, *path_grants, "--show-passages"])
+    passages = inspected.pop("passages")
+    assert inspected == preview and len(calls) == 2
+    assert passages[old_id]["text"] == "legacy-only-marker\n"
+    assert passages[preview["entries"][0]["successor_id"]]["text"] == replacement
+    command = shlex.join(["sources", identifier, *selection, *path_grants, "--show-passages"])
+    rendered = asyncio.run(council_command(SimpleNamespace(), command))
+    assert "Original [0," in rendered and "Proposed [9," in rendered
+    assert json.dumps(replacement, ensure_ascii=True) in rendered and "\x1b" not in rendered
     old_claim = preview["seats"][0]["cited_claims"][0]
     assert old_claim["status"] == "changed" and not old_claim["in_successor"]
     other_claim = preview["seats"][1]["cited_claims"][0]
@@ -1724,6 +1736,9 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     monkeypatch.setattr(council_sources, "_blob", public_only)
     withdrawn = cli(sources + allow_public)
     assert withdrawn["review_seats"] == ["reader"]
+    visible = cli([*sources, *allow_public, "--show-passages"])
+    assert all(p["source"] == "shared.md" for p in visible.pop("passages").values())
+    assert visible == withdrawn and len(calls) == 3
     assert withdrawn["seats"][0]["cited_claims"] == [
         {"field": "rationale", "entry_id": second["seats"][0]["source_citations"][0]["entry_id"],
          "status": "withdrawn", "in_successor": False}]

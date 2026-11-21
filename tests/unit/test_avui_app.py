@@ -493,7 +493,7 @@ def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, mo
             source.write_text("New heading\nUse a staged release.\n")
             git("commit", "-qam", "move the passage")
             [row] = recorded_councils()
-            return f"/council sources {row['id']} --allow-source guide.txt".encode()
+            return f"/council sources {row['id']} --allow-source guide.txt --show-passages".encode()
         def approve_move():
             [row] = recorded_councils()
             view = compare_sources(row["id"], "HEAD", ["guide.txt"], None)

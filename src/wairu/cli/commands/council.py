@@ -521,13 +521,18 @@ def sources(
     number: int | None = typer.Option(
         None, "--round", min=1, help="Defaults to the latest sealed round."
     ),
+    show_passages: bool = typer.Option(
+        False,
+        "--show-passages",
+        help="Include original and proposed text for readable, granted paths.",
+    ),
 ) -> None:
     """Compare a recorded council's source passages with a Git commit without calling a model."""
     try:
-        report = compare_sources(council_id, against, allow_source, number, replace)
+        report = compare_sources(council_id, against, allow_source, number, replace, show_passages)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    typer.echo(json.dumps(report, ensure_ascii=show_passages, indent=2))
 
 
 @app.command("run")
@@ -747,10 +752,23 @@ async def council_command(session: REPLSession, args: str) -> str:
                 location = (
                     f" · bytes [{entry['start']}, {entry['end']})" if "start" in entry else ""
                 )
-                lines.append(
-                    f"{entry.get('source', 'Withheld source')} · {entry['status']}{location}"
-                )
+                path = entry.get("source", "Withheld source")
+                label = path if path.isprintable() else json.dumps(path, ensure_ascii=True)
+                lines.append(f"{label} · {entry['status']}{location}")
                 lines.append(f"  Entry · {entry['entry_id']}")
+                if "passages" in report and entry["entry_id"] in report["passages"]:
+                    versions = (
+                        ("Original", entry["entry_id"]),
+                        ("Proposed", entry.get("successor_id")),
+                    )
+                    for title, key in versions:
+                        if key is None:
+                            lines.append("  Proposed · omitted from this round")
+                            continue
+                        passage = report["passages"][key]
+                        # JSON quoting keeps terminal controls and newlines inside the source value.
+                        quoted = json.dumps(passage["text"], ensure_ascii=True)
+                        lines.append(f"  {title} [{passage['start']}, {passage['end']}) · {quoted}")
             for seat in report["seats"]:
                 for claim in seat["cited_claims"]:
                     lines.append(f"{seat['seat']} · {claim['field']} · {claim['status']}")
@@ -775,7 +793,12 @@ async def council_command(session: REPLSession, args: str) -> str:
                 for flag, key in (("--allow-source", "allow_source"), ("--replace", "replace")):
                     for value in context.params[key]:
                         command.extend((flag, value))
-                lines.append("To accept at this owner boundary · " + shlex.join(command))
+                if all(arg.isprintable() for arg in command):
+                    lines.append("To accept at this owner boundary · " + shlex.join(command))
+                else:
+                    lines.append(
+                        "Approval arguments (JSON) · " + json.dumps(command, ensure_ascii=True)
+                    )
             return "\n".join(lines)
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
