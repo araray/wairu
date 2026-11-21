@@ -1224,6 +1224,8 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
 
     if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:
         pytest.skip("requires llmcore feedback forks")
+    if guarded and not getattr(LLMCore, "supports_saved_stream_tool_results", False):
+        pytest.skip("requires llmcore saved native delivery evidence")
     if reuse_wire_id and "assistant_message_id" not in ChatUsage.__dataclass_fields__:
         pytest.skip("requires a call-local assistant message ID")
     config, calls = pinned_routes
@@ -1341,9 +1343,15 @@ async def test_kimi_and_deepseek_exchange_peer_evidence_under_one_budget(
         await client.close()
 
 
-async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinned_routes):
-    from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, revoke_peer_group
+@pytest.mark.parametrize("interrupt", [False, True], ids=["settled", "after-send"])
+async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinned_routes, monkeypatch, interrupt):
+    from llmcore.api import LLMCore
 
+    from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, revoke_peer_group
+    from wairu.sessions.swarm_peers import PeerMessenger
+
+    if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
+        pytest.skip("requires llmcore saved native delivery evidence")
     config, calls = pinned_routes
     calls.stream_workers = True
     (config.parent / "contract.txt").write_text("Verified source.\n")
@@ -1360,6 +1368,17 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
     receiver_inflight, sender_inflight, link_ready, release_receiver = (asyncio.Event() for _ in range(4))
     target = ""
     delivered = []
+    accepted = []
+    if interrupt:
+        send = PeerMessenger.send
+
+        async def interrupt_after_send(messenger, *args, **kwargs):
+            receipt = await send(messenger, *args, **kwargs)
+            if kwargs.get("tool_name") == "send_worker_observation" and messenger.inbox.generation == 1:
+                raise OSError("Connection lost after the observation committed")
+            return receipt
+
+        monkeypatch.setattr(PeerMessenger, "send", interrupt_after_send)
 
     def tool(name, arguments):
         return {"role": "assistant", "content": None, "tool_calls": [{
@@ -1389,6 +1408,10 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
         if feedback.get("tool_call_id") == "read_file_lines":
             assert "Verified source." in feedback["content"] and "send_worker_observation" not in names
             delivered.append(json.loads(query.split("evidence):\n", 1)[1]))
+        if feedback.get("tool_call_id") == "send_worker_observation":
+            if interrupt:
+                assert "send_worker_observation" not in names
+            accepted.append(json.loads(feedback["content"]))
         return default
 
     calls.scripted_reply = respond
@@ -1405,8 +1428,9 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             link_peer_workers(journal, workspace, "owner", group, worker, target)
             link_ready.set()
             result = await pending[1]
-            assert result["ok"], result
-            [sent] = read_swarm(journal, workspace, ids["sender"])["members"][0]["sent_messages"]
+            assert result["ok"] is (not interrupt), result
+            sender_before, sibling_before = read_swarm(journal, workspace, ids["sender"])["members"]
+            [sent] = sender_before["sent_messages"]
             assert sent["state"] == "queued"
             revoke_peer_group(journal, workspace, "owner", group)
             release_receiver.set()
@@ -1415,6 +1439,17 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             [received] = read_swarm(journal, workspace, ids["recipient"])["members"][0]["messages"]
             assert received["state"] == "delivered"
             assert received["sequence"] == sent["sequence"]
+            if interrupt:
+                assert not accepted
+                resumed = await sender.resume(ids["sender"], members=[1], generation=1)
+                assert resumed["ok"], resumed
+                restored = read_swarm(journal, workspace, ids["sender"])
+                assert restored["generation"] == 2
+                first, sibling = restored["members"]
+                [restored_send] = first["sent_messages"]
+                assert restored_send["sequence"] == sent["sequence"] and sibling == sibling_before
+            [accepted_receipt] = accepted
+            assert accepted_receipt["sequence"] == sent["sequence"]
             assert delivered == [{
                 "kind": "peer", "worker_id": worker, "batch_id": ids["sender"], "member": 1,
                 "generation": 1, "group_id": group, "observation": "Cross-batch finding.",
