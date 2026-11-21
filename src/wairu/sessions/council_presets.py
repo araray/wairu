@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from wairu.sessions.council import CouncilRosterChanged, Seat, parse_seats
+from wairu.sessions.council_roles import seat_roles
 from wairu.sessions.journal import contract_digest
 
 
@@ -16,12 +17,14 @@ class CouncilPreset:
     seats: tuple[Seat, ...]
     rounds: int
     facilitator: Seat | None
+    roles: dict[str, str] = field(default_factory=dict)
 
     def snapshot(self) -> dict:
         contract = {
             "schema": "wairu.council.preset.v1",
             "name": self.name,
             "revision": self.revision,
+            **({"roles": self.roles} if self.roles else {}),
             "seats": [f"{s.name}={s.provider}/{s.model}" for s in self.seats],
             "max_rounds": self.rounds,
             "facilitator": f"{self.facilitator.provider}/{self.facilitator.model}"
@@ -45,12 +48,26 @@ def resolve_preset(section: dict, selector: str) -> CouncilPreset:
     name, sep, digest = selector.partition("@")
     if not re.fullmatch(r"[\w.-]+", name) or (sep and not re.fullmatch(r"[0-9a-f]{64}", digest)):
         raise ValueError("Choose a council preset by NAME or NAME@SHA256")
-    if name not in preset_names(section):
+    try:
+        preset = _read_preset(section, name)
+    except ValueError as exc:
         if sep:
-            raise CouncilRosterChanged(f"Inspected council preset {name!r} is no longer available.")
+            raise CouncilRosterChanged(
+                f"Inspected council preset {name!r} is no longer available. {exc}"
+            ) from exc
+        raise
+    if sep and preset.snapshot()["sha256"] != digest:
+        raise CouncilRosterChanged(
+            "Council preset changed since inspection. Inspect the current roster."
+        )
+    return preset
+
+
+def _read_preset(section: dict, name: str) -> CouncilPreset:
+    if name not in preset_names(section):
         raise ValueError(f"Unknown council preset {name!r}")
     entry = section["presets"][name]
-    fields = {"revision", "seats", "max_rounds", "facilitator"}
+    fields = {"revision", "seats", "max_rounds", "facilitator", "roles"}
     if not isinstance(entry, dict) or entry.keys() - fields:
         raise ValueError(f"Invalid fields in council preset {name!r}")
     revision, specs, rounds = entry.get("revision"), entry.get("seats"), entry.get("max_rounds", 1)
@@ -69,7 +86,8 @@ def resolve_preset(section: dict, selector: str) -> CouncilPreset:
                 "A preset facilitator needs a provider/model route and at least two rounds"
             )
         facilitator = Seat.from_spec("facilitator=" + value)
-    preset = CouncilPreset(name, revision, seats, rounds, facilitator)
-    if sep and preset.snapshot()["sha256"] != digest:
-        raise CouncilRosterChanged("Council preset changed since inspection. Inspect the current roster.")
-    return preset
+    roles = entry.get("roles", {})
+    if not isinstance(roles, dict) or not all(isinstance(v, str) for v in roles.values()):
+        raise ValueError("Preset roles must map voting seat names to qualified Grimoire role IDs")
+    selected_roles = seat_roles([f"{key}={value}" for key, value in roles.items()], seats)
+    return CouncilPreset(name, revision, seats, rounds, facilitator, selected_roles)

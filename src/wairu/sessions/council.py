@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.sessions.council_review import CouncilReview
+from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_sources import bind_citations, passage_type, scoped_material
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
@@ -70,7 +71,7 @@ TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
 
 def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
-    rounds: int, budget_id: str | None, output_limit: int | None,
+    rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -103,6 +104,7 @@ def council_roster(
         })
     projection = {
         "schema": "wairu.council.roster.v1",
+        **({"voter_roles": roles} if roles else {}),
         "seats": rows,
         "rounds": rounds,
         "budget_id": budget_id,
@@ -307,6 +309,7 @@ async def deliberate(
     source_packet: dict | None = None,
     source_refresh: dict | None = None,
     expected_roster: str | None = None,
+    role_selectors: dict[str, str] | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or rounds < 2):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -315,8 +318,15 @@ async def deliberate(
     if previous:
         system = previous.opened["voter_system"]
         facilitator_system = previous.opened.get("facilitator_system")
+        roles = previous.opened.get("voter_roles", {})
     else:
-        system = runtime.render_system("wairu/council/independent_review")
+        system = runtime.render_system(BASE_SPELL)
+        try:
+            roles = voter_roles(runtime, role_selectors or {}, system)
+        except ValueError as exc:
+            if expected_roster:
+                raise CouncilRosterChanged(f"Could not confirm the inspected voting roles. {exc}") from exc
+            raise
         facilitator_system = (
             runtime.render_system("wairu/council/facilitate") if facilitator else None
         )
@@ -354,12 +364,14 @@ async def deliberate(
         if expected_roster is not None:
             try:
                 seats, facilitator, preview = council_roster(
-                    llm, seats, facilitator, rounds, budget_id, output_limit
+                    llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles
                 )
             except ValueError as exc:
                 raise CouncilRosterChanged(f"Could not confirm the inspected roster. {exc}") from exc
+            if roles:
+                preview["ballot_instructions"] = system
             if preview["sha256"] != expected_roster:
-                raise CouncilRosterChanged("Council routes or prices changed. Preview the roster again.")
+                raise CouncilRosterChanged("Preview the roster again. A route, role or price changed.")
         elif preset or review_between_rounds:
             pinned = [
                 seat.pin(llm, output_limit) if seat.name in review_seats else seat for seat in seats
@@ -477,6 +489,8 @@ async def deliberate(
         review_version = 3
         if source_packet:
             review_version = 5 if source_packet.get("worker_reads") else 4
+        if roles:
+            review_version = 6
         await publish(
             "open",
             "council.opened",
@@ -498,6 +512,8 @@ async def deliberate(
                     else {}
                 ),
                 **({"preset": preset} if preset else {}),
+                **({"voter_roles": roles, "ballot_instructions": system,
+                    "voter_roles_sha256": contract_digest(roles)} if roles else {}),
                 **({"roster_preview": preview} if expected_roster is not None else {}),
                 **({"source_packet": source_packet} if source_packet else {}),
                 **(
@@ -557,11 +573,15 @@ async def deliberate(
                         **({"source_entries": source_ids} if source_packet else {}),
                     },
                 )
-            reply = await _ask(llm, seat, brief, system, seat_seconds, guard)
+            role = roles.get(seat.name)
+            seat_system = system + "\n\n" + role["instructions"] if role else system
+            reply = await _ask(llm, seat, brief, seat_system, seat_seconds, guard)
             admitted = (
                 {k: source_packet["entries"][k] for k in source_ids} if source_packet else None
             )
             record = {"seat": seat.name, **_vote(reply, options, admitted)}
+            if role:
+                record.update(role_id=role["id"], role_sha256=role["sha256"], system_sha256=role["system_sha256"])
             if source_packet:
                 record["source_delivery"] = {
                     "status": "returned"
@@ -689,6 +709,8 @@ async def deliberate(
         history.append(decision)
         material["previous_round"] = ballot_projection(records)
     report = dict(history[-1])
+    if roles:
+        report.update(voter_roles=roles, ballot_instructions=system)
     if expected_roster is not None:
         report["roster_preview"] = preview
     if preset is not None:

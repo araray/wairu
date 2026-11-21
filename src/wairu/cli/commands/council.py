@@ -18,6 +18,7 @@ from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_review import CouncilReview, owner_decision
+from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog, seat_roles, voter_roles
 from wairu.sessions.council_sources import (
     compare_sources,
     freeze_sources,
@@ -87,7 +88,7 @@ def recorded_councils() -> list[dict]:
 
 def recorded_memo(council_id: str) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
-    if events and events[0]["body"].get("version") in {3, 4, 5}:
+    if events and events[0]["body"].get("version") in {3, 4, 5, 6}:
         return CouncilReview(council_id, events).inspect()
     if events and events[-1]["kind"] == "council.closed":
         return events[-1]["body"]
@@ -127,7 +128,24 @@ def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None
         raise typer.BadParameter(str(exc)) from exc
 
 
-async def preview_roster(llm, seats, moderator, rounds, budget):
+def _role_info(runtime, role_id):
+    if role_id is None:
+        return role_catalog(runtime)
+    base = runtime.render_system(BASE_SPELL)
+    return {"ballot_instructions": base, **bind_voter(runtime, role_id, base)}
+
+
+@app.command("roles")
+def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> None:
+    """List eligible voting roles or inspect the exact instructions of one role."""
+    try:
+        section = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("grimoire", {})
+        typer.echo(json.dumps(_role_info(build_grimoire_runtime(section), role_id), ensure_ascii=False, indent=2))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+async def preview_roster(llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None):
     from wairu.sessions.council import council_roster
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
@@ -137,7 +155,11 @@ async def preview_roster(llm, seats, moderator, rounds, budget):
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
-    _, _, preview = council_roster(llm, seats, moderator, rounds, budget, limit)
+    base = runtime.render_system(BASE_SPELL) if selectors else None
+    roles = voter_roles(runtime, selectors, base) if selectors else {}
+    _, _, preview = council_roster(llm, seats, moderator, rounds, budget, limit, roles=roles)
+    if roles:
+        preview["ballot_instructions"] = base
     return {**preview, "available_nusd": available}
 
 
@@ -166,6 +188,7 @@ async def consult_options(
     source_ref: str | None = None,
     preview_only: bool = False,
     expected_roster: str | None = None,
+    seat_role: list[str] | None = None,
 ) -> dict:
 
     if (question_file is None) == (question is None):
@@ -181,6 +204,8 @@ async def consult_options(
     selected = None
     moderator = None
     if preset is not None:
+        if seat_role:
+            raise ValueError("--preset supplies seat roles as part of the roster")
         if seat or rounds is not None or facilitator is not None:
             raise ValueError("--preset supplies the seats, rounds and facilitator together")
         selected = resolve_preset(council_config if council_config is not None else {}, preset)
@@ -192,6 +217,7 @@ async def consult_options(
             if rounds < 2:
                 raise ValueError("--facilitator requires --max-rounds 2 or 3")
             moderator = Seat.from_spec("facilitator=" + facilitator)
+    selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
     if source_ref is not None and not (cite or cite_read):
@@ -199,13 +225,20 @@ async def consult_options(
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
+        runtime = None
+        if selectors:
+            runtime = session._require_grimoire_runtime() if session else build_grimoire_runtime(grimoire or {})
         if session is not None:
-            result = await preview_roster(session._llmcore, seats, moderator, rounds, budget)
+            client = session._llmcore
         else:
-            client = await _create_llmcore(config, seats[0].provider, seats[0].model)
-            try:
-                result = await preview_roster(client, seats, moderator, rounds, budget)
-            finally:
+            client = await _create_llmcore(config, seats[0].provider, seats[0].model,
+                                           runtime.grimoire if runtime else None)
+        try:
+            result = await preview_roster(
+                client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors
+            )
+        finally:
+            if session is None:
                 await client.close()
         return {"roster_preview": result, "question": brief, "options": options}
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
@@ -242,6 +275,7 @@ async def consult_options(
             facilitator=moderator,
             preset=selected.snapshot() if selected else None,
             expected_roster=expected_roster,
+            role_selectors=selectors,
             review_between_rounds=review_between_rounds,
         )
 
@@ -618,6 +652,7 @@ def run(
     ),
     preview_only: bool = typer.Option(False, "--preview-roster", help="Show exact seats and local card prices before voting."),
     expected_roster: str | None = typer.Option(None, "--expect-roster", help="Require the inspected route and tariff digest."),
+    seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
     seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
     seat_seconds: int = typer.Option(
@@ -740,6 +775,9 @@ def format_memo(report: dict) -> str:
             ballot = row.get("ballot")
             vote = ballot["choice"] if ballot and ballot["choice"] is not None else row["status"]
             lines.append(f"{row['seat']} ({row['requested']}) · {vote}")
+            if row.get("role_id"):
+                role = report["voter_roles"][row["seat"]]
+                lines.append(f"  Role · {role['name']} {role['version']} · {role['layer']} · {role['id']}")
             if carry := row.get("carried_from"):
                 lines.append(f"  Ballot carried from round {carry['round']} · no new request")
             if delivery := row.get("source_delivery"):
@@ -794,20 +832,22 @@ async def council_command(session: REPLSession, args: str) -> str:
         return (
             '/council run --question "Decision?" --option A --option B '
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
-            "Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
+            "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council sources ID --allow-source PATH checks it against HEAD. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, review, resume, sources, reads, presets, list or show")
+        raise ValueError("Use /council run, review, resume, sources, reads, roles, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
         # Typer may use its vendored Click. Keep parser diagnostics on the session console.
         raise ValueError(str(exc)) from exc
     with context:
+        if verb == "roles":
+            return json.dumps(_role_info(session._require_grimoire_runtime(), context.params["role_id"]), ensure_ascii=False, indent=2)
         if verb == "list":
             rows = await asyncio.to_thread(recorded_councils)
             return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
@@ -897,6 +937,8 @@ async def council_command(session: REPLSession, args: str) -> str:
                     f"{row['name']} · revision {row['revision']} · {row['max_rounds']} round(s) · up to {row['max_model_calls']} model calls"
                 )
                 lines.append("  " + ", ".join(row["seats"]))
+                for name, role_id in row.get("roles", {}).items():
+                    lines.append(f"  {name} · {role_id}")
                 if row["facilitator"]:
                     lines.append(f"  Facilitator · {row['facilitator']}")
                 lines.append(f"  --preset {row['name']}@{row['sha256']}")

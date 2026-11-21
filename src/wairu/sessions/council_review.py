@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
@@ -60,9 +61,25 @@ class CouncilReview:
         if (
             not self.events
             or self.events[0]["kind"] != "council.opened"
-            or self.opened.get("version") not in {3, 4, 5}
+            or self.opened.get("version") not in {3, 4, 5, 6}
         ):
             raise ValueError("This council was not opened for owner review")
+        if self.opened["version"] == 6:
+            roles = self.opened.get("voter_roles")
+            base = self.opened.get("voter_system")
+            if (
+                not isinstance(roles, dict) or not roles or not isinstance(base, str)
+                or contract_digest(roles) != self.opened.get("voter_roles_sha256")
+                or base != self.opened.get("ballot_instructions")
+            ):
+                raise ValueError("Recorded council voting role contract is incomplete or changed")
+            names = {seat["name"] for seat in self.opened["pinned_seats"]}
+            for name, role in roles.items():
+                if name not in names or not isinstance(role, dict) or not isinstance(role.get("instructions"), str):
+                    raise ValueError("Recorded council voting role has no matching seat or instructions")
+                system = base + "\n\n" + role["instructions"]
+                if hashlib.sha256(system.encode()).hexdigest() != role.get("system_sha256"):
+                    raise ValueError("Recorded council voting instructions changed")
 
     @classmethod
     def read(cls, writer: JournalWriter) -> CouncilReview:
@@ -82,7 +99,7 @@ class CouncilReview:
         last = seals[-1]
         history = [e["body"]["decision"] for e in seals]
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
-        for key in ("preset", "roster_preview", "review_evidence"):
+        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions"):
             if key in self.opened:
                 result[key] = self.opened[key]
         if "budget" in last["body"]:

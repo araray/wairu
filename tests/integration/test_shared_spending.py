@@ -2356,3 +2356,73 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         host.app.stop(reason="test complete")
         await run
         await client.close()
+
+
+def test_role_preset_fences_changed_pack_and_recovers_frozen_seat_instructions(pinned_routes):
+    from grimoire import Grimoire
+    import hashlib
+
+    if not hasattr(Grimoire, "bind_role"):
+        pytest.skip("requires versioned Grimoire roles")
+    config, calls = pinned_routes
+    pack = config.parent / "role-pack"
+    directory = pack / "spells"
+    directory.mkdir(parents=True)
+    (pack / "grimoire.yaml").write_text("name: review\nversion: 1.0.0\n")
+    path = directory / "personal.spell.md"
+
+    def write_role(body, effects="[]"):
+        path.write_text(
+            "---\nid: research/checks\nname: Release verifier\nversion: 1.0.0\nattributes:\n"
+            "  grimoire_role:\n    schema: grimoire.role.v1\n    output: wairu.council.ballot.v1\n"
+            f"    effects: {effects}\n---\n\n# SYSTEM\n{body}\n"
+        )
+
+    original = "Inspect the persisted cursor before recommending the migration."
+    changed = "Inspect the rollback marker before recommending the migration."
+    write_role(original)
+    with config.open("a") as cfg:
+        cfg.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n'
+                  '[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n'
+                  f'seats=["reader={KIMI}", "critic={DEEP}"]\n'
+                  'roles={reader="research/checks",critic="wairu/council/roles/skeptic"}\n')
+    budget = create("0.0002")
+    root = ["--config", str(config), "council"]
+    run = [*root, "run", "--preset", "release", "--question", "Ship?", "--option", "A", "--option", "B",
+           "--budget", budget, "--review-between-rounds"]
+    catalog = cli([*root, "roles"])
+    assert next(r for r in catalog if r["id"] == "research/checks")["layer"] == "user"
+    inspected = cli([*root, "roles", "research/checks"])
+    first = cli([*run, "--preview-roster"])["roster_preview"]
+    assert first["voter_roles"]["reader"]["sha256"] == inspected["sha256"]
+    write_role(changed)
+    rejected = CliRunner().invoke(app, [*run, "--expect-roster", first["sha256"]])
+    assert rejected.exit_code != 0 and "Preview the roster again" in rejected.output, rejected.output
+    assert not calls and cli([*root, "list"]) == []
+    assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+    write_role(original)
+    opened = cli([*run, "--expect-roster", first["sha256"]])
+    assert opened["status"] == "awaiting_owner" and len(calls) == 2
+    frozen = opened["voter_roles"]
+    # Delete the overlay before resuming the admitted round in a new CLI invocation.
+    path.unlink()
+    memo = cli([*root, "review", opened["council_id"], "pass", "--seal",
+                str(opened["boundary"]["seal_seq"]), "--revision", "1"])
+    assert memo["voter_roles"] == frozen and len(calls) == 4
+    for _, payload in calls:
+        voter = "reader" if payload["model"] == "kimi-fixture" else "critic"
+        system = next(m["content"] for m in payload["messages"] if m["role"] == "system")
+        assert system == opened["ballot_instructions"] + "\n\n" + frozen[voter]["instructions"]
+        assert hashlib.sha256(system.encode()).hexdigest() == frozen[voter]["system_sha256"]
+        assert frozen["critic" if voter == "reader" else "reader"]["instructions"] not in system
+        assert not payload.get("tools")
+    for turn in memo["rounds"]:
+        for seat in turn["seats"]:
+            assert seat["role_sha256"] == frozen[seat["seat"]]["sha256"]
+    assert cli([*root, "show", opened["council_id"]]) == memo
+    assert len(calls) == len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == 4
+    write_role(changed, "[write]")
+    assert "research/checks" not in {r["id"] for r in cli([*root, "roles"])}
+    denied = CliRunner().invoke(app, run)
+    assert denied.exit_code != 0 and "request no tools or effects" in denied.output
+    assert len(calls) == 4 and len(cli([*root, "list"])) == 1

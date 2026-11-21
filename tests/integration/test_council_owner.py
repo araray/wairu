@@ -297,6 +297,39 @@ def test_resume_first_round_reaches_its_original_owner_boundary(workspace, monke
     assert end == invoke(resume) and end["rounds"] == first["rounds"]
 
 
+def test_killed_voter_replays_its_own_frozen_role_without_the_grimoire_pack(workspace, monkeypatch):
+    from grimoire import Grimoire
+    from wairu.cli.commands import council
+
+    if not hasattr(Grimoire, "bind_role"):
+        pytest.skip("requires versioned Grimoire voting roles")
+    command = [*open_args(), "--seat-role", "lead=wairu/council/roles/verifier",
+               "--seat-role", "reviewer=wairu/council/roles/maintainer"]
+    with stopped_command(workspace, command, "first-one"):
+        [row] = invoke(["council", "list"])
+        show = ["council", "show", row["id"]]
+        deadline = time.monotonic() + 10
+        while not any(e["kind"] == "seat.returned" for e in invoke(show)["events"]):
+            assert time.monotonic() < deadline
+    state = invoke(show)
+    opened = state["events"][0]["body"]
+    assert opened["version"] == 6 and [r["seat"] for r in state["unconfirmed"]] == ["lead"]
+
+    def missing_pack(*args):
+        raise AssertionError("Recovery must use admitted instructions")
+    monkeypatch.setattr(council, "build_grimoire_runtime", missing_pack)
+    resume = ["council", "resume", row["id"]]
+    invoke(resume, error="unconfirmed")
+    memo = invoke([*resume, "--retry-unknown-at", str(state["through_seq"])])
+    assert memo["voter_roles"] == opened["voter_roles"]
+    calls = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
+    assert sorted(call[0] for call in calls) == ["one", "one", "two"]
+    for model, _, system, _ in calls:
+        role = memo["voter_roles"]["lead" if model == "one" else "reviewer"]
+        assert hashlib.sha256(system.encode()).hexdigest() == role["system_sha256"]
+        assert system.endswith(role["instructions"])
+
+
 def test_reopened_review_uses_frozen_prompts_and_rejects_a_remapped_roster(workspace, monkeypatch):
     from wairu.cli.commands import council
 
