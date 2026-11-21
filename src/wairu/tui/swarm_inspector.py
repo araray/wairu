@@ -30,6 +30,12 @@ from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import (
+    batch_retries,
+    coordinator_available,
+    needs_replay_authority,
+    request_retry,
+)
 
 _STATES = {
     "queued": AgentTaskState.PENDING,
@@ -72,6 +78,7 @@ class SwarmInspector(AgentTaskActionService):
         self.workspace = workspace
         self.batch = batch
         self.eligible: dict[str, tuple[int, int]] = {}
+        self.retryable: dict[str, tuple[int, bool]] = {}
         self.pending: dict[str, asyncio.Task] = {}
         self.last_roster: dict | None = None
         self.read_error = False
@@ -85,7 +92,7 @@ class SwarmInspector(AgentTaskActionService):
             **({"agent_task_action_service": self} if supports_actions else {}),
         )
         help_text = (
-            "↑↓ Select · Enter Details · c Stop selected member · Ctrl+Q Close"
+            "↑↓ Select · Enter Details · c Stop selected member · r Retry · Ctrl+Q Close"
             if supports_actions
             else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
         )
@@ -98,7 +105,11 @@ class SwarmInspector(AgentTaskActionService):
         self.composer = AgentComposer(WidgetConfig("steer", focusable=True, tab_index=2),
                                      AgentComposerConfig(persist_history=False))
         self.composer.set_submission_handler(self._submit_message)
-        hint = "Tab to steer · GENERATION MEMBER MESSAGE"
+        hint = (
+            "Tab to steer · GEN MEMBER TEXT · /retry GEN CURSOR MEMBER …"
+            if self.last_roster.get("steering")
+            else "Tab · /retry GEN CURSOR MEMBER … [--retry-unknown]"
+        )
         if self.last_roster.get("peer_messages"):
             hint += " · /revoke-peers GENERATION"
         self.root.add_child(Label(hint))
@@ -111,6 +122,17 @@ class SwarmInspector(AgentTaskActionService):
             done(False, "Roster unavailable")
             return
         parent = self.last_roster["session_id"]
+        if parts[:1] == ["/retry"]:
+            tokens = draft.split()[1:]
+            unknown = tokens[-1:] == ["--retry-unknown"]
+            if unknown:
+                tokens.pop()
+            if len(tokens) < 3 or not all(p.isascii() and p.isdecimal() for p in tokens):
+                done(False, "Enter /retry GEN CURSOR MEMBER … [--retry-unknown]")
+                return
+            generation, cursor, *members = map(int, tokens)
+            self._enqueue_retry(generation, cursor, members, unknown, done)
+            return
         if parts[:1] == ["/revoke-peers"]:
             if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal():
                 done(False, "Enter /revoke-peers GENERATION")
@@ -180,9 +202,12 @@ class SwarmInspector(AgentTaskActionService):
         finally:
             self.pending.pop(node_id, None)
 
-    # Retries and approvals belong to the coordinator session.
     def can_retry(self, node, context):
-        return False
+        return (
+            not self.read_error and self.batch not in self.pending
+            and self.graph.selected_node == node and len(self.graph.selected_task_ids) <= 1
+            and node.task_id in self.retryable and not self.retryable[node.task_id][1]
+        )
 
     def can_raise_approval(self, node, context):
         return False
@@ -191,7 +216,39 @@ class SwarmInspector(AgentTaskActionService):
         return False
 
     def retry(self, node, context):
-        return CommandResult.failed("Resume from the parent session")
+        if not self.can_retry(node, context):
+            return CommandResult.failed("Select one member eligible for retry")
+        member, _ = self.retryable[node.task_id]
+        self._enqueue_retry(
+            self.last_roster["generation"], self.last_roster["through_seq"], [member], False,
+        )
+        return CommandResult.pending()
+
+    def _enqueue_retry(self, generation, cursor, members, unknown, done=None):
+        if self.batch in self.pending:
+            if done:
+                done(False, "Another batch request is being sent")
+            return
+        parent = self.last_roster["session_id"]
+        request_id = uuid.uuid4().hex
+
+        async def send():
+            try:
+                receipt = await asyncio.to_thread(
+                    request_retry, self.journal, self.workspace, parent, self.batch,
+                    generation, cursor, members, unknown, request_id,
+                )
+                self.status.set_text(f"Retry {receipt['state']} for generation {generation}")
+                if done:
+                    done(True, "")
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.status.set_text(str(exc))
+                if done:
+                    done(False, str(exc))
+            finally:
+                self.pending.pop(self.batch, None)
+
+        self.pending[self.batch] = asyncio.create_task(send())
 
     def raise_approval(self, node, context):
         return CommandResult.failed("No member approval")
@@ -225,6 +282,9 @@ class SwarmInspector(AgentTaskActionService):
 
     def _snapshot(self) -> dict:
         roster = read_swarm(self.journal, self.workspace, self.batch)
+        roster["retry_requests"] = batch_retries(self.journal, self.workspace, self.batch)
+        if any(m["state"] in {"queued", "failed", "started"} for m in roster["members"]):
+            roster["retry_available"] = coordinator_available(self.journal, self.workspace, self.batch)
         if budget_id := roster.get("budget_id"):
             try:
                 balance = BudgetLedger(self.journal, self.workspace).status(budget_id)
@@ -241,6 +301,7 @@ class SwarmInspector(AgentTaskActionService):
             return
         generation = roster["generation"]
         self.eligible.clear()
+        self.retryable.clear()
         details = [
             f"Batch {self.batch}",
             f"{roster['state']} · journal event {roster['through_seq']}",
@@ -254,6 +315,19 @@ class SwarmInspector(AgentTaskActionService):
             )
         if balance := roster.get("budget_detail"):
             details.append(balance)
+        requests = roster.get("retry_requests", [])
+        for request in requests:
+            members = ",".join(map(str, request["members"]))
+            text = f"Retry {request['state']} · g{request['generation']} · members {members}"
+            if request["admitted_generation"]:
+                text += f" · admitted as g{request['admitted_generation']}"
+            details.extend([text, f"Request {request['id']}"])
+            if request["detail"]:
+                details.append(request["detail"])
+        has_retry = any(r["state"] == "queued" and r["generation"] == generation for r in requests)
+        if requests and (self.last_roster or {}).get("retry_requests") != requests:
+            self.status.set_text(f"Retry {requests[0]['state']} · generation {requests[0]['generation']}")
+        retry_available = roster.get("retry_available", False) and not has_retry
         for route in roster.get("routes", []):
             details.append(
                 f"{route['provider']}/{route['model']} · {route['active']} active · "
@@ -285,9 +359,19 @@ class SwarmInspector(AgentTaskActionService):
                 self.eligible[owner] = ordinal, generation
             display = (
                 "outcome unknown"
-                if state == "started" and (attempt != generation or roster["state"] != "open")
+                if state == "started" and (attempt != generation or roster["state"] != "open"
+                                           or roster.get("retry_available"))
                 else state
             )
+            retry_hint = ""
+            if retry_available and state in {"queued", "failed", "started"} and not member.get("continued_as"):
+                unknown = needs_replay_authority(member)
+                self.retryable[owner] = ordinal, unknown
+                retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}"
+                if unknown:
+                    retry_hint += " --retry-unknown"
+                if state == "queued":
+                    display = "queued for recovery"
             detail = "\n".join(
                 filter(
                     None,
@@ -299,6 +383,7 @@ class SwarmInspector(AgentTaskActionService):
                          if member.get("source_id") else ""),
                         f"Continued in {member['continued_as']}" if member.get("continued_as") else "",
                         self._read_detail(member, ordinal),
+                        retry_hint,
                         routes.get(ordinal),
                         member["item"][:1400],
                         _summary(member),
@@ -343,7 +428,7 @@ class SwarmInspector(AgentTaskActionService):
         if self.last_roster is None:
             self.graph.tree_view.expand(self.batch)
         self.last_roster = roster
-        if self.composer is None and roster.get("steering") == 1:
+        if self.composer is None and (roster.get("steering") == 1 or self.retryable):
             self._show_composer()
 
     async def _refresh(self) -> None:

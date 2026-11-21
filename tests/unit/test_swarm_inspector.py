@@ -1,5 +1,6 @@
 """Roster projection through the AVUI graph with full-sized batches and missed updates."""
 
+import asyncio
 from copy import deepcopy
 
 import pytest
@@ -10,7 +11,10 @@ from avui.backend import HeadlessBackend
 from avui.widgets import AgentTaskState
 
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_retry import batch_retries
 from wairu.tui.swarm_inspector import SwarmInspector
+from wairu.subagents import SubagentResult
 
 
 def test_full_batch_keeps_selected_worker_across_generation_change_and_history_rollover(tmp_path):
@@ -78,3 +82,31 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     assert inspector.graph.tree_view.move_cursor(1)
     assert inspector.graph.tree_view.toggle_selection()
     assert not inspector.can_cancel(model.node("batch/110"), None)
+
+
+async def test_retry_composer_pins_exact_cursor_and_requires_explicit_unknown_authority(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    batch = SwarmReceipts(journal, workspace, "parent")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "parent", "description": "review",
+        "items": ["unknown", "failed"], "member_control": 1,
+    })
+    await batch.member_event(1, None)
+    await batch.member_event(2, SubagentResult(error="failed"))
+    inspector = SwarmInspector(journal, workspace, batch.id, backend=HeadlessBackend())
+    inspector.show(inspector._snapshot())
+    assert inspector.graph.tree_view.move_cursor(1)
+    assert not inspector.can_retry(inspector.graph.selected_node, None)
+    assert f"/retry 1 {batch.tail} 1 --retry-unknown" in inspector.graph.selected_node.detail
+
+    async def submit(draft):
+        result = asyncio.get_running_loop().create_future()
+        inspector._submit_message(draft, lambda *values: result.set_result(values))
+        return await asyncio.wait_for(result, timeout=4)
+
+    assert not (await submit(f"/retry 1 {batch.tail} 2 1"))[0]
+    assert not (await submit("/retry 1 1 2 1 --retry-unknown"))[0]
+    assert (await submit(f"/retry 1 {batch.tail} 2 1 --retry-unknown"))[0]
+    [request] = batch_retries(journal, workspace, batch.id)
+    assert request["members"] == [1, 2] and request["retry_unknown"]

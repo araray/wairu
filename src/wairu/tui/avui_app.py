@@ -351,16 +351,74 @@ class WairuAvui:
         finally:
             self._settle_stream(TranscriptStatus.COMPLETE)
 
+    def _retry_owner(self):
+        swarm = getattr(self.session, "_swarm", None)
+        if (
+            swarm is not None
+            and getattr(swarm, "accept_attached_retries", False) is True
+            and swarm.enabled
+            and self.session.active_engine == "lite"
+            and self.picker is None
+            and (self.turn is None or self.turn.done())
+        ):
+            return swarm
+        return None
+
+    async def _follow_retry_requests(self) -> None:
+        last_error = None
+        while True:
+            await asyncio.sleep(0.5)
+            swarm = self._retry_owner()
+            if swarm is None:
+                continue
+            try:
+                request = await swarm.queued_retry()
+            except Exception as exc:
+                if str(exc) != last_error:
+                    self.error(f"Could not read retry requests: {exc}")
+                    last_error = str(exc)
+                continue
+            last_error = None
+            if request and self._retry_owner() is swarm:
+                self.turn = asyncio.create_task(self._accept_attached_retry(swarm, request))
+
+    async def _accept_attached_retry(self, swarm, request) -> None:
+        try:
+            result = await swarm.accept_retry(request["id"])
+            if result.get("retry_pending"):
+                return
+            receipt = result.get("request", {})
+            if receipt.get("state") == "admitted":
+                members = ", ".join(map(str, request["members"]))
+                outcome = result.get("error") or (
+                    "completed" if result["ok"] else "partial" if result.get("members") else "admitted"
+                )
+                self._append(
+                    TranscriptRole.SYSTEM,
+                    f"Attached retry · generation {receipt['admitted_generation']} · members {members}"
+                    f" · {outcome}",
+                )
+            elif not result["ok"]:
+                self.error(f"Attached retry: {result['error']}")
+        except asyncio.CancelledError:
+            self.status.set_text("Retry cancelled")
+            raise
+        except Exception as exc:
+            self.error(f"Attached retry: {exc}")
+
     async def run(self) -> None:
         for row in self.session.get_transcript():
             if row.get("role") in ("user", "assistant"):
                 self._append(TranscriptRole(row["role"]), str(row.get("content", "")))
         self.session.attach_ui(self)
+        follow_retries = asyncio.create_task(self._follow_retry_requests())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
                 self.turn = asyncio.create_task(self.session.resume_recorded_turn())
             await self.app.run_until_stopped()
         finally:
+            follow_retries.cancel()
+            await asyncio.gather(follow_retries, return_exceptions=True)
             if self.picker is not None:
                 self.picker.cancel()
             if self.pending is not None and not self.pending.done():

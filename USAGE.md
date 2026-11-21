@@ -468,6 +468,33 @@ a started member's stop, a successor reports `stop_unconfirmed`. Ordinary
 resume and `--retry-unknown` both respect the operator's stop. To run that
 item again, submit it as part of a new batch.
 
+### Request a retry from an attached swarm terminal
+
+In the original lite AVUI conversation, enter `/swarm on --accept-retries` with
+the same route, fork, peer and budget options required by the batch. While
+that conversation is idle, it accepts queued retry requests. For a manual
+handoff in the original REPL or AVUI, use `/swarm accept REQUEST_ID`.
+
+In `wairu swarm attach BATCH_ID`, move to an eligible member and press `r`.
+Use the Tab composer to select several members or explicitly retry an
+unconfirmed attempt. Copy the generation and cursor from the graph details
+or `swarm status`.
+
+```text
+/retry GENERATION CURSOR MEMBER MEMBER --retry-unknown
+```
+
+```sh
+wairu swarm request-retry BATCH_ID --parent PARENT --generation GENERATION \
+  --at CURSOR --member 2 --member 4
+wairu swarm retry-status REQUEST_ID --parent PARENT
+```
+
+Use `--retry-unknown` only after inspecting the earlier attempt and its
+possible charge. The retry receipt shows whether the parent admitted it,
+declined it, or advanced the generation directly. A request queued before
+the parent exits stays available to that conversation when it opens again.
+
 ### Share one spending limit across workers and council seats
 
 From the working directory where you intend to run the review, create a budget

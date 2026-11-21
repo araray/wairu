@@ -413,6 +413,87 @@ async def test_attached_composer_queues_a_generation_bound_message_from_a_real_t
     assert roster["members"][1]["messages"][0]["state"] == "queued"
 
 
+async def test_attached_terminal_retry_waits_for_the_opted_in_parent_to_be_idle(tmp_path, monkeypatch):
+    import inspect
+    import os
+    import sys
+
+    from avui import Application
+
+    from tests.integration.test_swarm_recovery import make_swarm
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+    from wairu.sessions.swarm_retry import batch_retries as requests
+    from wairu.subagents import SubagentResult
+
+    if "agent_task_action_service" not in inspect.signature(Application).parameters:
+        pytest.skip("requires AVUI facade graph actions")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    journal, workspace = default_journal(), str(tmp_path)
+    swarm.journal = journal
+    batch = SwarmReceipts(journal, workspace, "parent")
+    _, policy = swarm.plugin.review_scope()
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "parent", "description": "inspect files",
+        "prompt_template": "Review {{item}}", "items": ["alpha", "beta", "gamma"],
+        "member_control": 1, "policy": policy,
+    })
+    await batch.member_event(1, SubagentResult(ok=True))
+    await batch.member_event(2, SubagentResult(error="previous failure"))
+    await batch.record("close", "batch.closed", {"state": "partial"})
+    holding, release = asyncio.Event(), asyncio.Event()
+
+    class Parent(ReviewSession):
+        active_engine = "lite"
+        _swarm = swarm
+
+        async def _chat(self, prompt):
+            holding.set()
+            await release.wait()
+
+    parent = Parent()
+    parent._command_handler = REPLCommandHandler(parent)
+    backend = HeadlessBackend(HeadlessConfig(Size(100, 26)))
+    host = WairuAvui(parent, backend)
+    mounted = asyncio.create_task(host.run())
+    command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch.id]
+
+    async def submit(text):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(text)
+        assert host.composer.submit()
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        assert host._retry_owner() is None
+        await submit("/swarm on --accept-retries")
+        await wait_for(lambda: swarm.accept_attached_retries and host.turn.done())
+        await submit("Wait here")
+        await asyncio.wait_for(holding.wait(), 4)
+        await asyncio.to_thread(
+            run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
+            [(b"Stop selected member", b"\x1bOB\x1bOBr"), (b"Retry queued", b"\x11")],
+            cwd=tmp_path, dimensions=(24, 80), line_input=False,
+        )
+        [request] = requests(journal, workspace, batch.id)
+        assert request["members"] == [2] and request["state"] == "queued"
+        assert not (tmp_path / "invocations").exists()
+        release.set()
+        await wait_for(lambda: "Attached retry" in backend.plain_text())
+        [request] = requests(journal, workspace, batch.id)
+        assert request["state"] == "admitted" and request["admitted_generation"] == 2
+        roster = read_swarm(journal, workspace, batch.id)
+        assert [m["state"] for m in roster["members"]] == ["completed", "completed", "queued"]
+        assert (tmp_path / "invocations").read_text().splitlines() == ["beta"]
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await mounted
+
+
 async def test_busy_parent_steering_keeps_draft_until_admission():
     admitted = asyncio.Event()
     class Swarm:
