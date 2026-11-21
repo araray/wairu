@@ -2508,6 +2508,10 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
         swarm.dispatcher.add_source(swarm)
         repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
         enable = f"/swarm on --role {role_id} --route {KIMI} --budget {budget}"
+        from wairu.repl.commands import console
+        with console.capture() as capture:
+            await repl.handle(f"/swarm roles {role_id}")
+        assert '"available": true' in capture.get() and not swarm.role_grants
         await repl.handle(enable)
         props = swarm.get_tool_definitions()[0].parameters["properties"]
         assert props["role"]["enum"] == [pin]
@@ -2528,6 +2532,8 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
         write("Different effective instructions.", rune="wairu/plugins/files/write_file")
         runtime.reload()
         await repl.handle(enable)
+        inspected = swarm.inspect_roles(role_id)
+        assert not inspected["available"] and inspected["missing_runes"] == ["wairu/plugins/files/write_file"]
         refused = await fresh(member_roles=[None, props["role"]["enum"][0]])
         assert not refused["ok"] and "Member 2 requires ungranted reader runes" in refused["error"]
         write("Illegal effects.", effects="write_fs")
@@ -2571,6 +2577,12 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
         assert {t["function"]["name"] for t in old["tools"]} <= {"list_dir", "glob", "grep", "read_file", "read_file_lines"}
         assert old["messages"][0]["content"] == preview["system"]
         assert "Verify the successor receipt." in new["messages"][0]["content"]
+        from wairu.cli.commands.council import swarm_evidence
+        evidence, = swarm_evidence(result["batch_id"], [2])["members"]
+        assert evidence["worker_role"] == {
+            k: roster["members"][1]["role"][k] for k in ("id", "version", "layer", "sha256", "system_sha256")
+        }
+        assert preview["system"] not in json.dumps(evidence)
         (i,) = [i for i, m in enumerate(old["messages"]) if m["role"] == "tool"]
         assert old["messages"][i-1]["tool_calls"][0]["id"] == old["messages"][i]["tool_call_id"]
         assert "frozen_evidence = 27" in old["messages"][i]["content"] and "frozen_evidence" not in json.dumps(new)

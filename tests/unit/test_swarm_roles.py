@@ -7,7 +7,12 @@ import pytest
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.swarm_roles import (
-    bind_worker, check_readers, freeze_readers, freeze_roles, manifest_roles, reader_catalog,
+    bind_worker,
+    check_readers,
+    freeze_readers,
+    freeze_roles,
+    manifest_roles,
+    reader_catalog,
     role_packet,
 )
 
@@ -19,11 +24,19 @@ def test_worker_catalog_isolated_and_receipt_rejects_damaged_instructions():
     assert frozen[0][0].handler is td.handler
     td.parameters["path"]["type"] = "integer"
     assert reader_catalog(frozen) != reader_catalog([(td, None)])
-    manifest = {"version": 4, "items": ["a", "b", "c"], **freeze_roles([role, None, role], "base", frozen)}
+    manifest = {
+        "version": 4,
+        "items": ["a", "b", "c"],
+        **freeze_roles([role, None, role], "base", frozen),
+    }
     assert manifest_roles(manifest) == [role, None, role]
     assert len(manifest["role_bindings"]) == 1
-    for changes in ({"version": 3}, {"member_roles": [None] * 3}, {"member_roles": ["unknown"]},
-                    {"reader_catalog": []}):
+    for changes in (
+        {"version": 3},
+        {"member_roles": [None] * 3},
+        {"member_roles": ["unknown"]},
+        {"reader_catalog": []},
+    ):
         with pytest.raises(ValueError):
             manifest_roles({**manifest, **changes})
     damaged = deepcopy(manifest)
@@ -40,7 +53,9 @@ def test_runtime_deferral_preserves_ordinary_pack_validation(tmp_path):
     (tmp_path / "grimoire.yaml").write_text("name: user\nversion: 1.0.0\n")
     (tmp_path / "spells").mkdir()
     path = tmp_path / "spells" / "ordinary.spell.md"
-    path.write_text("---\nid: test/ordinary\nname: Ordinary\nrequires_runes: [missing/reader]\n"
-                    "---\n\n# SYSTEM\nA normal spell.\n")
+    path.write_text(
+        "---\nid: test/ordinary\nname: Ordinary\nrequires_runes: [missing/reader]\n"
+        "---\n\n# SYSTEM\nA normal spell.\n"
+    )
     with pytest.raises(ConfigurationError, match="missing/reader"):
         build_grimoire_runtime({"user_repo_path": str(tmp_path)})

@@ -25,7 +25,7 @@ from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_roles import (
-    bind_worker, check_readers, freeze_readers, freeze_roles, manifest_roles, public_role, reader_catalog, role_packet,
+    bind_worker, check_readers, freeze_readers, freeze_roles, manifest_roles, public_role, reader_catalog, role_packet, worker_info,
 )
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -229,6 +229,10 @@ class LocalSwarm:
             }
         else:
             properties.pop("fork", None)
+
+    def inspect_roles(self, selector=None):
+        scoped, _ = self.plugin.review_scope()
+        return worker_info(self.runtime, selector, scoped=scoped)
 
     async def status_text(self) -> str:
         """Snapshot the active batch and workspace ledger without taking the coordinator lease."""

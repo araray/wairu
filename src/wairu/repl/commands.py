@@ -863,7 +863,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|status|stop MEMBER|steer MEMBER TEXT|revoke-peers GENERATION or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|revoke-peers GENERATION or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -874,6 +874,15 @@ class REPLCommandHandler:
                 console.print(await swarm.status_text(), markup=False, highlight=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(f"Could not inspect swarm: {exc}", markup=False)
+        elif choice.split()[:1] == ["roles"]:
+            tokens = args.split()
+            try:
+                if len(tokens) > 2:
+                    raise ValueError("Usage: /swarm roles [QUALIFIED_ID]")
+                info = await asyncio.to_thread(swarm.inspect_roles, tokens[1] if len(tokens) == 2 else None)
+                console.print(json.dumps(info, ensure_ascii=False, indent=2), markup=False, highlight=False)
+            except (ValueError, OSError) as exc:
+                console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["steer"]:
             parts = args.split(maxsplit=2)
             try:

@@ -64,6 +64,9 @@ def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
                     if "requested_route" in member
                     else {}
                 ),
+                **({"worker_role": {key: member["role"][key] for key in
+                     ("id", "version", "layer", "sha256", "system_sha256")}}
+                   if member.get("role") else {}),
                 **({"last_service": result["last_service"]} if "last_service" in result else {}),
             }
         )

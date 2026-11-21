@@ -53,11 +53,30 @@ def bind_worker(runtime, selector):
     return bound
 
 
+def _missing_runes(packet, scoped):
+    available = {td.rune_id for td, _ in scoped if getattr(td, "rune_id", None)}
+    return sorted(set(packet["required_runes"]) - available)
+
+
+def worker_info(runtime, selector=None, *, scoped=None):
+    from wairu.subagents import subagent_system_prompt
+
+    rows = (
+        [role_packet(bind_worker(runtime, selector), subagent_system_prompt())]
+        if selector
+        else worker_catalog(runtime)
+    )
+    if scoped is not None:
+        for row in rows:
+            missing = _missing_runes(row, scoped)
+            row.update(available=bool(scoped) and not missing, missing_runes=missing)
+    return rows[0] if selector else rows
+
+
 def check_readers(packet, scoped, ordinal):
     if not scoped:
         raise ValueError(f"Member {ordinal} has no permitted workspace readers")
-    available = {td.rune_id for td, _ in scoped if getattr(td, "rune_id", None)}
-    missing = sorted(set(packet["required_runes"]) - available)
+    missing = _missing_runes(packet, scoped)
     if missing:
         raise ValueError(f"Member {ordinal} requires ungranted reader runes: {', '.join(missing)}")
 

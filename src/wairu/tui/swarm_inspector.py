@@ -305,10 +305,13 @@ class SwarmInspector(AgentTaskActionService):
                     ),
                 )
             )
+            label = f"{ordinal} · {member['item'][:140]}"
+            if role := member.get("role"):
+                label = f"{ordinal} · {role['name']} · {member['item'][:140]}"
             self._put(
                 AgentGraphNode(
                     owner,
-                    f"{ordinal} · {member['item'][:140]}",
+                    label,
                     delegated_by=self.batch,
                     state=_STATES.get(display, AgentTaskState.FAILED),
                     detail=detail,

@@ -322,6 +322,27 @@ def test_run_cli_avui_approves_edit_and_cancels_a_live_verifier(tmp_path):
         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+async def test_attached_terminal_displays_the_admitted_worker_role(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from tests.integration.test_swarm_recovery import make_swarm
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    swarm.journal = default_journal()
+    swarm.set_enabled(True, roles=["wairu/subagents/roles/recovery"])
+    result = await swarm.run("Review", "Review {{item}}", ["alpha", "beta"],
+                             member_roles=[swarm.role_grants[0], None])
+    assert result["ok"], result
+    cmd = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", result["batch_id"]]
+    await asyncio.to_thread(run_terminal_case, cmd, {**os.environ, "TERM": "xterm-256color"},
+                            [(b"Recovery reviewer", b"\x11")], cwd=tmp_path,
+                            dimensions=(24, 80), line_input=False)
+
+
 async def test_separate_cli_graph_reattaches_and_stops_selected_worker_at_80_columns(tmp_path, monkeypatch):
     import inspect
     import os

@@ -227,6 +227,55 @@ The roster and attached AVUI detail show the requested route and the last model 
 grant the routes used by the members you plan to retry. A previously completed sibling
 can keep a receipt for a route you no longer grant. Enabling again replaces the grant list.
 
+### Give swarm workers different review roles
+
+Run `wairu swarm roles` to list the installed review roles. In a lite session use
+`/swarm roles` to see which ones its current readers can support. Inspect a single
+role to see its exact system message, source layer, revision, required runes and
+SHA-256 digest. For example, try this in either terminal UI.
+
+```text
+/swarm roles wairu/subagents/roles/recovery
+/swarm on --role wairu/subagents/roles/recovery --role wairu/subagents/roles/regression
+```
+
+Ask for one reviewer to follow an interrupted operation through retry and another
+to trace a regression from its caller to its test. The approval shows `member_roles`
+in fresh-item order, with each selection in the form `qualified/id@digest`.
+A `null` entry keeps the ordinary worker. The `role` argument applies a single
+selection to all fresh items. Add `--route` and `--budget` to the same enable
+command to grant model choices and spending. Each `/swarm on` replaces the
+session’s grants for new workers.
+
+To supply your own role, save a spell in the configured Grimoire user pack.
+The following role needs Wairu's registered built-in line reader.
+
+```markdown
+---
+id: reviews/persistence
+name: Persistence reviewer
+version: 1.0.0
+requires_runes: [wairu/plugins/files/read_file_lines]
+attributes:
+  grimoire_role:
+    schema: grimoire.role.v1
+    output: wairu.swarm.review.v1
+    effects: [read_fs]
+---
+
+# SYSTEM
+Follow one saved operation from commit through restart. Cite the lines that
+establish which steps can repeat and record where the evidence ends.
+```
+
+Use `/swarm roles reviews/persistence` in the session after loading the pack.
+If the role changes after its grant, inspect it and grant the current revision
+again. A failed admission identifies the affected member. No worker has started
+and no call has reserved funds. An already admitted worker retains its original
+instructions across continuation and retry, including after the pack disappears.
+`wairu swarm status BATCH` and `wairu swarm attach BATCH` show its role and model.
+Selecting the worker’s report for a council includes its role identity and hashes.
+
 ### Fork completed parent history
 
 To let a review reuse the completed conversation, use `/swarm on --fork` in the
