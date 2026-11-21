@@ -21,13 +21,45 @@ from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_ap
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 workspace = coding_workspace
+NEXT_PROMPT = "Continue from the verified review."
 
 
 def _interactive_host(root, command, crash, reached, output, initial):
+    from llmcore.api import LLMCore
+
     from wairu.cli.main import app
     from wairu.repl import session
 
-    install_coding_provider(root, crash, reached)
+    provider = install_coding_provider(root, crash, reached)
+    respond = provider.chat_completion.side_effect
+
+    async def reply(*, context, **kwargs):
+        current = next(m for m in reversed(context) if m.role == "user")
+        prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if current.content == NEXT_PROMPT:
+            if (root / "archived-prefix").exists():
+                assert [m.content for m in prior] == ["Earlier prompt", "", "Old result", "Earlier answer"]
+                assert prior[1].tool_calls[0]["id"] == prior[2].tool_call_id == "prior-read"
+            else:
+                assert prior == []
+            with (root / "requests").open("a") as log:
+                log.write("after archive\n")
+            return {"message": {"role": "assistant", "content": "Verified conversation continued."}}
+        if (root / "archived-prefix").exists():
+            original = next(m for m in context if m.role == "user" and m.content == PROMPT)
+            context = context[context.index(original):]
+        return await respond(context=context, **kwargs)
+
+    provider.chat_completion.side_effect = reply
+    if crash == "fork":
+        fork_session = LLMCore.fork_session
+
+        async def after_fork(self, *args, destination_id=None, **kwargs):
+            await fork_session(self, *args, destination_id=destination_id, **kwargs)
+            reached.set()
+            await asyncio.Event().wait()
+
+        LLMCore.fork_session = after_fork
 
     class Prompt:
         def __init__(self, **kwargs):
@@ -41,7 +73,7 @@ def _interactive_host(root, command, crash, reached, output, initial):
                 return "yes"
             if not self.submitted:
                 self.submitted = True
-                return PROMPT
+                return initial if isinstance(initial, str) else PROMPT
             return "/quit"
 
     session.PromptSession = Prompt
@@ -244,3 +276,97 @@ def test_interactive_recovery_never_repeats_an_unconfirmed_operation(workspace, 
         assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     else:
         assert not (workspace / "handlers").exists()
+
+
+def _seed_conversation(workspace):
+    from llmcore.models import ChatSession, Message
+
+    source = ChatSession(id="owner")
+    source.messages.extend([
+        Message(session_id=source.id, content="Earlier prompt", role="user"),
+        Message(session_id=source.id, content="", role="assistant", tool_calls=[
+            {"id": "prior-read", "type": "function",
+             "function": {"name": "read_file", "arguments": "{}"}},
+        ]),
+        Message(session_id=source.id, content="Old result", role="tool", tool_call_id="prior-read"),
+        Message(session_id=source.id, content="Earlier answer", role="assistant"),
+    ])
+    (workspace / "archived-prefix").touch()
+    (workspace / "sessions").mkdir()
+    (workspace / "sessions/owner.json").write_text(source.model_dump_json())
+
+
+@pytest.mark.parametrize("cut", ["model", "run_command"])
+def test_archive_interrupted_turn_reattaches_without_repeating_operations(workspace, monkeypatch, cut):
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    has_prefix = cut == "run_command"
+    if has_prefix:
+        _seed_conversation(workspace)
+    profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner"]
+    process, marker, output = _start(
+        workspace, [*profile, "--record-turns"], crash=cut, initial=True,
+    )
+    try:
+        if has_prefix:
+            turn = _eventually(process, output, lambda: _pending(workspace))
+            [request] = turn.status()["pending_approvals"]
+            decide_interactive_approval(
+                turn.journal, str(workspace), turn.id, turn.parent, request["request_id"],
+                turn.tail, True,
+            )
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+
+    turn = _turn(workspace)
+    assert turn.opened["history"]["count"] == (4 if has_prefix else 0)
+    requests = (workspace / "requests").read_text()
+    originals = {file.name: file.read_bytes() for file in (workspace / "sessions").glob("*.json")}
+    command = ["turn", "archive", turn.id, "--session", "owner", "--at", str(turn.tail)]
+    _command([*command, "--session", "another"], error="different interactive session")
+    _command([*command, "--at", str(turn.tail + 1)], error="Stale archive cursor")
+
+    if has_prefix:
+        archiver, written, result = _start(workspace, command, crash="fork")
+        try:
+            _eventually(archiver, result, written.is_set)
+            pending = _command(["turn", "show", turn.id])
+            assert pending["archive_pending"] and pending["archived"] is None
+            _command(command, error="Another coordinator")
+            new_files = set((workspace / "sessions").glob("*.json")) - {
+                workspace / "sessions" / name for name in originals
+            }
+            [published] = new_files
+        finally:
+            _stop(archiver, result)
+        assert "Archive pending" in _complete(workspace, [*profile, "--resume-turn", turn.id])
+
+    archive = json.loads(_complete(workspace, command))
+    assert json.loads(_complete(workspace, command)) == archive
+    status = _command(["turn", "show", turn.id])
+    assert status["archived"] == archive and not status["archive_pending"]
+    assert status["closed"] is False and status["pending_approvals"] == []
+    destination = workspace / "sessions" / (archive["destination_session"] + ".json")
+    if has_prefix:
+        assert destination == published
+        [effect] = archive["unconfirmed"]["effects"]
+        assert effect["call_id"] == "run_command" and effect["step"] == 2
+        assert (workspace / "checks").read_text() == "file checked\n"
+    else:
+        assert not destination.exists()
+        assert archive["unconfirmed"] == {"model_step": 0, "effects": [], "session_hook": False}
+    assert (workspace / "requests").read_text() == requests
+
+    visible = _complete(workspace, [*profile, "--record-turns"], initial=NEXT_PROMPT)
+    assert "Verified conversation continued." in visible
+    assert "was archived" in _complete(workspace, [*profile, "--resume-turn", turn.id])
+    assert (workspace / "requests").read_text() == requests + "after archive\n"
+    assert destination.exists()
+    assert all((workspace / "sessions" / name).read_bytes() == body for name, body in originals.items())
+    if has_prefix:
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
+        assert (workspace / "checks").read_text() == "file checked\n"
+        assert (workspace / "handlers").read_text().splitlines() == [
+            "read_file_lines", "patch_file", "run_command",
+        ]

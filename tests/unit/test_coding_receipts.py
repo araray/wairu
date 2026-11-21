@@ -1,15 +1,18 @@
 """A recovered result describes the observed target and the approved edit's scope."""
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
+from wairu.sessions.coding_archive import _prefix
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     UnsettledTurn,
     decide_interactive_approval,
+    history_receipt,
     reconcile_edit,
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal
@@ -83,7 +86,7 @@ async def test_recovery_diagnostic_does_not_consume_the_pending_approval(tmp_pat
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
     turn = CodingReceipts(journal, workspace, parent="owner")
-    await turn.open_interactive()
+    await turn.open_interactive(llmcore_session_id="owner")
     await turn.add("approval.requested", "0/call", step=0, call_id="call",
                    request_id="pending", tool="patch_file", file=None)
     request_sequence = turn.tail
@@ -94,3 +97,32 @@ async def test_recovery_diagnostic_does_not_consume_the_pending_approval(tmp_pat
     receipt = decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True)
     assert receipt["reviewed_at"] == cursor and receipt["sequence"] == cursor + 1
     assert decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True) == receipt
+
+
+async def test_archive_checks_exact_prefix_and_complete_native_pairs():
+    from llmcore.models import ChatSession, Message
+
+    source = ChatSession()
+    request = Message(
+        session_id=source.id, role="assistant", content="", tool_calls=[
+            {"id": "read", "type": "function",
+             "function": {"name": "read_file", "arguments": "{}"}},
+        ],
+    )
+    reply = Message(session_id=source.id, role="tool", tool_call_id="read", content="old bytes")
+    client = SimpleNamespace(get_session=AsyncMock(return_value=source))
+    opening = {"llmcore_session_id": source.id}
+    source.messages.append(request)
+    with pytest.raises(ValueError, match="incomplete tool pairs"):
+        await _prefix(client, {**opening, "history": history_receipt(source.messages)})
+    source.messages.append(reply)
+    opening["history"] = history_receipt(source.messages)
+    archive_digest = history_receipt(source.messages, exclude_tokens=True)["digest"]
+    request.tokens, reply.tokens = 4, 2
+    source.messages.append(Message(session_id=source.id, role="user", content="Interrupted"))
+    assert await _prefix(client, opening) == [request, reply]
+    opening["archive_history_digest"] = archive_digest
+    assert await _prefix(client, opening) == [request, reply]
+    reply.content = "changed bytes"
+    with pytest.raises(ValueError, match="unavailable or has changed"):
+        await _prefix(client, opening)

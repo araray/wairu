@@ -134,6 +134,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         return returned
 
     tool_dispatch.execute_tool = tracked
+    return provider
 
 
 def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):

@@ -117,6 +117,24 @@ the model and continues. An interrupted provider request or an unconfirmed
 shell effect remains visible in `turn show`. A closed turn reopens its recorded
 answer without another model request.
 
+If you need to move on from an interrupted turn, inspect its current
+`through_seq` and archive it after the original client exits. Use the same
+configuration and workspace. A nonempty history requires an llmcore build that
+supports reserved recovery forks.
+
+```sh
+wairu turn show "$turn"
+wairu turn archive "$turn" --session "$parent" --at "$cursor"
+wairu run --engine lite --tui-backend avui --record-turns --session "$parent"
+```
+
+The next prompt receives the verified conversation from before the interrupted
+turn. The archive keeps the original history, tool effects and unknown outcomes
+available through `turn show`. An archive issues no provider turn or shell
+command. If the archive itself is interrupted, repeat the same command with the
+same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
+the original command with its cursor.
+
 #### Recover a headless coding turn
 
 Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,

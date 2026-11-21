@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -30,12 +31,12 @@ class UnsettledTurn(ValueError):
         super().__init__(detail)
 
 
-async def saved_history(client, session_id, *, allow_empty=False) -> dict:
+async def saved_history(client, session_id, *, allow_empty=False, for_archive=False) -> dict:
     from llmcore.exceptions import SessionNotFoundError
 
     try:
         session = await client.get_session(session_id)
-        messages = [message.model_dump(mode="json") for message in session.messages]
+        messages = session.messages
     except SessionNotFoundError as exc:
         if not allow_empty:
             raise UnsettledTurn("history_unavailable", "The saved llmcore session is unavailable") from exc
@@ -44,14 +45,28 @@ async def saved_history(client, session_id, *, allow_empty=False) -> dict:
         raise UnsettledTurn("history_unavailable", "Recorded turns require readable llmcore session history") from exc
     if not messages and not allow_empty:
         raise UnsettledTurn("history_unavailable", "The saved llmcore session is empty")
-    return {"count": len(messages), "digest": contract_digest({"messages": messages})}
+    receipt = history_receipt(messages)
+    if for_archive:
+        receipt["archive_digest"] = history_receipt(messages, exclude_tokens=True)["digest"]
+    return receipt
+
+
+def history_receipt(messages, *, exclude_tokens=False) -> dict:
+    exclude = {"tokens"} if exclude_tokens else None
+    return {
+        "count": len(messages),
+        "digest": contract_digest(
+            {"messages": [message.model_dump(mode="json", exclude=exclude) for message in messages]}
+        ),
+    }
 
 
 def _pending_interactive(db, workspace, parent):
     row = db.execute(
         """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
            AND EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.opened')
-           AND NOT EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.closed')
+           AND NOT EXISTS(SELECT 1 FROM events WHERE stream=streams.id
+                          AND kind IN ('turn.closed', 'turn.archived'))
            LIMIT 1""",
         (workspace, parent),
     ).fetchone()
@@ -62,6 +77,30 @@ def pending_interactive(journal, workspace, parent):
     try:
         with journal.transaction() as db:
             return _pending_interactive(db, workspace, parent)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+
+
+def _archive_binding(db, workspace, parent, current, *, fallback=False):
+    rows = db.execute(
+        """SELECT events.body FROM streams JOIN events ON events.stream=streams.id
+           WHERE workspace=? AND parent=? AND category='coding' AND kind='turn.archived'
+           ORDER BY events.rowid""",
+        (workspace, parent),
+    )
+    binding = latest = None
+    for row in rows:
+        latest = json.loads(row["body"])
+        if current in (latest["source_session"], latest["destination_session"]):
+            binding = latest
+            current = latest["destination_session"]
+    return binding or (latest if fallback else None)
+
+
+def archived_binding(journal, workspace, parent, current, *, fallback=False):
+    try:
+        with journal.transaction() as db:
+            return _archive_binding(db, workspace, parent, current, fallback=fallback)
     except (FileNotFoundError, UninitializedJournal):
         return None
 
@@ -127,9 +166,11 @@ class CodingReceipts(JournalWriter):
         self.inflight: int | None = None
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
+        self.archive_request: dict[str, Any] | None = None
+        self.archived: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
-        if kind != "recovery.blocked":
+        if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
             if body.get("version") not in (1, CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION):
@@ -155,6 +196,10 @@ class CodingReceipts(JournalWriter):
             self.results[self.call_key(body.get("step"), body["result"]["call_id"])] = body
         elif kind == "turn.closed":
             self.closed = body
+        elif kind == "archive.requested" and self.interactive:
+            self.archive_request = body
+        elif kind == "turn.archived" and self.interactive:
+            self.archived = body
         elif kind in {"session_hook.started", "session_hook.settled"}:
             self.session_hook = kind
         else:
@@ -201,6 +246,10 @@ class CodingReceipts(JournalWriter):
         def require_idle(db):
             if pending := _pending_interactive(db, self.workspace, self.parent):
                 raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
+            current = body["llmcore_session_id"]
+            archive = _archive_binding(db, self.workspace, self.parent, current)
+            if archive and archive["destination_session"] != current:
+                raise JournalConflict("Conversation was archived. Reopen the parent session.")
 
         await self.add(
             "turn.opened", "", version=INTERACTIVE_RECEIPT_VERSION, parent_session=self.parent,
@@ -331,10 +380,12 @@ class CodingReceipts(JournalWriter):
             "calls": calls,
             **({
                 "parent_session": self.opened["parent_session"],
+                "archive_pending": self.archive_request is not None and self.archived is None,
+                "archived": self.archived,
                 "pending_approvals": [
                     {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
                     for key, request in self.requests.items() if key not in self.approvals
-                ],
+                ] if not self.archive_request else [],
             } if self.interactive else {}),
         }
 
@@ -358,7 +409,13 @@ def decide_interactive_approval(journal, workspace, turn_id, parent, request_id,
             raise JournalConflict("The approval already has a different decision")
         committed = turn.approval_sequences[key]
     else:
-        if turn.closed or turn.tail != cursor or key in turn.effects or key in turn.results:
+        if (
+            turn.closed
+            or turn.archive_request
+            or turn.tail != cursor
+            or key in turn.effects
+            or key in turn.results
+        ):
             raise JournalConflict("Stale approval cursor")
         committed = journal.append(
             stream=turn.id, workspace=workspace, parent=parent, category=turn.category,

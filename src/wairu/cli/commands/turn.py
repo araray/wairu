@@ -1,5 +1,6 @@
 """Read local coding turn receipts without starting plugins or contacting a model."""
 
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -9,7 +10,7 @@ import typer
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import UninitializedJournal, default_journal
 
-app = typer.Typer(help="Inspect recorded coding turns and decide pending interactive approvals.")
+app = typer.Typer(help="Inspect, approve and archive recorded coding turns.")
 
 
 @app.command("list")
@@ -58,3 +59,21 @@ def decide(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result, ensure_ascii=True))
+
+
+@app.command("archive")
+def archive(
+    ctx: typer.Context,
+    turn_id: str,
+    session: str = typer.Option(..., "--session", help="Parent session from the recorded turn."),
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq. Reuse it on retry."),
+) -> None:
+    """Archive an interrupted turn and continue from its verified conversation."""
+    from wairu.sessions.coding_archive import archive_turn
+
+    try:
+        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id, parent=session)
+        result = asyncio.run(archive_turn(turn, at, (ctx.obj or {}).get("config_path")))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False))

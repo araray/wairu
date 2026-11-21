@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import re
+import shlex
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,8 +35,13 @@ from wairu.repl.commands import REPLCommandHandler
 # wairu.sessions.signals (the same constants the wairu-core spells receive
 # as conjure variables), so prompts and parsers cannot drift.
 from wairu.sessions import signals as _signals
+from wairu.sessions.coding_archive import verify_archive_binding
 from wairu.sessions.coding_receipts import (
-    CodingReceipts, UnsettledTurn, pending_interactive, saved_history,
+    CodingReceipts,
+    UnsettledTurn,
+    archived_binding,
+    pending_interactive,
+    saved_history,
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.journal import contract_digest, default_journal
@@ -329,8 +335,12 @@ class REPLSession:
         # F5: smart router (heuristic classification → model tier).
         self._router = self._build_router()
 
-        # Reopening a recorded turn uses the original session's start hook.
-        if self._resume_coding_turn or await self._pending_recorded_turn():
+        # A recorded parent already owns its original start hook.
+        if (
+            self._resume_coding_turn
+            or await self._pending_recorded_turn()
+            or await self._find_archive_binding(fallback=True)
+        ):
             self._session_start_hook_fired = True
         # F3: [wairu.hooks] — build the runner and fire session_start once.
         await self._init_hooks()
@@ -340,14 +350,18 @@ class REPLSession:
 
         # Restore an existing session BEFORE wiring the dispatcher so it
         # attaches to the recorded llmcore session id (PR-2).
-        if await self._session_exists(self.session_id):
+        has_saved_session = await self._session_exists(self.session_id)
+        if has_saved_session:
             await self._restore_session()
-        if self._resume_coding_turn:
+        if self._resume_coding_turn and not self._resume_coding_turn.archived:
             self.llmcore_session_id = self._resume_coding_turn.opened["llmcore_session_id"]
 
         # Initialize llmcore components
         await self._init_llmcore()
-        if self._resume_coding_turn:
+        await self._follow_archive_binding(
+            fallback=not has_saved_session, validate=True,
+        )
+        if self._resume_coding_turn and not self._resume_coding_turn.archive_request:
             opening = self._resume_coding_turn.opened
             await self._rebuild_transcript_from_llmcore(limit=opening["history"]["count"])
             self._record_turn("user", opening["display_prompt"])
@@ -516,6 +530,11 @@ class REPLSession:
         if pending := await self._pending_recorded_turn():
             self._recorded_notice(f"Resume the pending turn with wairu run --resume-turn {pending}")
             return
+        try:
+            await self._follow_archive_binding()
+        except ValueError as exc:
+            self._recorded_notice(str(exc))
+            return
         if self._record_coding_turns and (self.active_engine != "lite" or self._tool_dispatcher is None):
             self._recorded_notice("Recorded interactive turns require the lite dispatcher")
             return
@@ -588,6 +607,29 @@ class REPLSession:
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
 
+    async def _find_archive_binding(self, *, fallback=False):
+        return await asyncio.to_thread(
+            archived_binding, default_journal(), str(Path.cwd().resolve()), self.session_id,
+            self.llmcore_session_id, fallback=fallback,
+        )
+
+    async def _follow_archive_binding(self, *, fallback=False, validate=False):
+        archive = await self._find_archive_binding(fallback=fallback)
+        if archive is None:
+            return
+        destination = archive["destination_session"]
+        switched = destination != self.llmcore_session_id
+        if switched or validate:
+            await verify_archive_binding(self._llmcore, archive)
+        if switched:
+            if self._swarm is not None:
+                self._swarm.set_enabled(False)
+            self.llmcore_session_id = destination
+            await self._rebuild_transcript_from_llmcore()
+            if self._tool_dispatcher is not None:
+                self._tool_dispatcher.attach_session(destination)
+            self._recorded_notice(f"Continuing from the verified history of turn {archive['turn_id']}")
+
     def _recorded_notice(self, message: str) -> None:
         if self._ui is None:
             display_system_message(message)
@@ -608,13 +650,16 @@ class REPLSession:
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
         )
         async with receipts.coordinate_interactive():
-            history = await saved_history(self._llmcore, self.llmcore_session_id, allow_empty=True)
+            history = await saved_history(
+                self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
+            )
             await receipts.open_interactive(
                 llmcore_session_id=self.llmcore_session_id,
                 provider=self.provider, model=self.model,
                 persona=self._active_persona.name if self._active_persona else None,
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
-                options=options, binding=self._recorded_binding(), history=history,
+                options=options, binding=self._recorded_binding(),
+                archive_history_digest=history.pop("archive_digest"), history=history,
             )
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
             return await self._drive_recorded_turn(receipts)
@@ -647,6 +692,21 @@ class REPLSession:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
             async with receipts.coordinate_interactive():
                 await asyncio.to_thread(receipts.load)
+                if receipts.archived:
+                    unknown = receipts.archived["unconfirmed"]
+                    count = (unknown["model_step"] is not None) + len(unknown["effects"]) + unknown["session_hook"]
+                    self._recorded_notice(
+                        f"Turn {receipts.id} was archived with {count} unconfirmed operations. "
+                        f"Inspect its effects with wairu turn show {receipts.id}."
+                    )
+                    return
+                if receipts.archive_request:
+                    self._recorded_notice(
+                        f"Archive pending. Retry wairu turn archive {receipts.id} "
+                        f"--session {shlex.quote(receipts.parent)} "
+                        f"--at {receipts.archive_request['reviewed_at']}."
+                    )
+                    return
                 if receipts.closed is not None:
                     response = receipts.closed["response"]
                 else:
@@ -2279,6 +2339,8 @@ class REPLSession:
         if self._swarm is not None:
             self._swarm.set_enabled(False)
         self.llmcore_session_id = llmcore_session_id
+        await self._follow_archive_binding(validate=True)
+        llmcore_session_id = self.llmcore_session_id
         await self._rebuild_transcript_from_llmcore()
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.attach_session(llmcore_session_id)
