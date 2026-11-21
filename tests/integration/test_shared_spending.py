@@ -2875,6 +2875,10 @@ def test_mixed_council_seals_both_revisions_and_preserves_seat_grants(pinned_rou
     assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
     first = cli([*command, "--cite-index", f"analyst={old}/indexed/decision"])
     identifier = first["council_id"]
+    from wairu.cli.commands.council import format_memo
+
+    rendered = format_memo(first)
+    assert first["mixed_sources"] and "--allow-source git:PATH or index:PATH" in rendered
     assert first["seats"][0]["source_delivery"]["index"]["id"] == old
     assert first["seats"][0]["source_delivery"]["commit"] == old_commit
     assert "index" not in first["seats"][1]["source_delivery"]

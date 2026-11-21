@@ -880,15 +880,24 @@ def format_memo(report: dict) -> str:
     if identifier := report.get("council_id"):
         lines.append(f"Council ID · {identifier}")
         if "source_packet_sha256" in report:
-            lines.append(f"/council inspect {identifier} --allow-source PATH opens evidence in AVUI.")
+            selector = "git:PATH" if report.get("mixed_sources") else "PATH"
+            lines.append(
+                f"/council inspect {identifier} --allow-source {selector} opens evidence in AVUI."
+            )
     if boundary := report.get("boundary"):
         lines.append(
             f"Awaiting owner after round {boundary['round']}. Choose pass, redirect or end."
         )
         if "source_packet_sha256" in report:
-            lines.append(
-                "Use /council sources with --allow-source for each path to preview a selective refresh."
-            )
+            if report.get("mixed_sources"):
+                lines.append(
+                    "Use /council sources with --allow-source git:PATH or index:PATH "
+                    "for each origin to preview a selective refresh."
+                )
+            else:
+                lines.append(
+                    "Use /council sources with --allow-source for each path to preview a selective refresh."
+                )
         lines.append(
             f"/council review {report['council_id']} pass --seal {boundary['seal_seq']} --revision {boundary['brief_revision']}"
         )

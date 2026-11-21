@@ -693,6 +693,8 @@ async def deliberate(
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
         if source_packet:
+            if source_packet["schema"] == MIXED_SCHEMA:
+                decision["mixed_sources"] = True
             if index := source_packet.get("index"):
                 decision["source_index"] = index
             decision["source_commit"] = source_packet["commit"]

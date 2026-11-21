@@ -679,7 +679,8 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
     assert memo["roster_preview"]["seats"][1]["model"] == ("three" if change_preset else "two")
 
 
-async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True], ids=["git", "mixed"])
+async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(monkeypatch, mixed):
     from avui.layout import Axis
 
     from wairu.cli.commands import council
@@ -696,10 +697,21 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
     snapshot = {"round": 1, "seal_seq": 12, "rows": [row, withdrawn], "refresh_arguments": args,
                 "original_commit": "abcd", "compared_commit": "1234", "comparison_sha256": "digest"}
     calls = []
+    index_id = "1" * 64
+    command = "/council inspect recorded --allow-source rules.md"
+    if mixed:
+        command = "/council inspect recorded --allow-source git:rules.md --against-index " + index_id
+        args.extend(["--against-index", index_id])
+        args.extend(["--allow-source", "git:rules.md"])
+        row["origin"] = "git"
+        withdrawn["origin"] = "index"
+        snapshot.update(
+            mixed_sources=True, original_index={"id": "2" * 64, "seal_scope": "api-custody"},
+            compared_index={"id": index_id, "seal_scope": "api-custody"},
+        )
 
     def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index):
-        assert against_index is None
-        calls.append((council_id, against, allow_source, number, replace, recorded_only))
+        calls.append((council_id, against, allow_source, number, replace, recorded_only, against_index))
         return snapshot
 
     monkeypatch.setattr(council, "inspect_sources", load)
@@ -723,10 +735,12 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
         await asyncio.wait_for(entered.wait(), 3)
         active = host.turn
         await wait_for(lambda: not host.composer.submission_pending)
-        host.composer.set_text("/council inspect recorded --allow-source rules.md")
+        host.composer.set_text(command)
         assert host.composer.submit()
         await wait_for(lambda: "⟦café⟧" in backend.plain_text() and "Allow tea" in backend.plain_text())
         assert "Allow tea instead.\\x1b" in backend.plain_text()
+        if mixed:
+            assert "Git and index" in backend.plain_text()
         view = host.evidence
         assert view.panes.axis is Axis.HORIZONTAL and view.selected == 0
         assert view.original.arranged_rect.origin.y == view.proposed.arranged_rect.origin.y
@@ -747,7 +761,8 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
         assert host.composer.value == "/council " + " ".join(args)
         assert host.turn is active
         assert any("Response arrived" in block.content for block in host.model.blocks)
-        assert calls == [("recorded", "HEAD", ["rules.md"], None, [], False)]
+        selected = ["git:rules.md"] if mixed else ["rules.md"]
+        assert calls == [("recorded", "HEAD", selected, None, [], False, index_id if mixed else None)]
     finally:
         host.app.stop(reason="test complete")
         await mounted
