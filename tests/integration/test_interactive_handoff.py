@@ -157,11 +157,15 @@ def test_handoff_command_needs_current_owner_review_and_extends_the_cut(tmp_path
 
 
 def _install_handoff_provider(root, cut=None, reached=None):
+    from wairu.sessions.handoff_summary import QUERY
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     provider = install_coding_provider(root, cut if cut == "feedback.compacted" else None, reached)
     original = ToolDispatcher.run_turn
     scoped_output = (root / "handoff-artifact").exists()
+    summary_configured = "[wairu.compaction]" in (root / "fixture.toml").read_text()
+    if summary_configured:
+        provider.get_supported_parameters.return_value = {"max_tokens": int}
 
     def propose(wire_id, name, arguments):
         return {"message": {"role": "assistant", "content": "", "tool_calls": [{
@@ -193,6 +197,13 @@ def _install_handoff_provider(root, cut=None, reached=None):
         ToolDispatcher._chat_recorded = chat_recorded
 
     async def response(*, context, **kwargs):
+        if context[-1].content.endswith(QUERY):
+            assert summary_configured
+            assert not kwargs.get("tools")
+            return {"message": {"role": "assistant", "content": json.dumps({"entries": [{
+                "kind": "verification", "text": "The earlier verifier reported a result.",
+                "citations": [{"source": "result", "quote": "VERIFIED RESULT"}],
+            }]})}}
         with (root / "normalized.jsonl").open("a") as stream:
             stream.write(json.dumps([
                 message.model_dump(mode="json", exclude={"tokens"}) for message in context
@@ -281,8 +292,10 @@ def _complete(root, command, *, cut=None, prompt=None):
         _stop(process, output)
 
 
-@pytest.mark.parametrize("client", ["classic", "avui"])
-def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_source(workspace, monkeypatch, client):
+@pytest.mark.parametrize(("client", "summarize"), [("classic", False), ("avui", False), ("classic", True)])
+def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_source(
+    workspace, monkeypatch, client, summarize,
+):
     from llmcore.api import LLMCore
     from llmcore.models import ChatSession, Message
 
@@ -291,6 +304,11 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
 
     if not supports_handoff(LLMCore):
         pytest.skip("installed llmcore predates verified handoffs")
+    if summarize:
+        from inspect import signature
+
+        if "request_guidance" not in signature(LLMCore.chat_with_usage).parameters:
+            pytest.skip("installed llmcore predates required draft input")
     if client == "avui":
         pytest.importorskip("avui")
     monkeypatch.chdir(workspace)
@@ -301,7 +319,10 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
         for index in range(40)
         for message in (
             Message(id=f"question-{index}", role="user", content=f"Review case {index}."),
-            Message(id=f"answer-{index}", role="assistant", content="Reviewed. " + "Evidence details. " * 60),
+            Message(
+                id=f"answer-{index}", role="assistant",
+                content="Reviewed. " + "Evidence details. " * (32 if summarize else 60),
+            ),
         )
     ]
     source.messages[-2:-2] = earlier
@@ -317,7 +338,15 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     path.write_text(source.model_dump_json())
     closed = _closed_turn(workspace, source.messages)
     review_args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
-    preview = json.loads(_complete(workspace, review_args))
+    if summarize:
+        config_path = workspace / "fixture.toml"
+        config = config_path.read_text()
+        config_path.write_text(config + '\n[wairu.compaction]\nsummary_route="fixture:fixture-model"\n')
+        preview = json.loads(_complete(workspace, [*review_args, "--summarize"]))
+        assert preview["summary"]["projection"] == "model", preview["summary"]["outcome"]
+        config_path.write_text(config)
+    else:
+        preview = json.loads(_complete(workspace, review_args))
     committed = json.loads(_complete(workspace, [*review_args, "--commit", preview["proposal"]]))
     assert committed["source_ids"] == ["constraint", "request", "result", "older", *(m.id for m in earlier)]
     assert committed["retained_messages"] == 3
