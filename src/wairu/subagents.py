@@ -409,6 +409,7 @@ class SubagentRunner:
         self._coding_loop = coding_loop
         self._fork_history = history
         self._max_tool_rounds = max(1, int(max_tool_rounds))
+        self._admitted_review_system = system_prompt if review else None
         self._system_prompt = system_prompt if system_prompt is not None else subagent_system_prompt()
         self._continuation = continuation if continuation is not None else subagent_continuation()
 
@@ -459,6 +460,8 @@ class SubagentRunner:
             from wairu.sessions.swarm_history import fork_worker, verify_review_prefix
             if checkpoint or "source_id" in history:
                 instruction = await verify_review_prefix(self._llmcore, history)
+                if self._admitted_review_system is not None and instruction != self._admitted_review_system:
+                    raise ValueError("Saved worker instruction differs from its admitted system message")
             child_session_id = await fork_worker(
                 self._llmcore, history, child_session_id, instruction
             )

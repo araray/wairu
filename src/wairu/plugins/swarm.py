@@ -25,7 +25,7 @@ from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_roles import (
-    bind_worker, check_readers, freeze_roles, manifest_roles, public_role, reader_catalog, role_packet,
+    bind_worker, check_readers, freeze_readers, freeze_roles, manifest_roles, public_role, reader_catalog, role_packet,
 )
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -575,6 +575,8 @@ class LocalSwarm:
             )
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                if any(selected_roles) or requests:
+                    scoped = freeze_readers(scoped)
                 sources, packets = [], []
                 if requests:
                     try:
@@ -699,8 +701,10 @@ class LocalSwarm:
                         f"Stale generation {generation}. This swarm is on generation {roster['generation']}"
                     )
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
-                if manifest["version"] == 4 and manifest["reader_catalog"] != reader_catalog(scoped):
-                    raise ValueError("Worker reader schemas differ from the admitted catalog")
+                if manifest["version"] == 4:
+                    scoped = freeze_readers(scoped)
+                    if manifest["reader_catalog"] != reader_catalog(scoped):
+                        raise ValueError("Worker reader schemas differ from the admitted catalog")
                 if manifest.get("policy") != policy:
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
@@ -1003,6 +1007,14 @@ class LocalSwarm:
                     for src in sources
                 ]
                 histories.extend([None] * (len(items) - len(histories)))
+            systems = []
+            for pos, packet in enumerate(packets or []):
+                if packet:
+                    systems.append(packet["system"])
+                elif histories and histories[pos]:
+                    systems.append(None)  # A legacy continuation verifies its stored system.
+                else:
+                    systems.append(default_system)
             result = await asyncio.wait_for(
                 self.plugin.review_items(
                     description,
@@ -1014,8 +1026,7 @@ class LocalSwarm:
                     **({"inboxes": inboxes} if inboxes else {}),
                     **({"request_schedules": schedules} if schedules else {}),
                     **({"member_routes": routes} if routes else {}),
-                    **({"member_systems": [p["system"] if p else default_system for p in packets]}
-                       if packets else {}),
+                    **({"member_systems": systems} if systems else {}),
                     **({"spend_guards": guards} if guards else {}),
                     **({"member_histories": histories} if histories else {}),
                     **({"history": history} if history else {}),

@@ -434,7 +434,7 @@ class SubagentsPlugin(WairuPlugin):
         request_schedules: list[MemberSchedule] | None = None,
         member_routes: list[MemberRoute | None] | None = None,
         member_histories: list[dict | None] | None = None,
-        member_systems: list[str] | None = None,
+        member_systems: list[str | None] | None = None,
         inboxes: list | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""

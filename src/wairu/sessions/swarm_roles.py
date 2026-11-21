@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import asdict
+from copy import deepcopy
+from dataclasses import asdict, replace
 
 from wairu.sessions.journal import contract_digest
 
@@ -73,6 +74,12 @@ def role_packet(bound, base):
 
 def public_role(packet):
     return {key: value for key, value in packet.items() if key != "system"}
+
+
+def freeze_readers(scoped):
+    # Retain the authorized bound handlers, isolating the provider schema from
+    # a later registration or in-place change on the parent's definitions.
+    return [(replace(td, parameters=deepcopy(td.parameters)), source) for td, source in scoped]
 
 
 def reader_catalog(scoped):

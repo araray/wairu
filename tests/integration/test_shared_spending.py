@@ -2575,6 +2575,15 @@ async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(p
         assert old["messages"][i-1]["tool_calls"][0]["id"] == old["messages"][i]["tool_call_id"]
         assert "frozen_evidence = 27" in old["messages"][i]["content"] and "frozen_evidence" not in json.dumps(new)
         assert any(a["state"] == "settled" for a in holds())
+        # A persisted worker cannot silently inherit a changed reader schema.
+        original_reader = next(td for td, _ in swarm.dispatcher.list_tool_entries() if td.name == "read_file_lines")
+        old_description = original_reader.description
+        original_reader.description = "Changed reader schema"
+        before = (len(sends), len(holds()), len(cli(["swarm", "list"])))
+        refused = await swarm.run("schema drift", resume_agent_ids={first["agent_id"]: "Compare"})
+        assert not refused["ok"] and "reader schemas differ" in refused["error"]
+        assert (len(sends), len(holds()), len(cli(["swarm", "list"]))) == before
+        original_reader.description = old_description
         path.unlink()
         runtime.reload()
         await repl.handle(f"/swarm on --route {KIMI} --budget {budget}")
