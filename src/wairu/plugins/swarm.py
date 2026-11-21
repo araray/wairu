@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import sqlite3
 import math
+import sqlite3
 import time
 import uuid
-from functools import partial
 from collections import Counter
 from collections.abc import Awaitable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,10 +34,19 @@ from wairu.sessions.swarm_retry import (
     select_retry_members,
 )
 from wairu.sessions.swarm_roles import (
-    bind_worker, check_readers, freeze_readers, freeze_roles, manifest_roles, public_role, reader_catalog, role_packet, worker_info,
+    bind_worker,
+    check_readers,
+    freeze_readers,
+    freeze_roles,
+    manifest_roles,
+    public_role,
+    reader_catalog,
+    role_packet,
+    worker_info,
 )
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -120,6 +129,7 @@ class LocalSwarm:
         self.allow_peers = False
         self.peer_group: str | None = None
         self.accept_attached_retries = False
+        self.accept_worker_wakes = False
         self._active_peers = False
         self.route_grants: tuple[str, ...] = ()
         self.budget_id: str | None = None
@@ -167,6 +177,7 @@ class LocalSwarm:
         allow_peers: bool = False,
         peer_group: str | None = None,
         accept_attached_retries: bool = False,
+        accept_worker_wakes: bool = False,
         budget_id: str | None = None,
         routes: list[str] | None = None,
         roles: list[str] | None = None,
@@ -191,6 +202,7 @@ class LocalSwarm:
         self.allow_peers = enabled and allow_peers
         self.peer_group = peer_group if enabled else None
         self.accept_attached_retries = enabled and accept_attached_retries
+        self.accept_worker_wakes = enabled and accept_worker_wakes
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
         self.budget_id = budget_id if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
@@ -361,6 +373,12 @@ class LocalSwarm:
             raise ValueError("Enable this session's swarm with /swarm on.")
         return asyncio.to_thread(
             submit_worker_message, self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
+            worker, target, generation, uuid.uuid4().hex, text,
+        )
+
+    def request_worker_wake(self, worker: str, target: str, generation: int, text: str) -> Awaitable[dict]:
+        return asyncio.to_thread(
+            request_wake, self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
             worker, target, generation, uuid.uuid4().hex, text,
         )
 
@@ -555,6 +573,8 @@ class LocalSwarm:
         resume_agent_ids: object = _OMITTED,
         role: object = _OMITTED,
         member_roles: object = _OMITTED,
+        *,
+        _wake_request: str | None = None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -669,6 +689,7 @@ class LocalSwarm:
                     raise ValueError("Peer group requires native steering")
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
+                    wake=bool(_wake_request),
                 ) if steering else None
                 await receipt.record(
                     "open",
@@ -688,6 +709,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
+                        **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         "session_id": receipt.parent,
@@ -853,9 +875,10 @@ class LocalSwarm:
                 if group and (not steering or self.peer_group != group):
                     raise ValueError("Resume this batch with its original /swarm on --peer-group ID")
                 inboxes = None
+                wake = manifest.get("wake_request")
                 if steering:
                     inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
-                                                  manifest.get("fork"), budget_id, peers, group)
+                                                  manifest.get("fork"), budget_id, peers, group, wake=bool(wake))
                     for inbox in inboxes:
                         await self.plugin.prepare_steering_retry(inbox)
                 await receipt.record(
@@ -868,6 +891,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
+                        **({"wake_request": wake} if wake else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },
@@ -911,6 +935,34 @@ class LocalSwarm:
             next_retry, self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
         )
 
+    async def queued_wake(self):
+        rows = await asyncio.to_thread(
+            list_wakes, self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
+            pending=True,
+        )
+        return rows[0] if rows else None
+
+    async def accept_wake(self, request_id):
+        if reason := self._unavailable():
+            return {"ok": False, "error": reason}
+        workspace, parent = str(Path.cwd().resolve()), self.dispatcher.session_id
+        request = await asyncio.to_thread(read_wake, self.journal, workspace, parent, request_id)
+        if request["destination"]:
+            return {"ok": True, "wake": request}
+        result = await self.run(
+            "Wake parked reviewer",
+            resume_agent_ids={request["worker_id"]: "Continue your saved review using the operator instructions below."},
+            _wake_request=request["id"],
+        )
+        if "error" in result:
+            await asyncio.to_thread(
+                block_wake, self.journal, workspace, parent, request_id, result["error"],
+            )
+        disposition = await asyncio.to_thread(read_wake, self.journal, workspace, parent, request_id)
+        if disposition["destination"] and "batch_id" not in result:
+            return {"ok": True, "wake": disposition}
+        return {**result, "wake": disposition}
+
     async def accept_retry(self, request_id):
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -936,7 +988,7 @@ class LocalSwarm:
     def _can_stop_members(self) -> bool:
         return "requested_stops" in inspect.signature(self.plugin.review_items).parameters
 
-    def _worker_inboxes(self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None, group=None):
+    def _worker_inboxes(self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None, group=None, *, wake=False):
         def active():
             return (self.enabled and self.dispatcher.session_id == receipt.parent
                     and self._active_batch is not None and self._active_batch[0] is receipt)
@@ -954,6 +1006,10 @@ class LocalSwarm:
             check = partial(self._steering_route, policy, authority, route, budget_id, self.budget_id)
             inbox = WorkerInbox(self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                                 receipt.generation, check)
+            if wake:
+                if route is None or route.instance is None:
+                    raise ValueError("Wake requires its confirmed configured route")
+                inbox.initial_route = route
             if peers or group:
                 inbox.peers = PeerMessenger(
                     inbox, peers, lambda: active() and self.allow_peers, group=group,

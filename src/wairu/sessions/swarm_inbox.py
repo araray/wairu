@@ -19,6 +19,7 @@ from wairu.sessions.swarm_history import (
 )
 from wairu.sessions.swarm_peer_groups import has_cross_peer_messages
 from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.swarm_wake import has_wakes
 
 
 def enable_inbox(db: sqlite3.Connection) -> None:
@@ -204,12 +205,15 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
         address_fields = "a.worker,a.client_id" if addressed else "NULL AS worker,NULL AS client_id"
         address_join = "LEFT JOIN swarm_addressed_messages a ON a.message=m.seq" if addressed else ""
         cross_fields, cross_join = _cross_peer_fields(db)
+        wakes = has_wakes(db)
+        wake_fields = ",w.id AS wake_id,w.client_id AS wake_client" if wakes else ""
+        wake_join = "LEFT JOIN swarm_wakes w ON w.message=m.seq" if wakes else ""
         rows = db.execute(
             f"""SELECT {sender} AS peer_sender,m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
-            {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied{cross_fields}
+            {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied{cross_fields}{wake_fields}
             FROM swarm_messages m
             JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
-            {address_join} {cross_join}
+            {address_join} {cross_join} {wake_join}
             WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
             (batch, workspace),
         )
@@ -227,6 +231,8 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                            if row["worker"] else {}),
                         **({"worker_id": row["recipient_worker"], "target": f"{batch}/{row['member']}"}
                            if cross_fields and row["recipient_worker"] else {}),
+                        **({"wake_id": row["wake_id"], "client_message_id": row["wake_client"]}
+                           if wakes and row["wake_id"] else {}),
                         **message_source(row),
                         "attempts": [],
                         "state": "queued",
@@ -301,6 +307,7 @@ class WorkerInbox:
         self.batch, self.member, self.generation = batch, member, generation
         self.check_route = check_route
         self.peers = None
+        self.initial_route: MemberRoute | None = None
         self.inflight = None
         self.replay = None
 
@@ -333,23 +340,30 @@ class WorkerInbox:
         with self.journal.transaction(write=True) as db:
             admission = _scope(db, self.workspace, self.parent, self.batch)
             _active(db, self.batch, self.member, self.generation, admission, dispatch=True)
-            db.execute(
+            sequences = checkpoint.get("wake_messages", [sequence])
+            if "wake_messages" in checkpoint:
+                rows = db.execute(
+                    "SELECT message FROM swarm_wakes WHERE destination=? ORDER BY sequence",
+                    (self.batch,),
+                )
+                if sequences != [row["message"] for row in rows]:
+                    raise ValueError("The admitted wake instructions differ from their checkpoint")
+            body = json.dumps(checkpoint, ensure_ascii=False, allow_nan=False)
+            db.executemany(
                 "INSERT INTO swarm_deliveries(message,generation,checkpoint) VALUES(?,?,?)",
-                (
-                    sequence,
-                    self.generation,
-                    json.dumps(checkpoint, ensure_ascii=False, allow_nan=False),
-                ),
+                [(sequence, self.generation, body) for sequence in sequences],
             )
-        self.inflight = sequence
+        self.inflight = tuple(sequences)
 
     def budget_denied(self):
         """Keep the frozen request for retry when the ledger proves zero paid admissions."""
+        if self.inflight is None:
+            return
         with self.journal.transaction(write=True) as db:
-            db.execute(
+            db.executemany(
                 """UPDATE swarm_deliveries SET checkpoint=json_set(checkpoint,'$.budget_denied',1)
                    WHERE message=? AND generation=? AND delivered=0""",
-                (self.inflight, self.generation),
+                [(sequence, self.generation) for sequence in self.inflight],
             )
         self.inflight = None
 
@@ -357,9 +371,9 @@ class WorkerInbox:
         if self.inflight is None:
             return
         with self.journal.transaction(write=True) as db:
-            db.execute(
+            db.executemany(
                 "UPDATE swarm_deliveries SET delivered=1 WHERE message=? AND generation=?",
-                (self.inflight, self.generation),
+                [(sequence, self.generation) for sequence in self.inflight],
             )
         self.inflight = None
 
@@ -410,20 +424,34 @@ class WorkerInbox:
             await asyncio.to_thread(self._record_dispatch, seq, checkpoint)
             self.replay = None
             return base, route, session_id
-        if service is None:
+        initial = service is None and self.initial_route is not None
+        if service is None and not initial:
             return None
 
         def pending():
             with self.journal.transaction() as db:
-                return self._next(db)
+                if initial:
+                    return db.execute(
+                        """SELECT m.* FROM swarm_wakes w JOIN swarm_messages m ON m.seq=w.message
+                           WHERE w.destination=? AND m.member=? AND NOT EXISTS(
+                           SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq)
+                           ORDER BY w.sequence""",
+                        (self.batch, self.member),
+                    ).fetchall()
+                row = self._next(db)
+                return [row] if row else []
 
-        row = await asyncio.to_thread(pending)
-        if not row:
+        rows = await asyncio.to_thread(pending)
+        if not rows:
             return None
+        if initial:
+            service = {"provider": self.initial_route.provider, "model": self.initial_route.model,
+                       "configured_instance": self.initial_route.instance}
+        sequences = [row["seq"] for row in rows]
         route = await asyncio.to_thread(self.check_route, service)
         snapshot = await client.fork_session(
             session_id,
-            new_name=f"steer-{self.batch}-{row['seq']}",
+            new_name=f"steer-{self.batch}-{sequences[0]}",
             include_context_items=True,
             **({"feedback_messages": extras} if extras else {}),
         )
@@ -443,20 +471,11 @@ class WorkerInbox:
             }
             await verify_review_prefix(client, history)
             working_copy = await fork_worker(
-                client, history, f"worker-{self.batch}-{row['seq']}", system
+                client, history, f"worker-{self.batch}-{sequences[0]}", system
             )
-            if source := message_source(row):
-                from wairu.integrations.grimoire_runtime import bundled_runtime
-
-                envelope = json.dumps(
-                    {**source["source"], "observation": row["text"]}, ensure_ascii=False
-                )
-                observation = bundled_runtime().render(
-                    "wairu/subagents/peer_observation", envelope=envelope
-                )
-                prompt = f"{base}\n\n{observation}" if base else observation
-            else:
-                prompt = f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]
+            prompt = base
+            for row in rows:
+                prompt = _append_instruction(prompt, row)
             checkpoint = {
                 "history": history,
                 "prompt": prompt,
@@ -465,13 +484,24 @@ class WorkerInbox:
                 "tools": tools,
                 "rounds": rounds,
                 "iteration": iteration,
+                **({"wake_messages": sequences} if initial else {}),
             }
             if await asyncio.to_thread(self.check_route, service) != route:
                 raise ValueError("Worker route changed while capturing its checkpoint")
-            await asyncio.to_thread(self._record_dispatch, row["seq"], checkpoint)
+            await asyncio.to_thread(self._record_dispatch, sequences[0], checkpoint)
         except Exception:
             if working_copy:
                 await client.delete_session(working_copy)
             await client.delete_session(snapshot)
             raise
         return prompt, route, working_copy
+
+
+def _append_instruction(base, row):
+    if source := message_source(row):
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+
+        envelope = json.dumps({**source["source"], "observation": row["text"]}, ensure_ascii=False)
+        observation = bundled_runtime().render("wairu/subagents/peer_observation", envelope=envelope)
+        return f"{base}\n\n{observation}" if base else observation
+    return f"{base}\n\nOperator instruction:\n{row['text']}" if base else row["text"]

@@ -16,6 +16,7 @@ from wairu.sessions.swarm_retry import admit_retry, select_retry_members
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
+from wairu.sessions.swarm_wake import admit_wake
 from wairu.subagents import SubagentResult
 
 
@@ -53,6 +54,14 @@ class SwarmReceipts(JournalWriter):
                     if body["peer_messages"] != peer_grant(range(1, len(body["items"]) + 1)):
                         raise ValueError("Invalid peer messaging grant")
                     enable_peers(db)
+            if kind == "batch.opened" and "wake_request" in body:
+                sources = continuation_records(body)
+                if len(sources) != 1 or len(body["items"]) != 1 or body.get("steering") != 1:
+                    raise ValueError("A wake requires one verified continuation with a native inbox")
+                admit_wake(
+                    db, self.workspace, self.parent, self.id, body["wake_request"],
+                    sources[0], body.get("budget_id"),
+                )
             if claim:
                 claim(db)
             if kind == "batch.resumed":
@@ -203,6 +212,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             journal, workspace, opened["session_id"], batch, generation
         )} if "peer_messages" in opened else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
+        **({"wake_request": opened["wake_request"]} if "wake_request" in opened else {}),
         **({"peer_group": opened["peer_group"], "peer_group_revoked": not peer_group_active(
             journal, workspace, opened["session_id"], opened["peer_group"]
         )} if "peer_group" in opened else {}),

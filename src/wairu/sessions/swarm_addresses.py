@@ -25,6 +25,8 @@ def _address(db, workspace, parent, worker):
 
 
 def inspect_worker_address(journal, workspace, parent, worker):
+    from wairu.sessions.swarm_wake import wake_address
+
     with journal.transaction() as db:
         db.execute("BEGIN")
         address, admission = _address(db, workspace, parent, worker)
@@ -36,7 +38,10 @@ def inspect_worker_address(journal, workspace, parent, worker):
                 _active(db, address["batch_id"], address["member"], address["generation"], admission)
             except ValueError as exc:
                 reason = str(exc)
-        return {**address, "accepts_messages": reason is None, **({"reason": reason} if reason else {})}
+        return {
+            **address, "accepts_messages": reason is None,
+            **({"reason": reason, **wake_address(db, workspace, parent, worker)} if reason else {"can_wake": False}),
+        }
 
 
 def _find_message(db, workspace, parent, worker, message_id):

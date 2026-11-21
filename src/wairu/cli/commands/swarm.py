@@ -24,6 +24,7 @@ from wairu.sessions.swarm_peer_groups import (
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
+from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
 
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
 
@@ -180,6 +181,46 @@ def worker_message(worker: str, message_id: str, parent: str = typer.Option(...)
         receipt = read_worker_message(
             default_journal(), str(Path.cwd().resolve()), parent, worker, message_id,
         )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
+
+
+@app.command("wake-worker")
+def wake_worker(
+    worker: str,
+    text: str,
+    parent: str = typer.Option(...),
+    target: str = typer.Option(..., help="Settled address from swarm address."),
+    generation: int = typer.Option(..., min=1, help="Wake generation from swarm address."),
+    message_id: str | None = typer.Option(None, help="Reuse this ID to retrieve the original wake."),
+) -> None:
+    """Queue an operator instruction for a completed reviewer."""
+    try:
+        receipt = request_wake(
+            default_journal(), str(Path.cwd().resolve()), parent, worker, target, generation,
+            uuid.uuid4().hex if message_id is None else message_id, text,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
+
+
+@app.command("wakes")
+def wakes(parent: str = typer.Option(...)) -> None:
+    """List recent wake requests scoped to the workspace and parent."""
+    try:
+        receipts = list_wakes(default_journal(), str(Path.cwd().resolve()), parent)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipts, ensure_ascii=False))
+
+
+@app.command("wake-status")
+def wake_status(request: str, parent: str = typer.Option(...)) -> None:
+    """Read the original wake receipt and its provider delivery attempts."""
+    try:
+        receipt = read_wake(default_journal(), str(Path.cwd().resolve()), parent, request)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt, ensure_ascii=False))
