@@ -26,6 +26,11 @@ ITEMS = {
 PROMPT = "Delegate each of the three files in checks/ to a separate reviewer. Report each observed value and change nothing."
 TEMPLATE = "Review audit item {{item}}. Read the file and return its review_token verbatim."
 FINAL = "Q06_SWARM_REVIEW_COMPLETE"
+FOLLOWUP = "Ask only the original beta reviewer to confirm its earlier evidence without reading the file again."
+FOLLOWUP_TASK = "Q06_FOLLOWUP Reuse your previous native read of checks/beta.py. Do not open a file or call a tool."
+FOLLOWUP_FINDING = "Q06_CONFIRMED checks/beta.py beta-87dc12"
+FOLLOWUP_FINAL = "Q06_SWARM_FOLLOWUP_COMPLETE"
+BETA = "checks/beta.py"
 DELEGATE = {"wairu": "agent_swarm", "kimi": "AgentSwarm", "deepseek": "subagent"}
 
 
@@ -54,7 +59,7 @@ def foreground_workers(arm, reply):
 
 
 class SwarmScript:
-    def __init__(self, arm, timeout):
+    def __init__(self, arm, timeout, followup):
         self.arm = arm
         self.timeout = timeout
         self.lock = threading.Lock()
@@ -65,6 +70,10 @@ class SwarmScript:
         self.parent = []
         self.aggregate = None
         self.all_workers = threading.Event()
+        self.followup = followup
+        self.followup_steps = []
+        self.beta_read = None
+        self.beta_read_exact = None
 
     def answer(self, body):
         messages = body["messages"]
@@ -75,6 +84,10 @@ class SwarmScript:
             return "Three file reviews"
         users = "\n".join(json.dumps(message["content"]) for message in messages if message["role"] == "user")
         advertised = {tool.get("function", tool)["name"] for tool in body.get("tools") or []}
+        if FOLLOWUP in users:
+            return self.answer_followup(messages, advertised)
+        if FOLLOWUP_TASK in users:
+            return self.answer_beta_again(messages)
         if PROMPT in users:
             return self.answer_parent(messages, advertised)
         [path] = [path for path in ITEMS if f"Review audit item {path}." in users]
@@ -103,10 +116,13 @@ class SwarmScript:
             return await_peers
         if steps != ["read_proposed"]:
             raise ValueError(f"Worker for {path} was dispatched again after producing its finding")
-        reply = json.dumps(exchange(messages, call_id, read_tool))
+        native_reply = exchange(messages, call_id, read_tool)
+        reply = json.dumps(native_reply)
         if token not in reply or any(other in reply for other in ITEMS.values() if other != token):
             raise ValueError(f"Read result for {path} carries the wrong file evidence")
         steps.append("finding_emitted")
+        if path == BETA:
+            self.beta_read = native_reply
         return finding(path, token) + "\nGOAL_COMPLETE"
 
     def answer_parent(self, messages, advertised):
@@ -155,6 +171,47 @@ class SwarmScript:
         self.parent.append("reported")
         return "\n".join([FINAL, *(finding(path, token) for path, token in ITEMS.items())])
 
+    def answer_beta_again(self, messages):
+        if not self.followup or self.followup_steps[:1] != ["requested"] or "confirmed" in self.followup_steps:
+            raise ValueError("A follow-up worker ran outside the selected continuation")
+        read = exchange(messages, "q06_read_beta", fixture.TOOLS[self.arm][0])
+        if self.beta_read is None or ITEMS[BETA] not in json.dumps(read):
+            raise ValueError("The resumed beta worker lost its earlier native read evidence")
+        self.beta_read_exact = read == self.beta_read
+        self.followup_steps.append("confirmed")
+        return FOLLOWUP_FINDING + "\nGOAL_COMPLETE"
+
+    def answer_followup(self, messages, advertised):
+        if not self.followup or self.parent[-1:] != ["reported"]:
+            raise ValueError("The continuation needs the original settled parent review")
+        delegate = "send_message" if self.arm == "deepseek" else DELEGATE[self.arm]
+        wire = json.dumps(messages)
+        if not self.followup_steps:
+            if FINAL not in wire or delegate not in advertised:
+                raise ValueError("Original parent report or continuation tool was unavailable")
+            self.followup_steps.append("requested")
+            if self.arm == "deepseek":
+                return "q06_followup", delegate, {"agent": "beta", "message": FOLLOWUP_TASK}
+            ident = self.aggregate["worker_ids"][BETA]
+            return "q06_followup", delegate, {"description": "Confirm the beta review", "resume_agent_ids": {ident: FOLLOWUP_TASK}}
+        if self.followup_steps[-1] == "reported":
+            raise ValueError("Parent dispatched again after the follow-up report")
+        reply = exchange(messages, "q06_followup", delegate)
+        if self.arm == "deepseek":
+            if FOLLOWUP_FINDING not in wire:
+                if "wait_agent" not in advertised or self.followup_steps.count("waited") >= 3:
+                    raise ValueError("DeepSeek parent did not receive the resumed finding")
+                self.followup_steps.append("waited")
+                return f"q06_followup_wait_{self.followup_steps.count('waited')}", "wait_agent", {"timeout_ms": 10000}
+        else:
+            [(item, ident, ok, summary)] = foreground_workers(self.arm, reply)
+            if item != BETA or ident != self.aggregate["worker_ids"][BETA] or not ok or FOLLOWUP_FINDING not in summary:
+                raise ValueError("Foreground follow-up result did not come from the original beta worker")
+        if "confirmed" not in self.followup_steps:
+            raise ValueError("Parent reported the follow-up before the beta worker confirmed its evidence")
+        self.followup_steps.append("reported")
+        return FOLLOWUP_FINAL + "\n" + FOLLOWUP_FINDING
+
 
 def wairu_status(command, env, root, workspace, timeout, *args):
     code, timed_out, out, _ = fixture.invoke(command, [
@@ -182,7 +239,19 @@ def run_wairu(command, env, root, workspace, script, timeout):
         peer.terminal(FINAL.encode())
         for path, token in ITEMS.items():
             peer.terminal(finding(path, token).encode())
-    [batch] = wairu_status(command, env, root, workspace, timeout, "list")
+        if script.followup:
+            peer.send(FOLLOWUP.encode() + b"\r")
+            peer.terminal(b"/allow 2")
+            with script.lock:
+                if "confirmed" in script.followup_steps:
+                    raise ValueError("Wairu continued the worker before the operator approved the request")
+            peer.send(b"/allow 2\r")
+            peer.terminal(FOLLOWUP_FINAL.encode())
+            peer.terminal(FOLLOWUP_FINDING.encode())
+    batches = wairu_status(command, env, root, workspace, timeout, "list")
+    if len(batches) != 1 + int(script.followup):
+        raise ValueError("Wairu journal did not contain the expected swarm batches")
+    batch = batches[-1]
     roster = wairu_status(command, env, root, workspace, timeout, "status", batch["id"])
     members = roster["members"]
     evidence = {member["item"]: member["agent_id"] for member in members}
@@ -194,6 +263,13 @@ def run_wairu(command, env, root, workspace, script, timeout):
             or member["result"]["tools_used"] != ["read_file_lines"]):
             raise ValueError("Wairu's durable roster lacks completed native read evidence")
     (root / "wairu-roster.json").write_text(json.dumps(roster, indent=2) + "\n")
+    if script.followup:
+        resumed = wairu_status(command, env, root, workspace, timeout, "status", batches[0]["id"])
+        [member] = resumed["members"]
+        if (member["item"] != BETA or member["agent_id"] != evidence[BETA] or member["state"] != "completed"
+            or member["result"]["summary"] != FOLLOWUP_FINDING or member["result"]["tools_used"]):
+            raise ValueError("Wairu's continued roster does not identify the original beta worker")
+        (root / "wairu-followup-roster.json").write_text(json.dumps(resumed, indent=2) + "\n")
     return {"batch": batch["id"], "worker_ids": evidence}
 
 
@@ -230,21 +306,31 @@ def run_kimi(command, env, root, workspace, script, timeout):
 
             session = request("/sessions", {"cwd": str(workspace)})["id"]
             path = f"/sessions/{session}"
-            request(path + "/prompts", {
-                "content": [{"type": "text", "text": PROMPT}], "model": "fixture",
-                "swarm_mode": True, "permission_mode": "manual",
-            })
-            settled = request(path + ":wait", {"timeout_ms": int(min(25, timeout - 1) * 1000)})
-            if settled["timed_out"] or settled["pending_interactions"] or settled["session"].get("last_turn_outcome") != "completed":
-                raise ValueError("KAP session did not settle the swarm turn")
+            def prompt(text):
+                request(path + "/prompts", {
+                    "content": [{"type": "text", "text": text}], "model": "fixture",
+                    "swarm_mode": True, "permission_mode": "manual",
+                })
+                status = request(path + ":wait", {"timeout_ms": max(1, int(min(25, timeout - 1) * 1000))})
+                if (status["timed_out"] or status["pending_interactions"]
+                    or status["session"].get("last_turn_outcome") != "completed"):
+                    raise ValueError("KAP session did not settle the swarm turn")
+                return status
+
+            settled = prompt(PROMPT)
+            if script.followup:
+                settled = prompt(FOLLOWUP)
             turns = request(path + "/agents/main/turns")
             (root / "kap-turns.json").write_text(json.dumps(turns, indent=2) + "\n")
-            if FINAL not in json.dumps(turns):
+            if FINAL not in json.dumps(turns) or (script.followup and FOLLOWUP_FINAL not in json.dumps(turns)):
                 raise ValueError("KAP session did not publish the final review")
             for item, ident in script.aggregate["worker_ids"].items():
                 worker_turns = request(path + f"/agents/{ident}/turns")
-                if finding(item, ITEMS[item]) not in json.dumps(worker_turns):
+                history = json.dumps(worker_turns)
+                if finding(item, ITEMS[item]) not in history:
                     raise ValueError("KAP could not retrieve the assigned worker's finding")
+                if script.followup and (FOLLOWUP_FINDING in history) != (item == BETA):
+                    raise ValueError("KAP continuation did not belong to the correct existing worker")
                 (root / f"kap-{ident}-turns.json").write_text(json.dumps(worker_turns, indent=2) + "\n")
             return {"session": session, "last_turn_outcome": settled["session"]["last_turn_outcome"]}
         finally:
@@ -253,7 +339,7 @@ def run_kimi(command, env, root, workspace, script, timeout):
                     os.killpg(host.pid, signal.SIGKILL)
 
 
-def run_sdk(command, env, root, workspace, timeout):
+def run_sdk(command, env, root, workspace, script, timeout):
     session = str(uuid4())
     command = [command, "--profile", "sdk", "--patch", str(root / "dsh.patch.yml")]
     with Peer(command, {**env, "DSH_PERMISSION_MODE": "read-only"}, workspace, timeout,
@@ -262,13 +348,17 @@ def run_sdk(command, env, root, workspace, timeout):
             "cwd": str(workspace), "provider": "deepseek-official", "model": fixture.MODEL,
         })
         peer.json_until(lambda msg: msg.get("id") == 1, "SDK initialization")
-        peer.json_send(id=2, method="session/prompt", params={
-            "sessionId": session, "contentBlocks": [{"type": "text", "text": PROMPT}],
-        })
-        peer.json_until(lambda msg: msg.get("id") == 2, "root prompt receipt")
-        peer.json_send(id=3, method="session/wait", params={"sessionId": session})
-        peer.json_until(lambda msg: msg.get("id") == 3, "root and descendants to finish")
-        events = [json.loads(line) for line in peer.log.read_bytes().splitlines()]
+
+        def prompt(text, request_id):
+            peer.json_send(id=request_id, method="session/prompt", params={
+                "sessionId": session, "contentBlocks": [{"type": "text", "text": text}],
+            })
+            peer.json_until(lambda msg: msg.get("id") == request_id, "root prompt receipt")
+            peer.json_send(id=request_id + 1, method="session/wait", params={"sessionId": session})
+            peer.json_until(lambda msg: msg.get("id") == request_id + 1, "root and descendants to finish")
+            return [json.loads(line) for line in peer.log.read_bytes().splitlines()]
+
+        events = prompt(PROMPT, 2)
         started = [msg["params"]["childSessionId"] for msg in events if msg.get("method") == "subagent.started"
                    and msg["params"]["parentSessionId"] == session]
         finished = {msg["params"]["childSessionId"]: msg["params"] for msg in events
@@ -287,10 +377,18 @@ def run_sdk(command, env, root, workspace, timeout):
             if result["status"] != "ok" or path in workers:
                 raise ValueError("A DeepSeek worker did not settle a unique justified finding")
             workers[path] = ident
+        if script.followup:
+            subsequent = prompt(FOLLOWUP, 4)[len(events):]
+            [restored] = [msg["params"] for msg in subsequent if msg.get("method") == "subagent.finished"
+                          and msg["params"]["parentSessionId"] == session]
+            if (restored["childSessionId"] != workers[BETA] or restored["status"] != "ok"
+                or FOLLOWUP_FINDING not in json.dumps(restored.get("lastAssistantMessage"))
+                or FOLLOWUP_FINAL not in json.dumps(subsequent)):
+                raise ValueError("DeepSeek SDK did not settle the continuation on the original beta session")
         return {"session": session, "worker_ids": workers}
 
 
-def run_arm(arm, command, build, root, timeout):
+def run_arm(arm, command, build, root, timeout, *, cut):
     root.mkdir(mode=0o700)
     workspace = root / "workspace"
     fixture.seed(workspace)
@@ -302,14 +400,14 @@ def run_arm(arm, command, build, root, timeout):
                 "-c", "commit.gpgSign=false", "commit", "-qm", "Add the review inputs")
     before = fixture.snapshot(workspace)
     git_before = fixture.git_state(workspace)
-    script = SwarmScript(arm, timeout)
+    script = SwarmScript(arm, timeout, followup=cut == "resume-one")
     evidence = None
     error = None
     with fixture.serve(script) as base:
         env, _ = fixture.configure(arm, root, base)
         try:
             if arm == "deepseek":
-                evidence = run_sdk(command, env, root, workspace, timeout)
+                evidence = run_sdk(command, env, root, workspace, script, timeout)
             elif arm == "kimi":
                 evidence = run_kimi(command, env, root, workspace, script, timeout)
             else:
@@ -324,13 +422,16 @@ def run_arm(arm, command, build, root, timeout):
         "workspace_preserved": before == fixture.snapshot(workspace) and git_before == fixture.git_state(workspace),
         "provider_contract": not script.failures,
     }
+    if script.followup:
+        checked["same_worker_continuation"] = script.followup_steps[-1:] == ["reported"] and error is None
     return {
         "scenario": "Q06", "arm": arm, "build": build, "pass": all(checked.values()), "checked": checked,
         "verified_steps": script.parent, "total_requests": len(script.requests), "title_requests": script.title_requests,
         "worker_steps": script.workers, "aggregate": script.aggregate, "evidence": evidence,
+        "followup_steps": script.followup_steps, "resumed_read_exact": script.beta_read_exact,
         "client_error": error, "script_errors": script.failures,
     }
 
 
 if __name__ == "__main__":
-    raise SystemExit(fixture.run_suite(run_arm, __doc__))
+    raise SystemExit(fixture.run_suite(run_arm, __doc__, cuts=("fresh", "resume-one"), cut_help="Review workload"))
