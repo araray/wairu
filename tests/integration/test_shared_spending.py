@@ -749,7 +749,9 @@ async def test_guarded_pool_reserves_the_actual_fallback_tariff(routes, monkeypa
         await client.close()
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "buffered-unavailable", "overrun", "partial", "unread", "concurrent"])
+@pytest.mark.parametrize(
+    "failure", ["unavailable", "buffered-unavailable", "overrun", "partial", "unread", "concurrent", "parameter"],
+)
 async def test_guarded_pool_limits_attempts_to_confirmed_rejection(routes, failure):
     from llmcore.api import LLMCore
     from llmcore.routing.reservations import SpendError, SpendUnconfirmed
@@ -759,10 +761,12 @@ async def test_guarded_pool_limits_attempts_to_confirmed_rejection(routes, failu
     if not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires guarded pool dispatch")
     config, calls = routes
+    models = ["deepseek-fixture", "kimi-fixture"]
+    if failure == "parameter":
+        models.reverse()
     with config.open("a") as stream_config:
-        stream_config.write(
-            '\n[routing.pools.review]\ntargets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\nstrategy="priority"\n'
-        )
+        targets = [f"{model.removesuffix('-fixture')}:{model}" for model in models]
+        stream_config.write(f'\n[routing.pools.review]\ntargets={json.dumps(targets)}\nstrategy="priority"\n')
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     ledger = BudgetLedger(default_journal(), str(config.parent))
     try:
@@ -781,6 +785,9 @@ async def test_guarded_pool_limits_attempts_to_confirmed_rejection(routes, failu
             calls.usage_override = {"prompt_tokens": 8193, "completion_tokens": 3, "total_tokens": 8196}
             with pytest.raises(SpendUnconfirmed, match="exceeded its admitted token limits"):
                 await client.chat_with_usage("Overrun", stream=True, pool="review", spend_guard=guard)
+        elif failure == "parameter":
+            with pytest.raises(SpendUnconfirmed):
+                await client.chat_with_usage("negotiate", pool="review", spend_guard=guard, presence_penalty=0.2)
         elif failure == "partial":
             source = await client.chat("hold stream", stream=True, pool="review", spend_guard=guard)
             async with aclosing(source):
@@ -803,7 +810,7 @@ async def test_guarded_pool_limits_attempts_to_confirmed_rejection(routes, failu
         if failure == "unread":
             assert not calls and not attempts
         else:
-            assert [body["model"] for _, body in calls] == ["deepseek-fixture"]
+            assert [body["model"] for _, body in calls] == models[:1]
             [attempt] = attempts
             expected = {"concurrent": "settled", "overrun": "overrun"}
             assert attempt["state"] == expected.get(failure, "unknown")
