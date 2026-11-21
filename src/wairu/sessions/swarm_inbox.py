@@ -17,6 +17,7 @@ from wairu.sessions.swarm_history import (
     fork_worker,
     verify_review_prefix,
 )
+from wairu.sessions.swarm_peer_groups import has_cross_peer_messages
 from wairu.sessions.swarm_routes import MemberRoute
 
 
@@ -145,8 +146,10 @@ def read_message(
     """Read the original message and its provenance within the owning parent session."""
     with journal.transaction() as db:
         _scope(db, workspace, parent, batch)
+        fields, join = _cross_peer_fields(db)
         row = db.execute(
-            "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (batch, message_id)
+            f"SELECT m.*{fields} FROM swarm_messages m {join} WHERE m.batch=? AND m.message_id=?",
+            (batch, message_id),
         ).fetchone()
         if row is None:
             raise ValueError("Unknown message in this swarm")
@@ -162,11 +165,26 @@ def read_message(
 
 
 def message_source(row):
+    if "sender_worker" in row.keys() and row["sender_worker"] is not None:
+        return {"source": {
+            "kind": "peer", "worker_id": row["sender_worker"], "batch_id": row["sender_batch"],
+            "member": row["sender_member"], "generation": row["sender_generation"],
+            "group_id": row["group_id"],
+        }}
     if "peer_sender" in row.keys() and row["peer_sender"] is not None:
         return {
             "source": {"kind": "peer", "member": row["peer_sender"], "generation": row["origin"]}
         }
     return {}
+
+
+def _cross_peer_fields(db):
+    if not has_cross_peer_messages(db):
+        return "", ""
+    return (
+        ",p.sender_worker,p.sender_batch,p.sender_member,p.sender_generation,p.group_id,p.recipient_worker",
+        "LEFT JOIN swarm_cross_peer_messages p ON p.message=m.seq",
+    )
 
 
 def has_addressed_messages(db):
@@ -185,11 +203,13 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
         addressed = has_addressed_messages(db)
         address_fields = "a.worker,a.client_id" if addressed else "NULL AS worker,NULL AS client_id"
         address_join = "LEFT JOIN swarm_addressed_messages a ON a.message=m.seq" if addressed else ""
+        cross_fields, cross_join = _cross_peer_fields(db)
         rows = db.execute(
             f"""SELECT {sender} AS peer_sender,m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
-            {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied FROM swarm_messages m
+            {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied{cross_fields}
+            FROM swarm_messages m
             JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
-            {address_join}
+            {address_join} {cross_join}
             WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
             (batch, workspace),
         )
@@ -205,6 +225,8 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                         **({"worker_id": row["worker"], "target": f"{batch}/{row['member']}",
                             "client_message_id": row["client_id"]}
                            if row["worker"] else {}),
+                        **({"worker_id": row["recipient_worker"], "target": f"{batch}/{row['member']}"}
+                           if cross_fields and row["recipient_worker"] else {}),
                         **message_source(row),
                         "attempts": [],
                         "state": "queued",
@@ -218,6 +240,46 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                 if group[-1]["state"] != "delivered":
                     group[-1]["state"] = state
         return by_member
+
+
+def outgoing_peer_receipts(journal, workspace, parent, batch):
+    """Project a sender's receipts using the destination delivery state."""
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        if not has_cross_peer_messages(db):
+            return {}
+        rows = db.execute(
+            """SELECT p.sender_member,p.sender_generation,p.recipient_worker,p.group_id,
+               m.seq,m.batch,m.member,m.origin,m.message_id,
+               EXISTS(SELECT 1 FROM swarm_deliveries x WHERE x.message=m.seq AND x.delivered=1) AS delivered,
+               d.generation AS attempted,json_extract(d.checkpoint,'$.budget_denied') AS budget_denied
+               FROM swarm_cross_peer_messages p JOIN swarm_messages m ON m.seq=p.message
+               JOIN streams s ON s.id=p.sender_batch
+               LEFT JOIN swarm_deliveries d ON d.message=m.seq AND d.generation=(
+                   SELECT MAX(x.generation) FROM swarm_deliveries x WHERE x.message=m.seq)
+               WHERE p.sender_batch=? AND s.workspace=? AND s.parent=? ORDER BY m.seq""",
+            (batch, workspace, parent),
+        )
+        sent = {}
+        for row in rows:
+            if row["delivered"]:
+                state = "delivered"
+            elif row["attempted"] is not None:
+                state = "budget_denied" if row["budget_denied"] else "unconfirmed"
+            else:
+                state = "queued"
+                try:
+                    admission = _scope(db, workspace, parent, row["batch"])
+                    _active(db, row["batch"], row["member"], row["origin"], admission)
+                except ValueError:
+                    state = "parked"
+            sent.setdefault(row["sender_member"], []).append({
+                "worker_id": row["recipient_worker"], "batch_id": row["batch"], "member": row["member"],
+                "generation": row["sender_generation"], "target_generation": row["origin"],
+                "group_id": row["group_id"], "sequence": row["seq"], "message_id": row["message_id"],
+                "state": state,
+            })
+        return sent
 
 
 class SteeringError(ValueError):
@@ -247,9 +309,11 @@ class WorkerInbox:
         return self.replay[1] if self.replay else None
 
     def _next(self, db):
+        fields, join = _cross_peer_fields(db)
         return db.execute(
-            """SELECT m.* FROM swarm_messages m WHERE batch=? AND member=?
-            AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq) ORDER BY seq LIMIT 1""",
+            f"""SELECT m.*{fields} FROM swarm_messages m {join} WHERE m.batch=? AND m.member=?
+            AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq)
+            ORDER BY m.seq LIMIT 1""",
             (self.batch, self.member),
         ).fetchone()
 

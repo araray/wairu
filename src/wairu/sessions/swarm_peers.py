@@ -1,4 +1,4 @@
-"""Parent-granted observations between running reviewers in one local batch."""
+"""Native request ownership for parent-granted peer observations."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import json
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_inbox import _active, _scope, validate_message_text
+from wairu.sessions.swarm_peer_groups import admit_cross_peer, discover_peer_workers, peer_group_active
 
 
 def peer_grant(members):
@@ -69,10 +71,13 @@ class PeerMessenger:
 
     name = "swarm-peers"
 
-    def __init__(self, inbox, grant, enabled):
+    def __init__(self, inbox, grant, enabled, *, group=None, worker_id=None, group_enabled=None):
         self.inbox = inbox
         self.grant = grant
         self.enabled = enabled
+        self.group = group
+        self.worker_id = worker_id
+        self.group_enabled = group_enabled
         self.last_sequence = 0
         self.tool = ToolDefinition(
             name="send_peer_message",
@@ -89,25 +94,71 @@ class PeerMessenger:
             },
             handler=self.execute,
         )
+        self.discover_tool = ToolDefinition(
+            name="list_peer_workers",
+            description="Inspect permitted running workers in other batches and their current target and generation.",
+            parameters={"type": "object", "additionalProperties": False, "properties": {}},
+            handler=self.execute,
+        )
+        self.cross_tool = ToolDefinition(
+            name="send_worker_observation",
+            description="Queue an observation for a permitted running worker at the address from list_peer_workers.",
+            parameters={
+                "type": "object", "additionalProperties": False,
+                "required": ["worker", "target", "generation", "text"],
+                "properties": {
+                    "worker": {"type": "string", "pattern": r"^[a-f0-9]{32}/[1-9][0-9]{0,2}$"},
+                    "target": {"type": "string", "pattern": r"^[a-f0-9]{32}/[1-9][0-9]{0,2}$"},
+                    "generation": {"type": "integer", "minimum": 1},
+                    "text": {"type": "string", "minLength": 1, "maxLength": 16384},
+                },
+            },
+            handler=self.execute,
+        )
+        self.tool_names = {self.tool.name, self.discover_tool.name, self.cross_tool.name}
 
     def get_tool_definitions(self):
         worker = self.inbox
-        if not self.enabled() or peer_revoked(
+        tools = []
+        if self.grant and self.enabled() and not peer_revoked(
             worker.journal, worker.workspace, worker.parent, worker.batch, worker.generation
         ):
-            return []
-        return [self.tool]
+            tools.append(self.tool)
+        if self.group and self.group_enabled() and peer_group_active(
+            worker.journal, worker.workspace, worker.parent, self.group,
+        ):
+            tools.extend((self.discover_tool, self.cross_tool))
+        return tools
 
     async def execute(self, tool_name, arguments):
         raise ValueError("Peer delivery requires the worker's persisted native tool request")
 
-    async def send(self, client, session_id, wire_id, arguments, *, expected_request_id=None):
-        if set(arguments) != {"member", "generation", "text"}:
-            raise ValueError("Peer messages require exactly member, generation and text")
-        member, generation, text = arguments["member"], arguments["generation"], arguments["text"]
-        validate_message_text(text)
-        if type(member) is not int or type(generation) is not int or min(member, generation) < 1:
-            raise ValueError("Peer member and generation must be positive integers")
+    async def send(self, client, session_id, wire_id, arguments, *, expected_request_id=None, tool_name=None):
+        tool_name = tool_name or self.tool.name
+        if tool_name == self.tool.name:
+            if not self.grant or set(arguments) != {"member", "generation", "text"}:
+                raise ValueError("Peer messages require exactly member, generation and text")
+            member = arguments["member"]
+            if type(member) is not int or member < 1:
+                raise ValueError("Peer member must be a positive integer")
+        elif tool_name in {self.discover_tool.name, self.cross_tool.name}:
+            if not self.group or not expected_request_id:
+                raise ValueError("Cross-batch peers require a bound group and native request")
+            if tool_name == self.discover_tool.name:
+                if arguments:
+                    raise ValueError("Peer discovery takes no arguments")
+            else:
+                if set(arguments) != {"worker", "target", "generation", "text"}:
+                    raise ValueError("Use the worker, target and generation from peer discovery")
+                member_ref(arguments["worker"])
+                member_ref(arguments["target"])
+        else:
+            raise ValueError("Unknown peer tool")
+        if tool_name != self.discover_tool.name:
+            generation, text = arguments["generation"], arguments["text"]
+            validate_message_text(text)
+            if type(generation) is not int or generation < 1:
+                raise ValueError("Peer generation must be a positive integer")
         saved = await client.get_session(session_id)
         request = saved.messages[-1] if saved.messages else None
         if expected_request_id and (not request or request.id != expected_request_id):
@@ -117,13 +168,23 @@ class PeerMessenger:
             if (request and request.role == "assistant" and request.id)
             else []
         )
-        if len(calls) != 1 or calls[0]["function"]["name"] != self.tool.name:
+        if len(calls) != 1 or calls[0]["function"]["name"] != tool_name:
             raise ValueError("No matching persisted peer invocation")
         original = calls[0]["function"]["arguments"]
         decoded = json.loads(original) if isinstance(original, str) else original
         if contract_digest(decoded) != contract_digest(arguments):
             raise ValueError("Peer invocation differs from the saved request")
-        receipt = await asyncio.to_thread(self.admit, request.id, wire_id, member, generation, text)
+        if tool_name == self.discover_tool.name:
+            if not self.group_enabled():
+                raise ValueError("Peer group is inactive in this coordinator")
+            return await asyncio.to_thread(discover_peer_workers, self.inbox, self.group, self.worker_id)
+        if tool_name == self.cross_tool.name:
+            receipt = await asyncio.to_thread(
+                admit_cross_peer, self.inbox, self.group, self.worker_id,
+                request.id, wire_id, arguments, self.group_enabled,
+            )
+        else:
+            receipt = await asyncio.to_thread(self.admit, request.id, wire_id, member, generation, text)
         self.last_sequence = max(self.last_sequence, receipt["sequence"])
         return receipt
 

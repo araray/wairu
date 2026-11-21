@@ -490,12 +490,19 @@ class SubagentRunner:
         if self._inbox and self._inbox.peers and not checkpoint:
             from wairu.integrations.grimoire_runtime import bundled_runtime
 
-            positions = (str(n) for n in self._inbox.peers.grant["members"] if n != self._inbox.member)
-            message = bundled_runtime().render(
-                "wairu/subagents/peer_assignment", member=str(self._inbox.member),
-                generation=str(self._inbox.generation), positions=", ".join(positions),
-                assignment=message,
-            )
+            peers = self._inbox.peers
+            runtime = bundled_runtime()
+            if peers.grant:
+                positions = (str(n) for n in peers.grant["members"] if n != self._inbox.member)
+                message = runtime.render(
+                    "wairu/subagents/peer_assignment", member=str(self._inbox.member),
+                    generation=str(self._inbox.generation), positions=", ".join(positions),
+                    assignment=message,
+                )
+            if peers.group:
+                message = runtime.render(
+                    "wairu/subagents/cross_peer_assignment", worker=peers.worker_id, assignment=message,
+                )
         hard_cap = self._max_iterations + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None

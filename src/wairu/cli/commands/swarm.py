@@ -15,6 +15,12 @@ from wairu.sessions.swarm_addresses import (
 )
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import read_message, submit_message
+from wairu.sessions.swarm_peer_groups import (
+    create_peer_group,
+    link_peer_workers,
+    read_peer_group,
+    revoke_peer_group,
+)
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
@@ -191,6 +197,38 @@ def revoke_peer_grant(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
+
+
+def _peer_group_command(operation, parent, *args):
+    try:
+        result = operation(default_journal(), str(Path.cwd().resolve()), parent, *args)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result if isinstance(result, dict) else {"group_id": result}))
+
+
+@app.command("peer-group-create")
+def peer_group_create(parent: str = typer.Option(...)) -> None:
+    """Create a scoped peer group for batches in one parent session."""
+    _peer_group_command(create_peer_group, parent)
+
+
+@app.command("peer-group")
+def peer_group(group: str, parent: str = typer.Option(...)) -> None:
+    """Inspect a peer group and its directed worker grants."""
+    _peer_group_command(read_peer_group, parent, group)
+
+
+@app.command("link-peers")
+def link_peers(group: str, sender: str, recipient: str, parent: str = typer.Option(...)) -> None:
+    """Permit one stable worker to send to another enrolled worker."""
+    _peer_group_command(link_peer_workers, parent, group, sender, recipient)
+
+
+@app.command("revoke-peer-group")
+def revoke_group(group: str, parent: str = typer.Option(...)) -> None:
+    """Revoke future cross-batch sends by members of a local peer group."""
+    _peer_group_command(revoke_peer_group, parent, group)
 
 
 @app.command("message")

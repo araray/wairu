@@ -1452,8 +1452,10 @@ class ToolDispatcher:
             observe_reads = getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
         peers = worker_inbox.peers if worker_inbox else None
         for _round in range(start, max(0, max_tool_rounds) + 1):
-            if peers and llmcore_tools and not await asyncio.to_thread(peers.get_tool_definitions):
-                llmcore_tools = [tool for tool in llmcore_tools if tool.name != peers.tool.name] or None
+            if peers and llmcore_tools:
+                current = {tool.name for tool in await asyncio.to_thread(peers.get_tool_definitions)}
+                withdrawn = peers.tool_names - current
+                llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
             cached = receipts.steps.get(_round) if receipts else None
             if cached is None:
                 if receipts:
@@ -1901,7 +1903,7 @@ class ToolDispatcher:
 
                 send_peer = partial(
                     tool_source.send, self._llmcore, self._session_id, call["id"], execution_arguments,
-                    expected_request_id=self._assistant_message_id,
+                    expected_request_id=self._assistant_message_id, tool_name=call["name"],
                 )
                 exec_result = await _run_tool_invocation(send_peer, call["name"], execution_arguments)
             else:

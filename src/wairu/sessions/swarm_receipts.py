@@ -8,7 +8,8 @@ from typing import Any
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import member_stops
-from wairu.sessions.swarm_inbox import enable_inbox, message_receipts
+from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
+from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import admit_retry, select_retry_members
@@ -42,6 +43,10 @@ class SwarmReceipts(JournalWriter):
             )
 
         def admit(db):
+            if kind == "batch.opened" and "peer_group" in body:
+                if body.get("steering") != 1:
+                    raise ValueError("A peer group requires native steering")
+                bind_peer_group(db, self.workspace, self.parent, body["peer_group"])
             if kind == "batch.opened" and body.get("steering") == 1:
                 enable_inbox(db)
                 if "peer_messages" in body:
@@ -178,13 +183,18 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                 for receipt in receipts:
                     if receipt["state"] == "queued" and not active:
                         receipt["state"] = "parked"
-                    if source := receipt.get("source"):
+                    source = receipt.get("source")
+                    if source and "batch_id" not in source:
                         sender = members[source["member"] - 1]
                         sender.setdefault("sent_messages", []).append(
                             {"member": member["ordinal"], "sequence": receipt["sequence"],
                              "message_id": receipt["message_id"], "generation": source["generation"],
                              "state": receipt["state"]}
                         )
+        if "peer_group" in opened:
+            outgoing = outgoing_peer_receipts(journal, workspace, opened["session_id"], batch)
+            for ordinal, records in outgoing.items():
+                members[ordinal - 1].setdefault("sent_messages", []).extend(records)
         for member in members:
             if "sent_messages" in member:
                 member["sent_messages"].sort(key=lambda msg: msg["sequence"])
@@ -193,6 +203,9 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             journal, workspace, opened["session_id"], batch, generation
         )} if "peer_messages" in opened else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
+        **({"peer_group": opened["peer_group"], "peer_group_revoked": not peer_group_active(
+            journal, workspace, opened["session_id"], opened["peer_group"]
+        )} if "peer_group" in opened else {}),
         "batch_id": batch,
         "session_id": opened["session_id"],
         "description": opened["description"],
