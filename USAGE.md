@@ -504,6 +504,15 @@ Each member keeps its batch ID and ordinal. A `started` member has no committed 
 yet. A batch can remain `open` after a host crash. Inspection reads its receipts
 without launching any work or contacting a model.
 
+With `wairu run --engine lite --record-turns`, an approved `agent_swarm` call
+also reserves a batch ID in the coding turn. `wairu turn show TURN_ID` displays
+it as `swarm_batch`. `wairu run --resume-turn TURN_ID` restores a pending
+approval or returns the batch’s sealed result to the model. If it reports
+`swarm_pending`, inspect the batch and explicitly resume the unfinished members
+from the original session. Then reopen the coding turn to deliver the full report,
+including the previously settled workers. The restored swarm grant applies only
+to the recorded turn. Run `/swarm on` again before starting a new batch.
+
 To retry the original assignment in its parent session and working directory, enter `/swarm on`
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
 and failed members under the original reader, route and budget settings.
