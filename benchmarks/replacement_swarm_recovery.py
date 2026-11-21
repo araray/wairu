@@ -404,6 +404,7 @@ def run_arm(arm, command, build, root, timeout):
         "idle_reopen": "main_requests_at_reopen" in (script.restart or {}),
         "selective_worker_recovery": set(script.retries) == set(PENDING)
         and all(item["finished"] for item in script.retries.values()),
+        "exact_worker_reads_retained": all(item.get("exact") is True for item in script.retries.values()),
         "native_parent_report": "reported" in (script.parent if arm == "wairu" else script.recovery_steps),
         "public_receipts": evidence is not None and error is None,
         "provider_contract": not script.failures,

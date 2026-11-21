@@ -147,6 +147,8 @@ def _swarm_retry_options(tokens: list[str]) -> dict[str, Any]:
     for flag in it:
         if flag == "--retry-unknown" and "retry_unknown" not in options:
             options["retry_unknown"] = True
+        elif flag == "--restart" and "restart" not in options:
+            options["restart"] = True
         elif flag == "--member" or (flag == "--generation" and "generation" not in options):
             value = next(it, "")
             if not value.isascii() or not value.isdecimal() or int(value) < 1:
@@ -879,7 +881,7 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -980,7 +982,7 @@ class REPLCommandHandler:
             recovering = tokens[0].lower() == "recover"
             if len(tokens) < 2:
                 generation = "--generation G" if recovering else "[--generation G]"
-                console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] [--retry-unknown]", markup=False)
+                console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] [--retry-unknown] [--restart]", markup=False)
             elif self.session.active_engine != "lite":
                 console.print("Local review workers require /engine lite.")
             else:

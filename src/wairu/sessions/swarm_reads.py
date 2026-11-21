@@ -7,17 +7,20 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from wairu.plugins.text_edits import file_revision
+from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_inbox import WorkerInbox, _scope
 
 if TYPE_CHECKING:
-    from wairu.sessions.swarm_streams import GuardedWorker
+    from wairu.sessions.swarm_streams import RecordedWorker
 
 
 _PAIR_BOUNDARY = "completed_adapter_tool_pair"
 
 
-def prepare_reads(inbox: WorkerInbox | GuardedWorker, session: str, request: str, results, messages, *, guarded=False) -> dict:
+def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: str, results, messages, *, guarded=False) -> dict:
     """Bind successful local read results to the freshly constructed native tool messages."""
     pending = {}
     for result, message in zip(results, messages, strict=True):
@@ -124,8 +127,33 @@ def confirm_reads(inbox, pending, observations, response_id, service):
         _commit_confirmed_reads(db, inbox, matched, response_id, service)
 
 
-def confirm_guarded_reads(db, worker, feedback_ids, completion, spending):
-    if not feedback_ids or not completion.usage.tool_results:
+def verify_buffered_feedback(worker, calls, results):
+    """Check current sources only when replaying already recorded native feedback."""
+    [manifest] = worker.journal.events(worker.workspace, "swarm", worker.batch, limit=1)
+    roots = manifest["body"]["policy"]["readers"]
+    verified = {}
+    for call, result in zip(calls, results, strict=True):
+        page = result.get("result")
+        if not result["success"] or (isinstance(page, dict) and page.get("error")):
+            continue
+        if call["name"] != "read_file_lines" or not isinstance(page, dict) or not page.get("revision"):
+            raise UnsettledTurn("worker_read_unverifiable", f"Restart the worker to refresh {call['name']} evidence")
+        path = call["arguments"]["path"]
+        try:
+            resolved = resolve_workspace_path(path, roots[call["name"]])
+            if str(resolved) == page["path"] and resolved.is_file():
+                if resolved not in verified:
+                    verified[resolved] = file_revision(resolved)
+                if verified[resolved] == page["revision"]:
+                    continue
+        except (OSError, ValueError, RuntimeError):
+            pass
+        raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {path!r}")
+
+
+def confirm_guarded_reads(db, worker, feedback_ids, completion, spending, observations=()):
+    observed = completion.usage.tool_results or observations
+    if not feedback_ids or not observed:
         return
     pending = {}
     for key in feedback_ids:
@@ -136,13 +164,13 @@ def confirm_guarded_reads(db, worker, feedback_ids, completion, spending):
         ).fetchone()
         if row:
             pending[key] = json.loads(row["body"])
-    matched = _matching_reads(pending, completion.usage.tool_results)
+    matched = _matching_reads(pending, observed)
     _commit_confirmed_reads(db, worker, matched, completion.assistant.id, {
         "provider": completion.usage.adapter_provider,
         "configured_instance": completion.usage.configured_instance,
         "model": completion.usage.model,
         "reported_model": completion.usage.reported_model,
-        "spend_attempt": spending,
+        **({"spend_attempt": spending} if spending else {}),
     })
 
 

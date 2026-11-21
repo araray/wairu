@@ -63,7 +63,7 @@ from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
-from wairu.sessions.swarm_streams import GuardedWorker
+from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
 
 logger = logging.getLogger(__name__)
@@ -156,6 +156,7 @@ class SubagentResult:
     last_service: dict[str, str] | None = None
     transcript: dict[str, Any] | None = None
     cancelled: bool = False
+    recovery_state: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -173,6 +174,8 @@ class SubagentResult:
             payload["cancelled"] = True
         if self.error:
             payload["error"] = self.error
+        if self.recovery_state:
+            payload["recovery_state"] = self.recovery_state
         if self.session_id:
             payload["session_id"] = self.session_id
         if self.correlation_id:
@@ -384,13 +387,13 @@ class SubagentRunner:
         inbox: WorkerInbox | None = None,
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
-        guarded_worker: GuardedWorker | None = None,
+        recorded_worker: RecordedWorker | None = None,
     ) -> None:
         self._llmcore = llmcore
         self._member_route = member_route
         self._review = review
         self._inbox = inbox
-        self._guarded_worker = guarded_worker
+        self._recorded_worker = recorded_worker
         self._request_schedule = request_schedule
         self._spend_guard = spend_guard
         self._parent_session_id = str(parent_session_id)
@@ -410,7 +413,7 @@ class SubagentRunner:
         self._escalation_manager = escalation_manager
         self._parent_usage_tally = parent_usage_tally
         self._on_activity = on_activity
-        self._coding_loop = coding_loop or guarded_worker is not None
+        self._coding_loop = coding_loop or recorded_worker is not None
         self._fork_history = history
         self._max_tool_rounds = max(1, int(max_tool_rounds))
         self._admitted_review_system = system_prompt if review else None
@@ -458,8 +461,8 @@ class SubagentRunner:
         instruction = self._system_prompt
         checkpoint = self._inbox.checkpoint if self._inbox else None
         history = checkpoint["history"] if checkpoint else self._fork_history
-        if self._guarded_worker:
-            child_session_id, instruction = await self._open_guarded_session(history, instruction)
+        if self._recorded_worker:
+            child_session_id, instruction = await self._open_recorded_worker_session(history, instruction)
         elif history is None:
             await self._ensure_session(child_session_id)
         else:
@@ -474,7 +477,7 @@ class SubagentRunner:
         result.session_id = child_session_id
 
         source = ScopedToolSource(self._tool_entries)
-        route = self._guarded_worker.route if self._guarded_worker else None
+        route = self._recorded_worker.route if self._recorded_worker else None
         pool = route if isinstance(route, CodingPool) else None
         dispatcher = ToolDispatcher(
             self._llmcore,
@@ -507,7 +510,7 @@ class SubagentRunner:
                     "positions": ", ".join(str(n) for n in peers.grant["members"] if n != self._inbox.member),
                     "assignment": message,
                 }
-                if self._guarded_worker:
+                if self._recorded_worker:
                     message = runtime.render("wairu/subagents/guarded_peer_assignment", **variables)
                 else:
                     message = runtime.render(
@@ -546,8 +549,8 @@ class SubagentRunner:
             peers = self._inbox.peers if self._inbox else None
             last_peer_receipt = peers.last_receipt if peers else None
             try:
-                if self._guarded_worker:
-                    turn, worker_output = await self._run_guarded_turn(dispatcher, turns, message, instruction, worker_output)
+                if self._recorded_worker:
+                    turn, worker_output = await self._run_recorded_worker_turn(dispatcher, turns, message, instruction, worker_output)
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -563,9 +566,11 @@ class SubagentRunner:
                 turns += 1
                 pending_error = str(e)
                 result.error = str(e)
-                if self._guarded_worker:
+                if self._recorded_worker:
                     if status := getattr(e, "state", None):
                         result.error = f"{status}: {e}"
+                        if not self._recorded_worker.guarded:
+                            result.recovery_state = status
                     break
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
                     result.error = f"{status}: {e}"
@@ -594,14 +599,14 @@ class SubagentRunner:
                     result.tools_used.append(str(name))
 
             text = turn.response_text or ""
-            if self._guarded_worker and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
-                if self._guarded_worker.steering and await asyncio.to_thread(self._guarded_worker.turn(turns).started):
+            if self._recorded_worker and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
+                if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
                     message = ""
                     continue
                 pin = asdict(await self._llmcore.get_session_input_pin(result.session_id))
                 if pin != worker_output:
-                    result.error = "history_changed: The terminal guarded worker reply changed"
+                    result.error = "history_changed: The terminal recorded worker reply changed"
                     break
             if self._inbox and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
                 try:
@@ -635,10 +640,10 @@ class SubagentRunner:
         result.iterations = turns
         self._fold_usage(dispatcher, result)
 
-    async def _open_guarded_session(self, history, instruction):
+    async def _open_recorded_worker_session(self, history, instruction):
         from wairu.sessions.swarm_history import content_digest, conversation, fork_worker, verify_review_prefix
 
-        session_id = self._guarded_worker.session
+        session_id = self._recorded_worker.session
         client = self._llmcore
         if history and "source_id" in history:
             instruction = await verify_review_prefix(client, history)
@@ -652,16 +657,16 @@ class SubagentRunner:
                 return session_id, instruction
         saved = await client.get_session(session_id)
         if [message.content for message in saved.messages if message.role == "system"] != [instruction]:
-            raise ValueError("The guarded worker's saved system instruction changed")
+            raise ValueError("The recorded worker's saved system instruction changed")
         if history and content_digest(conversation(saved)[:history["messages"]]) != history["digest"]:
-            raise ValueError("The guarded worker's admitted conversation prefix changed")
+            raise ValueError("The recorded worker's admitted conversation prefix changed")
         return session_id, instruction
 
-    async def _run_guarded_turn(self, dispatcher, iteration, prompt, system, previous_output):
+    async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
 
-        receipts = self._guarded_worker.turn(iteration)
+        receipts = self._recorded_worker.turn(iteration)
         async with receipts.coordinate_interactive():
             try:
                 exists = await asyncio.to_thread(receipts.load_if_started)
@@ -671,7 +676,7 @@ class SubagentRunner:
                 if (receipts.opened["prompt"], receipts.opened["system_prompt"], receipts.opened["rounds"]) != (
                     prompt, system, self._max_tool_rounds,
                 ):
-                    raise UnsettledTurn("contract_changed", "The guarded worker assignment or round limit changed")
+                    raise UnsettledTurn("contract_changed", "The recorded worker assignment or round limit changed")
                 if receipts.closed is not None:
                     dispatcher.usage_tally.begin_turn()
                     await dispatcher.restore_worker_usage(receipts)
@@ -680,9 +685,9 @@ class SubagentRunner:
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
                     ), receipts.closed["output_pin"])
             else:
-                pin = asdict(await self._llmcore.get_session_input_pin(self._guarded_worker.session))
+                pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 if previous_output is not None and pin != previous_output:
-                    raise UnsettledTurn("history_changed", "The guarded worker history changed between turns")
+                    raise UnsettledTurn("history_changed", "The recorded worker history changed between turns")
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None)
@@ -692,7 +697,7 @@ class SubagentRunner:
             result = await dispatcher.run_turn(
                 prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
             )
-            output = asdict(await self._llmcore.get_session_input_pin(self._guarded_worker.session))
+            output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
             await receipts.add("turn.closed", "", response=result.response_text, output_pin=output)
             return result, output
 
@@ -728,7 +733,7 @@ class SubagentRunner:
             result.session_id = dispatcher.session_id
         if self._member_route or self._review:
             result.last_service = getattr(dispatcher, "last_service", None)
-            if self._guarded_worker and self._member_route and result.last_service:
+            if self._recorded_worker and self._member_route and result.last_service:
                 result.last_service = {**result.last_service, "adapter_provider": self._member_route.provider}
         tally = getattr(dispatcher, "usage_tally", None)
         if tally is None:

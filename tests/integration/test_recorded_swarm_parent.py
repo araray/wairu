@@ -3,8 +3,8 @@
 import json
 import signal
 import sys
+import time
 from pathlib import Path
-from threading import Event
 
 import pytest
 
@@ -25,13 +25,13 @@ record = SwarmReceipts.record
 
 async def coding(self, kind, key, **body):
     await add(self, kind, key, **body)
-    if cut in ('slot', 'fork-slot') and kind == 'effect.started' and (body.get('proof') or {}).get('swarm'):
+    if (cut in ('slot', 'fork-slot') and kind == 'effect.started' and (body.get('proof') or {}).get('swarm')
+        or cut == 'retry-authorized' and kind == 'attempt.owner_retry' and self.category == 'swarm-turn'):
         os.killpg(os.getpid(), signal.SIGKILL)
 
 async def swarm(self, command, kind, body, **options):
     await record(self, command, kind, body, **options)
     if (cut == 'open' and kind == 'batch.opened' and 'parent_effect' in body
-        or cut == 'partial' and kind == 'member.result' and body['ordinal'] == 1
         or cut == 'sealed' and kind == 'batch.closed' and 'coding_result' in body):
         os.killpg(os.getpid(), signal.SIGKILL)
 
@@ -41,7 +41,9 @@ main()
 """
 
 
-@pytest.mark.parametrize("cut", ["pending", "slot", "fork-slot", "open", "partial", "partial-inline", "sealed"])
+@pytest.mark.parametrize("cut", [
+    "pending", "slot", "fork-slot", "open", "partial", "partial-inline", "partial-changed", "partial-authorized", "sealed",
+])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -49,6 +51,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     monkeypatch.syspath_prepend(str(repo / "benchmarks"))
     import replacement as fixture
     from replacement_swarm import ITEMS, PROMPT, Peer, SwarmScript, finding
+    from replacement_swarm_recovery import PENDING, InterruptedSwarm
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -60,27 +63,16 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     host.write_text(f"#!{sys.executable}\n" + FAULT_HOST)
     host.chmod(0o700)
     timeout = 30
-    release = Event()
-    first = next(iter(ITEMS))
+    partial = cut.startswith("partial")
 
-    class InterruptedSwarm(SwarmScript):
+    class ParentSwarm(SwarmScript):
         def answer_parent(self, messages, tools):
             answer = super().answer_parent(messages, tools)
             if cut == "fork-slot" and isinstance(answer, tuple) and answer[0] == "q06_delegate":
                 answer[2]["fork"] = True
             return answer
 
-        def answer_worker(self, path, messages, tools):
-            if cut.startswith("partial") and path != first and self.workers[path] == ["read_proposed"] and not release.is_set():
-                def lost_reply():
-                    # Hold sibling replies past the crash and drop their connections.
-                    release.wait(timeout)
-                    return None
-
-                return lost_reply
-            return super().answer_worker(path, messages, tools)
-
-    script = InterruptedSwarm("wairu", timeout, "fresh")
+    script = InterruptedSwarm("wairu", timeout) if partial else ParentSwarm("wairu", timeout, "fresh")
     with fixture.serve(script) as base:
         env, _ = fixture.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -88,8 +80,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         run = [*config, "run", "--engine", "lite", "--tui-backend", "avui",
                "--provider", "deepseek", "--model", fixture.MODEL]
 
-        def tty(label, *args, fault=False):
-            options = {**env, "WAIRU_SWARM_TEST_CUT": cut.removesuffix("-inline")} if fault else env
+        def tty(label, *args, fault=None):
+            options = {**env, "WAIRU_SWARM_TEST_CUT": fault} if fault else env
             return Peer([str(host), *run, *args], options, workspace, timeout, tmp_path / f"{label}.log")
 
         def cli(*args):
@@ -107,7 +99,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")
 
-        with tty("original", "--record-turns", "--session", "owner", fault=True) as peer:
+        with tty("original", "--record-turns", "--session", "owner", fault=cut) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/swarm on --fork\r" if cut == "fork-slot" else b"/swarm on\r")
             peer.terminal(b"Local swarm on.")
@@ -118,7 +110,18 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.kill()
             else:
                 peer.send(b"/allow 1\r")
-                assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
+                if partial:
+                    assert script.ready.wait(timeout)
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        [entry] = cli("swarm", "list")
+                        prior = cli("swarm", "status", entry["id"])["members"]
+                        if [item["state"] for item in prior] == ["completed", "started", "started"]:
+                            break
+                        assert time.monotonic() < deadline
+                    peer.kill()
+                else:
+                    assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
 
         [turn_row] = cli("turn", "list")
         turn = turn_row["id"]
@@ -126,29 +129,47 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         batch = call.get("swarm_batch")
         assert [row["id"] for row in cli("swarm", "list")] == ([] if cut in {"slot", "fork-slot", "pending"} else [batch])
         requests_at_death = len(script.requests)
-        if cut.startswith("partial"):
-            assert 5 <= requests_at_death <= 7
-            prior = cli("swarm", "status", batch)["members"]
-            assert [item["state"] for item in prior] == ["completed", "started", "started"]
-            with script.lock:
-                for path in ITEMS.keys() - {first}:
-                    script.workers[path].clear()
-                release.set()
+        if partial:
+            assert requests_at_death == 7
+            script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
         else:
             assert requests_at_death == (7 if cut == "sealed" else 1)
 
-        if cut == "partial-inline":
+        inline = partial and cut != "partial"
+        retry_generation = 1
+        if cut == "partial-authorized":
+            with tty("authorize-only", "--resume-turn", turn, fault="retry-authorized") as peer:
+                peer.terminal(b"swarm_pending")
+                peer.send(f"/swarm recover {batch} --generation 1 --member 2 --retry-unknown\r".encode())
+                assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
+            assert len(script.requests) == requests_at_death
+            assert cli("swarm", "status", batch)["generation"] == 2
+            retry_generation = 2
+        if inline:
+            if cut == "partial-changed":
+                changed = workspace / PENDING[-1]
+                changed.write_text(changed.read_text() + "# Changed while the host was down.\n")
+                before = fixture.snapshot(workspace)
             with tty("operator-inline", "--resume-turn", turn) as peer:
                 peer.terminal(b"swarm_pending")
                 peer.send(b"/swarm recover 00000000000000000000000000000000 --generation 1\r")
                 peer.terminal(b"Choose the batch and generation")
-                peer.send(f"/swarm recover {batch} --generation 2 --retry-unknown\r".encode())
-                peer.terminal(b"Stale generation 2")
-                peer.send(f"/swarm recover {batch} --generation 1 --member 2 --member 3\r".encode())
+                stale = retry_generation + 1
+                peer.send(f"/swarm recover {batch} --generation {stale} --retry-unknown\r".encode())
+                peer.terminal(f"Stale generation {stale}".encode())
+                peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3\r".encode())
                 peer.terminal(b"Ineligible swarm members")
                 assert len(script.requests) == requests_at_death
-                assert cli("swarm", "status", batch)["generation"] == 1
-                peer.send(f"/swarm recover {batch} --generation 1 --member 2 --member 3 --retry-unknown\r".encode())
+                assert cli("swarm", "status", batch)["generation"] == retry_generation
+                peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3 --retry-unknown\r".encode())
+                if cut == "partial-changed":
+                    peer.terminal(b"Member 3: worker_source_changed")
+                    refused = cli("swarm", "status", batch)
+                    assert refused["generation"] == 2
+                    assert refused["members"][2]["result"]["recovery_state"] == "worker_source_changed"
+                    assert len(script.requests) == requests_at_death + 1
+                    assert not cli("turn", "show", turn)["closed"]
+                    peer.send(f"/swarm recover {batch} --generation 2 --member 3 --restart --retry-unknown\r".encode())
                 peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")
@@ -163,9 +184,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.terminal(b"Local swarm on.")
                 authority = " --retry-unknown" if cut == "partial" else ""
                 peer.send(f"/swarm resume {batch} --generation 1{authority}\r".encode())
-                peer.terminal(b"beta-87dc12")
-            assert len(script.requests) == (requests_at_death + 4 if cut == "partial" else 7)
-        if cut != "partial-inline":
+                peer.terminal(ITEMS[PENDING[-1]].encode())
+            assert len(script.requests) == (requests_at_death + 2 if cut == "partial" else 7)
+        if not inline:
             reopen(approve=cut == "pending")
 
         [only_batch] = cli("swarm", "list")
@@ -175,17 +196,31 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         status = cli("turn", "show", turn)
         assert status["closed"] and status["calls"][0]["swarm_batch"] == batch
         roster = cli("swarm", "status", batch)
-        assert roster["generation"] == (2 if cut == "open" or cut.startswith("partial") else 1)
+        expected_generation = 3 if cut in {"partial-authorized", "partial-changed"} else 2 if cut == "open" or partial else 1
+        assert roster["generation"] == expected_generation
         assert [member["result"]["summary"] for member in roster["members"]] == [
             finding(path, token) for path, token in ITEMS.items()
         ]
-        expected = requests_at_death + 5 if cut.startswith("partial") else 8
+        expected = (requests_at_death + (4 if cut == "partial-changed" else 3)) if partial else 8
         assert len(script.requests) == expected and not script.failures
+        if partial:
+            assert roster["members"][0] == prior[0]
+            assert [item["agent_id"] for item in roster["members"]] == [item["agent_id"] for item in prior]
+            retained = PENDING[:-1] if cut == "partial-changed" else PENDING
+            assert all(script.retries[path] == {"read": "retained", "exact": True, "finished": True} for path in retained)
+            if cut == "partial-changed":
+                assert script.retries[PENDING[-1]] == {"read": "repeated", "finished": True}
+                assert roster["members"][2]["stream_origin"] == 3
         feedback = fixture.native_feedback(script.requests[-1]["body"]["messages"], "q06_delegate")
         assert len(feedback) == 2
         payload = json.loads(feedback[1][1])
         assert payload["batch_id"] == batch and [m["item"] for m in payload["members"]] == list(ITEMS)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if cut == "partial-authorized":
+            for worker in journal.streams(str(workspace), "swarm-turn"):
+                events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+                member = events[0]["body"]["worker"]["member"]
+                assert sum(event["kind"] == "attempt.owner_retry" for event in events) == (member != 1)
         [seal] = [event["body"]["coding_result"] for event in journal.replay(str(workspace), "swarm", batch)
                   if event["kind"] == "batch.closed" and "coding_result" in event["body"]]
         assert feedback[1][1] == json.dumps(seal, indent=2)

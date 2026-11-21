@@ -14,7 +14,11 @@ from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
-from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, require_wake_tools_on_resume
+from wairu.sessions.swarm_peer_wakes import (
+    BUFFERED_WAKE_TOOLS,
+    GUARDED_WAKE_TOOLS,
+    require_wake_tools_on_resume,
+)
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import admit_retry, select_retry_members
@@ -22,7 +26,11 @@ from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, manifest_routes, pinned_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
-    GUARDED_PEER_EFFECTS, GUARDED_WAKE_INPUTS, GUARDED_WORKER_INPUTS, GUARDED_WORKER_TRANSPORT,
+    BUFFERED_WORKER_CHECKPOINT,
+    GUARDED_PEER_EFFECTS,
+    GUARDED_WAKE_INPUTS,
+    GUARDED_WORKER_INPUTS,
+    GUARDED_WORKER_TRANSPORT,
 )
 from wairu.sessions.swarm_wake import admit_wake
 from wairu.subagents import SubagentResult
@@ -57,6 +65,7 @@ class SwarmReceipts(JournalWriter):
                 raise ValueError("Invalid guarded worker steering admission")
             if body.get("worker_transport") and body.get("steering") and "guarded_inputs" not in body:
                 raise ValueError("Guarded worker steering requires an input binding")
+            _buffered_checkpoint(body)
             _guarded_peer_protocol(body)
             _guarded_wake_protocol(body)
             _wake_tool_protocol(body)
@@ -79,6 +88,12 @@ class SwarmReceipts(JournalWriter):
                       AND kind='batch.opened' AND json_extract(body,'$.worker_transport') IS NOT NULL
                       AND json_extract(body,'$.worker_transport') != coalesce(json_extract(NEW.body,'$.worker_transport'),''))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the original guarded worker transport'); END""")
+            if kind == "batch.opened" and "worker_checkpoint" in body:
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_buffered_worker_checkpoint BEFORE INSERT ON events
+                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+                      AND kind='batch.opened' AND json_extract(body,'$.worker_checkpoint.version') IS NOT NULL
+                      AND json_extract(body,'$.worker_checkpoint.version') IS NOT json_extract(NEW.body,'$.worker_checkpoint'))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires the recorded buffered worker checkpoint'); END""")
             if kind == "batch.opened" and "pool_binding" in body:
                 db.execute("CREATE INDEX IF NOT EXISTS spend_attempts_by_owner ON spend_attempts(budget,owner)")
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_pool_binding BEFORE INSERT ON events
@@ -158,6 +173,22 @@ class SwarmReceipts(JournalWriter):
             )
 
 
+def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
+    if "worker_checkpoint" not in body:
+        return None
+    checkpoint = body["worker_checkpoint"]
+    if (
+        not isinstance(checkpoint, dict) or set(checkpoint) != {"version", "store", "system", "readers"}
+        or type(checkpoint["version"]) is not int or checkpoint["version"] != BUFFERED_WORKER_CHECKPOINT
+        or not isinstance(checkpoint["readers"], list)
+        or not all(isinstance(checkpoint[key], str) and checkpoint[key] for key in ("store", "system"))
+        or not body.get("parent_effect") or body.get("route_schedule") != 1
+        or any(field in body for field in ("worker_transport", "budget_id", "peer_messages", "peer_group", "wake_request"))
+    ):
+        raise ValueError("Invalid buffered worker checkpoint admission")
+    return checkpoint
+
+
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:
     marker = body.get("guarded_peer_effects")
     has_peers = bool(body.get("peer_messages") or body.get("peer_group"))
@@ -218,6 +249,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]
     transport = opened.get("worker_transport")
+    checkpoint = _buffered_checkpoint(opened)
     guarded_inputs = opened.get("guarded_inputs")
     guarded_peers = _guarded_peer_protocol(opened)
     guarded_wake = _guarded_wake_protocol(opened)
@@ -270,6 +302,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                 or body.get("guarded_wake_inputs") != guarded_wake
                 or body.get("peer_wake_tools") != native_wakes
                 or body.get("pool_binding") != pool_binding
+                or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
             ):
                 raise ValueError("The resumed batch changed its worker protocol")
             state = "open"
@@ -279,6 +312,9 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             for ordinal in body["ordinals"]:
                 member = members[ordinal - 1]
                 prior = {"generation": member.get("generation", 1), "state": member["state"]}
+                if body.get("restart"):
+                    prior["stream_origin"] = member.pop("stream_origin", None)
+                    member["stream_origin"] = generation
                 if "result" in member:
                     prior["result"] = member.pop("result")
                 member.setdefault("history", []).append(prior)
@@ -289,10 +325,10 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             member = members[body["ordinal"] - 1]
             if kind == "member.started":
                 member["state"] = "started"
-                if transport:
+                if transport or checkpoint:
                     origin = body.get("stream_origin")
                     if type(origin) is not int or not 1 <= origin <= generation:
-                        raise ValueError("Missing guarded worker origin")
+                        raise ValueError("Missing recorded worker origin")
                     member["stream_origin"] = origin
             else:
                 result = body["result"]
@@ -363,6 +399,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         )} if "peer_messages" in opened else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         **({"worker_transport": transport} if transport else {}),
+        **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
         **({"guarded_inputs": guarded_inputs} if guarded_inputs else {}),
         **({"guarded_peer_effects": guarded_peers} if guarded_peers else {}),
         **({"guarded_wake_inputs": guarded_wake} if guarded_wake else {}),

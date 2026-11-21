@@ -11,7 +11,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-
 CUT = """
 import asyncio
 import os
@@ -21,10 +20,10 @@ from wairu.cli.main import main
 from wairu.repl import session
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_streams import GuardedWorkerTurn
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 persist = SessionManager.save_session
-add = GuardedWorkerTurn.add
+add = RecordedWorkerTurn.add
 cut = os.environ['WAIRU_TEST_WORKER_CUT']
 
 async def pause():
@@ -81,7 +80,7 @@ class Prompts:
 
 session.PromptSession = Prompts
 if cut == 'before-dispatch':
-    GuardedWorkerTurn.add = journal_attempt
+    RecordedWorkerTurn.add = journal_attempt
 else:
     SessionManager.save_session = save
 main()

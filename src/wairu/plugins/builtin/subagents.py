@@ -307,7 +307,7 @@ class SubagentsPlugin(WairuPlugin):
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
-        *, review: bool = False, inbox=None, system_prompt=None, guarded_worker=None,
+        *, review: bool = False, inbox=None, system_prompt=None, recorded_worker=None,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -324,7 +324,7 @@ class SubagentsPlugin(WairuPlugin):
             review=review,
             system_prompt=system_prompt,
             inbox=inbox,
-            guarded_worker=guarded_worker,
+            recorded_worker=recorded_worker,
             provider=member_route.provider if member_route else (history or {}).get("provider", self._provider),
             model=member_route.model if member_route else (history or {}).get("model", self._model),
             child_index=self._child_counter,
@@ -403,6 +403,26 @@ class SubagentsPlugin(WairuPlugin):
             and getattr(client, "supports_saved_guarded_streams", False) is True
         )
 
+    def buffered_worker_store(self) -> str | None:
+        from wairu.sessions.coding_archive import storage_binding
+
+        client = self._llmcore
+        dispatcher = self._parent_dispatcher
+        if not (
+            self.supports_request_scheduling()
+            and dispatcher.coding_loop and dispatcher._retains_tool_requests()
+            and dispatcher._supports_required_feedback()
+            and all(dispatcher._supports_chat_field(field) for field in ("completion_key", "session_input_pin"))
+            and all(callable(getattr(client, field, None)) for field in (
+                "get_saved_chat_completion", "get_session_input_pin", "get_runtime_config",
+            ))
+        ):
+            return None
+        try:
+            return storage_binding(client)
+        except ValueError:
+            return None
+
     def supports_guarded_worker_pools(self) -> bool:
         return (
             self.supports_guarded_workers()
@@ -460,7 +480,7 @@ class SubagentsPlugin(WairuPlugin):
         member_histories: list[dict | None] | None = None,
         member_systems: list[str | None] | None = None,
         inboxes: list | None = None,
-        guarded_workers: list | None = None,
+        recorded_workers: list | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
@@ -469,7 +489,7 @@ class SubagentsPlugin(WairuPlugin):
             self._runner_from_scope(
                 scoped, self._max_iterations, prefix, guard, schedule,
                 route if isinstance(route, MemberRoute) else None,
-                review=True, inbox=inbox, system_prompt=system, guarded_worker=worker,
+                review=True, inbox=inbox, system_prompt=system, recorded_worker=worker,
             )
             for _, guard, schedule, route, prefix, inbox, system, worker in zip(
                 items,
@@ -479,7 +499,7 @@ class SubagentsPlugin(WairuPlugin):
                 member_histories if member_histories is not None else [history] * len(items),
                 inboxes if inboxes is not None else [None] * len(items),
                 member_systems if member_systems is not None else [None] * len(items),
-                guarded_workers if guarded_workers is not None else [None] * len(items),
+                recorded_workers if recorded_workers is not None else [None] * len(items),
                 strict=True,
             )
         ]

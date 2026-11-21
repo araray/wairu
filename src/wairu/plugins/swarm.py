@@ -53,11 +53,12 @@ from wairu.sessions.swarm_routes import (
 )
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
+    BUFFERED_WORKER_CHECKPOINT,
     GUARDED_PEER_EFFECTS,
     GUARDED_WAKE_INPUTS,
     GUARDED_WORKER_INPUTS,
     GUARDED_WORKER_TRANSPORT,
-    GuardedWorker,
+    RecordedWorker,
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake
 
@@ -727,7 +728,10 @@ class LocalSwarm:
             )
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
-                if any(selected_roles) or requests:
+                worker_store = None
+                if _parent_effect and not (budget_id or self.allow_peers or self.peer_group or _wake_request):
+                    worker_store = self.plugin.buffered_worker_store()
+                if any(selected_roles) or requests or worker_store:
                     scoped = freeze_readers(scoped)
                 sources, packets = [], []
                 if requests:
@@ -750,6 +754,15 @@ class LocalSwarm:
                         if packet:
                             check_readers(packet, scoped, ordinal)
                     role_manifest = freeze_roles(packets, base, scoped)
+                worker_checkpoint = None
+                if worker_store:
+                    from wairu.subagents import subagent_system_prompt
+
+                    worker_checkpoint = {
+                        "version": BUFFERED_WORKER_CHECKPOINT, "store": worker_store,
+                        "system": role_manifest.get("default_system") or subagent_system_prompt(),
+                        "readers": reader_catalog(scoped),
+                    }
                 schedule = self._can_schedule()
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
@@ -805,6 +818,7 @@ class LocalSwarm:
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
+                        **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
@@ -830,14 +844,15 @@ class LocalSwarm:
                     history=history,
                     sources=sources,
                     packets=packets if role_manifest else None,
-                    default_system=role_manifest.get("default_system"),
+                    default_system=worker_checkpoint["system"] if worker_checkpoint else role_manifest.get("default_system"),
                     routes=routes,
                     deadline=deadline,
                     controls=controls,
                     inboxes=inboxes,
                     schedule=schedule,
                     budget_id=budget_id,
-                    stream_origins={ordinal: receipt.generation for ordinal in ordinals} if guarded else None,
+                    stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
+                    buffered_checkpoint=bool(worker_checkpoint),
                     guarded_steering=guarded,
                     guarded_peers=guarded_peers,
                     guarded_wake=bool(guarded and _wake_request),
@@ -856,6 +871,7 @@ class LocalSwarm:
         members: list[int] | None = None,
         generation: int | None = None,
         retry_request: dict | None = None,
+        restart: bool = False,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
@@ -884,6 +900,14 @@ class LocalSwarm:
                 if retry_request is not None and retry_request["reviewed_at"] != roster["through_seq"]:
                     raise ValueError("The reviewed roster has changed")
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                checkpoint = manifest.get("worker_checkpoint")
+                if checkpoint:
+                    scoped = freeze_readers(scoped)
+                    if (checkpoint["store"] != self.plugin.buffered_worker_store()
+                        or checkpoint["readers"] != reader_catalog(scoped)):
+                        raise ValueError("The buffered worker session store or reader catalog changed")
+                if restart and (not checkpoint or generation is None or not members or retry_request):
+                    raise ValueError("A fresh worker restart requires the buffered checkpoint profile, generation and individual members")
                 if manifest["version"] == 4:
                     scoped = freeze_readers(scoped)
                     if manifest["reader_catalog"] != reader_catalog(scoped):
@@ -998,7 +1022,7 @@ class LocalSwarm:
                     inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
                                                   manifest.get("fork"), budget_id, peers, group,
                                                   wake=bool(wake), native_wakes=bool(wake_tools))
-                    if not guarded:
+                    if not guarded and not checkpoint:
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
                 await receipt.record(
@@ -1015,6 +1039,7 @@ class LocalSwarm:
                         **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
+                        **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),
@@ -1044,11 +1069,15 @@ class LocalSwarm:
                     history=manifest.get("fork"),
                     sources=selected_sources if sources else None,
                     packets=packets,
-                    default_system=manifest.get("default_system"),
+                    default_system=checkpoint["system"] if checkpoint else manifest.get("default_system"),
                     routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,
-                    stream_origins={m["ordinal"]: m.get("stream_origin", receipt.generation) for m in selected} if guarded else None,
+                    stream_origins={
+                        m["ordinal"]: receipt.generation if restart else m.get("stream_origin", receipt.generation)
+                        for m in selected
+                    } if guarded or checkpoint else None,
+                    buffered_checkpoint=bool(checkpoint),
                     retry_unknown=retry_unknown,
                     guarded_steering=guarded_steering,
                     guarded_peers=guarded_peers,
@@ -1269,6 +1298,7 @@ class LocalSwarm:
         history: dict[str, Any] | None = None,
         budget_id: str | None = None,
         stream_origins: dict[int, int] | None = None,
+        buffered_checkpoint: bool = False,
         retry_unknown: bool = False,
         guarded_steering: bool = False,
         guarded_peers: bool = False,
@@ -1327,14 +1357,17 @@ class LocalSwarm:
                     for src in sources
                 ]
                 histories.extend([None] * (len(items) - len(histories)))
-            guarded_workers = [
-                GuardedWorker(
+            recorded_workers = [
+                RecordedWorker(
                     self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                     receipt.generation, stream_origins[ordinal], budget_id, route,
                     retry_unknown=retry_unknown, forked=prefix is not None,
-                    steering=guarded_steering, peer_effects=guarded_peers, wake_inputs=guarded_wake,
+                    steering=guarded_steering or (buffered_checkpoint and inboxes is not None),
+                    peer_effects=guarded_peers, wake_inputs=guarded_wake,
                 )
-                for ordinal, route, prefix in zip(ordinals, routes or (), histories or [history] * len(items), strict=True)
+                for ordinal, route, prefix in zip(
+                    ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
+                )
             ] if stream_origins else None
             schedules = None
             if schedule:
@@ -1343,7 +1376,7 @@ class LocalSwarm:
                 schedules = [
                     scheduler.bind(
                         receipt.id, receipt.generation, ordinal, deadline,
-                        check_admission=guarded_workers[index].require_current if guarded_workers else None,
+                        check_admission=recorded_workers[index].require_current if recorded_workers else None,
                     )
                     for index, ordinal in enumerate(ordinals)
                 ]
@@ -1370,7 +1403,7 @@ class LocalSwarm:
                     **({"spend_guards": guards} if guards else {}),
                     **({"member_histories": histories} if histories else {}),
                     **({"history": history} if history else {}),
-                    **({"guarded_workers": guarded_workers} if guarded_workers else {}),
+                    **({"recorded_workers": recorded_workers} if recorded_workers else {}),
                 ),
                 timeout=max(0, deadline - time.time()),
             )
@@ -1410,7 +1443,7 @@ class LocalSwarm:
             if budget_id:
                 result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
             result = {"batch_id": receipt.id, "generation": receipt.generation, **result}
-            if recorded_parent:
+            if recorded_parent and not any(member.get("recovery_state") for member in result.get("members", [])):
                 if receipt.generation == 1:
                     parent_result = result
                 else:
@@ -1440,7 +1473,8 @@ class LocalSwarm:
 
     async def _recovered_parent_result(self, receipt, result):
         roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
-        if any(member["state"] not in {"completed", "failed", "cancelled"} for member in roster["members"]):
+        if any(member["state"] not in {"completed", "failed", "cancelled"}
+               or (member.get("result") or {}).get("recovery_state") for member in roster["members"]):
             return None
         fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation")
         members = []

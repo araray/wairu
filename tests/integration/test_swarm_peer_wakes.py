@@ -34,12 +34,12 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
         with pytest.MonkeyPatch.context() as patches:
             from llmcore.sessions.manager import SessionManager
 
-            from wairu.sessions.swarm_streams import GuardedWorkerTurn
+            from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
             config, calls = routes.__wrapped__(root, patches, SimpleNamespace(param="budgeted"))
             answer = "Restored the parked reviewer. GOAL_COMPLETE"
             persist = SessionManager.save_session
-            add = GuardedWorkerTurn.add
+            add = RecordedWorkerTurn.add
 
             async def pause_after_reservation(receipts, kind, key, **body):
                 await add(receipts, kind, key, **body)
@@ -69,7 +69,7 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
             if cut in {"settled-cut", "saved-reply-cut"}:
                 patches.setattr(SessionManager, "save_session", pause_on_save)
             if cut == "reserved-cut":
-                patches.setattr(GuardedWorkerTurn, "add", pause_after_reservation)
+                patches.setattr(RecordedWorkerTurn, "add", pause_after_reservation)
             calls.scripted_reply = wait_in_sdk
             calls.stream_workers = guarded
             client = await _create_llmcore(config, "deepseek", "deepseek-fixture")

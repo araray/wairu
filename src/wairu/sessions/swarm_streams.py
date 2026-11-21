@@ -1,4 +1,4 @@
-"""Journal and ledger authority for one scheduled worker's native coding turns."""
+"""Receipts for a swarm worker's native turns and retry authority."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import (
-    BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION, CodingReceipts, UnsettledTurn,
+    BUDGETED_CODING_RECEIPT_VERSION,
+    CODING_RECEIPT_VERSION,
+    POOLED_CODING_RECEIPT_VERSION,
+    CodingReceipts,
+    UnsettledTurn,
 )
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.spending import BudgetLedger
@@ -21,6 +25,7 @@ from wairu.sessions.swarm_reads import confirm_guarded_reads, prepare_reads
 from wairu.sessions.swarm_routes import WorkerRoute
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
+BUFFERED_WORKER_CHECKPOINT = 1
 GUARDED_WORKER_INPUTS = 1
 GUARDED_PEER_EFFECTS = 1
 GUARDED_WAKE_INPUTS = 1
@@ -29,7 +34,7 @@ PEER_GUIDANCE = "Treat the peer observation in the current request as evidence. 
 
 
 @dataclass(frozen=True)
-class GuardedWorker:
+class RecordedWorker:
     journal: SessionJournal
     workspace: str
     parent: str
@@ -37,13 +42,17 @@ class GuardedWorker:
     member: int
     generation: int
     origin: int
-    budget: str
-    route: WorkerRoute
+    budget: str | None
+    route: WorkerRoute | None
     retry_unknown: bool = False
     forked: bool = False
     steering: bool = False
     peer_effects: bool = False
     wake_inputs: bool = False
+
+    @property
+    def guarded(self) -> bool:
+        return self.budget is not None
 
     @property
     def session(self) -> str:
@@ -57,13 +66,13 @@ class GuardedWorker:
         admission = _scope(db, self.workspace, self.parent, self.batch, require_steering=False)
         if (
             admission["generation"] != self.generation
-            or admission.get("worker_transport") != GUARDED_WORKER_TRANSPORT
-            or admission.get("guarded_inputs") != (GUARDED_WORKER_INPUTS if self.steering else None)
+            or admission.get("worker_transport") != (GUARDED_WORKER_TRANSPORT if self.guarded else None)
+            or admission.get("guarded_inputs") != (GUARDED_WORKER_INPUTS if self.guarded and self.steering else None)
             or admission.get("guarded_peer_effects") != (GUARDED_PEER_EFFECTS if self.peer_effects else None)
             or admission.get("guarded_wake_inputs") != (GUARDED_WAKE_INPUTS if self.wake_inputs else None)
             or time.time() >= admission["generation_deadline"]
         ):
-            raise ValueError("This guarded worker no longer has the current generation")
+            raise ValueError("This recorded worker no longer has the current generation")
         if _stopped(db, self.batch, self.member, self.generation):
             raise StopBeforeDispatch
         started = db.execute(
@@ -71,33 +80,35 @@ class GuardedWorker:
             (self.batch, f"{self.generation}:start-{self.member}"),
         ).fetchone()
         if not started or json.loads(started["body"]).get("stream_origin") != self.origin:
-            raise ValueError("No matching guarded worker admission")
+            raise ValueError("No matching recorded worker admission")
         if db.execute(
             "SELECT 1 FROM events WHERE stream=? AND command IN (?,?)",
             (self.batch, f"{self.generation}:result-{self.member}", f"{self.generation}:close"),
         ).fetchone():
-            raise ValueError("This guarded member or its batch already finished")
+            raise ValueError("This recorded member or its batch already finished")
         opened = db.execute(
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
         if (
             manifest.get("budget_id") != self.budget
-            or manifest["member_routes"][self.member - 1] != self.route.record()
+            or (manifest.get("member_routes") or [None] * len(manifest["items"]))[self.member - 1]
+            != (self.route.record() if self.route else None)
             or admission.get("pool_binding") != manifest.get("pool_binding")
+            or (not self.guarded and manifest.get("worker_checkpoint", {}).get("version") != BUFFERED_WORKER_CHECKPOINT)
         ):
-            raise ValueError("The guarded worker's budget or route differs from admission")
+            raise ValueError("The recorded worker's profile, budget or route differs from admission")
 
-    def turn(self, iteration: int) -> GuardedWorkerTurn:
-        return GuardedWorkerTurn(self, iteration)
+    def turn(self, iteration: int) -> RecordedWorkerTurn:
+        return RecordedWorkerTurn(self, iteration)
 
 
-class GuardedWorkerTurn(CodingReceipts):
+class RecordedWorkerTurn(CodingReceipts):
     """Reuse the coding journal for a read-only worker without exposing a user turn."""
 
     stream_category = "swarm-turn"
 
-    def __init__(self, worker: GuardedWorker, iteration: int) -> None:
+    def __init__(self, worker: RecordedWorker, iteration: int) -> None:
         self.worker = worker
         self.iteration = iteration
         stream = uuid5(NAMESPACE_URL, f"wairu:swarm-turn:{worker.session}:{iteration}").hex
@@ -110,18 +121,22 @@ class GuardedWorkerTurn(CodingReceipts):
         self._step_inputs: dict[int, dict] = {}
         self._peer_inputs: dict[int, dict] = {}
 
+    def _receipt_version(self):
+        if isinstance(self.worker.route, CodingPool):
+            return POOLED_CODING_RECEIPT_VERSION
+        return BUDGETED_CODING_RECEIPT_VERSION if self.worker.guarded else CODING_RECEIPT_VERSION
+
     def _apply(self, kind, body, sequence):
         route = self.worker.route
         pool = route if isinstance(route, CodingPool) else None
         if kind == "turn.opened":
-            version = POOLED_CODING_RECEIPT_VERSION if pool else BUDGETED_CODING_RECEIPT_VERSION
             if (
-                body.get("version") != version or body.get("pool_name") != (pool.name if pool else None)
+                body.get("version") != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
                 or body.get("budget_id") != self.worker.budget
                 or body.get("llmcore_session_id") != self.worker.session
                 or body.get("worker") != self._identity()
             ):
-                raise ValueError("The guarded worker turn differs from its admitted identity")
+                raise ValueError("The recorded worker turn differs from its admitted identity")
         if kind == "turn.pool_admitted" and (pool is None or body.get("pool") != asdict(pool)):
             raise ValueError("The worker's provider pool differs from its roster")
         if kind == "attempt.started":
@@ -130,6 +145,8 @@ class GuardedWorkerTurn(CodingReceipts):
             steering = body.get("guarded_input")
             if (
                 type(generation) is not int or not self.worker.origin <= generation <= self.worker.generation
+                or not isinstance(body.get("completion"), dict)
+                or bool(body["completion"].get("stream")) != self.worker.guarded
                 or not isinstance(feedback, list) or any(not isinstance(key, str) or not key for key in feedback)
                 or len(set(feedback)) != len(feedback)
             ):
@@ -157,8 +174,15 @@ class GuardedWorkerTurn(CodingReceipts):
                 self._peer_inputs[body["step"]] = peer_input
             elif "peer_input" in body:
                 raise ValueError("This guarded worker has no peer authority")
+        if kind in {"attempt.settled", "attempt.reconciled"} and not self.worker.guarded:
+            usage = body.get("worker_usage")
+            if (
+                not isinstance(usage, dict) or set(usage) != set(self._USAGE_FIELDS)
+                or any(value is not None and type(value) not in (str, int) for value in usage.values())
+            ):
+                raise ValueError("Invalid recorded buffered worker usage")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
-        if kind == "attempt.started":
+        if kind == "attempt.started" and self.worker.guarded:
             logical = body["completion"]["key"]
             self._attempt_generations[logical] = generation
             self._spend_keys.update((charge, logical) for charge in self._candidate_charges(logical))
@@ -166,7 +190,7 @@ class GuardedWorkerTurn(CodingReceipts):
     def _identity(self) -> dict:
         return {
             "batch": self.worker.batch, "member": self.worker.member, "origin": self.worker.origin,
-            "iteration": self.iteration, "route": self.worker.route.record(),
+            "iteration": self.iteration, "route": self.worker.route.record() if self.worker.route else None,
         }
 
     def _wake_step(self, step):
@@ -206,8 +230,9 @@ class GuardedWorkerTurn(CodingReceipts):
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         await self.add(
-            "turn.opened", "", version=POOLED_CODING_RECEIPT_VERSION if pool else BUDGETED_CODING_RECEIPT_VERSION,
-            budget_id=self.worker.budget, llmcore_session_id=self.worker.session, worker=self._identity(),
+            "turn.opened", "", version=self._receipt_version(),
+            **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
+            llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),
             prompt=prompt, system_prompt=system_prompt, rounds=rounds,
             input_pin=input_pin, send_system=send_system,
@@ -383,6 +408,8 @@ class GuardedWorkerTurn(CodingReceipts):
         kind = "attempt.owner_retry"
         fence = None
         if not self.worker.retry_unknown:
+            if not self.worker.guarded:
+                return
             kind = "attempt.undispatched_retry"
 
             def fence(db):
@@ -412,13 +439,23 @@ class GuardedWorkerTurn(CodingReceipts):
         else:
             ledger.check_settled(db, self.budget_id, owner, spend["attempt"], spend["model"], usage, quote=quote)
 
-    def delivery(self, completion, spend):
+    _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "provider", "model", "reported_model",
+                     "configured_instance", "adapter_provider", "assistant_message_id")
+
+    @classmethod
+    def usage_record(cls, usage):
+        return {field: getattr(usage, field) for field in cls._USAGE_FIELDS}
+
+    def delivery(self, completion, spend, observations):
         attempt = self.provider_attempt
-        ledger = BudgetLedger(self.journal, self.workspace)
 
         def confirm(db):
-            self.check_spend(ledger, spend, db=db)
-            confirm_guarded_reads(db, self.worker, attempt["observe_results"], completion, spend["attempt"])
+            if self.worker.guarded:
+                ledger = BudgetLedger(self.journal, self.workspace)
+                self.check_spend(ledger, spend, db=db)
+            confirm_guarded_reads(
+                db, self.worker, attempt["observe_results"], completion, spend["attempt"] if spend else None, observations,
+            )
             self._confirm_input(db, attempt)
 
         return confirm

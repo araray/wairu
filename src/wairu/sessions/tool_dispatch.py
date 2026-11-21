@@ -89,8 +89,8 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
 from wairu.sessions.swarm_peers import PeerMessenger
-from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
-from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, GuardedWorkerTurn
+from wairu.sessions.swarm_reads import confirm_reads, prepare_reads, verify_buffered_feedback
+from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, RecordedWorkerTurn
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.tool_artifacts import (
@@ -1447,14 +1447,21 @@ class ToolDispatcher:
         Returns:
             A :class:`ToolTurnResult`.
         """
-        worker_turn = receipts if isinstance(receipts, GuardedWorkerTurn) else None
-        if worker_turn and (
+        worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        guarded_worker = worker_turn and worker_turn.worker.guarded
+        if guarded_worker and (
             not self.coding_loop or self._request_schedule is None or not self._spend_guard
             or self._spend_guard.owner != worker_turn.worker.owner(worker_turn.worker.generation)
             or (self._coding_pool or self._member_route) != worker_turn.worker.route
             or getattr(self._llmcore, "supports_saved_stream_tool_results", False) is not True
         ):
             raise UnsettledTurn("contract_changed", "The worker requires its admitted scheduled native stream")
+        if worker_turn and not guarded_worker and (
+            not self.coding_loop or self._spend_guard is not None or self._request_schedule is None
+            or self._member_route != worker_turn.worker.route or not self._retains_tool_requests()
+            or not self._supports_required_feedback()
+        ):
+            raise UnsettledTurn("contract_changed", "The worker requires its admitted buffered native tool protocol")
         if receipts and receipts.budget_id and (
             self._spend_guard is None or self._spend_guard.budget != receipts.budget_id
             or (self._member_route is None and self._coding_pool is None) or attachments
@@ -1571,7 +1578,7 @@ class ToolDispatcher:
             active_provider = None
             if not (worker_turn and self._coding_pool):
                 active_provider = self._llmcore.get_provider(
-                    self._member_route.instance if worker_turn else provider or self._provider,
+                    self._member_route.instance if worker_turn and self._member_route else provider or self._provider,
                 )
             runtime = {
                 "provider": active_provider.get_name() if active_provider else None,
@@ -1832,6 +1839,8 @@ class ToolDispatcher:
                     else:
                         service = self.last_service or {}
                     binding["swarm_service"] = {key: service[key] for key in fields if service.get(key)}
+                if worker_turn and not guarded_worker:
+                    binding["worker_usage"] = worker_turn.usage_record(reply.usage)
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif tool_calls and reply is None:
@@ -1844,7 +1853,9 @@ class ToolDispatcher:
                         text=response_text,
                         calls=tool_calls,
                         **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
-                        **({"before_insert": worker_turn.delivery(reply, binding["spend"])} if worker_turn else {}),
+                        **({"before_insert": worker_turn.delivery(
+                            reply, binding.get("spend"), self._observed_results if not saved else (),
+                        )} if worker_turn else {}),
                         runtime=runtime_digest,
                         history=history if tool_calls or worker_turn else None,
                         **binding,
@@ -1854,7 +1865,8 @@ class ToolDispatcher:
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     if not worker_turn:
                         raise
-                    raise UnsettledTurn("budget_unconfirmed", "The worker could not commit its saved reply and read evidence") from exc
+                    state = "budget_unconfirmed" if guarded_worker else "worker_receipt_unavailable"
+                    raise UnsettledTurn(state, "The worker could not commit its saved reply and read evidence") from exc
                 if saved:
                     if self._recorder:
                         self._recorder.receipt("attempt.reconciled", receipts.tail)
@@ -1929,6 +1941,8 @@ class ToolDispatcher:
                     tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                 )),
             )
+            if worker_turn and not guarded_worker and cached and not recovered:
+                await asyncio.to_thread(verify_buffered_feedback, worker_turn.worker, tool_calls, round_results)
             if worker_turn and request_id and feedback_messages:
                 feedback_messages, pending_reads = await asyncio.to_thread(
                     worker_turn.feedback, _round, request_id, round_results, feedback_messages, observe=observe_reads,
@@ -2027,7 +2041,7 @@ class ToolDispatcher:
             attempt_text = request_text
             guarded_input = None
             worker_guidance = []
-            if isinstance(receipts, GuardedWorkerTurn) and receipts.worker.steering:
+            if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.steering:
                 guarded_input, instructions = await asyncio.to_thread(receipts.steering_input, step)
                 for instruction in instructions:
                     if source := instruction.get("source"):
@@ -2058,8 +2072,9 @@ class ToolDispatcher:
             owner_retry = receipts.pending_provider_retry
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             completion = await self._bind_saved_completion(receipts, step, initial, prepared_options, runtime_digest)
-            if receipts.budget_id and completion is None:
-                raise UnsettledTurn("contract_changed", "Budgeted coding requires a saved session input pin")
+            worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+            if (receipts.budget_id or worker_turn) and completion is None:
+                raise UnsettledTurn("contract_changed", "Recorded workers and budgeted coding require a saved input pin")
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             if retired and (
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
@@ -2085,7 +2100,7 @@ class ToolDispatcher:
                 **({"replay_pin": replay_pin} if replay_pin else {}),
                 **({"initial_input": initial} if initial is not None else {}),
                 **({"completion": completion} if completion is not None else {}),
-                **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, GuardedWorkerTurn) else {}),
+                **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                 **({"guarded_input": guarded_input} if guarded_input is not None else {}),
                 **({"peer_input": peer_input} if peer_input is not None else {}),
                 **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
@@ -2095,13 +2110,19 @@ class ToolDispatcher:
                     self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence, retry_sequence)
                     if self._recorder and (receipts.tracks_file_instructions or pressure_sequence) else nullcontext()
                 ):
-                    return await self._chat(
+                    answer = await self._chat(
                         attempt_text, system_prompt,
                         **prepared_options,
                         **({"completion_key": completion["key"]} if completion else {}),
                         **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),
                         **({"single_attempt": True} if owner_retry or (completion and completion.get("stream")) else {}),
                     )
+                    if worker_turn and not worker_turn.worker.guarded:
+                        saved = await self._lookup_saved_completion(receipts)
+                        if not saved or saved[1].assistant.content != answer:
+                            raise UnsettledTurn("provider_outcome_unknown", "The worker's buffered reply lacks a matching receipt")
+                        self._stream_completion = saved[1]
+                    return answer
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
@@ -2121,7 +2142,7 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:
-                if isinstance(receipts, GuardedWorkerTurn) and isinstance(exc, UnsettledTurn) and exc.state == "budget_denied":
+                if isinstance(receipts, RecordedWorkerTurn) and isinstance(exc, UnsettledTurn) and exc.state == "budget_denied":
                     try:
                         await asyncio.to_thread(receipts.note_budget_denied)
                     except StopBeforeDispatch:
@@ -2152,7 +2173,7 @@ class ToolDispatcher:
 
     async def _require_coding_settlement(self, spend, receipts):
         try:
-            if isinstance(receipts, GuardedWorkerTurn):
+            if isinstance(receipts, RecordedWorkerTurn):
                 await asyncio.to_thread(receipts.check_spend, self._spend_guard.ledger, spend)
             elif self._coding_pool:
                 quote = self._coding_pool.quote(spend)
@@ -2190,9 +2211,13 @@ class ToolDispatcher:
             raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
         return spend
 
-    async def restore_worker_usage(self, receipts: GuardedWorkerTurn):
+    async def restore_worker_usage(self, receipts: RecordedWorkerTurn):
         from llmcore.usage import ChatUsage
 
+        if not receipts.worker.guarded:
+            for saved in receipts.steps.values():
+                self._record_usage(ChatUsage(**saved["worker_usage"]), trace_usage=False)
+            return
         route = receipts.worker.route
         for saved in receipts.steps.values():
             spend = saved["spend"]
@@ -2331,7 +2356,7 @@ class ToolDispatcher:
             if store != recorded["store"] or session != recorded["session"]:
                 raise UnsettledTurn("history_changed", "The session store or input changed after the initial request")
             return recorded
-        if isinstance(receipts, GuardedWorkerTurn):
+        if isinstance(receipts, RecordedWorkerTurn):
             if {"session": session, "store": store} != receipts.opened["input_pin"]:
                 raise UnsettledTurn("history_changed", "The admitted worker input changed before dispatch")
             return {"session": session, "store": store, "send_system": receipts.opened["send_system"]}
@@ -2437,7 +2462,7 @@ class ToolDispatcher:
         pending: list[dict[str, Any]] = []
         definition, source = self._resolve_tool(call["name"], tool_entries)
         if (
-            isinstance(receipts, GuardedWorkerTurn) and receipts.worker.peer_effects
+            isinstance(receipts, RecordedWorkerTurn) and receipts.worker.peer_effects
             and isinstance(source, PeerMessenger) and moderation_reason is None
             and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
         ):
@@ -2524,6 +2549,12 @@ class ToolDispatcher:
             admitted, sealed = await observe()
             if sealed is None and (error := outcome.get("error")):
                 raise UnsettledTurn("swarm_pending", error)
+            if sealed is None:
+                blocked = next((row for row in outcome.get("members", ()) if row.get("recovery_state")), None)
+                if blocked:
+                    raise UnsettledTurn(
+                        "swarm_pending", f"Member {blocked['ordinal']}: {blocked['error']}. Inspect with wairu swarm status {batch}.",
+                    )
         elif not admitted:
             if retry is not None:
                 raise UnsettledTurn("outcome_unknown", "The inspected swarm batch is no longer available")
@@ -2712,7 +2743,16 @@ class ToolDispatcher:
                 tool_source is None and type(handler_owner) is RecordedOutputReader
                 and handler_owner.turn is receipts and not has_tool_hooks
             )
-            if receipts and not pure_output_read:
+            pure_worker_read = False
+            if isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded and not has_tool_hooks:
+                from wairu.plugins.builtin.files import FilesPlugin
+                from wairu.plugins.builtin.shell import ShellPlugin
+                from wairu.subagents import ScopedToolSource
+
+                if type(tool_source) is ScopedToolSource and tool_def.idempotent:
+                    handler = tool_source.direct_handler(call["name"])
+                    pure_worker_read = type(getattr(handler, "__self__", None)) in (FilesPlugin, ShellPlugin)
+            if receipts and not (pure_output_read or pure_worker_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
