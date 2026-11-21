@@ -2,6 +2,7 @@
 
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,4 +45,52 @@ def test_interrupted_trace_exposes_incomplete_capture(tmp_path):
     end["seq"] += 1
     path.write_bytes(rows[0] + json.dumps(end).encode() + b"\n")
     with pytest.raises(ValueError, match="drop count"):
+        inspect_trace(path)
+
+
+def write_provider_trace(path):
+    recorder = TraceRecorder(path, provider_attempts=True)
+
+    def backend(*, attempt_observer=None):
+        pass
+
+    def event(**changes):
+        return SimpleNamespace(
+            **{
+                "request_id": "a" * 32, "attempt_id": "b" * 32, "ordinal": 1, "sequence": 1,
+                "elapsed_ns": 0, "phase": "resolved", "streaming": False,
+                "dropped_before": 0, "provider": "deepseek", "model": "review",
+                "configured_instance": "review-seat", "requested_pool": "daily",
+                "payload": "private and unrecognized", **changes,
+            }
+        )
+
+    try:
+        with recorder.attempt(0, 0, 0):
+            observe = recorder.provider_options(backend)["attempt_observer"]
+            assert observe(event())
+            assert observe(event(sequence=3, phase="finished", outcome="failed", elapsed_ns=1000,
+                                 dropped_before=1, status_code=429))
+            assert observe(event(attempt_id="c" * 32, ordinal=2, sequence=4, elapsed_ns=2000, dropped_before=1,
+                                 configured_instance="fallback-seat", provider="kimi"))
+    finally:
+        recorder.close(0)
+
+
+def test_provider_projection_preserves_gaps_and_incomplete_attempts(tmp_path):
+    path = tmp_path / "provider.jsonl"
+    write_provider_trace(path)
+    assert "private and unrecognized" not in path.read_text()
+    captured = inspect_trace(path)
+    failed, unconfirmed = captured["provider_attempts"]
+    assert captured["provider_capture"] == {"missing_observations": 1, "unavailable_calls": []}
+    assert failed["outcome"] == "failed" and failed["status_code"] == 429
+    assert failed["duration_ns"] == 1000 and failed["finished"]
+    assert unconfirmed["outcome"] == "unconfirmed" and not unconfirmed["finished"]
+    assert unconfirmed["duration_ns"] is None
+
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    next(row for row in rows if row["kind"] == "provider.observation")["model"] = "https://invalid/credential"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="Invalid provider route label"):
         inspect_trace(path)

@@ -327,7 +327,9 @@ async def _drive(session, config, grimoire, seats, writer, trace_file, **round_o
     exit_code = 1
     try:
         if trace_file is not None:
-            trace = TraceRecorder(trace_file, council_id=writer.id if writer else uuid.uuid4().hex)
+            trace = TraceRecorder(
+                trace_file, council_id=writer.id if writer else uuid.uuid4().hex, provider_attempts=True,
+            )
         report = await deliberate(llm, runtime, seats, writer=writer, trace=trace, **round_options)
         exit_code = council_exit_code(report)
         return report
@@ -421,7 +423,7 @@ async def resume_options(
 
 
 async def _close_council(writer, report, trace_file):
-    trace = TraceRecorder(trace_file, council_id=writer.id) if trace_file else None
+    trace = TraceRecorder(trace_file, council_id=writer.id, provider_attempts=True) if trace_file else None
     code = 1
     try:
         await writer.record("memo", "council.closed", report)

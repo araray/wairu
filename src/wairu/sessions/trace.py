@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
 import queue
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -14,10 +16,14 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
+from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
+
 logger = logging.getLogger(__name__)
 _SCHEMA = "wairu.trace.v1"
 _TURN_SCHEMA = "wairu.trace.v2"
 _COUNCIL_SCHEMA = "wairu.trace.council.v1"
+_PROVIDER_SCHEMA = "wairu.trace.v3"
+_PROVIDER_KINDS = frozenset({"provider.observation", "provider.unavailable"})
 _COUNCIL_KINDS = frozenset(
     {
         "council.opened",
@@ -108,12 +114,17 @@ class TraceRecorder:
         *,
         turn_id: str | None = None,
         council_id: str | None = None,
+        provider_attempts: bool = False,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
             raise ValueError("Choose one trace boundary")
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
-        self._schema = _COUNCIL_SCHEMA if self.council_id else (_TURN_SCHEMA if turn else _SCHEMA)
+        self._turn = turn
+        self._schema = (
+            _PROVIDER_SCHEMA if provider_attempts else
+            _COUNCIL_SCHEMA if self.council_id else _TURN_SCHEMA if turn else _SCHEMA
+        )
         self._file = os.fdopen(
             os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
             "w",
@@ -154,6 +165,8 @@ class TraceRecorder:
             self._queue.put_nowait(self._record(kind, **fields))
         except queue.Full:
             self._dropped += 1
+            return False
+        return True
 
     def _write(self):
         failed = False
@@ -189,6 +202,27 @@ class TraceRecorder:
             completion_tokens=completion if type(completion) is int else None,
         )
 
+    def provider_options(self, method, **scope):
+        if self._schema != _PROVIDER_SCHEMA:
+            return {}
+        context = validate_scope(scope or {"attempt": self._attempt})
+        try:
+            supported = "attempt_observer" in inspect.signature(method).parameters
+        except (ValueError, TypeError):
+            supported = False
+        if not supported:
+            self._event("provider.unavailable", **context)
+            return {}
+
+        def observe(observation):
+            try:
+                fields = provider_fields(observation)
+            except ValueError:
+                return False
+            return self._event("provider.observation", **context, **fields)
+
+        return {"attempt_observer": observe}
+
     def round_rejected(self) -> None:
         self._event("round.rejected", attempt=self._attempt)
 
@@ -207,7 +241,7 @@ class TraceRecorder:
 
     def receipt(self, kind: str, journal_seq: int) -> None:
         """Link to the durable event without copying any of its contents."""
-        if self._schema == _TURN_SCHEMA and kind in _RECEIPT_KINDS:
+        if self._turn and kind in _RECEIPT_KINDS:
             self._event(kind, journal_seq=journal_seq)
 
     def council_event(
@@ -225,7 +259,7 @@ class TraceRecorder:
         late_at=None,
     ) -> None:
         """Queue only fixed vocabulary and numerical measurements from the host."""
-        if self._schema != _COUNCIL_SCHEMA or kind not in _COUNCIL_KINDS:
+        if not self.council_id or kind not in _COUNCIL_KINDS:
             raise ValueError("Invalid council observation")
         fields = {
             k: v
@@ -264,6 +298,7 @@ def inspect_trace(path: Path) -> dict:
     run_id = turn_id = council_id = None
     outcomes: Counter = Counter()
     participants: dict[tuple[int, int, int], dict] = {}
+    provider_projection = ProviderProjection()
     schema = _SCHEMA
     with path.open("rb") as stream:
         while line := stream.readline(8193):
@@ -279,11 +314,15 @@ def inspect_trace(path: Path) -> dict:
             if run_id is None:
                 run_id = row.get("run")
                 schema = row.get("schema")
-                if schema == _TURN_SCHEMA:
+                if schema == _PROVIDER_SCHEMA and (
+                    row.get("kind") != "run.started" or ("turn" in row and "council" in row)
+                ):
+                    raise ValueError("Invalid provider trace header")
+                if schema == _TURN_SCHEMA or (schema == _PROVIDER_SCHEMA and "turn" in row):
                     turn_id = row.get("turn")
                     if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
                         raise ValueError("invalid trace turn identity")
-                elif schema == _COUNCIL_SCHEMA:
+                elif schema == _COUNCIL_SCHEMA or (schema == _PROVIDER_SCHEMA and "council" in row):
                     council_id = row.get("council")
                     if (
                         row.get("kind") != "run.started"
@@ -292,12 +331,12 @@ def inspect_trace(path: Path) -> dict:
                     ):
                         raise ValueError("Invalid council trace identity")
             if (
-                schema not in (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA)
+                schema not in (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, _PROVIDER_SCHEMA)
                 or row.get("schema") != schema
             ):
                 raise ValueError("invalid trace schema")
             kind, number = row.get("kind"), row.get("seq")
-            if schema == _COUNCIL_SCHEMA:
+            if council_id:
                 allowed_kinds = _COUNCIL_KINDS | {"run.started", "run.closed"}
                 for field in ("brief_revision", "attempt"):
                     if field in row and (type(row[field]) is not int or row[field] < 1):
@@ -307,7 +346,9 @@ def inspect_trace(path: Path) -> dict:
                         raise ValueError("Invalid council trace outcome")
                     outcomes[row["status"]] += 1
             else:
-                allowed_kinds = _KINDS | _RECEIPT_KINDS if schema == _TURN_SCHEMA else _KINDS
+                allowed_kinds = _KINDS | _RECEIPT_KINDS if turn_id else _KINDS
+            if schema == _PROVIDER_SCHEMA:
+                allowed_kinds = allowed_kinds | _PROVIDER_KINDS
             if (
                 type(number) is not int
                 or number <= seq
@@ -319,10 +360,14 @@ def inspect_trace(path: Path) -> dict:
             ):
                 raise ValueError("invalid trace sequence or run identity")
             if (
-                kind in _RECEIPT_KINDS or (schema == _COUNCIL_SCHEMA and "journal_seq" in row)
+                kind in _RECEIPT_KINDS or (council_id and "journal_seq" in row)
             ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
                 raise ValueError("invalid trace journal cursor")
-            if schema == _COUNCIL_SCHEMA and kind in {
+            if kind in _PROVIDER_KINDS:
+                if ("participant" in row) != bool(council_id):
+                    raise ValueError("Invalid provider trace host")
+                provider_projection.accept(row)
+            if council_id and kind in {
                 "seat.started",
                 "seat.returned",
                 "facilitator.started",
@@ -391,4 +436,52 @@ def inspect_trace(path: Path) -> dict:
         "closed": closed,
         "missing_events": gaps,
         "counts": dict(kinds),
+        **(provider_projection.result() if schema == _PROVIDER_SCHEMA else {}),
     }
+
+
+def format_trace(summary: dict) -> str:
+    state = "closed" if summary["closed"] else "open or interrupted"
+    lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
+    for attempt in summary.get("provider_attempts", ()):
+        if role := attempt.get("participant"):
+            position = f" {attempt['seat']}" if role == "seat" else ""
+            host = f"Round {attempt['round']} · {role}{position} · attempt {attempt['attempt']}"
+        else:
+            host = f"Step {attempt['attempt']}"
+        instance = attempt["configured_instance"] or attempt["provider"] or "unknown provider"
+        target = f"{instance}/{attempt['model']}" if attempt["model"] else instance
+        timing = f" · {attempt['duration_ns'] / 1_000_000:.1f} ms" if attempt["duration_ns"] is not None else ""
+        lines.append(f"{host} · route {attempt['route_ordinal']} · {target} · {attempt['outcome']}{timing}")
+        details = []
+        if reported := attempt.get("reported_model"):
+            if reported != attempt["model"]:
+                details.append(f"served {reported}")
+        if http_status := attempt.get("status_code"):
+            details.append(f"HTTP {http_status}")
+        for key, label in (
+            ("messages", "messages"), ("tools", "tools"), ("prompt_tokens", "reported input tokens"),
+            ("cached_prompt_tokens", "reported cached input tokens"), ("completion_tokens", "reported output tokens"),
+        ):
+            if key in attempt:
+                details.append(f"{attempt[key]} {label}")
+        if details:
+            lines.append("  " + " · ".join(details))
+    capture = summary.get("provider_capture")
+    if capture is None:
+        lines.append("This trace predates provider observations.")
+    else:
+        if capture["missing_observations"]:
+            lines.append(f"{capture['missing_observations']} missing provider observations")
+        if capture["unavailable_calls"]:
+            lines.append(f"Provider observation unavailable for {len(capture['unavailable_calls'])} calls")
+        if not summary["provider_attempts"] and not capture["unavailable_calls"]:
+            lines.append("No provider attempts recorded.")
+    return "\n".join(lines)
+
+
+def inspect_trace_command(args: str) -> str:
+    parts = shlex.split(args)
+    if len(parts) != 1:
+        raise ValueError("Usage: /trace FILE")
+    return format_trace(inspect_trace(Path(parts[0]).expanduser()))

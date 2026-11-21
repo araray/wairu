@@ -423,15 +423,20 @@ def main_callback(
 
 
 @app.command(name="trace")
-def trace(action: str, path: Path = typer.Argument(..., exists=True, dir_okay=False)) -> None:
+def trace(
+    action: str,
+    path: Path = typer.Argument(..., exists=True, dir_okay=False),
+    tree: bool = typer.Option(False, "--tree", help="Show provider attempts with their host step or council seat."),
+) -> None:
     """Show local trace health and event counts with wairu trace show FILE."""
     import json
-    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace import format_trace, inspect_trace
 
     if action != "show":
         raise typer.BadParameter("Use wairu trace show FILE.")
     try:
-        typer.echo(json.dumps(inspect_trace(path), indent=2))
+        summary = inspect_trace(path)
+        typer.echo(format_trace(summary) if tree else json.dumps(summary, indent=2))
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

@@ -449,9 +449,11 @@ def test_council_trace_discloses_only_host_metadata_and_optional_journal_cursors
     assert all(item["duration_ns"] >= 0 for item in summary["participants"])
     [moderator] = [item for item in summary["participants"] if item["role"] == "facilitator"]
     assert moderator["round"] == 2 and moderator["outcome"] == "published"
+    assert summary["provider_attempts"] == [] and len(summary["provider_capture"]["unavailable_calls"]) == 5
     if record:
         journal = list(default_journal().replay(str(tmp_path), "council", identifier))
-        assert [(r["kind"], r["journal_seq"]) for r in rows[1:-1]] == [(e["kind"], e["seq"]) for e in journal]
+        host_rows = [r for r in rows[1:-1] if r["kind"] != "provider.unavailable"]
+        assert [(r["kind"], r["journal_seq"]) for r in host_rows] == [(e["kind"], e["seq"]) for e in journal]
     else:
         assert not any("journal_seq" in r for r in rows)
         assert json.loads(cli.invoke(app, ["council", "list"]).stdout) == []

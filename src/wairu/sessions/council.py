@@ -160,11 +160,16 @@ async def _ask(
     system: str,
     seat_seconds: int,
     guard: BudgetGuard | None = None,
+    *,
+    trace: TraceRecorder | None = None,
+    trace_scope: dict | None = None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     try:
+        chat = llm.chat_with_usage
+        observation = trace.provider_options(chat, **(trace_scope or {})) if trace else {}
         text, usage = await asyncio.wait_for(
-            llm.chat_with_usage(
+            chat(
                 brief,
                 system_message=system,
                 target=f"{seat.target}#{seat.instance}" if seat.instance else seat.target,
@@ -173,6 +178,7 @@ async def _ask(
                 tools=None,
                 max_tokens=1200,
                 **({"spend_guard": guard} if guard else {}),
+                **observation,
             ),
             timeout=seat_seconds,
         )
@@ -263,7 +269,8 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
 
 
 async def _facilitate(
-    llm, facilitator, material, system, number, seat_seconds, guard, publish, *, sort_brief_keys
+    llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
+    sort_brief_keys, trace=None, revision=1, attempt=1,
 ) -> dict:
     prior = material["previous_round"]
     brief = json.dumps(
@@ -279,7 +286,10 @@ async def _facilitate(
         return {**receipt, "status": "no_source_ballots", "challenges": []}
     if not await publish(f"facilitator-start-{number}", "facilitator.started", receipt):
         return None
-    reply = await _ask(llm, facilitator, brief, system, seat_seconds, guard)
+    reply = await _ask(
+        llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
+        trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
+    )
     receipt.update(reply)
     receipt["challenges"] = []
     if reply["status"] == "returned":
@@ -639,7 +649,11 @@ async def deliberate(
                     return None
             role = roles.get(seat.name)
             seat_system = system + "\n\n" + role["instructions"] if role else system
-            reply = await _ask(llm, seat, brief, seat_system, seat_seconds, guard)
+            reply = await _ask(
+                llm, seat, brief, seat_system, seat_seconds, guard, trace=trace,
+                trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
+                             "attempt": attempt, "seat": ordinals[seat.name]},
+            )
             admitted = (
                 {k: source_packet["entries"][k] for k in source_ids} if source_packet else None
             )
@@ -712,6 +726,9 @@ async def deliberate(
                 await guard_for(f"round/{number}/facilitator{suffix}"),
                 publish,
                 sort_brief_keys=sort_brief_keys,
+                trace=trace,
+                revision=revision,
+                attempt=moderator_attempt,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()

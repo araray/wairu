@@ -246,7 +246,9 @@ def print_command(
             else None
         )
         if trace_file:
-            recorder = TraceRecorder(trace_file, **({"turn_id": receipts.id} if receipts else {}))
+            recorder = TraceRecorder(
+                trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
+            )
         binding = (
             contract_digest(
                 {

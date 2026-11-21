@@ -2447,8 +2447,9 @@ class ToolDispatcher:
                     raise RouteEvidenceError("Completion did not confirm the pinned route")
             return text
         if self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported:
+            chat = self._llmcore.chat
             try:
-                response = await self._llmcore.chat(stream=True, **kwargs)
+                response = await chat(stream=True, **kwargs, **self._provider_trace_options(chat))
             except TypeError as e:
                 logger.debug("Streaming unsupported by llmcore backend: %s", e)
                 self._stream_unsupported = True
@@ -2496,17 +2497,22 @@ class ToolDispatcher:
                     type(result).__name__,
                 )
                 self._usage_unsupported = True
-        response = await self._llmcore.chat(**kwargs)
+        chat = self._llmcore.chat
+        response = await chat(**kwargs, **self._provider_trace_options(chat))
         await self._record_usage_from_context_info()
         return response
 
     async def _metered_chat(self, kwargs):
         if self._observe_result_ids:
             kwargs = {**kwargs, "observe_tool_results": self._observe_result_ids}
-        result = await self._llmcore.chat_with_usage(**kwargs)
+        chat = self._llmcore.chat_with_usage
+        result = await chat(**kwargs, **self._provider_trace_options(chat))
         if self._observe_result_ids and isinstance(result, tuple) and len(result) == 2:
             self._observed_results = getattr(result[1], "tool_results", ())
         return result
+
+    def _provider_trace_options(self, method):
+        return self._recorder.provider_options(method) if self._recorder else {}
 
     def _record_usage(self, usage: Any) -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).

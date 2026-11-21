@@ -1,0 +1,162 @@
+"""Metadata-only projection of llmcore's call-local provider observations."""
+
+from __future__ import annotations
+
+import re
+
+_IDENTITY = re.compile(r"[0-9a-f]{32}")
+_LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
+_PHASE_ORDER = {
+    "resolved": 0, "adapter_entered": 1, "budget_denied": 2, "sdk_entered": 2, "sdk_returned": 3,
+    "stream_opened": 2, "stream_consumed": 3, "finished": 4,
+}
+_OUTCOMES = frozenset({
+    "returned", "failed", "cancelled", "closed", "schedule_denied", "schedule_release_failed",
+    "budget_denied", "unconfirmed",
+})
+_ROUTE = ("provider", "configured_instance", "model", "requested_pool")
+_LABELS = (*_ROUTE, "reported_model")
+_COUNTS = ("messages", "tools", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "chunks")
+_NAMES = {
+    "provider_request": "request_id", "provider_attempt": "attempt_id",
+    "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
+    **{name: name for name in (
+        "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS, *_COUNTS,
+    )},
+}
+
+
+def _integer(value, minimum=0):
+    return type(value) is int and minimum <= value <= 2**63 - 1
+
+
+def _identity(value):
+    return isinstance(value, str) and bool(_IDENTITY.fullmatch(value))
+
+
+def provider_fields(observation):
+    """Project an explicit allowlist even if the producer adds other fields."""
+    fields = {key: getattr(observation, name, None) for key, name in _NAMES.items()}
+    return validate_provider_fields(fields)
+
+
+def validate_scope(row):
+    attempt = row.get("attempt")
+    if not _integer(attempt, 1):
+        raise ValueError("Invalid provider trace host attempt")
+    fields = {"attempt": attempt}
+    if "participant" in row:
+        role = row["participant"]
+        if role not in ("seat", "facilitator") or not all(
+            _integer(row.get(k), 1) for k in ("round", "brief_revision")
+        ):
+            raise ValueError("Invalid provider trace participant")
+        fields.update(participant=role, round=row["round"], brief_revision=row["brief_revision"])
+        if role == "seat":
+            if not _integer(row.get("seat"), 1):
+                raise ValueError("Invalid provider trace seat")
+            fields["seat"] = row["seat"]
+    return fields
+
+
+def validate_provider_fields(row):
+    if (
+        not _identity(row.get("provider_request"))
+        or not _identity(row.get("provider_attempt"))
+        or not all(_integer(row.get(k), 1) for k in ("route_ordinal", "observation_sequence"))
+        or not _integer(row.get("observed_ns"))
+        or not _integer(row.get("dropped_before"))
+        or row["dropped_before"] >= row["observation_sequence"]
+        or type(row.get("streaming")) is not bool
+        or not isinstance(row.get("phase"), str) or row["phase"] not in _PHASE_ORDER
+    ):
+        raise ValueError("Invalid provider observation identity or boundary")
+    for name in _LABELS:
+        value = row.get(name)
+        if value is not None and (not isinstance(value, str) or not _LABEL.fullmatch(value) or "://" in value):
+            raise ValueError("Invalid provider route label")
+    for name in _COUNTS:
+        if row.get(name) is not None and not _integer(row[name]):
+            raise ValueError("Invalid provider observation count")
+    outcome = row.get("outcome")
+    if row["phase"] == "finished":
+        if not isinstance(outcome, str) or outcome not in _OUTCOMES:
+            raise ValueError("Invalid provider observation outcome")
+    elif outcome is not None:
+        raise ValueError("Only a terminal provider observation has an outcome")
+    if (row["phase"].startswith("stream_") and not row["streaming"]) or (
+        row["phase"] in {"sdk_entered", "sdk_returned", "budget_denied"} and row["streaming"]
+    ):
+        raise ValueError("Invalid provider stream boundary")
+    status = row.get("status_code")
+    if status is not None and (type(status) is not int or not 100 <= status <= 599):
+        raise ValueError("Invalid provider observation status")
+    if row.get("reservation_id") is not None and not _identity(row["reservation_id"]):
+        raise ValueError("Invalid provider reservation identity")
+    return {key: row[key] for key in _NAMES if row.get(key) is not None}
+
+
+class ProviderProjection:
+    def __init__(self):
+        self.requests = {}
+        self.attempts = {}
+        self.unavailable = []
+        self.missing = 0
+
+    def accept(self, row):
+        scope = validate_scope(row)
+        if row["kind"] == "provider.unavailable":
+            self.unavailable.append(scope)
+            return
+        event = validate_provider_fields(row)
+        request = event["provider_request"]
+        sequence = event["observation_sequence"]
+        elapsed = event["observed_ns"]
+        ordinal, attempt = event["route_ordinal"], event["provider_attempt"]
+        prior = self.requests.get(request)
+        if prior:
+            last_sequence, last_elapsed, last_ordinal, last_attempt, prior_scope = prior
+            if (
+                sequence <= last_sequence or elapsed < last_elapsed or ordinal < last_ordinal
+                or (ordinal == last_ordinal and attempt != last_attempt) or prior_scope != scope
+            ):
+                raise ValueError("Inconsistent provider request observation")
+        else:
+            last_sequence = 0
+        self.requests[request] = (sequence, elapsed, ordinal, attempt, scope)
+        self.missing += sequence - last_sequence - 1
+        route = {key: event.get(key) for key in _ROUTE}
+        item = self.attempts.setdefault(attempt, {
+            **scope, "provider_request": request, "provider_attempt": attempt,
+            "route_ordinal": ordinal, **route, "streaming": event["streaming"],
+            "representation": "semantic_metadata", "phases": [],
+            "outcome": "unconfirmed", "duration_ns": None, "finished": False,
+        })
+        phase = event["phase"]
+        if (
+            item["provider_request"] != request or item["route_ordinal"] != ordinal
+            or any(item[key] != route[key] for key in _ROUTE)
+            or item["streaming"] != event["streaming"]
+            or (item["phases"] and _PHASE_ORDER[phase] <= _PHASE_ORDER[item["phases"][-1]])
+        ):
+            raise ValueError("Inconsistent provider attempt observation")
+        item["phases"].append(phase)
+        if phase == "resolved":
+            item["resolved_ns"] = elapsed
+        if phase == "finished":
+            item.update(finished=True, outcome=event["outcome"])
+            if item.get("resolved_ns") is not None:
+                item["duration_ns"] = elapsed - item["resolved_ns"]
+        for key in (*_COUNTS, "reported_model", "reservation_id", "status_code"):
+            if key in event:
+                item[key] = event[key]
+        item["producer_dropped_before"] = event["dropped_before"]
+
+    def result(self):
+        return {
+            "provider_attempts": list(self.attempts.values()),
+            "provider_capture": {
+                "missing_observations": self.missing,
+                "unavailable_calls": self.unavailable,
+            },
+        }

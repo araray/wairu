@@ -152,3 +152,5 @@ def test_metadata_trace_links_the_failing_verifier_without_tool_content(coding_c
     summary = json.loads(result.stdout)
     assert summary["closed"] and summary["missing_events"] == 0
     assert summary["counts"]["attempt.started"] == 4
+    assert summary["provider_attempts"] == []
+    assert summary["provider_capture"]["unavailable_calls"] == [{"attempt": n} for n in range(1, 5)]
