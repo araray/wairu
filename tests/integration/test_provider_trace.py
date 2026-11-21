@@ -210,6 +210,120 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
     assert "history_budget" not in exported.read_text() and "tool_exchange" not in exported.read_text()
 
 
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize("mode", ["larger_route", "all_denied", "prior_sdk_send"])
+async def test_required_feedback_preflight_respects_pool_and_distinguishes_prior_send(routes, monkeypatch, mode):
+    from contextlib import asynccontextmanager
+
+    from llmcore.api import LLMCore
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.models import Message
+    from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.routing import pools
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+
+    if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required feedback preflight")
+    from llmcore.exceptions import RequiredFeedbackOverflow
+
+    config, sends = routes
+    with config.open("a") as stream:
+        stream.write(
+            '\n[routing]\nenabled=true\ndefault_pool="review"\n'
+            '[routing.pools.review]\nstrategy="priority"\n'
+            'targets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\n'
+        )
+    windows = {
+        "deepseek-fixture": 8192 if mode == "prior_sdk_send" else 900,
+        "kimi-fixture": 1800 if mode == "larger_route" else 900,
+    }
+
+    async def context_window(self, adapter, model):
+        return windows[model]
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", context_window)
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    monkeypatch.setattr(pools, "context_window", lambda target, **kwargs: None)
+    raw_call = {"id": "same-id", "type": "function", "function": {"name": "read_file_lines", "arguments": "{}"}}
+    history = [
+        Message(role="assistant", content="", tool_calls=[raw_call]),
+        Message(role="tool", content="old " * 1800, tool_call_id="same-id"),
+        Message(role="assistant", content="", tool_calls=[raw_call]),
+        Message(role="tool", content="current " * 800, tool_call_id="same-id"),
+    ]
+    slots = []
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, provider, model):
+            slots.append(model)
+            yield
+
+    events = []
+    backend = await _create_llmcore(config, None, None)
+    try:
+        options = {
+            "extra_messages": history, "save_session": False, "required_tool_result_ids": (history[-1].id,),
+            "attempt_observer": events.append, "request_schedule": Schedule(),
+        }
+        if mode == "larger_route":
+            reply, usage = await backend.chat_with_usage("validate", **options)
+            assert reply.startswith("Checked.") and usage.configured_instance == "kimi"
+            assert slots == ["kimi-fixture"]
+            [(_, payload)] = sends
+            assert [message["role"] for message in payload["messages"]] == ["assistant", "tool", "user"]
+            assert payload["messages"][1]["content"] == history[-1].content
+        else:
+            with pytest.raises(RequiredFeedbackOverflow) as caught:
+                await backend.chat_with_usage("pressure-first", **options)
+            assert caught.value.request_not_sent is (mode == "all_denied")
+            assert len(sends) == (1 if mode == "prior_sdk_send" else 0)
+            assert slots == (["deepseek-fixture"] if mode == "prior_sdk_send" else [])
+    finally:
+        await backend.close()
+    denied = {event.ordinal for event in events if event.required_input_tokens is not None}
+    assert denied == {"larger_route": {1}, "all_denied": {1, 2}, "prior_sdk_send": {2}}[mode]
+    for ordinal in denied:
+        route = [event for event in events if event.ordinal == ordinal]
+        assert [event.phase for event in route] == ["resolved", "finished"]
+        assert route[-1].available_input_tokens < route[-1].required_input_tokens
+
+
+async def test_required_feedback_refuses_a_guarded_route_before_reserving(routes):
+    from llmcore.api import LLMCore
+    from llmcore.models import Message
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetGuard, BudgetLedger
+
+    if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required feedback preflight")
+    from llmcore.exceptions import RequiredFeedbackOverflow
+
+    config, sends = routes
+    request = Message(role="assistant", content="", tool_calls=[{
+        "id": "fixture-id", "type": "function", "function": {"name": "read_file", "arguments": "{}"},
+    }])
+    large = Message(role="tool", content="x " * 40_000, tool_call_id="fixture-id")
+    ledger = BudgetLedger(default_journal(), str(config.parent))
+    budget = ledger.create(1_000_000, 25)
+    guard = BudgetGuard(ledger, budget, "preflight-fixture", 25)
+    backend = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        with pytest.raises(RequiredFeedbackOverflow) as caught:
+            await backend.chat_with_usage(
+                "verify", target="deepseek:deepseek-fixture", extra_messages=[request, large],
+                required_tool_result_ids=(large.id,), spend_guard=guard, save_session=False,
+            )
+        assert caught.value.request_not_sent
+    finally:
+        await backend.close()
+    assert not sends and guard.admissions == 0
+    assert ledger.status(budget, attempts=True)["attempts"] == []
+
+
 @pytest.mark.parametrize("capture_context", [False, True])
 def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observations, capture_context):
     if capture_context:

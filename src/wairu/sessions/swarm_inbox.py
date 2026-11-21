@@ -424,6 +424,8 @@ class WorkerInbox:
         tools: list[dict],
         rounds: int,
         iteration: int,
+        *,
+        required_tool_result_ids: tuple[str, ...] = (),
     ) -> tuple[str, MemberRoute, str] | None:
         if self.replay is not None:
             seq, checkpoint, route = self.replay
@@ -431,6 +433,7 @@ class WorkerInbox:
                 checkpoint["tools"] != tools
                 or checkpoint["rounds"] != rounds
                 or checkpoint["prompt"] != base
+                or tuple(checkpoint.get("required_tool_result_ids", ())) != required_tool_result_ids
             ):
                 raise ValueError("Worker retry differs from its saved request")
             await asyncio.to_thread(self.check_route, checkpoint["service"])
@@ -498,6 +501,7 @@ class WorkerInbox:
                 "tools": tools,
                 "rounds": rounds,
                 "iteration": iteration,
+                **({"required_tool_result_ids": list(required_tool_result_ids)} if required_tool_result_ids else {}),
                 **({"wake_messages": sequences} if initial else {}),
             }
             if await asyncio.to_thread(self.check_route, service) != route:

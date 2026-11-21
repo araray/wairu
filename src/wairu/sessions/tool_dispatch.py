@@ -78,11 +78,16 @@ from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
-from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_peers import PeerMessenger
+from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.usage import UsageTally
+
+try:
+    from llmcore.exceptions import RequiredFeedbackOverflow
+except ImportError:
+    RequiredFeedbackOverflow = ()  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
 
@@ -1369,6 +1374,12 @@ class ToolDispatcher:
                     llmcore_tools = prior or None
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
+        if worker_inbox and worker_inbox.checkpoint:
+            required = tuple(worker_inbox.checkpoint.get("required_tool_result_ids", ()))
+            if required:
+                if not self._supports_required_feedback():
+                    raise SteeringError("The saved worker feedback requires a compatible llmcore")
+                request_options["required_tool_result_ids"] = required
         tools_executed: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
         call_owners: dict[str, set[str | None]] = {}
@@ -1458,8 +1469,9 @@ class ToolDispatcher:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
             cached = receipts.steps.get(_round) if receipts else None
             if cached is None:
+                attempt_key = receipts.attempt_key(_round) if receipts else ""
                 if receipts:
-                    await receipts.add("attempt.started", str(_round), step=_round)
+                    await receipts.add("attempt.started", attempt_key, step=_round)
                 steered = None
                 if worker_inbox:
                     try:
@@ -1468,6 +1480,8 @@ class ToolDispatcher:
                             request_options.get("extra_messages"), self.last_service,
                             [t.model_dump(mode="json") for t in llmcore_tools or []],
                             max_tool_rounds - _round, iteration,
+                            **({"required_tool_result_ids": request_options["required_tool_result_ids"]}
+                               if "required_tool_result_ids" in request_options else {}),
                         )
                     except StopBeforeDispatch:
                         raise asyncio.CancelledError(MEMBER_STOP) from None
@@ -1476,7 +1490,8 @@ class ToolDispatcher:
                     if steered:
                         request_text, self._member_route, self._session_id = steered
                         # The working fork already contains this round's complete tool group.
-                        request_options = {}
+                        request_options.pop("extra_messages", None)
+                        request_options.pop("window_record_text", None)
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)
@@ -1491,6 +1506,15 @@ class ToolDispatcher:
                         **({"single_attempt": True} if steered else {}),
                     )
                 except Exception as exc:
+                    if receipts and isinstance(exc, RequiredFeedbackOverflow):
+                        if exc.request_not_sent:
+                            await receipts.add(
+                                "attempt.not_sent", attempt_key, step=_round,
+                                required_input_tokens=exc.required_input,
+                                available_input_tokens=exc.available_input,
+                            )
+                            raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
+                        raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
                     if (guard and guard.failure_status(exc) == "budget_denied"
                             and guard.admissions == admissions):
                         await asyncio.to_thread(worker_inbox.budget_denied)
@@ -1633,6 +1657,10 @@ class ToolDispatcher:
                     "extra_messages": feedback_messages,
                     "window_record_text": results_text,
                 }
+                if self._supports_required_feedback():
+                    request_options["required_tool_result_ids"] = tuple(
+                        message.id for message in feedback_messages[1:]
+                    )
             else:
                 request_text = results_text
                 request_options = {}
@@ -2155,6 +2183,13 @@ class ToolDispatcher:
             with_usage is None or _accepts_kwarg(with_usage, "retain_tool_requests")
         )
 
+    def _supports_required_feedback(self) -> bool:
+        with_usage = getattr(self._llmcore, "chat_with_usage", None)
+        field = "required_tool_result_ids"
+        return _accepts_kwarg(self._llmcore.chat, field) and (
+            with_usage is None or _accepts_kwarg(with_usage, field)
+        )
+
     def _detect_tool_role_support(self) -> bool:
         """One-shot probe of the llmcore backend for R-2 support."""
         try:
@@ -2296,6 +2331,7 @@ class ToolDispatcher:
         extra_messages: Optional[list[Any]] = None,
         window_record_text: Optional[str] = None,
         single_attempt: bool = False,
+        required_tool_result_ids: tuple[str, ...] = (),
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -2324,6 +2360,7 @@ class ToolDispatcher:
                 model=model,
                 extra_messages=extra_messages,
                 window_record_text=window_record_text,
+                **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
             )
 
         system_message = None if self._system_message_sent else system_prompt
@@ -2337,9 +2374,10 @@ class ToolDispatcher:
                 provider=provider,
                 model=model,
                 extra_messages=extra_messages,
+                **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
             )
 
-        if single_attempt:
+        if single_attempt or required_tool_result_ids:
             response = await _do_chat()
         else:
             response = await retry_call(
@@ -2361,6 +2399,7 @@ class ToolDispatcher:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         extra_messages: Optional[list[Any]] = None,
+        required_tool_result_ids: tuple[str, ...] = (),
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -2409,6 +2448,8 @@ class ToolDispatcher:
             kwargs["explicitly_staged_items"] = staged
         if extra_messages is not None:
             kwargs["extra_messages"] = extra_messages
+        if required_tool_result_ids:
+            kwargs["required_tool_result_ids"] = required_tool_result_ids
         if (tools or extra_messages) and self._retains_tool_requests():
             kwargs["retain_tool_requests"] = True
 
@@ -2665,6 +2706,7 @@ class ToolDispatcher:
         model: Optional[str] = None,
         extra_messages: Optional[list[Any]] = None,
         window_record_text: Optional[str] = None,
+        required_tool_result_ids: tuple[str, ...] = (),
     ) -> Any:
         """Bounded-context ``LLMCore.chat`` call (C-1 sliding window).
 
@@ -2724,12 +2766,16 @@ class ToolDispatcher:
                 provider=provider,
                 model=model,
                 extra_messages=extra_messages,
+                **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
             )
 
-        response = await retry_call(
-            _do_chat, policy=self._retry_policy,
-            delay_managed=self._request_schedule.handles_retry_delay if self._request_schedule else None,
-        )
+        if required_tool_result_ids:
+            response = await _do_chat()
+        else:
+            response = await retry_call(
+                _do_chat, policy=self._retry_policy,
+                delay_managed=self._request_schedule.handles_retry_delay if self._request_schedule else None,
+            )
         self._record_turn(
             window_record_text if window_record_text is not None else message,
             str(response) if response else "",

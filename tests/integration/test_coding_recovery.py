@@ -1,6 +1,7 @@
 """Kill the real headless coding host at the provider and local effect boundaries."""
 
 import asyncio
+import inspect
 import json
 import multiprocessing
 import os
@@ -38,6 +39,7 @@ def install_pre_column_reader():
 
 
 def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False):
+    from llmcore.memory.manager import MemoryManager
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
 
@@ -50,6 +52,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
     if crash and (workspace / "historic-reader").exists():
         install_pre_column_reader()
+    get_context_window = MemoryManager._get_precise_context_length
+
+    async def context_window(self, adapter, model):
+        actions = workspace / "handlers"
+        if (workspace / "feedback-small").exists() and actions.exists() and "patch_file" in actions.read_text():
+            return 512
+        return await get_context_window(self, adapter, model)
+
+    MemoryManager._get_precise_context_length = context_window
 
     os.chdir(workspace)
     os.environ["HOME"] = str(workspace)
@@ -213,6 +224,46 @@ def interrupted(workspace, name, *, legacy_feedback=False):
     return turn
 
 
+def test_resume_context_refusal_reuses_completed_patch_without_another_provider_send(workspace):
+    from llmcore.api import LLMCore
+
+    if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required feedback preflight")
+    sentinel = workspace / "feedback-small"
+    sentinel.touch()
+    (workspace / "reuse-ids").touch()
+    code, paused, _ = run_host(workspace, ["--record-turn", "-p", PROMPT, "--trace-file", "first.jsonl"])
+    assert code != 0 and paused["state"] == "context_feedback_overflow"
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file"]
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), paused["turn_id"])
+    turn.load()
+    assert turn.inflight is None and turn.rejections == {2: 1}
+    assert turn.status()["last_context_preflight"]["step"] == 2
+    from wairu.sessions.trace import format_trace, inspect_trace
+
+    trace = inspect_trace(workspace / "first.jsonl")
+    [denied] = [a for a in trace["provider_attempts"]
+                if "required_input_tokens" in a]
+    assert denied["phases"] == ["resolved", "finished"]
+    assert denied["required_input_tokens"] > denied["available_input_tokens"]
+    assert "Required feedback preflight" in format_trace(trace)
+    code, again, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code != 0 and again["state"] == "context_feedback_overflow"
+    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+    sentinel.unlink()
+    code, done, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and "Verified the edit." in done["response"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "checks").read_text() == "file checked\n"
+    reloaded = CodingReceipts(journal, str(workspace), turn.id)
+    reloaded.load()
+    assert reloaded.rejections == {2: 2} and reloaded.closed is not None
+
+
 @pytest.mark.parametrize("legacy_feedback", [False, True])
 def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, legacy_feedback):
     turn = interrupted(workspace, "patch_file", legacy_feedback=legacy_feedback)
@@ -330,7 +381,6 @@ def test_unknown_effects_do_not_repeat(workspace, crash, state):
 
 
 def test_changed_authority_and_modified_history_stop_before_pending_verifier(workspace):
-    import inspect
     from llmcore.api import LLMCore
 
     turn = interrupted(workspace, "patch_file")

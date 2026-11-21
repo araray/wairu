@@ -158,6 +158,13 @@ or a model request without a response receipt stops recovery with a nonzero exit
 Inspect `last_recovery_block` with `turn show`. Resuming a closed turn prints the
 saved answer, including the original token and tool summaries.
 
+With a compatible llmcore, the current native assistant request and its tool
+results must fit together on the serving route. If a recorded turn reports
+`context_feedback_overflow`, that model step stopped before dispatch.
+`wairu turn show TURN_ID` lists the required and available input estimates
+under `last_context_preflight`. Resume with the original settings once the
+route can hold the input. Wairu reuses the recorded tool results.
+
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may
 both be named `call_0` by the provider. Each has its own result, and the edit

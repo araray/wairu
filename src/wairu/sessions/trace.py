@@ -496,6 +496,9 @@ def format_trace(summary: dict) -> str:
                 details.append(f"{attempt[key]} {label}")
         if details:
             lines.append("  " + " · ".join(details))
+        if "required_input_tokens" in attempt:
+            lines.append(f"  Required feedback preflight · {attempt['required_input_tokens']} input tokens "
+                         f"required · {attempt['available_input_tokens']} available")
         if summary.get("context_comparison"):
             if manifest := attempt.get("context"):
                 lines.append(f"  Prepared context · {manifest['messages']['observed']} messages and "

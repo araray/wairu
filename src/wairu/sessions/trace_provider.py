@@ -19,11 +19,13 @@ _OUTCOMES = frozenset({
 _ROUTE = ("provider", "configured_instance", "model", "requested_pool")
 _LABELS = (*_ROUTE, "reported_model")
 _COUNTS = ("messages", "tools", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "chunks")
+_PREFLIGHT = ("required_input_tokens", "available_input_tokens")
 _NAMES = {
     "provider_request": "request_id", "provider_attempt": "attempt_id",
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
     **{name: name for name in (
-        "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS, *_COUNTS,
+        "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS,
+        *_COUNTS, *_PREFLIGHT,
     )},
 }
 
@@ -95,6 +97,12 @@ def validate_provider_fields(row):
         raise ValueError("Invalid provider observation status")
     if row.get("reservation_id") is not None and not _identity(row["reservation_id"]):
         raise ValueError("Invalid provider reservation identity")
+    required, available = (row.get(key) for key in _PREFLIGHT)
+    if (required is not None or available is not None) and (
+        not _integer(required, 1) or not _integer(available) or available >= required
+        or outcome != "failed" or status is not None or row.get("reservation_id") is not None
+    ):
+        raise ValueError("Invalid required feedback preflight")
     return {key: row[key] for key in _NAMES if row.get(key) is not None}
 
 
@@ -150,7 +158,11 @@ class ProviderProjection:
             item.update(finished=True, outcome=event["outcome"])
             if item.get("resolved_ns") is not None:
                 item["duration_ns"] = elapsed - item["resolved_ns"]
-        for key in (*_COUNTS, "reported_model", "reservation_id", "status_code"):
+        if "required_input_tokens" in event and any(
+            captured != "resolved" for captured in item["phases"][:-1]
+        ):
+            raise ValueError("Required feedback preflight followed adapter entry")
+        for key in (*_COUNTS, *_PREFLIGHT, "reported_model", "reservation_id", "status_code"):
             if key in event:
                 item[key] = event[key]
         if "context_manifest" in row:

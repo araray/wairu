@@ -164,6 +164,8 @@ class CodingReceipts(JournalWriter):
         self.blocked: dict[str, str] | None = None
         self.effects: dict[str, dict[str, Any]] = {}
         self.inflight: int | None = None
+        self.rejections: dict[int, int] = {}
+        self.last_preflight: dict[str, Any] | None = None
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
         self.archive_request: dict[str, Any] | None = None
@@ -178,6 +180,17 @@ class CodingReceipts(JournalWriter):
             self.opened = body
         elif kind == "attempt.started":
             self.inflight = body["step"]
+        elif kind == "attempt.not_sent":
+            step = body.get("step")
+            required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
+            if (
+                type(step) is not int or self.inflight != step
+                or type(required) is not int or type(available) is not int or not 0 <= available < required
+            ):
+                raise ValueError("Invalid coding attempt preflight receipt")
+            self.rejections[step] = self.rejections.get(step, 0) + 1
+            self.inflight = None
+            self.last_preflight = body
         elif kind == "attempt.settled":
             self.steps[body["step"]] = body
             self.inflight = None
@@ -355,6 +368,10 @@ class CodingReceipts(JournalWriter):
         if self.session_hook == "session_hook.started":
             raise UnsettledTurn("outcome_unknown", "Session hook started without a result receipt")
 
+    def attempt_key(self, step: int) -> str:
+        generation = self.rejections.get(step, 0)
+        return f"{step}/{generation}" if generation else str(step)
+
     def status(self) -> dict[str, Any]:
         calls = []
         for step in self.steps.values():
@@ -377,6 +394,7 @@ class CodingReceipts(JournalWriter):
             "unsettled_model_step": self.inflight,
             "session_hook": self.session_hook,
             "last_recovery_block": self.blocked,
+            **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
             "calls": calls,
             **({
                 "parent_session": self.opened["parent_session"],
