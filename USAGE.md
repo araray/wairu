@@ -424,6 +424,13 @@ summaries flag unmetered calls alongside their known token totals.
 
 ### File revision checks
 
+`read_file_lines` can continue within a long line. When the text exceeds the
+configured character budget, pass its `next_read` object back to the same tool.
+The arguments retain the end of the requested range, the next Unicode character
+position and the file revision. If another process changes the file, the
+continuation asks for a fresh read. The lite coding loop and its review
+workers can issue successive reads this way.
+
 `read_file_lines` returns a SHA-256 revision of the whole file, even for a single
 page. Pass it as `expected_revision` on `patch_file`, `edit_file` or `write_file`.
 Use `absent` to require exclusive creation. The lite dispatcher also binds a

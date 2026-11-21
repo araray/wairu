@@ -151,6 +151,45 @@ class TestReadFileLines:
         result = await initialized_plugin.read_file_lines(path=str(tmp_path / "nope"))
         assert "error" in result
 
+    async def test_long_line_continuations_partition_unicode_and_keep_the_original_range(self, initialized_plugin, tmp_path):
+        reader = initialized_plugin
+        reader.max_read_size = 7
+        path = tmp_path / "long.txt"
+        path.write_bytes("outside\r\nα|😀βΩ漢字 and more\r\nz\r\nexcluded".encode())
+        arguments = {"path": str(path), "offset": 2, "limit": 2}
+        collected = {2: "", 3: ""}
+        for _ in range(10):
+            page = await reader.read_file_lines(**arguments)
+            assert page["lines"] and sum(map(len, page["lines"])) <= 7
+            for rendered in page["lines"]:
+                number, _, segment = rendered.partition("|")
+                collected[int(number)] += segment
+            if not page["truncated"]:
+                assert "next_read" not in page
+                break
+            arguments = page["next_read"]
+            assert arguments["expected_revision"] == page["revision"]
+            assert arguments["offset"] + arguments["limit"] - 1 == 3
+        else:
+            pytest.fail("Reader did not make progress")
+        assert collected == {2: "α|😀βΩ漢字 and more", 3: "z"}
+
+    async def test_changed_revision_and_invalid_columns_return_no_fragments(self, initialized_plugin, tmp_path):
+        reader = initialized_plugin
+        reader.max_read_size = 6
+        path = tmp_path / "changing"
+        path.write_text("abcdefg")
+        page = await reader.read_file_lines(str(path))
+        assert page["lines"] == ["1|abcd"]
+        path.write_text("ABCDEFG")
+        stale = await reader.read_file_lines(**page["next_read"])
+        assert "revision changed" in stale["error"] and "lines" not in stale
+        for offset, column in [(1, -1), (1, 8), (2, 1)]:
+            assert "error" in await reader.read_file_lines(str(path), offset, column_offset=column)
+        assert (await reader.read_file_lines(str(path), offset=2))["lines"] == []
+        reader.max_read_size = 2
+        assert "budget" in (await reader.read_file_lines(str(path)))["error"]
+
 
 class TestPatchFile:
     async def test_patch_file_creates_new(self, initialized_plugin, tmp_path):

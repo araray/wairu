@@ -1805,3 +1805,45 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     assert checked["review_seats"] == ["reader","critic"]
     claim = checked["seats"][0]["cited_claims"][0]
     assert claim["status"] == "unchanged" and not claim["in_successor"]
+
+
+async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_routes, monkeypatch):
+    from wairu.plugins.builtin import files
+
+    config, calls = pinned_routes
+    monkeypatch.setattr(files, "_DEFAULT_MAX_READ", 10)
+    markers = {"kimi-fixture": "読😀一二三四五六七八九", "deepseek-fixture": "déjà😊|revu!"}
+    for model, marker in markers.items():
+        (config.parent / model).write_text("skip\n" + marker + "\nexcluded")
+
+    async def read_next(payload, default):
+        model = payload["model"]
+        results = [m for m in payload["messages"] if m["role"] == "tool"]
+        schema = next(t["function"] for t in payload["tools"] if t["function"]["name"] == "read_file_lines")
+        assert {"column_offset", "expected_revision"} <= schema["parameters"]["properties"].keys()
+        arguments = {"path": model, "offset": 2, "limit": 1}
+        if results:
+            pages = [json.loads(m["content"]) for m in results]
+            if not pages[-1]["truncated"]:
+                assert "".join(page["lines"][0].partition("|")[2] for page in pages) == markers[model]
+                return {"role": "assistant", "content": "Read both fragments. GOAL_COMPLETE"}
+            arguments = pages[-1]["next_read"]
+        return {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "repeat-read", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": json.dumps(arguments)
+            }}
+        ]}
+
+    calls.scripted_reply = read_next
+    budget = create("0.0005")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), budget, "long-lines", "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[KIMI, DEEP])
+        result = await swarm.run("inspect", "Inspect {{item}}", ["one", "two"], member_models=[KIMI, DEEP])
+        assert result["ok"], [m.get("error") for m in result["members"]]
+        assert [m["tools_used"] for m in result["members"]] == [["read_file_lines"] * 2] * 2
+        assert len(calls) == 6
+    finally:
+        await client.close()

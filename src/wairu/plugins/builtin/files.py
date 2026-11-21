@@ -317,8 +317,8 @@ class FilesPlugin(WairuPlugin):
     @tool(
         description=(
             "Read a text file with optional line offset and limit. Returns lines "
-            "numbered from 1. Use offset/limit to paginate large files instead of "
-            "reading the whole file at once."
+            "numbered from 1. If the result is truncated, call again with its "
+            "next_read arguments to continue on the same revision, including within a long line."
         ),
         risk_level="low",
         idempotent=True,
@@ -329,6 +329,8 @@ class FilesPlugin(WairuPlugin):
         path: str,
         offset: int = 1,
         limit: int = 500,
+        column_offset: int = 0,
+        expected_revision: str = "",
     ) -> dict[str, Any]:
         """Read a range of lines from a text file.
 
@@ -336,6 +338,8 @@ class FilesPlugin(WairuPlugin):
             path: File to read.
             offset: 1-based line number to start from (default 1).
             limit: Maximum number of lines to return (default 500).
+            column_offset: Zero-based Unicode character position in the first line.
+            expected_revision: File byte revision from a previous read of this range.
 
         Returns:
             Dict with ``path``, ``offset``, ``limit``, ``total_lines`` and
@@ -353,43 +357,59 @@ class FilesPlugin(WairuPlugin):
 
         try:
             data = resolved.read_bytes()
-            content = data.decode("utf-8", errors="replace")
         except OSError as exc:
             return {"error": f"Could not read file: {exc}"}
 
-        all_lines = content.splitlines()
+        revision = byte_revision(data)
+        if expected_revision and revision != expected_revision:
+            return {"error": "File revision changed. Start a new read to inspect the current file."}
+        all_lines = data.decode("utf-8", errors="replace").splitlines()
         total = len(all_lines)
 
         if offset < 1:
             offset = 1
-        start = offset - 1
-        end = start + max(1, limit)
-        selected = all_lines[start:end]
-
-        rendered = [f"{i}|{line}" for i, line in enumerate(selected, start=offset)]
-
-        total_chars = sum(len(line) for line in rendered)
-        truncated = False
-        if total_chars > self.max_read_size:
-            # Hard cap on returned characters; trim lines until within budget
-            kept: list[str] = []
-            used = 0
-            for line in rendered:
-                if used + len(line) > self.max_read_size:
-                    truncated = True
-                    break
-                kept.append(line)
-                used += len(line)
-            rendered = kept
+        if column_offset < 0 or (
+            column_offset and (offset > total or column_offset > len(all_lines[offset - 1]))
+        ):
+            return {"error": "Column offset is outside the starting line."}
+        last = min(total, offset + max(1, limit) - 1)
+        remaining = self.max_read_size
+        rendered = []
+        next_read = None
+        for number in range(offset, last + 1):
+            line = all_lines[number - 1]
+            prefix = f"{number}|"
+            column = column_offset if number == offset else 0
+            room = remaining - len(prefix)
+            if len(line) - column > room:
+                # Leave whole lines for the next page when possible. An oversized
+                # first line must advance even when it is the only line requested.
+                if not rendered:
+                    if room <= 0:
+                        return {"error": "Read budget cannot fit the line number and a character."}
+                    rendered.append(prefix + line[column : column + room])
+                    column += room
+                next_read = {
+                    "path": str(resolved),
+                    "offset": number,
+                    "limit": last - number + 1,
+                    "column_offset": column,
+                    "expected_revision": revision,
+                }
+                break
+            rendered.append(prefix + line[column:])
+            remaining -= len(rendered[-1])
 
         return {
             "path": str(resolved),
-            "revision": byte_revision(data),
+            "revision": revision,
             "offset": offset,
             "limit": limit,
             "total_lines": total,
             "lines": rendered,
-            "truncated": truncated,
+            "truncated": next_read is not None,
+            **({"column_offset": column_offset} if column_offset else {}),
+            **({"next_read": next_read} if next_read else {}),
         }
 
     # ------------------------------------------------------------------
