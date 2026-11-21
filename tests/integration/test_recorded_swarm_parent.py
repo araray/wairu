@@ -1,9 +1,11 @@
 """Exercise the native AVUI parent and its batch journal across real process cuts."""
 
 import json
+import shlex
 import signal
 import sys
 import time
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -26,7 +28,7 @@ add = CodingReceipts.add
 record = SwarmReceipts.record
 
 async def coding(self, kind, key, **body):
-    if (cut == 'partial-saved' and kind == 'attempt.settled' and self.category == 'swarm-turn'
+    if (cut in ('partial-saved', 'partial-council') and kind == 'attempt.settled' and self.category == 'swarm-turn'
         and self.worker.member != 1 and body['step'] == 1):
         (Path(os.environ['WAIRU_SWARM_TEST_MARKERS']) / f'worker-saved-{self.worker.member}').touch()
         await asyncio.Event().wait()
@@ -49,7 +51,7 @@ main()
 
 @pytest.mark.parametrize("cut", [
     "pending", "slot", "fork-slot", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
-    "partial-saved", "sealed",
+    "partial-saved", "partial-council", "sealed",
 ])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -60,20 +62,62 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     from replacement_swarm import ITEMS, PROMPT, Peer, SwarmScript, finding
     from replacement_swarm_recovery import PENDING, InterruptedSwarm
 
+    council = cut == "partial-council"
+    if council:
+        from llmcore import LLMCore
+
+        passages = pytest.importorskip("semantiscan.indexing.passages")
+        if not hasattr(passages.SourcePassage, "from_display_window"):
+            pytest.skip("Requires Semantiscan display windows")
+        if not getattr(LLMCore, "supports_saved_buffered_tool_results", False):
+            pytest.skip("Requires saved buffered tool observations")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "checks").mkdir()
     for path, token in ITEMS.items():
-        (workspace / path).write_text(f"review_token = {token!r}\n")
+        prefix = "# révision\r\n" if council else ""
+        (workspace / path).write_bytes((prefix + f"review_token = {token!r}\n").encode())
+    if council:
+        fixture.git(workspace, "init", "-q", "--initial-branch=main")
+        fixture.git(workspace, "add", "checks")
+        fixture.git(workspace, "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
+                    "-c", "commit.gpgSign=false", "commit", "-qm", "Council evidence")
+        git_before = fixture.git_state(workspace)
     before = fixture.snapshot(workspace)
     host = tmp_path / "host"
     host.write_text(f"#!{sys.executable}\n" + FAULT_HOST)
     host.chmod(0o700)
-    timeout = 30
+    timeout = 55 if council else 30
     partial = cut.startswith("partial")
-    saved_replies = cut == "partial-saved"
+    saved_replies = council or cut == "partial-saved"
+    question = "Which recovered check should govern release?"
+    voters = dict(zip((fixture.MODEL, f"{fixture.MODEL}-review"), PENDING, strict=True))
 
     class ParentSwarm(SwarmScript):
+        private_read_ids = ()
+
+        def answer(self, body):
+            message = body["messages"][-1]["content"]
+            if not council or question not in message:
+                return super().answer(body)
+            path = voters[body["model"]]
+            token = ITEMS[path]
+            [entry] = json.loads(message)["source_passages"]
+            expected = (workspace / path).read_bytes().removesuffix(b"\n")
+            if (
+                entry["source"] != path or entry["text"].encode() != expected
+                or (entry["start"], entry["end"]) != (0, len(expected))
+                or any(other in message for other in ITEMS.values() if other != token)
+                or any(identifier in message for identifier in self.private_read_ids)
+            ):
+                raise ValueError(f"Council seat received the wrong evidence for {path}")
+            return json.dumps({
+                "choice": "ship" if path == PENDING[0] else "hold",
+                "rationale": token, "strongest_objection": "The checks can disagree.",
+                "verification": "Verify the selected revision.",
+                "citations": [{"field": "rationale", "entry_id": entry["entry_id"], "quote": token}],
+            })
+
         def answer_parent(self, messages, tools):
             answer = super().answer_parent(messages, tools)
             if cut == "fork-slot" and isinstance(answer, tuple) and answer[0] == "q06_delegate":
@@ -96,6 +140,13 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             status, expired, output, error = fixture.invoke(host, [*config, *args], env, workspace, timeout)
             assert status == 0 and not expired, error.decode(errors="replace")
             return json.loads(output)
+
+        def refuse_council(reason, *args, cwd=workspace):
+            sent = len(script.requests)
+            status, expired, output, error = fixture.invoke(host, [*config, *args], env, cwd, timeout)
+            diagnostic = (output + error).decode()
+            assert status != 0 and not expired and reason in " ".join(diagnostic.replace("│", " ").split()), diagnostic
+            assert len(script.requests) == sent
 
         def reopen(*, approve=False):
             with tty("reopened", "--resume-turn", turn) as peer:
@@ -148,6 +199,17 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
         else:
             assert requests_at_death == (7 if cut == "sealed" else 1)
+
+        if council:
+            reads = {row["source"]: row for row in cli("council", "reads", batch)}
+            assert len(reads) == 3 and all(reads[path]["confirmation"] is None for path in PENDING)
+            script.private_read_ids = (batch, *(row["id"] for row in reads.values()))
+            council_args = ["council", "run", "--question", question, "--option", "ship", "--option", "hold"]
+            for index, (model, path) in enumerate(voters.items(), 1):
+                council_args.extend(("--seat", f"seat{index}=deepseek/{model}",
+                                     "--cite-read", f"seat{index}={batch}/#{reads[path]['sequence']}"))
+            refuse_council("no confirmed tool-result delivery", *council_args)
+            assert cli("council", "list") == []
 
         inline = partial and cut != "partial"
         retry_generation = 1
@@ -215,7 +277,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert [member["result"]["summary"] for member in roster["members"]] == [
             finding(path, token) for path, token in ITEMS.items()
         ]
-        resumed_requests = {"partial-saved": 1, "partial-changed": 4}.get(cut, 3)
+        resumed_requests = 1 if saved_replies else 4 if cut == "partial-changed" else 3
         expected = requests_at_death + resumed_requests if partial else 8
         assert len(script.requests) == expected and not script.failures
         if partial:
@@ -243,7 +305,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             supported = getattr(LLMCore, "supports_saved_buffered_tool_results", False) is True
             for member in (2, 3):
                 assert counts[member, 1] == {"confirmed": int(supported), "unconfirmed": int(not supported)}
-        if cut in {"partial-authorized", "partial-saved"}:
+        if cut == "partial-authorized" or saved_replies:
             kind = "attempt.owner_retry" if cut == "partial-authorized" else "attempt.reconciled"
             for worker in journal.streams(str(workspace), "swarm-turn"):
                 events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
@@ -254,4 +316,55 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert feedback[1][1] == json.dumps(seal, indent=2)
         reopen()
         assert len(script.requests) == expected
+        if council:
+            recovered_reads = {row["source"]: row for row in cli("council", "reads", batch)}
+            for path in PENDING:
+                row = recovered_reads[path]
+                assert row["id"] == reads[path]["id"] and row["generation"] == 1
+                assert row["confirmation"] is not None
+                assert (row["confirmation"]["request_generation"], row["confirmation"]["confirmed_generation"],
+                        row["confirmation"]["recovered"]) == (1, 2, True)
+            other = tmp_path / "other-worktree"
+            fixture.git(workspace, "worktree", "add", "--detach", str(other), "HEAD")
+            refuse_council("Unknown swarm in this workspace", *council_args, cwd=other)
+            changed = other / PENDING[0]
+            changed.write_bytes(changed.read_bytes() + b"# different Git revision\n")
+            fixture.git(other, "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
+                        "-c", "commit.gpgSign=false", "commit", "-qam", "Changed source")
+            newer = fixture.git(other, "rev-parse", "HEAD").strip()
+            refuse_council("different file revision", *council_args, "--source-ref", newer)
+            refuse_council("Duplicate passage", *council_args,
+                           "--cite-read", f"seat1={batch}/{reads[PENDING[0]]['id']}")
+            assert cli("council", "list") == []
+            with tty("recovered-council", "--resume-turn", turn) as peer:
+                peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
+                peer.send(f"/council reads {batch} --member 2\r".encode())
+                peer.terminal(b"saved reply confirmed in generation 2")
+                peer.send((f"/{shlex.join(council_args)}\r").encode())
+                peer.terminal(b"Council ID")
+                [entry] = cli("council", "list")
+                identifier = entry["id"]
+                memo = cli("council", "show", identifier)
+                assert memo["recommendation"] is None and memo["votes"] == {"ship": 1, "hold": 1}
+                assert memo["source_commit"] == git_before["head"]
+                inspect_args = ["council", "inspect", identifier, "--recorded"]
+                for path in PENDING:
+                    inspect_args.extend(("--allow-source", path))
+                peer.send((f"/{shlex.join(inspect_args)}\r").encode())
+                peer.terminal(b"Council evidence")
+                peer.terminal(b"generation 1 \xc2\xb7 saved reply confirmed in generation 2")
+            evidence = cli(*inspect_args, "--json")
+            for row, path in zip(evidence["rows"], PENDING, strict=True):
+                [origin] = row["worker_reads"]
+                assert origin["id"] == reads[path]["id"] and origin["commit"] == git_before["head"]
+                assert origin["confirmation"] == recovered_reads[path]["confirmation"]
+                token = ITEMS[path]
+                start = (workspace / path).read_bytes().index(token.encode())
+                assert row["quote"] == {
+                    "text": token, "start": start, "end": start + len(token), "sha256": sha256(token.encode()).hexdigest(),
+                }
+            restricted = json.dumps(cli(*inspect_args[:-2], "--json"))
+            assert ITEMS[PENDING[-1]] not in restricted and reads[PENDING[-1]]["id"] not in restricted
+            assert len(script.requests) == expected + 2 and not script.failures
+            assert fixture.git_state(workspace) == git_before
     assert fixture.snapshot(workspace) == before
