@@ -863,7 +863,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|accept REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|accept REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -905,6 +905,15 @@ class REPLCommandHandler:
                     raise ValueError("Usage: /swarm steer MEMBER TEXT")
                 receipt = await swarm.steer_active_member(int(parts[1]), parts[2])
                 console.print(f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}.")
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
+        elif choice.split()[:1] == ["revoke-peer-group"]:
+            tokens = args.split()
+            try:
+                if len(tokens) != 2:
+                    raise ValueError("Usage: /swarm revoke-peer-group ID")
+                receipt = await swarm.revoke_worker_group(tokens[1])
+                console.print(f"Peer group {receipt['group_id']} revoked.", markup=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["revoke-peers"]:
@@ -957,6 +966,7 @@ class REPLCommandHandler:
             if choice.split()[:1] == ["on"]:
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
+                peer_group = None
                 routes, roles = [], []
                 try:
                     while tokens:
@@ -965,6 +975,8 @@ class REPLCommandHandler:
                             allow_fork = True
                         elif option == "--peer-messages" and not allow_peers:
                             allow_peers = True
+                        elif option == "--peer-group" and peer_group is None and tokens and not tokens[0].startswith("-"):
+                            peer_group = tokens.pop(0)
                         elif option == "--accept-retries" and not accept_retries:
                             accept_retries = True
                         elif option == "--budget" and budget_id is None and tokens and not tokens[0].startswith("-"):
@@ -974,12 +986,13 @@ class REPLCommandHandler:
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
                             roles.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]")
+                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]")
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),
                         **({"allow_peers": True} if allow_peers else {}),
+                        **({"peer_group": peer_group} if peer_group else {}),
                         **({"accept_attached_retries": True} if accept_retries else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
@@ -994,6 +1007,9 @@ class REPLCommandHandler:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)
             if swarm.enabled and getattr(swarm, "allow_peers", False) is True:
                 console.print("Running reviewers may exchange peer observations within each new batch.")
+            group = getattr(swarm, "peer_group", None)
+            if swarm.enabled and isinstance(group, str):
+                console.print(f"New batches can join peer group {group}.", markup=False)
             if swarm.enabled and swarm.allow_fork:
                 console.print("Parent-history forks are enabled for this session.")
             if swarm.enabled and getattr(swarm, "accept_attached_retries", False) is True:

@@ -502,6 +502,10 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
                 raise ValueError("Stale generation")
             return {"peer_messages": "revoked", "generation": generation}
 
+        async def revoke_worker_group(self, group):
+            assert group == "operator-group"
+            return {"group_id": group, "revoked": True}
+
         async def steer_active_member(self, member, text):
             assert text == "Review again"
             await admitted.wait()
@@ -552,6 +556,7 @@ async def test_busy_parent_steering_keeps_draft_until_admission():
         for command, expect in [
             ("/swarm address original/2", "Worker original/2 · successor/1"),
             ("/swarm steer-worker original/2 successor/1 3 Review again", "ID operator-id"),
+            ("/swarm revoke-peer-group operator-group", "Peer group operator-group revoked."),
         ]:
             host.composer.set_text(command)
             assert host.composer.submit()
@@ -599,6 +604,35 @@ async def test_historical_graph_addresses_a_successor_in_a_real_terminal(tmp_pat
     receipt = read_worker_message(journal, workspace, parent, worker, stored["client_message_id"])
     assert receipt["state"] == "queued" and receipt["target"] == target
     assert receipt["text"] == "Review again"
+
+
+async def test_attached_terminal_revokes_an_inspected_peer_group(tmp_path, monkeypatch):
+    import os
+    import sys
+    import time
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_peer_groups import create_peer_group, read_peer_group
+    from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal, workspace, parent = default_journal(), str(tmp_path), "parent"
+    group = create_peer_group(journal, workspace, parent)
+    batch = SwarmReceipts(journal, workspace, parent)
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": parent, "description": "review", "items": ["alpha", "beta"],
+        "steering": 1, "peer_group": group, "generation_deadline": time.time() + 300,
+    })
+    command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch.id]
+    await asyncio.to_thread(
+        run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
+        [(b"Tab to steer", f"\t/revoke-peer-group {group}\r".encode()),
+         (f"Peer group {group} revoked".encode(), b"\x11")],
+        cwd=tmp_path, dimensions=(25, 85), line_input=False,
+    )
+    assert read_peer_group(journal, workspace, parent, group)["revoked"]
+    assert read_swarm(journal, workspace, batch.id)["peer_group_revoked"]
 
 
 @pytest.mark.parametrize("mode", ["automatic", "redirect", "sources"])

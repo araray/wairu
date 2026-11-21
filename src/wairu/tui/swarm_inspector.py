@@ -29,6 +29,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message, worker_message_args
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message
+from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
@@ -62,16 +63,21 @@ def _summary(record: dict) -> str:
         if reported := service.get("reported_model"):
             lines.append(f"Provider reported {reported}")
     for msg in record.get("sent_messages", []):
-        lines.append(f"Sent {msg['sequence']} to member {msg['member']} · {msg['state']}")
+        target = msg.get("worker_id") or f"member {msg['member']}"
+        lines.append(f"Sent {msg['sequence']} to {target} · {msg['state']}")
+        if msg.get("batch_id"):
+            lines.append(f"Target {msg['batch_id']}/{msg['member']} · generation {msg['target_generation']}")
     for msg in record.get("messages", []):
         attempts = ", ".join(f"g{a['generation']} {a['state']}" for a in msg["attempts"])
-        source = msg.get("source", {}).get("member")
-        origin = f"member {source}" if source else "operator"
+        source = msg.get("source")
+        origin = (source.get("worker_id") or f"member {source['member']}") if source else "operator"
         identity = msg.get("client_message_id", msg["message_id"])
         lines.append(f"Message {msg['sequence']} · from {origin} · {identity} · {msg['state']}" +
                      (f" · {attempts}" if attempts else ""))
         if "worker_id" in msg:
             lines.append(f"Addressed {msg['worker_id']} at {msg['target']}")
+        if source and source.get("batch_id"):
+            lines.append(f"Sender {source['batch_id']}/{source['member']} · generation {source['generation']}")
     lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
     return "\n".join(lines)
 
@@ -153,6 +159,13 @@ class SwarmInspector(AgentTaskActionService):
                 return
             operation = submit_worker_message
             arguments = (worker, target, generation, uuid.uuid4().hex, text)
+        elif parts[:1] == ["/revoke-peer-group"]:
+            if len(parts) != 2 or parts[1] != self.last_roster.get("peer_group"):
+                done(False, "Use /revoke-peer-group with the inspected group ID")
+                return
+            target = self.batch
+            operation = revoke_peer_group
+            arguments = (parts[1],)
         elif parts[:1] == ["/revoke-peers"]:
             if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal():
                 done(False, "Enter /revoke-peers GENERATION")
@@ -192,6 +205,8 @@ class SwarmInspector(AgentTaskActionService):
             else:
                 if receipt.get("peer_messages") == "revoked":
                     self.status.set_text(f"Peer messaging revoked for generation {receipt['generation']}")
+                elif receipt.get("revoked") and "group_id" in receipt:
+                    self.status.set_text(f"Peer group {receipt['group_id']} revoked")
                 elif "accepts_messages" in receipt:
                     phase = "open" if receipt["accepts_messages"] else "unavailable"
                     self.status.set_text(f"Head {receipt['target']} · generation {receipt['generation']} · {phase}")
@@ -338,6 +353,9 @@ class SwarmInspector(AgentTaskActionService):
         if grant := roster.get("peer_messages"):
             state = "revoked" if roster.get("peer_messages_revoked") else "granted"
             details.append(f"Peer messages {state} · {grant['generation_limit']} per generation · {grant['pending_limit']} pending per member")
+        if group := roster.get("peer_group"):
+            state = "revoked" if roster.get("peer_group_revoked") else "granted"
+            details.extend((f"Peer group {group} · {state}", f"/revoke-peer-group {group}"))
         if deadline := roster.get("generation_deadline"):
             details.append(
                 f"Deadline {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}"

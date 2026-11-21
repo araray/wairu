@@ -158,7 +158,7 @@ class WairuAvui:
                 self.inspection = asyncio.create_task(self._inspect_swarm())
         elif command.split()[:2] in (
             ["/swarm", "steer"], ["/swarm", "revoke-peers"],
-            ["/swarm", "address"], ["/swarm", "steer-worker"],
+            ["/swarm", "address"], ["/swarm", "steer-worker"], ["/swarm", "revoke-peer-group"],
         ):
             tokens = command.split(maxsplit=3)
             swarm = getattr(self.session, "_swarm", None)
@@ -169,6 +169,10 @@ class WairuAvui:
                     if len(tokens) != 3 or not tokens[2].isascii() or not tokens[2].isdecimal():
                         raise ValueError("Usage: /swarm revoke-peers GENERATION")
                     request = swarm.revoke_active_peers(int(tokens[2]))
+                elif tokens[1] == "revoke-peer-group":
+                    if len(tokens) != 3:
+                        raise ValueError("Usage: /swarm revoke-peer-group ID")
+                    request = swarm.revoke_worker_group(tokens[2])
                 elif tokens[1] == "address":
                     if len(tokens) != 3:
                         raise ValueError("Usage: /swarm address WORKER")
@@ -298,6 +302,8 @@ class WairuAvui:
             return
         if receipt.get("peer_messages") == "revoked":
             text = f"Peer messaging revoked for generation {receipt['generation']}."
+        elif receipt.get("revoked") and "group_id" in receipt:
+            text = f"Peer group {receipt['group_id']} revoked."
         elif "accepts_messages" in receipt:
             availability = receipt.get("reason", "accepting messages")
             text = (

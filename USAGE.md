@@ -460,6 +460,30 @@ after inspection returns a stale-address error with the current target.
 Inspect it before sending again. A settled worker can be continued with a
 new assignment before receiving another message.
 
+### Share observations between batches
+
+Create a peer group for the same workspace and parent session as both batches.
+Use that group in each coordinator's lite session before starting its batch.
+Then link the reviewers' original `agent_id` values. A link grants one
+direction. Add a second link if both reviewers should be able to send.
+
+```sh
+wairu swarm peer-group-create --parent "$parent"
+wairu swarm link-peers "$group" "$sender" "$recipient" --parent "$parent"
+wairu swarm peer-group "$group" --parent "$parent"
+```
+
+Enter `/swarm on --peer-group GROUP` in each coordinator. The link can be set
+while the reviewers are running or before continuing them from enrolled
+batches. A worker uses `list_peer_workers` to find the live recipients linked
+to it and `send_worker_observation` to send to their inspected addresses. The
+recipient receives the observation at its next model request. The receipt
+shows the sender and recipient even when their generations differ.
+
+Revoke future sends with `wairu swarm revoke-peer-group GROUP --parent PARENT`,
+`/swarm revoke-peer-group GROUP` in the parent, or `/revoke-peer-group GROUP`
+in the attached composer. Accepted observations keep their delivery receipts.
+
 ### Stop one swarm member while the others finish
 
 In the active AVUI composer, enter `/swarm status` to see member numbers and
