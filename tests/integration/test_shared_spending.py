@@ -2120,3 +2120,90 @@ async def test_worker_retries_changed_file_without_granting_the_failed_read(pinn
         assert read["confirmation"]["model"] == "deepseek-fixture" and len(calls) == 5
     finally:
         await client.close()
+
+
+async def test_operator_stops_blocked_reader_while_native_sibling_finishes(pinned_routes, monkeypatch):
+    import io
+    import threading
+    from pathlib import Path
+
+    from llmcore.api import LLMCore
+
+    from wairu.plugins import line_reader
+    from wairu.sessions.swarm_reads import read_receipts
+
+    if "observe_tool_results" not in inspect.signature(LLMCore.chat_with_usage).parameters:
+        pytest.skip("requires paired tool-result observations")
+    config, calls = pinned_routes
+    blocked = config.parent / "blocked.txt"
+    blocked.write_bytes(b"x" * (line_reader._BLOCK_BYTES + 1))
+    sibling = config.parent / "sibling.txt"
+    sibling.write_text("sibling inspected independently\n")
+    waiting, release, closed = (threading.Event() for _ in range(3))
+    sibling_answer = asyncio.Event()
+    sizes = []
+
+    class BlockedFile(io.FileIO):
+        def read(self, size=-1):
+            sizes.append(size)
+            waiting.set()
+            if not release.wait(30):
+                raise TimeoutError("operator fixture did not release the file")
+            return super().read(size)
+
+        def close(self):
+            super().close()
+            closed.set()
+
+    original_open = Path.open
+
+    def open_file(self, mode="r", *args, **kwargs):
+        if self == blocked and mode == "rb":
+            return BlockedFile(self, mode)
+        return original_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+
+    async def respond(payload, default):
+        target = blocked if payload["model"] == "deepseek-fixture" else sibling
+        results = [m["content"] for m in payload["messages"] if m["role"] == "tool"]
+        if results:
+            assert target == sibling
+            assert json.loads(results[-1])["lines"] == ["1|sibling inspected independently"]
+            sibling_answer.set()
+            return {"role": "assistant", "content": "Sibling finished. GOAL_COMPLETE"}
+        if target == sibling:
+            assert await asyncio.to_thread(waiting.wait, 12)
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "inspect", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": json.dumps({"path": target.name, "limit": 1})
+            }
+        }]}
+
+    calls.scripted_reply = respond
+    budget, journal = create("0.0004"), default_journal()
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    swarm = await make_guarded_swarm(config, client, journal, budget, "parent", "deepseek", 2)
+    swarm.dispatcher.coding_loop = True
+    swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI])
+    task = asyncio.create_task(swarm.run(
+        "review", "Inspect {{item}}", ["blocked", "sibling"], member_models=[DEEP, KIMI]
+    ))
+    try:
+        async with asyncio.timeout(25):
+            await sibling_answer.wait()
+            batch = journal.streams(str(config.parent), "swarm")[0]["id"]
+            cli(["swarm", "stop", batch, "--member", "1", "--generation", "1"])
+            result = await task
+        assert result["members"][0]["cancelled"] and result["members"][1]["ok"], result
+        assert not closed.is_set() and len(calls) == 3
+        [read] = read_receipts(journal, str(config.parent), batch)
+        assert (read["member"], read["source"]) == (2, sibling.name)
+        assert read["confirmation"]["model"] == "kimi-fixture"
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.close()
+    assert await asyncio.to_thread(closed.wait, 5)
+    assert sizes == [line_reader._BLOCK_BYTES]
