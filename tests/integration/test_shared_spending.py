@@ -1844,6 +1844,18 @@ async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_rou
         result = await swarm.run("inspect", "Inspect {{item}}", ["one", "two"], member_models=[KIMI, DEEP])
         assert result["ok"], [m.get("error") for m in result["members"]]
         assert [m["tools_used"] for m in result["members"]] == [["read_file_lines"] * 2] * 2
+        from wairu.sessions.swarm_reads import read_receipts
+
+        rows = read_receipts(default_journal(), str(config.parent), result["batch_id"])
+        assert len(rows) == 4
+        assert all(r["confirmation"] for r in rows), rows
+        assert len({r["request"] for r in rows}) == 4
+        assert {r["call"] for r in rows} == {"repeat-read"}
+        for ordinal, model in enumerate(markers, 1):
+            pages = [r for r in rows if r["member"] == ordinal]
+            assert [r["first_column"] for r in pages] == [0, 8]
+            assert all(r["confirmation"]["model"] == model for r in pages)
+        assert all(marker not in json.dumps(rows, ensure_ascii=False) for marker in markers.values())
         assert len(calls) == 6
     finally:
         await client.close()

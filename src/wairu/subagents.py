@@ -214,6 +214,11 @@ class ScopedToolSource:
         """Return the scoped tool definitions."""
         return [td for td, _src in self._entries]
 
+    def direct_handler(self, tool_name: str):
+        """Return the bound handler only when this scope executes the tool directly."""
+        pair = self._by_name.get(tool_name)
+        return pair[0].handler if pair and pair[1] is None else None
+
     async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         """Execute a scoped tool, routing to its original source or handler."""
         pair = self._by_name.get(tool_name)

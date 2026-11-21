@@ -77,6 +77,7 @@ from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
+from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
@@ -992,6 +993,8 @@ class ToolDispatcher:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
         self._member_route = member_route
+        self._observe_result_ids: tuple[str, ...] = ()
+        self._observed_results: tuple = ()
         self.last_service: dict | None = None
         self._assistant_message_id: str | None = None
         if spend_guard is not None:
@@ -1429,6 +1432,20 @@ class ToolDispatcher:
                         if settled["pending"]:
                             pending_approvals.append(settled["pending"])
 
+        pending_reads = {}
+        observe_reads = False
+        if isinstance(worker_inbox, WorkerInbox) and verify_owner and _accepts_kwarg(
+            getattr(self._llmcore, "chat_with_usage", None), "observe_tool_results"
+        ):
+            from wairu.plugins.builtin.files import FilesPlugin
+
+            from wairu.subagents import ScopedToolSource
+
+            reader, source = self._resolve_tool("read_file_lines", tool_entries)
+            handler = source.direct_handler("read_file_lines") if type(source) is ScopedToolSource else (
+                getattr(reader, "handler", None) if source is None else None
+            )
+            observe_reads = getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
         peers = worker_inbox.peers if worker_inbox else None
         for _round in range(start, max(0, max_tool_rounds) + 1):
             if peers and llmcore_tools and not await asyncio.to_thread(peers.get_tool_definitions):
@@ -1456,6 +1473,7 @@ class ToolDispatcher:
                         request_options = {}
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None
+                self._observe_result_ids = tuple(pending_reads)
                 try:
                     response = await self._chat(
                         request_text,
@@ -1471,6 +1489,14 @@ class ToolDispatcher:
                             and guard.admissions == admissions):
                         await asyncio.to_thread(worker_inbox.budget_denied)
                     raise
+                finally:
+                    self._observe_result_ids = ()
+                if pending_reads:
+                    await asyncio.to_thread(
+                        confirm_reads, worker_inbox, pending_reads, self._observed_results,
+                        self._assistant_message_id, self.last_service,
+                    )
+                    pending_reads = {}
                 if steered:
                     await asyncio.to_thread(worker_inbox.confirm)
                 response_text = str(response) if response else ""
@@ -1585,6 +1611,10 @@ class ToolDispatcher:
             else:
                 llmcore_tools = None
             feedback_messages = self._build_tool_feedback_messages(tool_calls, round_results)
+            if observe_reads and request_id and feedback_messages and not cached:
+                pending_reads = await asyncio.to_thread(
+                    prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
+                )
             results_text = format_tool_results_as_message(
                 round_results, continuation=self._continuation
             )
@@ -2383,6 +2413,7 @@ class ToolDispatcher:
 
     async def _send_chat_request(self, kwargs: dict[str, Any]) -> str:
         self._last_response_streamed = False
+        self._observed_results = ()
         self.last_service = None
         self._assistant_message_id = None
         route = self._member_route
@@ -2393,7 +2424,7 @@ class ToolDispatcher:
                 kwargs["request_schedule"] = self._request_schedule
             if self._spend_guard is not None:
                 kwargs["spend_guard"] = self._spend_guard
-            result = await self._llmcore.chat_with_usage(**kwargs)
+            result = await self._metered_chat(kwargs)
             if not isinstance(result, tuple) or len(result) != 2:
                 if route:
                     raise RouteEvidenceError("Pinned route returned no usage envelope")
@@ -2441,7 +2472,7 @@ class ToolDispatcher:
         """
         if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
             try:
-                result = await self._llmcore.chat_with_usage(**kwargs)
+                result = await self._metered_chat(kwargs)
             except TypeError as e:
                 # Signature mismatch — mirror the stream= fallback pattern.
                 logger.debug("chat_with_usage unsupported by llmcore backend: %s", e)
@@ -2462,6 +2493,14 @@ class ToolDispatcher:
         response = await self._llmcore.chat(**kwargs)
         await self._record_usage_from_context_info()
         return response
+
+    async def _metered_chat(self, kwargs):
+        if self._observe_result_ids:
+            kwargs = {**kwargs, "observe_tool_results": self._observe_result_ids}
+        result = await self._llmcore.chat_with_usage(**kwargs)
+        if self._observe_result_ids and isinstance(result, tuple) and len(result) == 2:
+            self._observed_results = getattr(result[1], "tool_results", ())
+        return result
 
     def _record_usage(self, usage: Any) -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).
