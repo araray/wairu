@@ -21,20 +21,27 @@ from wairu.sessions.journal import SessionJournal
 PROMPT = "Read the file, update the value, and run the verifier."
 
 
-def install_pre_column_reader():
-    """Start a fixture host with the provider-visible reader shipped at cdb9f01."""
+def install_pre_column_reader(*, revision_aware=False):
+    """Start a fixture host with an exact older provider-visible reader."""
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.sessions.journal import contract_digest
-    from wairu.sessions.tool_dispatch import _catalog_before_column_reads, convert_tools_to_llmcore
+    from wairu.sessions.tool_dispatch import (
+        _catalog_before_character_cap,
+        _catalog_before_column_reads,
+        convert_tools_to_llmcore,
+    )
 
     get_tools = FilesPlugin.get_tools
 
     def tools(self):
-        original = _catalog_before_column_reads(get_tools(self))
+        restore = _catalog_before_character_cap if revision_aware else _catalog_before_column_reads
+        original = restore(get_tools(self))
         (reader,) = convert_tools_to_llmcore([td for td in original if td.name == "read_file_lines"])
-        assert contract_digest(reader.model_dump(mode="json")) == (
-            "b41258886b553d68d68a1f0d1a1afe15217f5016ec7e22fee538365fc02e0633"
+        expected = (
+            "259574a7e66da06da7b65fc509140a202520d5ee3882456f96da00fc165f8115" if revision_aware
+            else "b41258886b553d68d68a1f0d1a1afe15217f5016ec7e22fee538365fc02e0633"
         )
+        assert contract_digest(reader.model_dump(mode="json")) == expected
         return original
 
     FilesPlugin.get_tools = tools
@@ -52,8 +59,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
         print_cmd.CODING_RECEIPT_VERSION = 1
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
-    if crash and (workspace / "historic-reader").exists():
-        install_pre_column_reader()
+    historic_reader = workspace / "historic-reader"
+    revision_aware = historic_reader.exists() and historic_reader.read_text() == "revision"
+    if crash and historic_reader.exists():
+        install_pre_column_reader(revision_aware=revision_aware)
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     reject_compact = (workspace / "reject-compact").exists()
@@ -105,7 +114,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         append_line("requests", "request")
         if (workspace / "historic-reader").exists() and tools:
             reader = next(t for t in tools if t.name == "read_file_lines")
-            assert set(reader.parameters["properties"]) == {"path", "offset", "limit"}
+            expected = {"path", "offset", "limit"}
+            if revision_aware:
+                expected.update({"column_offset", "expected_revision"})
+            assert set(reader.parameters["properties"]) == expected
         assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
         feedback = [m for m in context if m.role == "tool"]
         if not feedback:
@@ -525,8 +537,9 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     assert turn.closed == payload
 
 
-def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace):
-    (workspace / "historic-reader").touch()
+@pytest.mark.parametrize("historic", ["", "revision"])
+def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, historic):
+    (workspace / "historic-reader").write_text(historic)
     turn = interrupted(workspace, "patch_file")
     args = ["--resume-turn", turn.id]
     code, denied, _ = run_host(workspace, [*args, "--permission-mode", "deny-all"])

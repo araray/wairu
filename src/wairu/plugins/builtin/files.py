@@ -56,6 +56,12 @@ _DEFAULT_MAX_GREP: int = 200  # max matching lines returned by grep
 _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in grep
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 
+REVISION_LINE_READER_DESCRIPTION = (
+    "Read a text file with optional line offset and limit. Returns lines "
+    "numbered from 1. If the result is truncated, call again with its "
+    "next_read arguments to continue on the same revision, including within a long line."
+)
+
 
 class FilesPlugin(WairuPlugin):
     """Built-in plugin for precise filesystem navigation and editing.
@@ -317,11 +323,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=(
-            "Read a text file with optional line offset and limit. Returns lines "
-            "numbered from 1. If the result is truncated, call again with its "
-            "next_read arguments to continue on the same revision, including within a long line."
-        ),
+        description=REVISION_LINE_READER_DESCRIPTION + " Set max_chars to bound the returned characters.",
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -333,6 +335,7 @@ class FilesPlugin(WairuPlugin):
         limit: int = 500,
         column_offset: int = 0,
         expected_revision: str = "",
+        max_chars: int = 0,
     ) -> dict[str, Any]:
         """Read a range of lines from a text file.
 
@@ -342,21 +345,28 @@ class FilesPlugin(WairuPlugin):
             limit: Maximum number of lines to return (default 500).
             column_offset: Zero-based Unicode character position in the first line.
             expected_revision: File byte revision from a previous read of this range.
+            max_chars: Returned character cap including line prefixes. Zero uses the configured limit.
 
         Returns:
             Dict with ``path``, ``offset``, ``limit``, ``total_lines`` and
             ``lines`` (list of ``"N|content"`` strings).
         """
+        if type(max_chars) is not int or max_chars < 0:
+            return {"error": "max_chars must be a nonnegative integer."}
+        budget = min(max_chars, self.max_read_size) if max_chars else self.max_read_size
         stop = Event()
         try:
-            return await asyncio.to_thread(
-                self._read_line_page, path, offset, limit, column_offset, expected_revision, stop
+            page = await asyncio.to_thread(
+                self._read_line_page, path, offset, limit, column_offset, expected_revision, budget, stop,
             )
         finally:
             stop.set()
+        if max_chars and page.get("next_read"):
+            page["next_read"]["max_chars"] = max_chars
+        return page
 
     def _read_line_page(
-        self, path: str, offset: int, limit: int, column: int, expected: str, stop: Event
+        self, path: str, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event,
     ) -> dict[str, Any]:
         """Resolve the grant and open its target in the same worker that scans it."""
         try:
@@ -370,7 +380,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"Not a file: {path}"}
 
         try:
-            return read_line_page(resolved, offset, limit, column, expected, self.max_read_size, stop)
+            return read_line_page(resolved, offset, limit, column, expected, budget, stop)
         except OSError as exc:
             return {"error": f"Could not read file: {exc}"}
 

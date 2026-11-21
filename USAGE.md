@@ -711,10 +711,11 @@ and a one-character truncation check. A revision-bound read is the tool to use
 for an edit or a council citation. The council accepts committed regular UTF-8
 text files up to 8 MiB and applies a separate 64 KiB passage budget.
 
-A coding turn or steered reviewer interrupted before column continuations
-were introduced can resume with its original three-argument reader. Wairu
-checks the complete saved contract and uses that reader for the recovered
-request. A new turn can use the current schema.
+Set `max_chars` to request a smaller page. It counts the numbered prefixes
+and is clamped to your configured file-read limit. The tool carries the cap
+forward in `next_read`. Zero uses the configured limit. A coding turn or
+steered reviewer can still resume with either previous reader schema when
+it matches the complete saved contract.
 
 `read_file_lines` returns a SHA-256 revision of the whole file, even for a single
 page. Pass it as `expected_revision` on `patch_file`, `edit_file` or `write_file`.

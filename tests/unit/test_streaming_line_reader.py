@@ -91,6 +91,27 @@ async def test_revision_is_checked_before_column_or_budget_errors(reader, tmp_pa
     )
 
 
+async def test_per_call_character_cap_carries_through_a_revision_bound_continuation(reader, tmp_path):
+    path = tmp_path / "wide-line"
+    path.write_text("a😀e\u0301zxy\r\nsecond", encoding="utf-8")
+    name = str(path)
+    page = await reader.read_file_lines(name, max_chars=5)
+    assert page["lines"] == ["1|a😀e"]
+    assert page["next_read"] == {
+        "path": name, "offset": 1, "limit": 2, "column_offset": 3,
+        "expected_revision": page["revision"], "max_chars": 5,
+    }
+    next_page = await reader.read_file_lines(**page["next_read"])
+    assert next_page["lines"] == ["1|\u0301zx"]
+    assert next_page["next_read"]["max_chars"] == 5
+    assert (await reader.read_file_lines(name, max_chars=999))["lines"] == ["1|a😀e\u0301zx"]
+    assert (await reader.read_file_lines(name, max_chars=0)) == (await reader.read_file_lines(name))
+    assert (await reader.read_file_lines(name, max_chars=-1))["error"] == "max_chars must be a nonnegative integer."
+
+    path.write_text("replacement", encoding="utf-8")
+    assert "revision changed" in (await reader.read_file_lines(**next_page["next_read"]))["error"]
+
+
 @pytest.mark.parametrize("shape", ["one_line", "short_lines"])
 async def test_page_and_continuation_have_bounded_peak_memory(reader, tmp_path, shape):
     path = tmp_path / shape

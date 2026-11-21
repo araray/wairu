@@ -42,7 +42,7 @@ import json
 import logging
 import uuid
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 if TYPE_CHECKING:
@@ -312,11 +312,9 @@ def convert_tools_to_llmcore(
     return llmcore_tools
 
 
-def _catalog_before_column_reads(definitions: list[Any]) -> list[Any]:
-    """Reconstruct the previous built-in reader for an exact checkpoint comparison."""
-    from dataclasses import replace
-
-    from wairu.plugins.builtin.files import FilesPlugin
+def _catalog_before_character_cap(definitions: list[Any]) -> list[Any]:
+    """Reconstruct the revision-aware reader shipped without a per-call cap."""
+    from wairu.plugins.builtin.files import REVISION_LINE_READER_DESCRIPTION, FilesPlugin
 
     catalog = []
     for td in definitions:
@@ -324,6 +322,27 @@ def _catalog_before_column_reads(definitions: list[Any]) -> list[Any]:
             td.name == "read_file_lines"
             and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.read_file_lines
             and td.description == FilesPlugin.read_file_lines._tool_definition.description
+            and isinstance(td.parameters, dict)
+            and td.parameters.get("max_chars") == {"type": "integer", "default": 0}
+        ):
+            td = replace(
+                td, description=REVISION_LINE_READER_DESCRIPTION,
+                parameters={k: v for k, v in td.parameters.items() if k != "max_chars"},
+            )
+        catalog.append(td)
+    return catalog
+
+
+def _catalog_before_column_reads(definitions: list[Any]) -> list[Any]:
+    """Reconstruct the reader shipped before revision and column arguments."""
+    from wairu.plugins.builtin.files import REVISION_LINE_READER_DESCRIPTION, FilesPlugin
+
+    catalog = []
+    for td in _catalog_before_character_cap(definitions):
+        if (
+            td.name == "read_file_lines"
+            and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.read_file_lines
+            and td.description == REVISION_LINE_READER_DESCRIPTION
             and isinstance(td.parameters, dict)
             and td.parameters.get("column_offset") == {"type": "integer", "default": 0}
             and td.parameters.get("expected_revision") == {"type": "string", "default": ""}
@@ -341,6 +360,10 @@ def _catalog_before_column_reads(definitions: list[Any]) -> list[Any]:
             )
         catalog.append(td)
     return catalog
+
+
+def _historical_file_catalogs(definitions: list[Any]) -> tuple[list[Any], list[Any]]:
+    return _catalog_before_character_cap(definitions), _catalog_before_column_reads(definitions)
 
 
 def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
@@ -1409,9 +1432,11 @@ class ToolDispatcher:
             if saved != [tool.model_dump(mode="json") for tool in llmcore_tools or []]:
                 eligible = {td.name: td for td in advertised if td.name in current}
                 ordered = [eligible[name] for name in saved_names if name in eligible]
-                prior = convert_tools_to_llmcore(_catalog_before_column_reads(ordered))
-                if saved == [tool.model_dump(mode="json") for tool in prior]:
-                    llmcore_tools = prior or None
+                for definitions in _historical_file_catalogs(ordered):
+                    prior = convert_tools_to_llmcore(definitions)
+                    if saved == [tool.model_dump(mode="json") for tool in prior]:
+                        llmcore_tools = prior or None
+                        break
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
         if (
@@ -1455,25 +1480,26 @@ class ToolDispatcher:
                 if cached["runtime"] not in (runtime_digest, legacy_digest):
                     from wairu.plugins.registry import format_tool_for_prompt
 
-                    prior = _catalog_before_column_reads(advertised)
-                    for active, older in zip(advertised, prior, strict=True):
-                        if older is not active:
-                            system_prompt = system_prompt.replace(
-                                format_tool_for_prompt(active), format_tool_for_prompt(older)
-                            )
-                    runtime["system"] = system_prompt
-                    runtime["tools"] = _runtime_tool_contract(prior)
-                    prior_digest = contract_digest(runtime)
-                    old_feedback_digest = contract_digest(
-                        {k: v for k, v in runtime.items() if k != "retain_tool_requests"}
-                    )
-                    if cached["runtime"] not in (prior_digest, old_feedback_digest):
+                    for prior in _historical_file_catalogs(advertised):
+                        prior_prompt = system_prompt
+                        for active, older in zip(advertised, prior, strict=True):
+                            if older is not active:
+                                prior_prompt = prior_prompt.replace(
+                                    format_tool_for_prompt(active), format_tool_for_prompt(older)
+                                )
+                        prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
+                        prior_digest = contract_digest(prior_contract)
+                        prior_contract.pop("retain_tool_requests", None)
+                        if cached["runtime"] in (prior_digest, contract_digest(prior_contract)):
+                            system_prompt = prior_prompt
+                            runtime_digest = prior_digest
+                            if llmcore_tools:
+                                llmcore_tools = convert_tools_to_llmcore(prior)
+                            break
+                    else:
                         raise UnsettledTurn(
                             "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                         )
-                    runtime_digest = prior_digest
-                    if llmcore_tools:
-                        llmcore_tools = convert_tools_to_llmcore(prior)
                 if cached["calls"]:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
