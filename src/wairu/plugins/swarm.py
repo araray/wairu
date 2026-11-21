@@ -895,7 +895,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
-                        **({"wake_request": wake} if wake else {}),
+                        **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },

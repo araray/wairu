@@ -69,6 +69,8 @@ def create_peer_group(journal, workspace, parent):
 
 
 def read_peer_group(journal, workspace, parent, group):
+    from wairu.sessions.swarm_peer_wakes import group_wake_grants
+
     with journal.transaction() as db:
         db.execute("BEGIN")
         row = _group(db, workspace, parent, group)
@@ -77,7 +79,8 @@ def read_peer_group(journal, workspace, parent, group):
             (row["id"],),
         )
         return {**dict(row), "revoked": bool(row["revoked"]), "links": [dict(link) for link in links],
-                "sender_limit": SENDER_LIMIT, "pending_limit": PENDING_LIMIT}
+                "sender_limit": SENDER_LIMIT, "pending_limit": PENDING_LIMIT,
+                "wake_grants": group_wake_grants(db, row["id"])}
 
 
 def bind_peer_group(db, workspace, parent, group):

@@ -1,4 +1,4 @@
-"""Durable owner instructions and activation admission for settled reviewers."""
+"""Durable instructions and activation admission for settled reviewers."""
 
 from __future__ import annotations
 
@@ -90,15 +90,40 @@ def _receipt(row):
     }
 
 
-def request_wake(journal, workspace, parent, worker, target, generation, message_id, text):
-    from wairu.sessions.swarm_inbox import enable_inbox, validate_message_id, validate_message_text
+def validate_wake_address(worker, target, generation, text):
+    from wairu.sessions.swarm_inbox import validate_message_text
 
     member_ref(worker)
     member_ref(target)
-    validate_message_id(message_id)
     validate_message_text(text)
     if type(generation) is not int or generation < 1:
         raise ValueError("Wake generation must be a positive integer")
+
+
+def _observed_head(db, workspace, parent, worker, target, generation):
+    head = stable_worker_head(db, workspace, parent, worker)
+    if target != head:
+        raise JournalConflict(f"Stale wake address. Current target {head}")
+    observed = _settled(db, workspace, parent, worker)
+    if observed[2] != generation:
+        raise JournalConflict(f"Stale wake generation. Current generation {observed[2]}")
+    return observed
+
+
+def _queue(db, workspace, parent, worker, client_id, observed, text):
+    sequence = db.execute(
+        """INSERT INTO swarm_wakes (id,workspace,parent,worker,client_id,source,member,generation,seal,text)
+           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (uuid4().hex, workspace, parent, worker, client_id, *observed, text),
+    ).lastrowid
+    return db.execute("SELECT * FROM swarm_wakes WHERE sequence=?", (sequence,)).fetchone()
+
+
+def request_wake(journal, workspace, parent, worker, target, generation, message_id, text):
+    from wairu.sessions.swarm_inbox import enable_inbox, validate_message_id
+
+    validate_wake_address(worker, target, generation, text)
+    validate_message_id(message_id)
     with journal.transaction(write=True) as db:
         enable_inbox(db)
         _initialize(db)
@@ -113,18 +138,8 @@ def request_wake(journal, workspace, parent, worker, target, generation, message
                 raise JournalConflict("Message ID already used for a different wake")
             return _receipt(prior)
 
-        head = stable_worker_head(db, workspace, parent, worker)
-        if target != head:
-            raise JournalConflict(f"Stale wake address. Current target {head}")
-        source, member, current, seal = _settled(db, workspace, parent, worker)
-        if current != generation:
-            raise JournalConflict(f"Stale wake generation. Current generation {current}")
-        sequence = db.execute(
-            """INSERT INTO swarm_wakes (id,workspace,parent,worker,client_id,source,member,generation,seal,text)
-               VALUES(?,?,?,?,?,?,?,?,?,?)""",
-            (uuid4().hex, workspace, parent, worker, message_id, source, member, current, seal, text),
-        ).lastrowid
-        return _receipt(db.execute("SELECT * FROM swarm_wakes WHERE sequence=?", (sequence,)).fetchone())
+        observed = _observed_head(db, workspace, parent, worker, target, generation)
+        return _receipt(_queue(db, workspace, parent, worker, message_id, observed, text))
 
 
 def _find(db, workspace, parent, request):
@@ -140,10 +155,12 @@ def _find(db, workspace, parent, request):
 
 
 def read_wake(journal, workspace, parent, request):
+    from wairu.sessions.swarm_peer_wakes import actor_receipt
     from wairu.sessions.swarm_receipts import read_swarm
 
     with journal.transaction() as db:
-        receipt = _receipt(_find(db, workspace, parent, request))
+        record = _find(db, workspace, parent, request)
+        receipt = {**_receipt(record), **actor_receipt(db, record["sequence"])}
     if receipt["destination"]:
         roster = read_swarm(journal, workspace, receipt["destination"])
         delivery = next(
@@ -156,6 +173,8 @@ def read_wake(journal, workspace, parent, request):
 
 
 def list_wakes(journal, workspace, parent, *, pending=False):
+    from wairu.sessions.swarm_peer_wakes import actor_receipt
+
     try:
         with journal.transaction() as db:
             if not has_wakes(db):
@@ -166,7 +185,8 @@ def list_wakes(journal, workspace, parent, *, pending=False):
             else:
                 query = """SELECT * FROM swarm_wakes WHERE workspace=? AND parent=?
                            ORDER BY sequence DESC LIMIT 100"""
-            return [_receipt(row) for row in db.execute(query, (workspace, parent))]
+            return [{**_receipt(row), **actor_receipt(db, row["sequence"])}
+                    for row in db.execute(query, (workspace, parent))]
     except (FileNotFoundError, UninitializedJournal):
         return []
 
@@ -180,6 +200,11 @@ def block_wake(journal, workspace, parent, request, detail):
 
 
 def admit_wake(db, workspace, parent, destination, request, source, budget):
+    from wairu.sessions.swarm_peer_wakes import (
+        activation_cohort,
+        record_native_delivery,
+    )
+
     row = _find(db, workspace, parent, request)
     if row["destination"]:
         raise JournalConflict("This wake already has a continuation")
@@ -200,12 +225,14 @@ def admit_wake(db, workspace, parent, destination, request, source, budget):
            AND generation=? AND seal=? AND destination IS NULL ORDER BY sequence""",
         (workspace, parent, *observed),
     ).fetchall()
-    for message in pending:
+    for message, actor in activation_cohort(db, pending, row["sequence"], budget):
         inbox_id = "wake:" + contract_digest({"id": message["id"]})
         inbox = db.execute(
             "INSERT INTO swarm_messages(batch,member,origin,message_id,text) VALUES(?,1,1,?,?)",
             (destination, inbox_id, message["text"]),
         ).lastrowid
+        if actor is not None:
+            record_native_delivery(db, inbox, message, actor)
         db.execute(
             "UPDATE swarm_wakes SET destination=?,message=?,detail=NULL WHERE sequence=?",
             (destination, inbox, message["sequence"]),

@@ -431,8 +431,9 @@ class WorkerInbox:
         def pending():
             with self.journal.transaction() as db:
                 if initial:
+                    fields, join = _cross_peer_fields(db)
                     return db.execute(
-                        """SELECT m.* FROM swarm_wakes w JOIN swarm_messages m ON m.seq=w.message
+                        f"""SELECT m.*{fields} FROM swarm_wakes w JOIN swarm_messages m ON m.seq=w.message {join}
                            WHERE w.destination=? AND m.member=? AND NOT EXISTS(
                            SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq)
                            ORDER BY w.sequence""",
