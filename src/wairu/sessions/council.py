@@ -61,6 +61,39 @@ def parse_seats(specs: list[str]) -> list[Seat]:
     return seats
 
 
+def council_roster(llm, seats, facilitator, rounds, budget_id, output_limit):
+    """Preview exact configured routes and local card prices without submitting requests."""
+    from llmcore.routing.reservations import SpendError, SpendQuote
+
+    pinned = [seat.pin(llm, output_limit) for seat in seats]
+    moderator = facilitator.pin(llm, output_limit) if facilitator else None
+    rows = []
+    for seat, count, role in [(s, rounds, "voter") for s in pinned] + (
+        [(moderator, rounds - 1, "facilitator")] if moderator else []
+    ):
+        get_card = getattr(llm, "get_model_card", None)
+        card = get_card(seat.adapter, seat.model) if get_card else None
+        if card and card.model_type not in {"chat", "completion", "code", "multimodal"}:
+            raise ValueError(f"{seat.target} has a {card.model_type} card and cannot vote in a text council")
+        try:
+            quote = SpendQuote.from_card(seat.adapter, seat.model, card, output_limit or 1200)
+        except SpendError:
+            quote = None
+        rows.append({**asdict(seat), "role": role, "calls": count,
+                     "attempt_ceiling_nusd": quote.ceiling_nusd if quote else None,
+                     "tariff_sha256": quote.price_revision if quote else None})
+    projection = {
+        "schema": "wairu.council.roster.v1", "seats": rows, "rounds": rounds,
+        "budget_id": budget_id, "output_token_limit": output_limit or 1200,
+        "max_model_calls": sum(row["calls"] for row in rows),
+        "one_attempt_total_nusd": (
+            sum(row["calls"] * row["attempt_ceiling_nusd"] for row in rows)
+            if all(row["attempt_ceiling_nusd"] is not None for row in rows) else None
+        ),
+    }
+    return pinned, moderator, {**projection, "sha256": contract_digest(projection)}
+
+
 def _read_object(text: str) -> dict:
     def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result = dict(pairs)
@@ -247,6 +280,7 @@ async def deliberate(
     retry_unknown_at: int | None = None,
     source_packet: dict | None = None,
     source_refresh: dict | None = None,
+    expected_roster: str | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or rounds < 2):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -291,7 +325,13 @@ async def deliberate(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
             require_guarded_chat(llm)
-        if preset or review_between_rounds:
+        if expected_roster is not None:
+            seats, facilitator, preview = council_roster(
+                llm, seats, facilitator, rounds, budget_id, output_limit
+            )
+            if preview["sha256"] != expected_roster:
+                raise ValueError("Council routes or prices changed. Preview the roster again.")
+        elif preset or review_between_rounds:
             pinned = [
                 seat.pin(llm, output_limit) if seat.name in review_seats else seat for seat in seats
             ]
@@ -429,6 +469,7 @@ async def deliberate(
                     else {}
                 ),
                 **({"preset": preset} if preset else {}),
+                **({"roster_preview": preview} if expected_roster is not None else {}),
                 **({"source_packet": source_packet} if source_packet else {}),
                 **(
                     {

@@ -127,6 +127,20 @@ def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None
         raise typer.BadParameter(str(exc)) from exc
 
 
+async def preview_roster(llm, seats, moderator, rounds, budget):
+    from wairu.sessions.council import council_roster
+    from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+
+    limit = available = None
+    if budget:
+        require_guarded_chat(llm)
+        ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+        balance = await asyncio.to_thread(ledger.status, budget)
+        limit, available = min(1200, balance["output_token_limit"]), balance["available"]
+    _, _, preview = council_roster(llm, seats, moderator, rounds, budget, limit)
+    return {**preview, "available_nusd": available}
+
+
 async def consult_options(
     *,
     question_file: Path | str | None,
@@ -150,6 +164,8 @@ async def consult_options(
     cite: list[str] | None = None,
     cite_read: list[str] | None = None,
     source_ref: str | None = None,
+    preview_only: bool = False,
+    expected_roster: str | None = None,
 ) -> dict:
 
     if (question_file is None) == (question is None):
@@ -178,6 +194,18 @@ async def consult_options(
             moderator = Seat.from_spec("facilitator=" + facilitator)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
+    if preview_only:
+        from wairu.cli.commands.print_cmd import _create_llmcore
+
+        if session is not None:
+            result = await preview_roster(session._llmcore, seats, moderator, rounds, budget)
+        else:
+            client = await _create_llmcore(config, seats[0].provider, seats[0].model)
+            try:
+                result = await preview_roster(client, seats, moderator, rounds, budget)
+            finally:
+                await client.close()
+        return {"roster_preview": result, "question": brief, "options": options}
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     if source_ref is not None and not (cite or cite_read):
         raise ValueError("--source-ref requires --cite or --cite-read")
@@ -213,6 +241,7 @@ async def consult_options(
             budget_id=budget,
             facilitator=moderator,
             preset=selected.snapshot() if selected else None,
+            expected_roster=expected_roster,
             review_between_rounds=review_between_rounds,
         )
 
@@ -267,6 +296,8 @@ async def _drive(session, config, grimoire, seats, writer, trace_file, **round_o
 
 
 def council_exit_code(report: dict) -> int:
+    if "roster_preview" in report and "status" not in report:
+        return 0
     return (
         0
         if report["status"] in {"awaiting_owner", "running"}
@@ -585,6 +616,8 @@ def run(
     preset: str | None = typer.Option(
         None, "--preset", help="Configured roster NAME or NAME@SHA256."
     ),
+    preview_only: bool = typer.Option(False, "--preview-roster", help="Show exact seats and local card prices before voting."),
+    expected_roster: str | None = typer.Option(None, "--expect-roster", help="Require the inspected route and tariff digest."),
     seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
     seat_seconds: int = typer.Option(
@@ -869,4 +902,4 @@ async def council_command(session: REPLSession, args: str) -> str:
                 lines.append(f"  --preset {row['name']}@{row['sha256']}")
             return "\n".join(lines) or "No council presets configured."
         report = await consult_options(session=session, council_config=section, **context.params)
-        return format_memo(report)
+        return json.dumps(report, ensure_ascii=False, indent=2) if context.params.get("preview_only") else format_memo(report)

@@ -2213,3 +2213,35 @@ async def test_operator_stops_blocked_reader_while_native_sibling_finishes(pinne
         await client.close()
     assert await asyncio.to_thread(closed.wait, 5)
     assert sizes == [line_reader._BLOCK_BYTES]
+
+
+def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatch(pinned_routes, monkeypatch):
+    from llmcore.api import LLMCore
+
+    config, calls = pinned_routes
+    budget = create("0.0002")
+    args = ["--config", str(config), "council", "run", "--question", "Ship?",
+            "--option", "A", "--option", "B", "--seat", f"reviewer={KIMI}",
+            "--seat", f"verifier={DEEP}", "--max-rounds", "2", "--facilitator", DEEP,
+            "--budget", budget, "--record"]
+    preview = cli([*args, "--preview-roster"])["roster_preview"]
+    assert [row["instance"] for row in preview["seats"]] == ["kimi", "deepseek", "deepseek"]
+    assert [row["calls"] for row in preview["seats"]] == [2, 2, 1]
+    assert preview["max_model_calls"] == 5 and preview["one_attempt_total_nusd"] == 5 * 8217
+    assert cli(["council", "list"]) == [] and not calls
+    old_card = LLMCore.get_model_card
+
+    def changed_card(self, provider, model):
+        card = old_card(self, provider, model)
+        card.pricing.per_million_tokens.output *= 2
+        return card
+
+    monkeypatch.setattr(LLMCore, "get_model_card", changed_card)
+    denied = CliRunner().invoke(app, [*args, "--expect-roster", preview["sha256"]])
+    assert denied.exit_code != 0 and "Preview the roster again" in denied.output
+    assert cli(["council", "list"]) == [] and not calls
+    monkeypatch.setattr(LLMCore, "get_model_card", old_card)
+    report = cli([*args, "--expect-roster", preview["sha256"]])
+    assert len(calls) == 5
+    record = cli(["council", "show", report["council_id"]])
+    assert record["status"] == "completed" or record["recommendation"] == "A"
