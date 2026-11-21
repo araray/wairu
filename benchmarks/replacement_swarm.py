@@ -59,7 +59,7 @@ def foreground_workers(arm, reply):
 
 
 class SwarmScript:
-    def __init__(self, arm, timeout, followup):
+    def __init__(self, arm, timeout, cut):
         self.arm = arm
         self.timeout = timeout
         self.lock = threading.Lock()
@@ -70,7 +70,9 @@ class SwarmScript:
         self.parent = []
         self.aggregate = None
         self.all_workers = threading.Event()
-        self.followup = followup
+        self.followup = cut != "fresh"
+        self.cold = cut == "cold-resume-one"
+        self.restart = None
         self.followup_steps = []
         self.beta_read = None
         self.beta_read_exact = None
@@ -212,6 +214,15 @@ class SwarmScript:
         self.followup_steps.append("reported")
         return FOLLOWUP_FINAL + "\n" + FOLLOWUP_FINDING
 
+    def restart_mark(self, session):
+        self.restart = {"session": session, "main_requests_at_kill": len(self.requests) - self.title_requests}
+
+    def reopened(self):
+        requests = len(self.requests) - self.title_requests
+        if requests != self.restart["main_requests_at_kill"]:
+            raise ValueError("Reopening the parent triggered a model request before new operator input")
+        self.restart["main_requests_at_reopen"] = requests
+
 
 def wairu_status(command, env, root, workspace, timeout, *args):
     code, timed_out, out, _ = fixture.invoke(command, [
@@ -225,11 +236,16 @@ def wairu_status(command, env, root, workspace, timeout, *args):
 def run_wairu(command, env, root, workspace, script, timeout):
     flags = ["--config", str(root / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
              "--model", fixture.MODEL, "--tui-backend", "avui", "--session", "owner"]
-    with Peer([command, *flags], {**env, "TERM": "xterm-256color"}, workspace,
-              timeout, root / "terminal.log") as peer:
+    def open_wairu(stack, log):
+        peer = stack.enter_context(Peer([command, *flags], {**env, "TERM": "xterm-256color"}, workspace,
+                                        timeout, root / log))
         peer.terminal(b"Enter sends")
         peer.send(b"/swarm on\r")
         peer.terminal(b"Local swarm on.")
+        return peer
+
+    with contextlib.ExitStack() as stack:
+        peer = open_wairu(stack, "terminal.log")
         peer.send(PROMPT.encode() + b"\r")
         peer.terminal(b"/allow 1")
         with script.lock:
@@ -239,13 +255,20 @@ def run_wairu(command, env, root, workspace, script, timeout):
         peer.terminal(FINAL.encode())
         for path, token in ITEMS.items():
             peer.terminal(finding(path, token).encode())
+        if script.cold:
+            peer.kill()
+            script.restart_mark("owner")
+            peer = open_wairu(stack, "reopened.terminal.log")
+            script.reopened()
         if script.followup:
+            position = b"1" if script.cold else b"2"
+            approve = b"/allow " + position
             peer.send(FOLLOWUP.encode() + b"\r")
-            peer.terminal(b"/allow 2")
+            peer.terminal(approve)
             with script.lock:
                 if "confirmed" in script.followup_steps:
                     raise ValueError("Wairu continued the worker before the operator approved the request")
-            peer.send(b"/allow 2\r")
+            peer.send(approve + b"\r")
             peer.terminal(FOLLOWUP_FINAL.encode())
             peer.terminal(FOLLOWUP_FINDING.encode())
     batches = wairu_status(command, env, root, workspace, timeout, "list")
@@ -266,15 +289,17 @@ def run_wairu(command, env, root, workspace, script, timeout):
     if script.followup:
         resumed = wairu_status(command, env, root, workspace, timeout, "status", batches[0]["id"])
         [member] = resumed["members"]
-        if (member["item"] != BETA or member["agent_id"] != evidence[BETA] or member["state"] != "completed"
+        if (resumed["session_id"] != roster["session_id"] or member["item"] != BETA
+            or member["agent_id"] != evidence[BETA] or member["state"] != "completed"
             or member["result"]["summary"] != FOLLOWUP_FINDING or member["result"]["tools_used"]):
             raise ValueError("Wairu's continued roster does not identify the original beta worker")
         (root / "wairu-followup-roster.json").write_text(json.dumps(resumed, indent=2) + "\n")
     return {"batch": batch["id"], "worker_ids": evidence}
 
 
-def run_kimi(command, env, root, workspace, script, timeout):
-    with (root / "kap.stderr").open("wb") as error, subprocess.Popen(
+@contextlib.contextmanager
+def open_kap(command, env, workspace, timeout, stderr):
+    with stderr.open("wb") as error, subprocess.Popen(
         [command, "web", "--no-open", "--json"], env={**env, "KIMI_CODE_DEV_SERVER": "1"},
         cwd=workspace, start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=error,
@@ -304,50 +329,71 @@ def run_kimi(command, env, root, workspace, script, timeout):
                     raise ValueError(f"KAP failed for {path}: {envelope.get('error')}")
                 return envelope["data"]
 
-            session = request("/sessions", {"cwd": str(workspace)})["id"]
-            path = f"/sessions/{session}"
-            def prompt(text):
-                request(path + "/prompts", {
-                    "content": [{"type": "text", "text": text}], "model": "fixture",
-                    "swarm_mode": True, "permission_mode": "manual",
-                })
-                status = request(path + ":wait", {"timeout_ms": max(1, int(min(25, timeout - 1) * 1000))})
-                if (status["timed_out"] or status["pending_interactions"]
-                    or status["session"].get("last_turn_outcome") != "completed"):
-                    raise ValueError("KAP session did not settle the swarm turn")
-                return status
-
-            settled = prompt(PROMPT)
-            if script.followup:
-                settled = prompt(FOLLOWUP)
-            turns = request(path + "/agents/main/turns")
-            (root / "kap-turns.json").write_text(json.dumps(turns, indent=2) + "\n")
-            if FINAL not in json.dumps(turns) or (script.followup and FOLLOWUP_FINAL not in json.dumps(turns)):
-                raise ValueError("KAP session did not publish the final review")
-            for item, ident in script.aggregate["worker_ids"].items():
-                worker_turns = request(path + f"/agents/{ident}/turns")
-                history = json.dumps(worker_turns)
-                if finding(item, ITEMS[item]) not in history:
-                    raise ValueError("KAP could not retrieve the assigned worker's finding")
-                if script.followup and (FOLLOWUP_FINDING in history) != (item == BETA):
-                    raise ValueError("KAP continuation did not belong to the correct existing worker")
-                (root / f"kap-{ident}-turns.json").write_text(json.dumps(worker_turns, indent=2) + "\n")
-            return {"session": session, "last_turn_outcome": settled["session"]["last_turn_outcome"]}
+            yield host, request
         finally:
             if host.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(host.pid, signal.SIGKILL)
 
 
+def run_kimi(command, env, root, workspace, script, timeout):
+    with contextlib.ExitStack() as stack:
+        host, request = stack.enter_context(open_kap(command, env, workspace, timeout, root / "kap.stderr"))
+        session = request("/sessions", {"cwd": str(workspace)})["id"]
+        path = f"/sessions/{session}"
+
+        def prompt(text):
+            request(path + "/prompts", {
+                "content": [{"type": "text", "text": text}], "model": "fixture",
+                "swarm_mode": True, "permission_mode": "manual",
+            })
+            status = request(path + ":wait", {"timeout_ms": max(1, int(min(25, timeout - 1) * 1000))})
+            if (status["timed_out"] or status["pending_interactions"]
+                or status["session"].get("last_turn_outcome") != "completed"):
+                raise ValueError("KAP session did not settle the swarm turn")
+            return status
+
+        settled = prompt(PROMPT)
+        if script.cold:
+            os.killpg(host.pid, signal.SIGKILL)
+            if host.wait(timeout=5) != -signal.SIGKILL:
+                raise ValueError("Kimi KAP did not die at the settled review boundary")
+            script.restart_mark(session)
+            _, request = stack.enter_context(open_kap(command, env, workspace, timeout, root / "reopened.kap.stderr"))
+            if request(path)["id"] != session:
+                raise ValueError("KAP reopened a different session")
+            script.reopened()
+        if script.followup:
+            settled = prompt(FOLLOWUP)
+        turns = request(path + "/agents/main/turns")
+        (root / "kap-turns.json").write_text(json.dumps(turns, indent=2) + "\n")
+        if FINAL not in json.dumps(turns) or (script.followup and FOLLOWUP_FINAL not in json.dumps(turns)):
+            raise ValueError("KAP session did not publish the final review")
+        for item, ident in script.aggregate["worker_ids"].items():
+            worker_turns = request(path + f"/agents/{ident}/turns")
+            history = json.dumps(worker_turns)
+            if finding(item, ITEMS[item]) not in history:
+                raise ValueError("KAP could not retrieve the assigned worker's finding")
+            if script.followup and (FOLLOWUP_FINDING in history) != (item == BETA):
+                raise ValueError("KAP continuation did not belong to the correct existing worker")
+            (root / f"kap-{ident}-turns.json").write_text(json.dumps(worker_turns, indent=2) + "\n")
+        return {"session": session, "last_turn_outcome": settled["session"]["last_turn_outcome"]}
+
+
 def run_sdk(command, env, root, workspace, script, timeout):
     session = str(uuid4())
     command = [command, "--profile", "sdk", "--patch", str(root / "dsh.patch.yml")]
-    with Peer(command, {**env, "DSH_PERMISSION_MODE": "read-only"}, workspace, timeout,
-              root / "sdk.jsonl", rpc=True) as peer:
+    def open_sdk(stack, log):
+        peer = stack.enter_context(Peer(command, {**env, "DSH_PERMISSION_MODE": "read-only"}, workspace, timeout,
+                                        root / log, rpc=True))
         peer.json_send(id=1, method="initialize", params={
             "cwd": str(workspace), "provider": "deepseek-official", "model": fixture.MODEL,
         })
         peer.json_until(lambda msg: msg.get("id") == 1, "SDK initialization")
+        return peer
+
+    with contextlib.ExitStack() as stack:
+        peer = open_sdk(stack, "sdk.jsonl")
 
         def prompt(text, request_id):
             peer.json_send(id=request_id, method="session/prompt", params={
@@ -377,8 +423,17 @@ def run_sdk(command, env, root, workspace, script, timeout):
             if result["status"] != "ok" or path in workers:
                 raise ValueError("A DeepSeek worker did not settle a unique justified finding")
             workers[path] = ident
+        if script.cold:
+            peer.kill()
+            script.restart_mark(session)
+            peer = open_sdk(stack, "reopened.sdk.jsonl")
+            peer.json_send(id=2, method="session/resume", params={"sessionId": session})
+            peer.json_until(lambda msg: msg.get("id") == 2, "restored SDK session")
+            peer.json_send(id=3, method="session/wait", params={"sessionId": session})
+            peer.json_until(lambda msg: msg.get("id") == 3, "restored SDK session idle")
+            script.reopened()
         if script.followup:
-            subsequent = prompt(FOLLOWUP, 4)[len(events):]
+            subsequent = prompt(FOLLOWUP, 4)[0 if script.cold else len(events):]
             [restored] = [msg["params"] for msg in subsequent if msg.get("method") == "subagent.finished"
                           and msg["params"]["parentSessionId"] == session]
             if (restored["childSessionId"] != workers[BETA] or restored["status"] != "ok"
@@ -400,7 +455,7 @@ def run_arm(arm, command, build, root, timeout, *, cut):
                 "-c", "commit.gpgSign=false", "commit", "-qm", "Add the review inputs")
     before = fixture.snapshot(workspace)
     git_before = fixture.git_state(workspace)
-    script = SwarmScript(arm, timeout, followup=cut == "resume-one")
+    script = SwarmScript(arm, timeout, cut)
     evidence = None
     error = None
     with fixture.serve(script) as base:
@@ -412,7 +467,7 @@ def run_arm(arm, command, build, root, timeout, *, cut):
                 evidence = run_kimi(command, env, root, workspace, script, timeout)
             else:
                 evidence = run_wairu(command, env, root, workspace, script, timeout)
-        except (KeyError, OSError, ValueError) as exc:
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
             error = str(exc)
     (root / "requests.json").write_text(json.dumps(script.requests, indent=2) + "\n")
     checked = {
@@ -424,14 +479,17 @@ def run_arm(arm, command, build, root, timeout, *, cut):
     }
     if script.followup:
         checked["same_worker_continuation"] = script.followup_steps[-1:] == ["reported"] and error is None
+    if script.cold:
+        checked["reopened_original_parent"] = script.restart is not None and "main_requests_at_reopen" in script.restart
     return {
         "scenario": "Q06", "arm": arm, "build": build, "pass": all(checked.values()), "checked": checked,
         "verified_steps": script.parent, "total_requests": len(script.requests), "title_requests": script.title_requests,
         "worker_steps": script.workers, "aggregate": script.aggregate, "evidence": evidence,
-        "followup_steps": script.followup_steps, "resumed_read_exact": script.beta_read_exact,
+        "followup_steps": script.followup_steps, "resumed_read_exact": script.beta_read_exact, "restart": script.restart,
         "client_error": error, "script_errors": script.failures,
     }
 
 
 if __name__ == "__main__":
-    raise SystemExit(fixture.run_suite(run_arm, __doc__, cuts=("fresh", "resume-one"), cut_help="Review workload"))
+    raise SystemExit(fixture.run_suite(run_arm, __doc__, cuts=("fresh", "resume-one", "cold-resume-one"),
+                                       cut_help="Review workload"))
