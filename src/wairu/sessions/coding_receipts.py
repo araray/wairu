@@ -18,6 +18,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import mutation_target_path
+from wairu.sessions.tool_artifacts import artifact_directory, read_artifact
 
 CODING_RECEIPT_VERSION = 2
 INTERACTIVE_RECEIPT_VERSION = 3
@@ -372,6 +373,24 @@ class CodingReceipts(JournalWriter):
         generation = self.rejections.get(step, 0)
         return f"{step}/{generation}" if generation else str(step)
 
+    @property
+    def output_directory(self) -> Path:
+        return artifact_directory(self.journal.path, self.id)
+
+    def output_records(self) -> Iterator[dict[str, Any]]:
+        for event in self.results.values():
+            result = event["result"]
+            if not event["executed"] or result["tool_name"] != "run_command" or not result["success"]:
+                continue
+            for name, record in result.get("output_artifacts", {}).items():
+                yield {**record, "stream": name, "step": event.get("step"), "call_id": result["call_id"]}
+
+    def read_output(self, artifact_id: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
+        for record in self.output_records():
+            if record.get("artifact_id") == artifact_id:
+                return public_output_record(record), read_artifact(self.output_directory, record, offset, limit)
+        raise ValueError("Tool output is not linked to a settled result in this turn")
+
     def status(self) -> dict[str, Any]:
         calls = []
         for step in self.steps.values():
@@ -386,6 +405,7 @@ class CodingReceipts(JournalWriter):
                 if self.step_scoped:
                     item["step"] = step["step"]
                 calls.append(item)
+        outputs = [public_output_record(record) for record in self.output_records()]
         return {
             "turn_id": self.id,
             "through_seq": self.tail,
@@ -395,6 +415,7 @@ class CodingReceipts(JournalWriter):
             "session_hook": self.session_hook,
             "last_recovery_block": self.blocked,
             **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
+            **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **({
                 "parent_session": self.opened["parent_session"],
@@ -406,6 +427,11 @@ class CodingReceipts(JournalWriter):
                 ] if not self.archive_request else [],
             } if self.interactive else {}),
         }
+
+
+def public_output_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Expose locations and byte counts in status without command output text."""
+    return {k: v for k, v in record.items() if k not in {"head", "tail"}}
 
 
 def decide_interactive_approval(journal, workspace, turn_id, parent, request_id, cursor, approved):

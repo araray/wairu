@@ -166,6 +166,20 @@ under `last_context_preflight`. Resume with the original settings once the
 route can hold the input. Wairu reuses the recorded tool results.
 Protected feedback calls are buffered so llmcore can use the configured pool.
 
+When the built-in shell's display cap clips a stream in a recorded turn,
+`wairu turn show TURN_ID` lists it under `tool_output`. From the same workspace,
+read the original bytes using the listed artifact ID.
+
+```bash
+wairu turn output TURN_ID ARTIFACT_ID --offset 0 --limit 4096
+```
+
+The JSON page contains a half-open byte range and its `base64` data. Wairu
+verifies the stored stream against the settled receipt on each read. The
+capture caps are 64 MiB per stream and 128 MiB per turn. The receipt reports
+the number of observed and retained bytes and any storage or quota gap.
+Artifact reads expire after 24 hours.
+
 In a new recording, `turn show` includes a zero-based `step` beside each
 provider call `id`. For example, a read at step 0 and an edit at step 1 may
 both be named `call_0` by the provider. Each has its own result, and the edit

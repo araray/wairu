@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import shlex
 import sys
+from base64 import b64decode
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -222,6 +223,60 @@ def interrupted(workspace, name, *, legacy_feedback=False):
     turn.load()
     assert turn.closed is None
     return turn
+
+
+def test_shell_spill_read_is_scoped_to_the_settled_turn(workspace, monkeypatch):
+    from wairu.cli.main import app
+
+    script = workspace / "verify.py"
+    script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
+    code, completed, _ = run_host(workspace, ["--record-turn", "-p", PROMPT])
+    assert code == 0 and completed["response"] == "Verified the edit."
+    turn_id = completed["turn_id"]
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    runner = CliRunner()
+    listed = runner.invoke(app, ["turn", "show", turn_id])
+    assert listed.exit_code == 0, listed.output
+    (record,) = json.loads(listed.stdout)["tool_output"]
+    assert record["observed_bytes"] == record["retained_bytes"] == 60018
+    assert not {"head", "tail"} & record.keys()
+    args = ["turn", "output", turn_id, record["artifact_id"], "--offset", "60013"]
+    page = runner.invoke(app, args)
+    assert page.exit_code == 0, page.output
+    assert b64decode(json.loads(page.stdout)["base64"]) == b"tail\n"
+
+    elsewhere = workspace / "another"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    outside = runner.invoke(app, args)
+    assert outside.exit_code != 0 and "Unknown stream" in outside.output
+    monkeypatch.chdir(workspace)
+
+    # A file at the right path with the wrong bytes must fail even for a range
+    # that did not contain the edit.
+    from wairu.sessions.journal import default_journal
+
+    turn = CodingReceipts(default_journal(), str(workspace), turn_id)
+    turn.load()
+    path = turn.output_directory / f"{record['artifact_id']}.bin"
+    with path.open("r+b") as data:
+        data.write(b"F")
+    modified = runner.invoke(app, args)
+    assert modified.exit_code != 0 and "bytes differ" in modified.output
+
+
+def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
+    script = workspace / "verify.py"
+    script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
+    turn = interrupted(workspace, "run_command")
+    (published,) = turn.output_directory.glob("*.bin")
+    assert list(turn.output_records()) == []
+    with pytest.raises(ValueError, match="not linked"):
+        turn.read_output(published.stem, 0, 20)
+    code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code and outcome["state"] == "outcome_unknown"
+    assert (workspace / "checks").read_text() == "file checked\n"
 
 
 def test_resume_context_refusal_reuses_completed_patch_without_another_provider_send(workspace):

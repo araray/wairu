@@ -3,12 +3,14 @@
 import asyncio
 import json
 import sqlite3
+from base64 import b64encode
 from pathlib import Path
 
 import typer
 
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.tool_artifacts import RANGE_LIMIT
 
 app = typer.Typer(help="Inspect, approve and archive recorded coding turns.")
 
@@ -38,6 +40,23 @@ def show_turn(turn_id: str, events: bool = False) -> None:
             typer.echo(json.dumps(turn.status(), ensure_ascii=False))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("output")
+def tool_output(
+    turn_id: str,
+    artifact_id: str,
+    offset: int = typer.Option(0, min=0, help="Zero-based byte offset."),
+    limit: int = typer.Option(4096, min=1, max=RANGE_LIMIT, help="Maximum bytes in this page."),
+) -> None:
+    """Read a verified byte range from a settled tool result in this workspace."""
+    try:
+        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
+        turn.load()
+        record, data = turn.read_output(artifact_id, offset, limit)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps({**record, "start": offset, "end": offset + len(data), "base64": b64encode(data).decode()}))
 
 
 @app.command("decide")

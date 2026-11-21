@@ -19,8 +19,9 @@ import codecs
 import logging
 import os
 import signal
+from contextvars import ContextVar
 from threading import Event
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.text_edits import write_revision
@@ -32,6 +33,15 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TIMEOUT: int = 30  # seconds
 _DEFAULT_MAX_OUTPUT: int = 50_000  # characters
 _DEFAULT_MAX_READ: int = 1_000_000  # characters
+
+
+class ShellOutputSink(Protocol):
+    def append(self, descriptor: int, data: bytes) -> None: ...
+
+    def publish(self, truncated: tuple[bool, bool]) -> dict: ...
+
+
+shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
 
 
 class _OutputPrefix:
@@ -66,10 +76,25 @@ class _CommandCapture(asyncio.SubprocessProtocol):
     def __init__(self, limit: int) -> None:
         self.stdout = _OutputPrefix(limit)
         self.stderr = _OutputPrefix(limit)
+        self.sink = shell_output_sink.get()
         self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
     def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if self.sink is not None:
+            self.sink.append(fd, data)
         (self.stdout if fd == 1 else self.stderr).append(data)
+
+    def result(self, returncode: int, *, timeout_diagnostic: str = "") -> dict[str, Any]:
+        stdout, stderr = self.stdout.finish(), self.stderr.finish()
+        result = {
+            "returncode": returncode,
+            "stdout": stdout,
+            "stderr": "\n".join(filter(None, (stderr, timeout_diagnostic))),
+            "timed_out": bool(timeout_diagnostic),
+        }
+        if self.sink is not None and (self.stdout.truncated or self.stderr.truncated):
+            result["output_artifacts"] = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
+        return result
 
     def connection_lost(self, exc: Exception | None) -> None:
         if exc is None:
@@ -186,25 +211,14 @@ class ShellPlugin(WairuPlugin):
                 await asyncio.wait_for(asyncio.shield(capture.closed), effective_timeout)
             except TimeoutError:
                 await _terminate_command(transport, capture)
-                diagnostic = f"Command timed out after {effective_timeout}s"
-                return {
-                    "returncode": -1,
-                    "stdout": capture.stdout.finish(),
-                    "stderr": "\n".join(filter(None, (capture.stderr.finish(), diagnostic))),
-                    "timed_out": True,
-                }
+                return capture.result(-1, timeout_diagnostic=f"Command timed out after {effective_timeout}s")
             except asyncio.CancelledError:
                 await _terminate_command(transport, capture)
                 raise
             finally:
                 transport.close()
 
-            return {
-                "returncode": transport.get_returncode(),
-                "stdout": capture.stdout.finish(),
-                "stderr": capture.stderr.finish(),
-                "timed_out": False,
-            }
+            return capture.result(transport.get_returncode())
 
         except Exception as e:
             logger.error("run_command failed: %s", e)

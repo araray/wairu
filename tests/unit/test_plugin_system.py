@@ -773,6 +773,56 @@ class TestShellPlugin:
         assert result["stdout"] == "éééé\n... (truncated at 4 chars)"
         assert result["stderr"] == "1234\n... (truncated at 4 chars)"
 
+    async def test_spill_retains_64_mib_before_the_display_cap(self, shell, tmp_path):
+        from wairu.plugins.builtin.shell import shell_output_sink
+        from wairu.sessions.tool_artifacts import STREAM_LIMIT, ShellOutputSpill, read_artifact
+
+        shell.max_output = 32
+        script = (
+            "import sys; out = sys.stdout.buffer; "
+            "n = 1024 * 1024; block = b'x' * n; "
+            "out.write(b'head'); [out.write(block) for _ in range(63)]; "
+            "out.write(block[:-9]); out.write(b'\\xfftail'); out.flush(); "
+            "sys.stderr.write('early error\\n' + 'z' * 120 + '\\nlate error'); sys.exit(3)"
+        )
+        directory = tmp_path / "tool-output" / "turn"
+        with ShellOutputSpill(directory) as spill:
+            token = shell_output_sink.set(spill)
+            try:
+                result = await shell.run_command(shlex.join([sys.executable, "-c", script]))
+            finally:
+                shell_output_sink.reset(token)
+
+        assert result["returncode"] == 3 and len(result["stdout"]) < 80
+        stdout, stderr = (result["output_artifacts"][name] for name in ("stdout", "stderr"))
+        assert stdout["observed_bytes"] == stdout["retained_bytes"] == STREAM_LIMIT
+        assert stdout["head"].startswith("head") and stdout["tail"].endswith("�tail")
+        assert read_artifact(directory, stdout, STREAM_LIMIT - 5, 16) == b"\xfftail"
+        assert read_artifact(directory, stderr, 0, 16).startswith(b"early error\n")
+        assert not list(directory.glob("*.part"))
+
+    def test_spill_reports_quota_gap_and_expires_reads(self, tmp_path, monkeypatch):
+        from wairu.sessions import tool_artifacts as artifacts
+
+        monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+        directory = tmp_path / "tool-output" / "turn"
+        with artifacts.ShellOutputSpill(directory) as spill:
+            spill.append(1, b"abcdefghijk")
+            spill.append(2, b"error")
+            records = spill.publish((True, True))
+        assert records["stdout"]["gap"] == "quota"
+        assert records["stdout"]["retained_bytes"] == 8
+        assert records["stdout"]["observed_bytes"] == 11
+        assert records["stderr"]["gap"] == "quota" and "artifact_id" not in records["stderr"]
+        assert artifacts.read_artifact(directory, records["stdout"], 4, 16) == b"efgh"
+        with pytest.raises(ValueError, match="outside the retained stream"):
+            artifacts.read_artifact(directory, records["stdout"], 8, 16)
+        monkeypatch.setattr(artifacts.time, "time", lambda: records["stdout"]["expires_at"])
+        with pytest.raises(ValueError, match="expired"):
+            artifacts.read_artifact(directory, records["stdout"], 0, 16)
+        with artifacts.ShellOutputSpill(directory):
+            assert not list(directory.glob("*.bin"))
+
     @pytest.mark.asyncio
     async def test_run_command_blocked(self, shell):
         result = await shell.run_command(command="rm -rf /")

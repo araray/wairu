@@ -82,6 +82,7 @@ from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
+from wairu.sessions.tool_artifacts import ShellOutputSpill
 from wairu.sessions.usage import UsageTally
 
 try:
@@ -1921,7 +1922,9 @@ class ToolDispatcher:
                 await self._record_undo_snapshot(tool_def, execution_arguments, expected_post)
                 if tool_source is None else None
             )
-            if tool_source is None:
+            if tool_source is None and receipts and call["name"] == "run_command":
+                exec_result = await self._execute_recorded_shell(tool_def, execution_arguments, receipts, tool_retry)
+            elif tool_source is None:
                 exec_result = await execute_tool(
                     tool_def,
                     execution_arguments,
@@ -1970,6 +1973,26 @@ class ToolDispatcher:
             )
             tools_executed.append(round_results[-1])
         return round_results
+
+    async def _execute_recorded_shell(
+        self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,
+    ) -> dict[str, Any]:
+        from wairu.plugins.builtin.shell import ShellPlugin, shell_output_sink
+
+        handler = tool.handler
+        if type(getattr(handler, "__self__", None)) is not ShellPlugin or (
+            getattr(handler, "__func__", None) is not ShellPlugin.run_command
+        ):
+            return await execute_tool(tool, arguments, retry_policy=retry_policy)
+        with ShellOutputSpill(receipts.output_directory) as spill:
+            token = shell_output_sink.set(spill)
+            try:
+                result = await execute_tool(tool, arguments, retry_policy=retry_policy)
+            finally:
+                shell_output_sink.reset(token)
+        if result["success"] and (outputs := result["result"].pop("output_artifacts", None)):
+            result["output_artifacts"] = outputs
+        return result
 
     async def _moderate_input(self, message: str) -> Optional[Any]:
         """Pre-flight moderation of the turn input (SF-1).
