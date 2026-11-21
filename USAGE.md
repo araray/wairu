@@ -11,6 +11,7 @@ mode, execution engines, and configuration.
    - [run — interactive REPL](#run--interactive-repl)
    - [fly — autonomous mode](#fly--autonomous-mode)
    - [research — deep research](#research--deep-research)
+   - [worktree — isolated Git assignments](#worktree--isolated-git-assignments)
    - [goal](#goal) · [status](#status) · [config](#config) ·
      [plugin](#plugin) · [mcp](#mcp) · [daemon](#daemon) · [init](#init)
 4. [REPL Slash Commands](#repl-slash-commands)
@@ -1936,6 +1937,51 @@ Writes `~/.config/wairu/config.toml` (fully commented) and, when the current
 directory looks like a project (git repo or a build manifest), also generates a
 `WAIRU.md` project-context file (see [Project Intelligence](#project-intelligence--hooks)).
 An existing `WAIRU.md` is never overwritten, even with `--force`.
+
+### worktree — isolated Git assignments
+
+Use `wairu worktree` from a Git checkout or any linked worktree of the same
+repository. It uses local Git and the Wairu session journal. The commands
+return JSON and run without a model.
+
+```sh
+wairu worktree create ../fix-parser --target main --owns src/parser
+wairu worktree list
+wairu worktree show "$assignment"
+```
+
+Choose an unused path with an existing parent outside the repository's
+registered worktrees. The assignment starts from the target branch's commit.
+The owner can keep staged, unstaged and untracked files in the original
+checkout. Work in the new path and commit the changes there. Repeat `--owns`
+to cover additional Git paths. Review checks the final diff and paths touched
+in the retained commits against this list.
+Omit the flag to cover the entire repository.
+
+If creation stops halfway, `list` shows the reserved assignment.
+`wairu worktree retry "$assignment"` can finish the original reservation.
+After successful provisioning, a manually removed assignment remains visible
+as missing.
+
+Inspect the exact diff, run the relevant tests and record the verdict. Read
+`target_head` and `head` from `show` for the two commit IDs. The optional
+`--check` values record the reviewer's reported evidence.
+
+```sh
+git diff "$base" "$head"
+wairu worktree review "$assignment" --base "$base" --head "$head" \
+  --reviewer maintainer --decision approve --check 'parser regression tests passed'
+wairu worktree prepare "$assignment" --review "$review_seq"
+```
+
+Use the `seq` returned by `review`. `prepare` publishes a named local branch
+and returns the exact base and head in its receipt. In the intended target
+checkout, verify the checked-out branch and its current head against that
+receipt before running `git merge --ff-only "$head"`. If the target has
+advanced, rebase in the assignment worktree, resolve any conflicts there and
+record a fresh review for the new base and head. A `changes-requested` review
+supersedes the previous verdict. The journal retains earlier reviews and
+publication receipts for inspection.
 
 ## REPL Slash Commands
 

@@ -125,3 +125,148 @@ def test_repository_and_path_binding(workspace, tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_DIR", str(origin / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(origin))
     assert command("list") == []
+
+
+def write_commit(path, filename, content):
+    (path / filename).write_text(content)
+    git(path, "add", filename)
+    git(path, "commit", "-qm", f"edit {filename}")
+    return git(path, "rev-parse", "HEAD")
+
+
+def review(assignment, base, head, decision="approve"):
+    return command(
+        "review", assignment, "--base", base, "--head", head, "--reviewer", "separate reviewer",
+        "--decision", decision, "--check", "fixture verifier passed",
+    )
+
+
+def test_reviewed_handoffs_integrate_two_distinct_changes_after_refresh(workspace, tmp_path):
+    origin, _ = workspace
+    (origin / "untracked.txt").write_text("keep\n")
+    git(origin, "branch", "release")
+    integration = tmp_path / "release"
+    git(origin, "worktree", "add", str(integration), "release")
+    left_path = tmp_path / "left"
+    right_path = tmp_path / "right"
+    left = command("create", left_path, "--target", "release", "--owns", "left.txt")
+    right = command("create", right_path, "--target", "release", "--owns", "right.txt")
+    base = left["base"]
+    left_head = write_commit(left_path, "left.txt", "reviewed left\n")
+    right_head = write_commit(right_path, "right.txt", "reviewed right\n")
+    first = review(left["assignment"], base, left_head)
+    second = review(right["assignment"], base, right_head)
+    assert first["checks"] == ["fixture verifier passed"]
+    assert review(left["assignment"], base, left_head) == first
+
+    prepared = command("prepare", left["assignment"], "--review", first["seq"])
+    assert prepared["head"] == left_head
+    assert git(integration, "rev-parse", "HEAD") == base
+    git(integration, "merge", "--ff-only", prepared["branch"])
+    assert git(integration, "rev-parse", "HEAD") == left_head
+    denied = call("prepare", right["assignment"], "--review", second["seq"])
+    assert denied.exit_code != 0 and "Target advanced" in denied.output
+    assert git(right_path, "rev-parse", "HEAD") == right_head
+    assert command("prepare", left["assignment"], "--review", first["seq"]) == prepared
+
+    git(right_path, "rebase", "release")
+    new_right_head = git(right_path, "rev-parse", "HEAD")
+    renewed = review(right["assignment"], left_head, new_right_head)
+    handoff = command("prepare", right["assignment"], "--review", renewed["seq"])
+    git(integration, "merge", "--ff-only", handoff["branch"])
+    assert (integration / "left.txt").read_text() == "reviewed left\n"
+    assert (integration / "right.txt").read_text() == "reviewed right\n"
+    assert git(origin, "rev-parse", "HEAD") == base
+    assert git(origin, "status", "--porcelain") == "?? untracked.txt"
+    assert command("show", right["assignment"])["reviews"] == [second, renewed]
+
+
+def test_review_fences_scope_head_and_supersession(workspace, tmp_path):
+    path = tmp_path / "owned"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "first\n")
+    first = review(aid, base, head)
+    review(aid, base, head, "changes-requested")
+    superseded = call("prepare", aid, "--review", first["seq"])
+    assert superseded.exit_code != 0 and "superseded" in superseded.output
+    approved = review(aid, base, head)
+    next_head = write_commit(path, "right.txt", "outside the assignment\n")
+    changed = call("prepare", aid, "--review", approved["seq"])
+    assert changed.exit_code != 0 and "Assignment head changed" in changed.output
+    escaped = call(
+        "review", aid, "--base", base, "--head", next_head, "--reviewer", "reviewer",
+        "--decision", "approve",
+    )
+    assert escaped.exit_code != 0 and "outside the assignment" in escaped.output
+    reverted = write_commit(path, "right.txt", "base\n")
+    assert git(path, "diff", "--name-only", base, reverted) == "left.txt"
+    retained = call(
+        "review", aid, "--base", base, "--head", reverted, "--reviewer", "reviewer",
+        "--decision", "approve",
+    )
+    assert retained.exit_code != 0 and "outside the assignment" in retained.output
+    assert command("show", aid)["prepared"] == []
+
+
+def test_rebase_conflict_keeps_both_worktrees_and_pinned_heads(workspace, tmp_path):
+    origin, _ = workspace
+    path = tmp_path / "conflict"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "worker\n")
+    approved = review(aid, base, head)
+    current = write_commit(origin, "left.txt", "owner\n")
+    rebase = subprocess.run(["git", "-C", str(path), "rebase", "main"], capture_output=True)
+    assert rebase.returncode != 0 and b"CONFLICT" in rebase.stdout
+    state = command("show", aid)
+    assert state["state"] == "rebasing" and state["dirty"]
+    assert state["base"] == base and state["target_head"] == current
+    assert state["reviews"] == [approved]
+    assert "<<<<<<<" in (path / "left.txt").read_text()
+    assert (origin / "left.txt").read_text() == "owner\n"
+    assert call("prepare", aid, "--review", approved["seq"]).exit_code != 0
+    git(path, "rebase", "--abort")
+    assert command("show", aid)["head"] == head
+
+
+def test_prepare_checks_git_refs_atomically_and_recovers_a_committed_publication(
+    workspace, tmp_path, monkeypatch,
+):
+    origin, journal = workspace
+    path = tmp_path / "publish"
+    git(origin, "branch", "target")
+    assignment = command("create", path, "--target", "target")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "approved\n")
+    approved = review(aid, base, head)
+    worktrees = Worktrees(journal, origin)
+    new_target = write_commit(origin, "right.txt", "target raced\n")
+    transaction = worktrees._transaction
+
+    def race(*commands):
+        git(origin, "update-ref", "refs/heads/target", new_target, base)
+        transaction(*commands)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(worktrees, "_transaction", race)
+        with pytest.raises(ValueError, match="update-ref failed"):
+            worktrees.prepare(aid, approved["seq"])
+    assert command("show", aid)["prepared"] == []
+    assert not git(origin, "branch", "--list", "wairu/reviewed/*")
+    git(origin, "update-ref", "refs/heads/target", base, new_target)
+
+    def interrupted(*args):
+        raise ValueError("interrupted before journal publication")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(worktrees, "_append", interrupted)
+        with pytest.raises(ValueError, match="interrupted before journal"):
+            worktrees.prepare(aid, approved["seq"])
+    git(origin, "update-ref", "refs/heads/target", new_target, base)
+    monkeypatch.chdir(path)
+    restored = command("prepare", aid, "--review", approved["seq"])
+    assert restored["head"] == head
+    assert git(origin, "rev-parse", restored["branch"]) == head
+    assert git(origin, "rev-parse", "refs/heads/target") == new_target
+    assert command("show", aid)["prepared"] == [restored]

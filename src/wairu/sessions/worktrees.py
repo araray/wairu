@@ -17,6 +17,9 @@ _CATEGORY = "worktree"
 _ASSIGNMENT_BRANCHES = "refs/heads/wairu/assignments/"
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
+_PATH_DIFF = (
+    "--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv",
+)
 
 
 def _git(
@@ -41,8 +44,8 @@ def _git(
     return result
 
 
-def _git_path(cwd: Path, arg: str) -> Path:
-    path = _git(cwd, "rev-parse", "--path-format=absolute", arg).stdout.removesuffix(b"\n")
+def _git_path(cwd: Path, *args: str) -> Path:
+    path = _git(cwd, "rev-parse", "--path-format=absolute", *args).stdout.removesuffix(b"\n")
     return Path(os.fsdecode(path)).resolve()
 
 
@@ -108,15 +111,22 @@ class Worktrees:
         return rows
 
     def _ref(self, ref: str) -> str | None:
-        result = _git(
-            self.origin, "rev-parse", "--verify", "--quiet", "--end-of-options", ref,
-            allowed=(0, 1),
-        )
-        return _exact_oid(result.stdout) if result.returncode == 0 else None
+        rows = _git(
+            self.origin, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", "--", ref,
+        ).stdout
+        for row in rows.split(b"\n"):
+            name, _, rest = row.partition(b"\0")
+            if name == ref.encode():
+                oid, _, symref = rest.partition(b"\0")
+                if symref:
+                    raise ValueError(f"Expected a direct Git ref: {ref}")
+                return _exact_oid(oid)
+        return None
 
     def _transaction(self, *commands: str) -> None:
         # Every ref and object ID passed here is either generated or Git-validated.
-        script = "\n".join(("start", *commands, "prepare", "commit", ""))
+        updates = "".join(f"option no-deref\n{command}\n" for command in commands)
+        script = f"start\n{updates}prepare\ncommit\n"
         _git(self.origin, "update-ref", "--stdin", input_data=script.encode("utf-8"))
 
     def _check_destination(self, path: Path) -> None:
@@ -132,10 +142,10 @@ class Worktrees:
         for row in self._registered():
             if Path(os.fsdecode(row["worktree"])) != path:
                 continue
-            if row.get("branch") != manifest["branch"].encode() or "prunable" in row:
-                return "mismatch", None, b""
             if path.is_symlink() or not path.is_dir():
                 return "missing", None, b""
+            if "prunable" in row:
+                return "mismatch", None, b""
             try:
                 if _git_path(path, "--show-toplevel") != path:
                     return "mismatch", None, b""
@@ -143,10 +153,16 @@ class Worktrees:
                     return "mismatch", None, b""
                 head = _exact_oid(_git(path, "rev-parse", "--verify", "HEAD").stdout)
                 branch = _git(path, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
-                if branch.stdout.removesuffix(b"\n") != manifest["branch"].encode():
-                    return "mismatch", None, b""
-                return "ready", head, _tree_status(path)
-            except ValueError:
+                expected = manifest["branch"].encode()
+                if row.get("branch") == expected and branch.stdout.removesuffix(b"\n") == expected:
+                    return "ready", head, _tree_status(path)
+                if "detached" in row and branch.returncode == 1:
+                    for operation in ("rebase-merge", "rebase-apply"):
+                        head_name = _git_path(path, "--git-path", f"{operation}/head-name")
+                        if head_name.is_file() and head_name.read_bytes().strip() == expected:
+                            return "rebasing", head, _tree_status(path)
+                return "mismatch", None, b""
+            except (OSError, ValueError):
                 return "mismatch", None, b""
         return "missing", None, b""
 
@@ -221,8 +237,16 @@ class Worktrees:
             "provisioned": len(events) > 1,
             "state": state if len(events) > 1 else "reserved",
             "head": head,
-            "dirty": bool(dirty) if state == "ready" else None,
+            "dirty": bool(dirty) if head is not None else None,
             "target_head": self._ref(manifest["target"]),
+            "reviews": [
+                {"seq": event["seq"], **event["body"]}
+                for event in events if event["kind"] == "worktree.reviewed"
+            ],
+            "prepared": [
+                {"seq": event["seq"], **event["body"]}
+                for event in events if event["kind"] == "worktree.prepared"
+            ],
             "through_seq": events[-1]["seq"],
         }
 
@@ -232,3 +256,98 @@ class Worktrees:
         except (FileNotFoundError, UninitializedJournal):
             return []
         return [self.show(row["id"]) for row in rows]
+
+    def _check_revisions(self, manifest: dict[str, Any], base: str, head: str) -> None:
+        state, worktree_head, dirty = self._live_tree(manifest)
+        if state != "ready" or dirty:
+            raise ValueError("The assignment is not a clean checkout")
+        if worktree_head != head:
+            raise ValueError("Assignment head changed. Review the new commit")
+        if self._ref(manifest["target"]) != base:
+            raise ValueError("Target advanced. Rebase in the assignment and review against the new base")
+
+    def review(
+        self,
+        assignment: str,
+        base: str,
+        head: str,
+        reviewer: str,
+        decision: str,
+        checks: list[str],
+    ) -> dict[str, Any]:
+        if not _OID.fullmatch(base) or not _OID.fullmatch(head):
+            raise ValueError("Review requires the exact base and head object IDs")
+        if not reviewer.strip() or decision not in {"approve", "changes-requested"}:
+            raise ValueError("Supply a reviewer and choose approve or changes-requested")
+        with self.coordinator.claim():
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            if len(events) == 1:
+                raise ValueError("The assignment has not finished provisioning")
+            self._check_revisions(manifest, base, head)
+            for ancestor, descendant in ((manifest["base"], base), (base, head)):
+                if _git(self.origin, "merge-base", "--is-ancestor", ancestor, descendant, allowed=(0, 1)).returncode:
+                    raise ValueError("Review requires an assignment descended from the current target and original base")
+            changed = _git(self.origin, "diff", *_PATH_DIFF, base, head, "--").stdout
+            paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
+            if not paths:
+                raise ValueError("The selected commits have no net changes")
+            history = _git(
+                self.origin, "log", *_PATH_DIFF, "--format=", "--full-history",
+                "--diff-merges=first-parent", f"{base}..{head}", "--",
+            ).stdout
+            touched = sorted({os.fsdecode(path) for path in history.split(b"\0") if path} | set(paths))
+            owned = [PurePosixPath(path) for path in manifest["owned_paths"]]
+            for path in touched:
+                if not any(PurePosixPath(path).is_relative_to(scope) for scope in owned):
+                    raise ValueError(f"Path outside the assignment: {path!r}")
+            result = {
+                "base": base, "head": head, "reviewer": reviewer.strip(), "decision": decision,
+                "checks": checks, "paths": paths, "touched_paths": touched,
+            }
+            reviews = [event for event in events if event["kind"] == "worktree.reviewed"]
+            if reviews and reviews[-1]["body"] == result:
+                return {"seq": reviews[-1]["seq"], **result}
+            pin = f"refs/wairu/worktrees/{assignment}/reviews/{head}"
+            pin_command = f"create {pin} {head}" if self._ref(pin) is None else f"verify {pin} {head}"
+            self._transaction(
+                f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}", pin_command,
+            )
+            tail = events[-1]["seq"]
+            seq = self._append(manifest, tail, f"review:{tail + 1}", "worktree.reviewed", result)
+            return {"seq": seq, **result}
+
+    def prepare(self, assignment: str, review_seq: int) -> dict[str, Any]:
+        with self.coordinator.claim():
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            for event in events:
+                if event["kind"] == "worktree.prepared" and event["body"]["review_seq"] == review_seq:
+                    return {"seq": event["seq"], **event["body"]}
+            reviews = [event for event in events if event["kind"] == "worktree.reviewed"]
+            reviewed = next((event for event in reviews if event["seq"] == review_seq), None)
+            if reviewed is None or reviewed["body"]["decision"] != "approve":
+                raise ValueError("Choose the sequence of an approved review")
+            base, head = reviewed["body"]["base"], reviewed["body"]["head"]
+            branch = f"refs/heads/wairu/reviewed/{assignment}/{review_seq}"
+            marker = f"refs/wairu/worktrees/{assignment}/prepared/{review_seq}"
+            pin = f"refs/wairu/worktrees/{assignment}/reviews/{head}"
+            published = self._ref(marker)
+            if published is None:
+                if reviews[-1]["seq"] != review_seq:
+                    raise ValueError("The requested review was superseded")
+                self._check_revisions(manifest, base, head)
+                self._transaction(
+                    f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
+                    f"verify {pin} {head}", f"create {branch} {head}", f"create {marker} {head}",
+                )
+            elif published != head or self._ref(branch) != head:
+                raise ValueError("The published branch no longer matches the interrupted preparation")
+            result = {
+                "review_seq": review_seq, "target": manifest["target"], "base": base,
+                "head": head, "branch": branch,
+            }
+            seq = self._append(
+                manifest, events[-1]["seq"], f"prepare:{review_seq}", "worktree.prepared", result,
+            )
+            return {"seq": seq, **result}

@@ -10,7 +10,7 @@ import typer
 from wairu.sessions.journal import default_journal
 from wairu.sessions.worktrees import Worktrees
 
-app = typer.Typer(help="Create and inspect managed Git worktree assignments.")
+app = typer.Typer(help="Manage Git worktree assignments and prepare reviewed changes.")
 
 
 def _run(command: str, *args) -> None:
@@ -48,3 +48,25 @@ def list_worktrees(limit: Annotated[int, typer.Option(min=1, max=500)] = 50) -> 
 def retry(assignment: str) -> None:
     """Finish provisioning a reserved assignment when its original path is still safe."""
     _run("retry", assignment)
+
+
+@app.command()
+def review(
+    assignment: str,
+    base: Annotated[str, typer.Option(help="Exact target commit reviewed.")],
+    head: Annotated[str, typer.Option(help="Exact assignment commit reviewed.")],
+    reviewer: Annotated[str, typer.Option(help="Reviewer identity to record.")],
+    decision: Annotated[str, typer.Option(help="Use approve or changes-requested.")],
+    check: Annotated[list[str] | None, typer.Option(help="Reported test result or evidence.")] = None,
+) -> None:
+    """Record a verdict against the exact diff, with optional test evidence."""
+    _run("review", assignment, base, head, reviewer, decision, check or [])
+
+
+@app.command()
+def prepare(
+    assignment: str,
+    review_seq: Annotated[int, typer.Option("--review", min=1, help="Sequence of an approval.")],
+) -> None:
+    """Publish a verified fast-forward branch for the operator to integrate."""
+    _run("prepare", assignment, review_seq)
