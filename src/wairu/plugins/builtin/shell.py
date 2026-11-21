@@ -19,6 +19,7 @@ import codecs
 import logging
 import os
 import signal
+from threading import Event
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
@@ -230,6 +231,13 @@ class ShellPlugin(WairuPlugin):
         Returns:
             Dict with ``content`` (str) and ``size`` (int), or ``error``.
         """
+        stop = Event()
+        try:
+            return await asyncio.to_thread(self._read_file_prefix, path, stop)
+        finally:
+            stop.set()
+
+    def _read_file_prefix(self, path: str, stop: Event) -> dict[str, Any]:
         try:
             file_path = resolve_workspace_path(path, self.allowed_dirs)
 
@@ -239,18 +247,26 @@ class ShellPlugin(WairuPlugin):
             if not file_path.is_file():
                 return {"error": f"Not a file: {path}"}
 
-            content = file_path.read_text(encoding="utf-8", errors="replace")
-
-            if len(content) > self.max_read_size:
-                content = (
-                    content[: self.max_read_size]
-                    + f"\n... (truncated at {self.max_read_size} chars)"
-                )
-
-            return {
-                "content": content,
-                "size": file_path.stat().st_size,
-            }
+            limit = self.max_read_size
+            # Read one extra character to distinguish an exact fit from truncation.
+            # Older negative limits used Python's suffix slice and need the full text.
+            remaining = limit + 1
+            parts = []
+            with file_path.open("r", encoding="utf-8", errors="replace") as stream:
+                while limit < 0 or remaining:
+                    if stop.is_set():
+                        raise asyncio.CancelledError
+                    size = 65536 if limit < 0 else min(remaining, 65536)
+                    part = stream.read(size)
+                    if not part:
+                        break
+                    parts.append(part)
+                    remaining -= len(part)
+                file_size = os.fstat(stream.fileno()).st_size
+            content = "".join(parts)
+            if len(content) > limit:
+                content = content[:limit] + f"\n... (truncated at {limit} chars)"
+            return {"content": content, "size": file_size}
 
         except Exception as e:
             logger.error("read_file failed for %s: %s", path, e)
