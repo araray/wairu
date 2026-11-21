@@ -10,6 +10,9 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_inbox import WorkerInbox, _scope
 
 
+_PAIR_BOUNDARY = "completed_adapter_tool_pair"
+
+
 def prepare_reads(inbox: WorkerInbox, session: str, request: str, results, messages) -> dict:
     """Bind successful local read results to the freshly constructed native tool messages."""
     pending = {}
@@ -87,13 +90,18 @@ def confirm_reads(inbox, pending, observations, response_id, service):
         and (record["call"], record["feedback_sha256"])
         == (observed.call_id, observed.content_sha256)
     ]
-    if not matched or not response_id or not service:
+    if (
+        not matched
+        or not response_id
+        or not service
+        or not all(service.get(k) for k in ("provider", "model"))
+    ):
         return
     with inbox.journal.transaction(write=True) as db:
         admission = _scope(db, inbox.workspace, inbox.parent, inbox.batch)
         if admission["generation"] != inbox.generation:
             return
-        confirmation = json.dumps({"response": response_id, **service})
+        confirmation = json.dumps({"boundary": _PAIR_BOUNDARY, "response": response_id, **service})
         db.executemany(
             "UPDATE swarm_file_reads SET confirmation=? WHERE id=? AND batch=? AND member=? AND generation=? AND confirmation IS NULL",
             [(confirmation, key, inbox.batch, inbox.member, inbox.generation) for key in matched],
@@ -108,17 +116,17 @@ def read_counts(journal, workspace, batch):
         ).fetchone():
             return {}
         rows = db.execute(
-            """SELECT r.member,r.generation,COUNT(r.confirmation) AS confirmed,
-                      COUNT(*) - COUNT(r.confirmation) AS unconfirmed
+            """SELECT r.member,r.generation,COUNT(CASE WHEN json_extract(r.confirmation,'$.boundary')=?
+                                      THEN 1 END) AS confirmed, COUNT(*) AS total
                FROM swarm_file_reads r JOIN streams s ON s.id=r.batch
                WHERE r.batch=? AND s.workspace=? AND s.category='swarm'
                GROUP BY r.member,r.generation""",
-            (batch, workspace),
+            (_PAIR_BOUNDARY, batch, workspace),
         )
         return {
             (row["member"], row["generation"]): {
                 "confirmed": row["confirmed"],
-                "unconfirmed": row["unconfirmed"],
+                "unconfirmed": row["total"] - row["confirmed"],
             }
             for row in rows
         }
@@ -148,11 +156,15 @@ def read_receipts(
             f"SELECT seq,body,confirmation FROM swarm_file_reads WHERE {' AND '.join(where)} ORDER BY seq LIMIT ?",
             (*args, limit),
         )
-        return [
-            {
-                **json.loads(row["body"]),
-                "sequence": row["seq"],
-                "confirmation": json.loads(row["confirmation"]) if row["confirmation"] else None,
-            }
-            for row in rows
-        ]
+        receipts = []
+        for row in rows:
+            receipt = {**json.loads(row["body"]), "sequence": row["seq"], "confirmation": None}
+            if row["confirmation"]:
+                observed = json.loads(row["confirmation"])
+                if observed.get("boundary") == _PAIR_BOUNDARY:
+                    receipt["confirmation"] = observed
+                else:
+                    # Early preview writers observed the result without certifying its request.
+                    receipt["legacy_observation"] = observed
+            receipts.append(receipt)
+        return receipts

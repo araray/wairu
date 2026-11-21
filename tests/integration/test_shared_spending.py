@@ -2023,3 +2023,19 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     assert cli([*base, "show", identifier]) == cli(refresh) == final
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert len(ledger["attempts"]) == 7 and ledger["held"] == 0 and len(calls) == 7
+
+    # An early preview recorded a returned context without certifying the assistant/tool pair.
+    # Its response stays inspectable. It cannot authorize a new vote on the historical worker.
+    journal = default_journal()
+    old = seen["kimi-fixture"]["id"]
+    with journal.transaction(write=True) as db:
+        db.execute(
+            "UPDATE swarm_file_reads SET confirmation=json_remove(confirmation,'$.boundary') WHERE id=?",
+            (old,),
+        )
+    [historical] = read_receipts(journal, str(config.parent), batch, identifier=old)
+    assert historical["confirmation"] is None and historical["legacy_observation"]["response"]
+    with pytest.raises(ValueError, match="no confirmed"):
+        freeze_sources([], ["voter"], original, [f"voter={batch}/{old}"])
+    assert cli(["swarm", "status", batch])["members"][0]["file_reads"] == {"confirmed": 0, "unconfirmed": 1}
+    assert cli([*base, "show", identifier]) == final and len(calls) == 7
