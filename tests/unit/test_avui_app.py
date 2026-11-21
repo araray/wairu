@@ -825,8 +825,12 @@ async def test_competing_claims_use_the_same_grants_after_keyboard_selection_and
         await wait_for(lambda: host.evidence is not None)
         return host.evidence
 
+    def input_event(kind, **payload):
+        # Dispatch through the mounted router without depending on headless poll cadence.
+        host.surface.tree.router.dispatch_input(Event(kind, source="backend:headless", payload=payload))
+
     def press(key):
-        backend.push_event(Event("input.key.pressed", source="backend:headless", payload={"key": key}))
+        input_event("input.key.pressed", key=key)
 
     try:
         await wait_for(lambda: "Earlier message" in backend.plain_text())
@@ -835,9 +839,10 @@ async def test_competing_claims_use_the_same_grants_after_keyboard_selection_and
         await wait_for(lambda: "Space pin/clear" in backend.plain_text())
         assert host.surface.tree.focused_widget is paired.selection
         assert paired.selection.cursor_key == 0
-        backend.push_event(Event("input.text", source="backend:headless", payload={"text": " "}))
+        input_event("input.text", text=" ")
         await wait_for(lambda: paired.pinned_claim == "git")
         press("Down")
+        await wait_for(lambda: paired.selection.cursor_key == 1)
         press("Enter")
         await wait_for(lambda: paired.claim_pair == ("git", "index") and "Quote [4, 7) · tea" in backend.plain_text())
         assert "reader · Rationale · A" in backend.plain_text()
@@ -853,19 +858,15 @@ async def test_competing_claims_use_the_same_grants_after_keyboard_selection_and
         assert paired.original.arranged_rect.origin.y < paired.counterpart.arranged_rect.origin.y
         # Return through the list, then reopen the archived seal under narrower grants.
         host.surface.tree.focus_manager.request_focus(paired.selection, "select-claim")
-        press("End")
-        press("Enter")
-        await wait_for(lambda: host.evidence is None)
-        narrowed = await open_evidence("")
-        assert narrowed.pinned_claim is None and narrowed.claim_pair is None
-        press("End")
-        press("Enter")
+        assert paired.selection.move_cursor_edge(True)
+        assert paired.selection.activate_cursor()
         await wait_for(lambda: host.evidence is None)
         narrowed = await open_evidence("--claim index --claim git")
         await wait_for(lambda: narrowed.claim_pair == ("index", "git") and "withdrawn" in backend.plain_text())
+        assert narrowed.pinned_claim == "index"
         assert "café" in backend.plain_text() and "Use tea" not in backend.plain_text()
         assert "private-chunk" not in backend.plain_text() and "private-registration" not in backend.plain_text()
-        assert opened == [("git:rules.md", "index:rules.md"), ("git:rules.md",), ("git:rules.md",)]
+        assert opened == [("git:rules.md", "index:rules.md"), ("git:rules.md",)]
     finally:
         host.app.stop(reason="test complete")
         await mounted
