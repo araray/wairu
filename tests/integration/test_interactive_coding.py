@@ -230,10 +230,10 @@ def test_operator_retries_answer_after_second_client_approved_the_settled_edit(w
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
     if disposition == "archive":
-        archived = _command([
-            "--config", "fixture.toml", "turn", "archive", turn.id,
+        archived = json.loads(_complete(workspace, [
+            "turn", "archive", turn.id,
             "--session", "owner", "--at", str(current["through_seq"]),
-        ])
+        ]))
         assert archived["unconfirmed"] == {"model_step": 2, "effects": [], "session_hook": False}
         assert not _command(["turn", "show", turn.id])["provider_retry"]["pending"]
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 3

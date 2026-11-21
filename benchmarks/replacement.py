@@ -74,15 +74,23 @@ def git(directory, *args):
     ).stdout
 
 
-def seed(workspace):
+def seed(workspace, *, verifier_counter=None):
     workspace.mkdir()
     (workspace / "quote.py").write_text(ORIGINAL)
     (workspace / "legacy.py").write_text(ORIGINAL.replace("def quote(", "def legacy_quote("))
-    (workspace / "verify.py").write_text(
+    verifier = (
         "from quote import quote\n\n"
         "assert quote(12, 3, 2) == 30\n"
         f"print({VERIFIED!r})\n"
     )
+    if verifier_counter is not None:
+        counter = os.path.relpath(verifier_counter, workspace)
+        verifier += (
+            "from pathlib import Path\n"
+            f"with Path({counter!r}).open('a') as counter:\n"
+            "    counter.write('verified\\n')\n"
+        )
+    (workspace / "verify.py").write_text(verifier)
     notes = workspace / "operator-notes.txt"
     notes.write_text("Existing notes\n")
     git(workspace, "init", "-q", "--initial-branch=main")
@@ -291,12 +299,13 @@ def serve(script):
                 body = json.loads(self.rfile.read(size))
                 with script.lock:
                     script.requests.append({"path": self.path, "body": body})
-                    if self.path.endswith("/chat/completions"):
-                        response = completion(body, script.answer(body))
-                    elif self.path.endswith("/messages"):
-                        response = messages_response(script.answer(body))
-                    else:
+                    chat_completions = self.path.endswith("/chat/completions")
+                    if not chat_completions and not self.path.endswith("/messages"):
                         raise ValueError(f"Unexpected model endpoint {self.path}")
+                    answer = script.answer(body)
+                    if answer is None:
+                        return
+                    response = completion(body, answer) if chat_completions else messages_response(answer)
             except (KeyError, TypeError, ValueError) as exc:
                 script.failures.append(str(exc))
                 self.send(400, "application/json", json.dumps({
@@ -454,8 +463,8 @@ def run_arm(arm, command, build, root, timeout):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_suite(runner, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--output", type=Path, required=True, help="New private results directory")
     parser.add_argument("--timeout", type=float, default=90, help="Subprocess wall limit in seconds")
     for arm in TOOLS:
@@ -472,13 +481,15 @@ def main():
     options.output.mkdir(mode=0o700)
     results = []
     for arm, (command, build) in selected.items():
-        result = run_arm(arm, command, build, options.output.resolve() / arm, options.timeout)
+        result = runner(arm, command, build, options.output.resolve() / arm, options.timeout)
         results.append(result)
+        failed = [name for name, passed in result.get("checked", {}).items() if not passed]
+        detail = f" Failed checks: {', '.join(failed)}" if failed else ""
         print(f"{arm:8} {'PASS' if result['pass'] else 'FAIL'} "
-              f"{result['total_requests']} requests {result['verified_steps']}", flush=True)
+              f"{result['total_requests']} requests {result['verified_steps']}{detail}", flush=True)
     (options.output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     return 0 if all(result["pass"] for result in results) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_suite(run_arm, __doc__))
