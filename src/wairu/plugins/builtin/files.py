@@ -31,15 +31,17 @@ Security
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
+from threading import Event
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.line_reader import read_line_page
 from wairu.plugins.text_edits import (
     apply_text_edits,
-    byte_revision,
     decode_editable,
     replace_unique_text,
     write_revision,
@@ -345,6 +347,18 @@ class FilesPlugin(WairuPlugin):
             Dict with ``path``, ``offset``, ``limit``, ``total_lines`` and
             ``lines`` (list of ``"N|content"`` strings).
         """
+        stop = Event()
+        try:
+            return await asyncio.to_thread(
+                self._read_line_page, path, offset, limit, column_offset, expected_revision, stop
+            )
+        finally:
+            stop.set()
+
+    def _read_line_page(
+        self, path: str, offset: int, limit: int, column: int, expected: str, stop: Event
+    ) -> dict[str, Any]:
+        """Resolve the grant and open its target in the same worker that scans it."""
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -356,61 +370,9 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"Not a file: {path}"}
 
         try:
-            data = resolved.read_bytes()
+            return read_line_page(resolved, offset, limit, column, expected, self.max_read_size, stop)
         except OSError as exc:
             return {"error": f"Could not read file: {exc}"}
-
-        revision = byte_revision(data)
-        if expected_revision and revision != expected_revision:
-            return {"error": "File revision changed. Start a new read to inspect the current file."}
-        all_lines = data.decode("utf-8", errors="replace").splitlines()
-        total = len(all_lines)
-
-        if offset < 1:
-            offset = 1
-        if column_offset < 0 or (
-            column_offset and (offset > total or column_offset > len(all_lines[offset - 1]))
-        ):
-            return {"error": "Column offset is outside the starting line."}
-        last = min(total, offset + max(1, limit) - 1)
-        remaining = self.max_read_size
-        rendered = []
-        next_read = None
-        for number in range(offset, last + 1):
-            line = all_lines[number - 1]
-            prefix = f"{number}|"
-            column = column_offset if number == offset else 0
-            room = remaining - len(prefix)
-            if len(line) - column > room:
-                # Leave whole lines for the next page when possible. An oversized
-                # first line must advance even when it is the only line requested.
-                if not rendered:
-                    if room <= 0:
-                        return {"error": "Read budget cannot fit the line number and a character."}
-                    rendered.append(prefix + line[column : column + room])
-                    column += room
-                next_read = {
-                    "path": str(resolved),
-                    "offset": number,
-                    "limit": last - number + 1,
-                    "column_offset": column,
-                    "expected_revision": revision,
-                }
-                break
-            rendered.append(prefix + line[column:])
-            remaining -= len(rendered[-1])
-
-        return {
-            "path": str(resolved),
-            "revision": revision,
-            "offset": offset,
-            "limit": limit,
-            "total_lines": total,
-            "lines": rendered,
-            "truncated": next_read is not None,
-            **({"column_offset": column_offset} if column_offset else {}),
-            **({"next_read": next_read} if next_read else {}),
-        }
 
     # ------------------------------------------------------------------
     # Edit tools

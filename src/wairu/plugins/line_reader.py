@@ -1,0 +1,129 @@
+"""Bounded display windows over a single pass through the raw file bytes."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import hashlib
+from pathlib import Path
+from threading import Event
+
+_BLOCK_BYTES = 64 * 1024
+_LINE_ENDS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_COLUMN_ERROR = "Column offset is outside the starting line."
+
+
+class _Page:
+    def __init__(self, offset: int, limit: int, column: int, budget: int):
+        self.first = max(1, offset)
+        self.last = self.first + max(1, limit) - 1
+        self.column = column
+        self.remaining = budget
+        self.lines: list[str] = []
+        self.continuation: tuple[int, int] | None = None
+        self.error = _COLUMN_ERROR if column < 0 else None
+        self._row_length = 0
+        self._pieces: list[str] = []
+
+    def add(self, number: int, piece: str, *, complete: bool) -> None:
+        """Retain only the part of this row that could still fit on the page."""
+        prefix = f"{number}|"
+        start = self.column if number == self.first else 0
+        room = self.remaining - len(prefix)
+        left = max(0, start - self._row_length)
+        right = start + room - self._row_length
+        if left < right and left < len(piece):
+            self._pieces.append(piece[left:right])
+        self._row_length += len(piece)
+        fits = self._row_length - start <= room
+        if not complete and (self._row_length < start or fits):
+            return
+
+        if self._row_length < start:
+            self.error = _COLUMN_ERROR
+        elif fits:
+            line = prefix + "".join(self._pieces)
+            self.lines.append(line)
+            self.remaining -= len(line)
+        elif self.lines:
+            # A later row that will not fit starts the next page in full.
+            self.continuation = (number, start)
+        elif room > 0:
+            self.lines.append(prefix + "".join(self._pieces))
+            self.continuation = (number, start + room)
+        else:
+            self.error = "Read budget cannot fit the line number and a character."
+        self._pieces.clear()
+        self._row_length = 0
+
+    def result(self, path: Path, revision: str, total: int, limit: int) -> dict:
+        if self.error or (self.column and self.first > total):
+            return {"error": self.error or _COLUMN_ERROR}
+        next_read = None
+        if self.continuation:
+            number, column = self.continuation
+            next_read = {
+                "path": str(path),
+                "offset": number,
+                "limit": min(total, self.last) - number + 1,
+                "column_offset": column,
+                "expected_revision": revision,
+            }
+        return {
+            "path": str(path),
+            "revision": revision,
+            "offset": self.first,
+            "limit": limit,
+            "total_lines": total,
+            "lines": self.lines,
+            "truncated": next_read is not None,
+            **({"column_offset": self.column} if self.column else {}),
+            **({"next_read": next_read} if next_read else {}),
+        }
+
+
+def read_line_page(
+    path: Path, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event
+) -> dict:
+    """Read one display page and fingerprint its entire input on the same descriptor."""
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    page = _Page(offset, limit, column, budget)
+    finished_rows = 0
+    open_row = previous_cr = False
+    with path.open("rb") as stream:
+        while True:
+            if stop.is_set():
+                raise asyncio.CancelledError
+            raw = stream.read(_BLOCK_BYTES)
+            digest.update(raw)
+            block = decoder.decode(raw, final=not raw)
+            if block:
+                if previous_cr and block.startswith("\n"):
+                    block = block[1:]
+                previous_cr = block.endswith("\r")
+            if block:
+                first = finished_rows + 1
+                open_row = block[-1] not in _LINE_ENDS
+                # Count skipped rows without allocating their text. CRLF is one separator.
+                finished_rows += sum(block.count(end) for end in _LINE_ENDS if end in block)
+                if "\r" in block:
+                    finished_rows -= block.count("\r\n")
+                start = max(first, page.first)
+                last = min(finished_rows + int(open_row), page.last)
+                if start <= last and not page.error and page.continuation is None:
+                    parts = block.splitlines()
+                    for number in range(start, last + 1):
+                        page.add(number, parts[number - first], complete=number <= finished_rows)
+                        if page.error or page.continuation:
+                            break
+            if not raw:
+                break
+    revision = "sha256:" + digest.hexdigest()
+    if expected and revision != expected:
+        return {"error": "File revision changed. Start a new read to inspect the current file."}
+    total = finished_rows + int(open_row)
+    if open_row and page.first <= total <= page.last and not page.error and not page.continuation:
+        page.add(total, "", complete=True)
+    return page.result(path, revision, total, limit)
+
