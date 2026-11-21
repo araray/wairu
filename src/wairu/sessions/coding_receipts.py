@@ -20,6 +20,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import mutation_target_path
+from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 
 CODING_RECEIPT_VERSION = 2
@@ -31,11 +32,17 @@ COMPACTION_RECEIPT_VERSION = 7
 REACTIVE_CONTEXT_RECEIPT_VERSION = 8
 ROUTED_CONTEXT_RECEIPT_VERSION = 9
 BUDGETED_CODING_RECEIPT_VERSION = 10
+BUDGETED_INTERACTIVE_RECEIPT_VERSION = 11
 _REACTIVE_VERSIONS = (REACTIVE_CONTEXT_RECEIPT_VERSION, ROUTED_CONTEXT_RECEIPT_VERSION)
 _COMPACTION_VERSIONS = (COMPACTION_RECEIPT_VERSION, *_REACTIVE_VERSIONS)
 _INSTRUCTION_VERSIONS = (INSTRUCTION_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION)
 _INTERACTIVE_VERSIONS = (
     INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, *_INSTRUCTION_VERSIONS, *_COMPACTION_VERSIONS,
+    BUDGETED_INTERACTIVE_RECEIPT_VERSION,
+)
+_BUDGETED_INTERACTIVE_PROFILES = (
+    INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION,
+    COMPACTION_RECEIPT_VERSION,
 )
 OUTPUT_READER_VERSION = 1
 OUTPUT_READER_TOOL = "read_tool_output"
@@ -238,11 +245,24 @@ class CodingReceipts(JournalWriter):
             version = body.get("version")
             if version not in (1, CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION, *_INTERACTIVE_VERSIONS):
                 raise ValueError("Unsupported coding turn receipt version")
-            if version == BUDGETED_CODING_RECEIPT_VERSION:
+            if version in (BUDGETED_CODING_RECEIPT_VERSION, BUDGETED_INTERACTIVE_RECEIPT_VERSION):
                 if not _valid_identifier(body.get("budget_id")):
                     raise ValueError("Missing recorded workspace budget")
             elif "budget_id" in body:
                 raise ValueError("Unsupported coding turn budget receipt version")
+            if version == BUDGETED_INTERACTIVE_RECEIPT_VERSION:
+                profile = body.get("profile_version")
+                route = body.get("budget_route")
+                if (
+                    type(profile) is not int or profile not in _BUDGETED_INTERACTIVE_PROFILES
+                    or not isinstance(route, dict)
+                    or set(route) != {"grant", "provider", "instance"} or not route["instance"]
+                    or MemberRoute(**route).grant.split("/", 1)[0] != route["instance"]
+                ):
+                    raise ValueError("Invalid budgeted interactive route or profile")
+                version = profile
+            elif "profile_version" in body or "budget_route" in body:
+                raise ValueError("Unsupported budgeted interactive receipt")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
             if version in _COMPACTION_VERSIONS:
@@ -646,6 +666,11 @@ class CodingReceipts(JournalWriter):
             version = FILE_INSTRUCTION_RECEIPT_VERSION
         else:
             version = HANDOFF_RECEIPT_VERSION if pin else INTERACTIVE_RECEIPT_VERSION
+        if "budget_id" in body:
+            if version not in _BUDGETED_INTERACTIVE_PROFILES:
+                raise UnsettledTurn("contract_changed", "Budgeted native streams do not support reactive compaction")
+            body["profile_version"] = version
+            version = BUDGETED_INTERACTIVE_RECEIPT_VERSION
 
         def require_idle(db):
             if pending := _pending_interactive(db, self.workspace, self.parent):
@@ -675,8 +700,13 @@ class CodingReceipts(JournalWriter):
         return self.opened.get("budget_id")
 
     @property
+    def budget_owner(self) -> str:
+        return f"coding/{self.id}"
+
+    @property
     def tracks_file_instructions(self) -> bool:
-        return self.opened.get("version") in (FILE_INSTRUCTION_RECEIPT_VERSION, *_COMPACTION_VERSIONS) and (
+        version = self.opened.get("profile_version", self.opened.get("version"))
+        return version in (FILE_INSTRUCTION_RECEIPT_VERSION, *_COMPACTION_VERSIONS) and (
             "workspace_instructions" in self.opened
         )
 
@@ -1034,8 +1064,23 @@ def decide_interactive_approval(journal, workspace, turn_id, parent, request_id,
             or key in turn.results
         ):
             raise JournalConflict("Stale approval cursor")
+        spending = {}
+        if approved and turn.budget_id:
+            from wairu.sessions.spending import BudgetLedger
+
+            ledger = BudgetLedger(journal, workspace)
+            receipt = turn.steps[request["step"]]["spend"]
+
+            def verify_budget(db):
+                ledger.check_settled(
+                    db, turn.budget_id, turn.budget_owner, receipt["attempt"], receipt["model"],
+                    {name: receipt[name] for name in ("prompt_tokens", "completion_tokens")},
+                )
+
+            spending["before_insert"] = verify_budget
         committed = journal.append(
             stream=turn.id, workspace=workspace, parent=parent, category=turn.category,
             expected_tail=cursor, command=f"approval.decided/{key}", kind="approval.decided", body=body,
+            **spending,
         )
     return {**body, "turn_id": turn.id, "sequence": committed}

@@ -1251,6 +1251,17 @@ class ToolDispatcher:
         finally:
             self._recorder = previous
 
+    @contextmanager
+    def recorded_spending(self, guard: BudgetGuard, route: MemberRoute):
+        """Scope financial and route authority to the leased recorded turn."""
+        if self._spend_guard is not None or self._member_route is not None:
+            raise UnsettledTurn("contract_changed", "The dispatcher already has a bound model route")
+        self._spend_guard, self._member_route = guard, route
+        try:
+            yield
+        finally:
+            self._spend_guard = self._member_route = None
+
     def attach_session(self, session_id: str) -> None:
         """Re-attach the dispatcher to a different llmcore session (F2 /resume).
 
@@ -2450,6 +2461,9 @@ class ToolDispatcher:
                         }
                     )
                     continue
+
+            if receipts and receipts.interactive and receipts.budget_id:
+                await self._require_coding_settlement(receipts.steps[step]["spend"])
 
             # F3: the pre_tool hook may veto this execution (its own
             # failures are non-fatal; only a deliberate non-zero exit

@@ -47,6 +47,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.spending import bind_coding_spend
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
@@ -192,6 +193,7 @@ class REPLSession:
         engine: Optional[str] = None,
         record_turns: bool = False,
         resume_turn: CodingReceipts | None = None,
+        budget: str | None = None,
         trace_dir: Path | None = None,
         trace_context: bool = False,
     ):
@@ -220,6 +222,7 @@ class REPLSession:
         self.llmcore_session_id: str = self.session_id
         self._record_coding_turns = record_turns or resume_turn is not None
         self._resume_coding_turn = resume_turn
+        self._recorded_budget = resume_turn.budget_id if resume_turn is not None else budget
         self._trace_dir = trace_dir
         self._trace_context = trace_context
         self.enable_tui = enable_tui
@@ -647,7 +650,7 @@ class REPLSession:
 
     def _recorded_error(self, error: UnsettledTurn) -> None:
         message = f"{error.state}: {error}"
-        if self._ui is not None and error.state == "provider_outcome_unknown":
+        if self._ui is not None and error.state in {"provider_outcome_unknown", "budget_denied", "budget_unconfirmed"}:
             self._ui.error(message)
         else:
             self._recorded_notice(message)
@@ -673,6 +676,20 @@ class REPLSession:
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
             compaction = compaction_policy(self._wairu_config_section("compaction"))
+            spending = None
+            budget_fields = {}
+            if self._recorded_budget is not None:
+                if options.get("attachments"):
+                    raise UnsettledTurn("contract_changed", "Budgeted interactive turns require text-only input")
+                if compaction and compaction.get("reactive"):
+                    raise UnsettledTurn("contract_changed", "Budgeted native streams do not support reactive compaction")
+                spending = await bind_coding_spend(
+                    self._llmcore, receipts, self._recorded_budget,
+                    provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
+                )
+                budget_fields = {"budget_id": self._recorded_budget, "budget_route": spending[1].record()}
+                if compaction and compaction["auto"] == "model" and "summary_budget" not in compaction:
+                    compaction = {**compaction, "summary_budget": self._recorded_budget}
             context_options = {}
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
@@ -701,10 +718,11 @@ class REPLSession:
                 **({"compaction": compaction} if compaction else {}),
                 **context_options,
                 **instruction_options,
+                **budget_fields,
             )
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
             recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
-            return await self._drive_recorded_turn(receipts, recorder)
+            return await self._drive_recorded_turn(receipts, recorder, spending=spending)
 
     @asynccontextmanager
     async def _capture_recorded_turn(self, receipts: CodingReceipts):
@@ -741,7 +759,7 @@ class REPLSession:
             await asyncio.to_thread(recorder.close, exit_code)
 
     async def _drive_recorded_turn(
-        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None,
+        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None,
     ) -> str:
         opened = receipts.opened
         dispatcher = self._tool_dispatcher
@@ -756,7 +774,19 @@ class REPLSession:
             if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
                 raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
         receipts.check_pending(allow_saved_completion=True)
-        with dispatcher.capture(recorder) if recorder else nullcontext():
+        if receipts.budget_id:
+            options = opened["options"]
+            if spending is None:
+                spending = await bind_coding_spend(
+                    self._llmcore, receipts, receipts.budget_id,
+                    provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
+                )
+            if spending[1].record() != opened["budget_route"]:
+                raise UnsettledTurn("contract_changed", "The configured budgeted route changed")
+        with (
+            dispatcher.capture(recorder) if recorder else nullcontext(),
+            dispatcher.recorded_spending(*spending) if spending is not None else nullcontext(),
+        ):
             turn = await dispatcher.run_turn(
                 opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
             )
@@ -767,6 +797,7 @@ class REPLSession:
         response = clean_assistant_text(turn.response_text)
         await receipts.add(
             "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
+            **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
         )
         return response
 

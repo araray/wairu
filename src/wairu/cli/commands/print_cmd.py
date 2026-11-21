@@ -49,8 +49,7 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
 )
 from wairu.sessions.journal import contract_digest, default_journal
-from wairu.sessions.spending import BudgetLedger, require_guarded_chat
-from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.spending import BudgetLedger, bind_coding_spend
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
@@ -412,21 +411,10 @@ async def _run_headless(
     try:
         enrollment = {}
         if receipts and receipts.budget_id:
-            if getattr(llmcore, "supports_saved_guarded_streams", False) is not True:
-                raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded streams")
-            require_guarded_chat(llmcore, stream=True)
-            ledger = BudgetLedger(receipts.journal, receipts.workspace)
-            guard = await asyncio.to_thread(ledger.bind, receipts.budget_id, f"coding/{receipts.id}")
-            active = llmcore.get_provider(provider)
-            instance = provider or active.get_name()
-            selected = llmcore.preview_chat_target(
-                f"{instance}:{model or active.default_model}#{instance}",
-                guarded_output_tokens=guard.output_limit, guarded_stream=True,
+            guard, route = await bind_coding_spend(
+                llmcore, receipts, receipts.budget_id, provider=provider, model=model,
             )
-            enrollment = {
-                "spend_guard": guard,
-                "member_route": MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance),
-            }
+            enrollment = {"spend_guard": guard, "member_route": route}
         if hooks is not None and (receipts is None or receipts.session_hook is None):
             if receipts:
                 await receipts.add("session_hook.started", "")

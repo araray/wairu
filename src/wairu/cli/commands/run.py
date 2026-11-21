@@ -125,6 +125,7 @@ def run_command(
     tui_backend: Optional[str] = None,
     record_turns: bool = False,
     resume_turn: str | None = None,
+    budget: str | None = None,
     trace_dir: Path | None = None,
     trace_context: bool = False,
 ) -> None:
@@ -148,6 +149,8 @@ def run_command(
             "auto". None defers to the config default ([wairu.darwin]
             repl_routing → auto, else lite). Switchable at runtime via /engine.
     """
+    if budget is not None and (not record_turns or resume_turn is not None):
+        raise ConfigurationError("--budget requires --record-turns for a new interactive run.")
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
@@ -187,6 +190,7 @@ def run_command(
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
+                **({"budget": budget} if budget is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
             )
         )
@@ -211,6 +215,7 @@ async def _run_interactive(
     launch_avui: bool = False,
     record_turns: bool = False,
     resume_turn: str | None = None,
+    budget: str | None = None,
     trace_dir: Path | None = None,
     trace_context: bool = False,
 ) -> None:
@@ -320,6 +325,7 @@ async def _run_interactive(
         engine=engine,
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": receipts} if receipts else {}),
+        **({"budget": budget} if budget is not None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
     )
 

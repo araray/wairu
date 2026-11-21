@@ -62,11 +62,12 @@ def compaction_policy(settings):
     return policy
 
 
-def _route_windows(client, provider, model):
+def _route_windows(client, provider, model, *, target=None):
     from llmcore.routing.models import Target
 
-    settings = client.routing.settings()
-    pool, target = None, None
+    exact = target is not None
+    settings = {} if exact else client.routing.settings()
+    pool = None
     if settings.get("enabled"):
         if settings.get("classifier_chain"):
             return []
@@ -85,7 +86,7 @@ def _route_windows(client, provider, model):
         instance = (route.instance or route.provider) if route else provider
         adapter = client.get_provider(instance)
         route_model = (route.model if route else None) or adapter.default_model
-        selected = route_model if pool else model or route_model
+        selected = route_model if pool or exact else model or route_model
         limit = adapter.get_max_context_length(selected)
         if type(limit) is not int or limit <= 0:
             return []
@@ -109,13 +110,13 @@ def _media_tokens(messages):
     )
 
 
-async def _measure(client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments):
+async def _measure(client, session, before_handoff, *, provider, model, tools, prompt, guidance, attachments, target=None):
     from llmcore.context.budgeting import build_context_budget, estimate_tool_schema_tokens
     from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.models import Message, Role
     from llmcore.tokens import EstimateCounter, LocalMessageCounter
 
-    windows = _route_windows(client, provider, model)
+    windows = _route_windows(client, provider, model, target=target)
     if not windows:
         return None
     config = client.get_runtime_config("context_management")
@@ -250,9 +251,15 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
         if history_receipt(session.messages) != receipts.opened["history"]:
             raise UnsettledTurn("history_changed", "The admitted history changed before compaction")
         try:
+            exact = {}
+            if route := receipts.opened.get("budget_route"):
+                from wairu.sessions.swarm_routes import MemberRoute
+
+                exact["target"] = MemberRoute(**route).target
             measure = await _measure(
                 client, session, before_handoff, provider=provider, model=model, tools=tools,
                 prompt=prompt, guidance=guidance, attachments=attachments,
+                **exact,
             )
         except (ValueError, LLMCoreError):
             measure = None

@@ -6,23 +6,16 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
 
-@pytest.mark.parametrize(
-    ("provider", "model", "cut"),
-    [
-        ("kimi", "moonshot-v1-8k", "before-save"),
-        ("deepseek", "deepseek-chat", "after-save"),
-        ("deepseek", "deepseek-chat", "after-journal"),
-    ],
-)
-def test_budgeted_coding_checks_settlement_before_executing_tools(tmp_path, provider, model, cut):
+@contextmanager
+def guarded_coding(tmp_path, provider, model):
     from llmcore.api import LLMCore
-
-    from wairu.sessions.journal import SessionJournal
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
         pytest.skip("requires llmcore saved guarded streams")
@@ -51,7 +44,11 @@ def test_budgeted_coding_checks_settlement_before_executing_tools(tmp_path, prov
                 return {**header, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
             feedback = [message for message in wire["messages"] if message["role"] == "tool"]
-            if feedback:
+            query = next(message["content"] for message in reversed(wire["messages"]) if message["role"] == "user")
+            if "Check the budget again." in query:
+                assert "Keep other files untouched." in query
+                frames = [chunk({"content": "Budget still active."}, "stop")]
+            elif feedback:
                 assert feedback[-1]["tool_call_id"] == "edit"
                 assert source.read_text() == updated
                 frames = [chunk({"content": "Updated the fixture."}, "stop")]
@@ -93,20 +90,35 @@ def test_budgeted_coding_checks_settlement_before_executing_tools(tmp_path, prov
         "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "config"),
         "WAIRU_TEST_LOCAL_KEY": "loopback-only", "HF_HUB_OFFLINE": "1",
         "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
-        "NO_PROXY": "127.0.0.1,localhost", "WAIRU_TEST_CUT": cut,
+        "NO_PROXY": "127.0.0.1,localhost", "TERM": "xterm-256color",
         **({"PYTHONPATH": os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else {}),
     }
     entry = "from wairu.cli.main import main; main()"
     exe = [sys.executable, "-c", entry, "--config", str(config)]
 
-    def cli(*args, expected=0):
+    def cli(*args, expected=0, error=None):
         result = subprocess.run(
-            [*exe, *args], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+            [*exe, *args], cwd=tmp_path, env={**env, "COLUMNS": "160"},
+            capture_output=True, text=True, timeout=30,
         )
         assert result.returncode == expected, (result.stdout, result.stderr)
+        if error:
+            assert error in result.stderr, result.stderr
+            return None
         return json.loads(result.stdout)
 
-    cut_script = """
+    try:
+        yield SimpleNamespace(
+            root=tmp_path, exe=exe, env=env, cli=cli, calls=calls,
+            source=source, original=original, updated=updated, config=config,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+CUT_SCRIPT = """
 import asyncio
 import os
 from pathlib import Path
@@ -139,32 +151,65 @@ if cut == "after-journal":
     CodingReceipts.add = pause_at_journal
 else:
     SessionManager.save_session = pause_at_save
+if os.environ.get("WAIRU_TEST_INTERACTIVE"):
+    from wairu.repl import session
+
+    class OnePrompt:
+        def __init__(self, **kwargs):
+            pass
+
+        async def prompt_async(self, *args, **kwargs):
+            return "Set the fixture answer to one."
+
+    session.PromptSession = OnePrompt
 main()
 """
+
+def kill_at_spend_cut(harness, cut, args, *, interactive=False):
+    env = {**harness.env, "WAIRU_TEST_CUT": cut}
+    if interactive:
+        env["WAIRU_TEST_INTERACTIVE"] = "1"
+    child = subprocess.Popen(
+        [*harness.exe[:2], CUT_SCRIPT, *harness.exe[3:], *args],
+        cwd=harness.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
     try:
+        deadline = time.monotonic() + 25
+        while not (harness.root / "at-settlement-cut").exists():
+            if child.poll() is not None:
+                pytest.fail(child.stdout.read().decode())
+            assert time.monotonic() < deadline, cut
+            time.sleep(.02)
+        assert harness.source.read_text() == harness.original and len(harness.calls) == 1
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=10)
+        child.stdout.close()
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "cut"),
+    [
+        ("kimi", "moonshot-v1-8k", "before-save"),
+        ("deepseek", "deepseek-chat", "after-save"),
+        ("deepseek", "deepseek-chat", "after-journal"),
+    ],
+)
+def test_budgeted_coding_checks_settlement_before_executing_tools(tmp_path, provider, model, cut):
+    from wairu.sessions.journal import SessionJournal
+
+    with guarded_coding(tmp_path, provider, model) as harness:
+        cli, calls = harness.cli, harness.calls
+        source, original, updated = harness.source, harness.original, harness.updated
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
         options = [
             "--engine", "lite", "--provider", provider, "--model", model,
             "--allowed-tools", "edit_file", "--output-format", "json",
         ]
-        child = subprocess.Popen(
-            [*exe[:2], cut_script, *exe[3:], *options,
-             "--record-turn", "--budget", budget, "--print", "Set the fixture answer to one."],
-            cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        kill_at_spend_cut(
+            harness, cut, [*options, "--record-turn", "--budget", budget, "--print", "Set the fixture answer to one."],
         )
-        try:
-            deadline = time.monotonic() + 25
-            while not (tmp_path / "at-settlement-cut").exists():
-                if child.poll() is not None:
-                    pytest.fail(child.stdout.read().decode())
-                assert time.monotonic() < deadline, cut
-                time.sleep(.02)
-            assert source.read_text() == original and len(calls) == 1
-        finally:
-            if child.poll() is None:
-                child.kill()
-            child.wait(timeout=10)
-            child.stdout.close()
 
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         [turn] = journal.streams(str(tmp_path), "coding")
@@ -206,7 +251,112 @@ main()
         assert (attempt_id in final["settled_spend_attempts"]) == (cut != "before-save")
         assert cli(*resume) == result
         assert len(calls) == len(charges)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+
+
+def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_approval(tmp_path):
+    pytest.importorskip("avui")
+
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat") as harness:
+        cli = harness.cli
+        with harness.config.open("a") as config:
+            config.write(
+                '[wairu.project]\nscoped_instructions=true\n'
+                '[wairu.compaction]\nauto="model"\nsummary_route="deepseek:deepseek-chat"\n'
+                'threshold=0.99\n'
+                '[routing]\nenabled=true\ndefault_pool="alternate"\n'
+                '[routing.pools.alternate]\nstrategy="priority"\ntargets=["deepseek:unused-model"]\n'
+            )
+        (tmp_path / "AGENTS.md").write_text("Keep other files untouched.\n")
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        kill_at_spend_cut(harness, "after-save", [
+            "run", "--engine", "lite", "--provider", "deepseek", "--model", "deepseek-chat",
+            "--record-turns", "--budget", budget, "--session", "owner", "--no-tui",
+        ], interactive=True)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        workspace = str(tmp_path)
+        [identity] = journal.streams(workspace, "coding")
+        turn = CodingReceipts(journal, workspace, identity["id"], parent="owner")
+        turn.load()
+        assert turn.interactive and turn.opened["version"] == 11 and turn.budget_id == budget
+        assert turn.opened["profile_version"] == 7 and turn.tracks_file_instructions
+        assert turn.opened["compaction"]["summary_budget"] == budget
+        assert turn.opened["budget_route"] == {
+            "grant": "deepseek/deepseek-chat", "provider": "deepseek", "instance": "deepseek",
+        }
+        attempt = turn.status()["pending_spend_attempt"]
+        assert attempt is not None and not turn.requests
+        resume = ["run", "--engine", "lite", "--tui-backend", "avui", "--resume-turn", turn.id]
+        cli(*resume, "--budget", budget, expected=2, error="--budget requires --record-turns")
+
+        def set_fixture_state(state):
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE spend_attempts SET state=? WHERE budget=? AND attempt=?", (state, budget, attempt))
+
+        def check_missing_settlement():
+            assert cli("turn", "show", turn.id)["pending_approvals"] == []
+            assert len(harness.calls) == 1 and harness.source.read_text() == harness.original
+            return b"/quit\r"
+
+        set_fixture_state("unknown")
+        run_terminal_case(
+            [*harness.exe, *resume], harness.env, [(b"budget_unconfirmed", check_missing_settlement)],
+            cwd=tmp_path, dimensions=(25, 100), line_input=False,
+        )
+        set_fixture_state("settled")
+
+        def approve_from_another_terminal():
+            report = cli("turn", "show", turn.id)
+            [approval] = report["pending_approvals"]
+            assert approval["tool"] == "edit_file"
+            assert report["settled_spend_attempts"] == [attempt]
+            assert len(harness.calls) == 1 and harness.source.read_text() == harness.original
+            decide = [
+                "turn", "decide", turn.id, approval["request_id"], "allow",
+                "--session", "owner", "--at", str(approval["sequence"]),
+            ]
+            set_fixture_state("unknown")
+            try:
+                cli(*decide, expected=2, error="no matching within-budget settlement")
+            finally:
+                set_fixture_state("settled")
+            grant = cli(*decide)
+            assert grant["approved"] and grant["sequence"] == approval["sequence"] + 1
+            return b""
+
+        def next_turn():
+            turn.load()
+            assert turn.closed["response"] == "Updated the fixture."
+            return b"Check the budget again.\r"
+
+        def followup_committed():
+            latest = journal.streams(workspace, "coding")[0]["id"]
+            if latest == turn.id:
+                return False
+            followup = CodingReceipts(journal, workspace, latest, parent="owner")
+            followup.load()
+            return followup.closed is not None
+
+        run_terminal_case(
+            [*harness.exe, *resume], harness.env,
+            [(b"/allow 1", approve_from_another_terminal), (b"tokens: in", next_turn),
+             (b"Budget still active.", b""), (followup_committed, b"/quit\r")],
+            cwd=tmp_path, dimensions=(25, 100), line_input=False,
+        )
+        assert harness.source.read_text() == harness.updated
+        assert len(harness.calls) == 3
+        [later, earlier] = journal.streams(workspace, "coding")
+        assert earlier["id"] == turn.id
+        next_record = cli("turn", "show", later["id"])
+        assert next_record["closed"] and next_record["budget_id"] == budget
+        assert len(next_record["settled_spend_attempts"]) == 1
+        events = cli("turn", "show", later["id"], "--events")
+        [pressure] = [event["body"] for event in events if event["kind"] == "context.pressure"]
+        assert pressure["outcome"] == "below_watermark"
+        assert [route["model"] for route in pressure["routes"]] == ["deepseek-chat"]
+        balance = cli("budget", "show", budget, "--attempts")
+        assert balance["held"] == 0 and len(balance["attempts"]) == 3
+        assert all(item["state"] == "settled" for item in balance["attempts"])

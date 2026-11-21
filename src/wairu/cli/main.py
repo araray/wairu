@@ -521,6 +521,7 @@ def run(
     ),
     record_turns: bool = typer.Option(False, "--record-turns", help="Record recoverable lite conversation turns."),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
+    budget: str | None = typer.Option(None, "--budget", help="Workspace budget for recorded lite model rounds."),
     trace_dir: Path | None = typer.Option(
         None, "--trace-dir", exists=True, file_okay=False, resolve_path=True,
         help="Write a private trace for each recorded lite turn or recovery.",
@@ -545,6 +546,8 @@ def run(
     """
     from wairu.cli.commands.run import run_command
 
+    if budget is not None and (not record_turns or resume_turn is not None):
+        raise typer.BadParameter("--budget requires --record-turns for a new interactive run.")
     if trace_context and trace_dir is None:
         raise typer.BadParameter("--trace-context requires --trace-dir")
     if trace_dir is not None and not (record_turns or resume_turn):
@@ -563,6 +566,7 @@ def run(
         engine=engine,
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": resume_turn} if resume_turn else {}),
+        **({"budget": budget} if budget is not None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
     )
 

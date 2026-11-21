@@ -52,6 +52,26 @@ def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool =
         raise ValueError("This llmcore build lacks scheduled guarded text streams")
 
 
+async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None):
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_routes import MemberRoute
+
+    if getattr(client, "supports_saved_guarded_streams", False) is not True:
+        raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded streams")
+    require_guarded_chat(client, stream=True)
+    ledger = BudgetLedger(receipts.journal, receipts.workspace)
+    guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner)
+    active = client.get_provider(provider)
+    instance = provider or active.get_name()
+    selected = client.preview_chat_target(
+        f"{instance}:{model or active.default_model}#{instance}",
+        guarded_output_tokens=guard.output_limit, guarded_stream=True,
+    )
+    if not selected.instance:
+        raise UnsettledTurn("contract_changed", "The budgeted model has no configured instance")
+    return guard, MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance)
+
+
 class BudgetLedger:
     def __init__(self, journal: SessionJournal, workspace: str) -> None:
         self.journal = journal
@@ -225,19 +245,23 @@ class BudgetLedger:
 
     def require_settled(self, budget, owner, attempt, model, usage):
         """Verify a saved reply against its scoped, within-quote ledger receipt."""
+        with self.journal.transaction() as db:
+            self.check_settled(db, budget, owner, attempt, model, usage)
+
+    def check_settled(self, db, budget, owner, attempt, model, usage):
+        """Verify within the caller's transaction, including approval writes."""
         if any(type(count) is not int or count < 0 for count in usage.values()):
             raise ValueError("Invalid saved provider usage")
-        with self.journal.transaction() as db:
-            self._budget(db, budget)
-            row = db.execute(
-                "SELECT state, receipt FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
-                (budget, attempt, owner),
-            ).fetchone()
-            if (
-                not row or row["state"] != "settled"
-                or json.loads(row["receipt"] or "null") != {"model": model, "usage": usage}
-            ):
-                raise ValueError("The saved provider reply has no matching within-budget settlement")
+        self._budget(db, budget)
+        row = db.execute(
+            "SELECT state, receipt FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+            (budget, attempt, owner),
+        ).fetchone()
+        if (
+            not row or row["state"] != "settled"
+            or json.loads(row["receipt"] or "null") != {"model": model, "usage": usage}
+        ):
+            raise ValueError("The saved provider reply has no matching within-budget settlement")
 
 
 class BudgetGuard:

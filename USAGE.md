@@ -135,6 +135,31 @@ command. If the archive itself is interrupted, repeat the same command with the
 same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
 the original command with its cursor.
 
+#### Budget a recorded interactive run
+
+Choose an existing workspace budget and a priced direct Kimi or DeepSeek Chat
+Completions route. This protects every model round in the recorded lite run,
+including the reply after approved tools finish.
+
+```sh
+wairu run --engine lite --record-turns --budget BUDGET_ID \
+  --provider deepseek --model deepseek-chat --tui-backend avui
+wairu turn show TURN_ID
+wairu budget show BUDGET_ID --attempts
+wairu run --engine lite --resume-turn TURN_ID --tui-backend avui
+```
+
+Use the original workspace and route settings on resume. Wairu loads the
+budget from the turn and uses it for later prompts in that interactive process.
+The saved model round needs a matching within-budget settlement before Wairu
+can show, approve or apply its edit. Second-terminal approvals use the ordinary
+`turn decide` command and check the settlement at the reviewed cursor.
+
+The guarded route accepts text input and supports proactive compaction. If
+model-assisted compaction has no summary budget configured, it uses the run’s
+budget. Reactive compaction is incompatible with the guarded native stream.
+Separate model-using tools have their own enrollment.
+
 #### Load nested workspace instructions
 
 Enable scoped guidance for recorded lite turns in your Wairu config.
