@@ -586,6 +586,41 @@ in the private local journal. From the same working directory, `wairu council li
 finds prior requests and `wairu council show COUNCIL_ID` reopens a memo or shows
 the partial seat receipts if the process stopped.
 
+### Review the votes affected by a changed source
+
+Use `--cite SEAT=PATH:FIRST-LAST` to send selected lines of a committed Git file to a seat. Lines are one-based and inclusive. Paths are relative to the current workspace. The source defaults to `HEAD`; use `--source-ref REF` to select a branch, tag or commit. Wairu resolves that name once for the whole packet and records the exact UTF-8 bytes in its private journal. This feature uses the Semantiscan source-passage API. The example assumes the migration preset above and two committed Markdown files.
+
+```sh
+first=$(wairu council run --preset migration --question "Which migration should we ship?" \
+  --option expand-first --option cutover --review-between-rounds \
+  --cite analyst=migration.md:1-3 --cite reviewer=rollback.md:1-2)
+id=$(printf '%s\n' "$first" | jq -r '.council_id')
+```
+
+After committing a source change, preview what it means for the sealed votes. Repeat `--allow-source` for every recorded path you still authorize. An omitted path appears as withdrawn. The preview reads only the granted paths and makes zero model calls.
+
+```sh
+changes=$(wairu council sources "$id" --against HEAD \
+  --allow-source migration.md --allow-source rollback.md)
+printf '%s\n' "$changes" | jq '{entries, seats, review_seats}'
+```
+
+Each seat lists the passages in its vote’s evidence basis and any literal quotes it cited. The host checks a quote’s wording, field and position against the passage the seat received. You can see when a larger passage changed but a quoted sentence still matches. Voting eligibility after a refresh considers every passage that reached the seat, including passages the model did not cite.
+
+A unique moved passage gets new coordinates. A changed, missing or ambiguous passage drops out of the proposed packet. To select replacement text, add `--replace ENTRY_ID=FIRST-LAST` to **both** the preview and the approval. An unreadable file type must be resolved or its grant withdrawn before the refresh. Review the preview, then approve the exact comparison at the owner boundary.
+
+```sh
+seal=$(printf '%s\n' "$changes" | jq -r '.seal_seq')
+rev=$(printf '%s\n' "$changes" | jq -r '.brief_revision')
+digest=$(printf '%s\n' "$changes" | jq -r '.comparison_sha256')
+commit=$(printf '%s\n' "$changes" | jq -r '.compared_commit')
+wairu council review "$id" refresh --seal "$seal" --revision "$rev" \
+  --comparison "$digest" --against "$commit" \
+  --allow-source migration.md --allow-source rollback.md
+```
+
+A refresh consumes one review round. It carries forward unaffected stances with a link to their prior seal. Only voters whose evidence changed receive a fresh request. They see the current authorized passages and the original question. A fully unchanged round can seal offline. Ordinary `pass` or `redirect` uses the currently admitted packet. A preview changes that packet only when you approve its refresh. Classic REPL and AVUI support `/council sources` and show the approval command for the active boundary. Add `--round N` to inspect an earlier sealed round.
+
 ## Global Options
 
 These apply to the top-level `wairu` invocation (before any subcommand):

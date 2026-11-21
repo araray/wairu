@@ -414,6 +414,61 @@ def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_c
     assert "authorized replacement" in calls[-1][-1] and "newer unapproved" not in calls[-1][-1]
 
 
+def test_git_source_admission_and_unsupported_successor_preserve_the_owner_boundary(workspace):
+    pytest.importorskip("semantiscan.indexing.passages")
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=test@invalid", *args],
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    path = workspace / "source.md"
+    path.write_text("initial evidence\n")
+    (workspace / "alias").symlink_to(path)
+    (workspace / "binary").write_bytes(b"prefix\0suffix")
+    git("add", "source.md", "alias", "binary")
+    git("commit", "-qm", "base")
+    for selector, reason in (
+        ("lead=../outside:1-1", "relative"),
+        ("absent=source.md:1-1", "recipient"),
+        ("lead=source.md:2-2", "exceeds"),
+        ("lead=alias:1-1", "regular Git file"),
+        ("lead=binary:1-1", "text file"),
+        ("lead=typo:1-1", "Missing"),
+    ):
+        invoke([*open_args(), "--cite", selector], error=reason)
+    assert invoke(["council", "list"]) == [] and not (workspace / "calls").exists()
+    first = invoke([*open_args(), "--cite", "lead=source.md:1-1"])
+    path.unlink()
+    path.symlink_to("alias")
+    git("add", "source.md")
+    git("commit", "-qm", "replace regular file with symlink")
+    identifier = first["council_id"]
+    report = invoke(["council", "sources", identifier, "--allow-source", "source.md"])
+    assert report["entries"][0]["status"] == "unverifiable"
+    invoke(
+        [
+            "council",
+            "review",
+            identifier,
+            "refresh",
+            "--seal",
+            str(first["boundary"]["seal_seq"]),
+            "--revision",
+            "1",
+            "--comparison",
+            report["comparison_sha256"],
+            "--allow-source",
+            "source.md",
+        ],
+        error="unverifiable",
+    )
+    assert invoke(["council", "show", identifier]) == first and len(sent(workspace)) == 2
+
+
 if __name__ == "__main__":
     boundary, *command = sys.argv[1:]
     create, pause = install_provider(Path.cwd(), boundary)

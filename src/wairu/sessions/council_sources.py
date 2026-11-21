@@ -277,6 +277,7 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
     span_type = passage_type()
     comparisons = {}
     successor_entries, mapping = {}, {}
+    successor_bytes = 0
     claim_checks = {seat: [] for seat in results}
     claims_by_entry = {}
     for seat, record in results.items():
@@ -315,6 +316,10 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
                 successor = span_type(source, revision, item["start"], item["end"], span.text)
             if successor:
                 next_id = successor.entry_id
+                if next_id not in successor_entries:
+                    successor_bytes += successor.end - successor.start
+                    if successor_bytes > 65_536:
+                        raise ValueError("Updated source passages exceed 64 KiB")
                 item.update(successor_id=next_id, content_sha256=successor.content_sha256)
                 successor_entries[next_id] = {
                     **asdict(successor),

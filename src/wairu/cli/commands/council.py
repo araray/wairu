@@ -756,7 +756,8 @@ async def council_command(session: REPLSession, args: str) -> str:
                     lines.append(f"{seat['seat']} · {claim['field']} · {claim['status']}")
             lines.append(f"Comparison · {report['comparison_sha256']}")
             lines.append("Seats needing review · " + (", ".join(report["review_seats"]) or "none"))
-            if report["brief_revision"] is not None:
+            live = await asyncio.to_thread(recorded_memo, report["council_id"])
+            if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
                 command = [
                     "/council",
                     "review",
