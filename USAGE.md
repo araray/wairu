@@ -553,6 +553,50 @@ each route’s tariff as well. A recorded memo keeps its preset after you edit o
 remove the TOML entry. The preset count covers one invocation per scheduled participant. Owner-authorized
 retries can add calls. The spending ledger tracks transport attempts and charges.
 
+### Choose a council in AVUI
+
+Start `wairu run --tui-backend avui` and enter `/council` or `/council pick`.
+Choose a saved preset or **Build a custom roster**. For each voting seat, choose
+a configured instance, choose a text-capable model from its local cards or enter
+the deployment's model ID, and name the seat. A custom roster needs at least two
+distinct seat names. For a second or third round, you can also select a facilitator
+and pause after each nonfinal round for an owner decision.
+
+Enter the question and at least two distinct alternatives. To share a spending
+limit, enter a workspace budget ID from `wairu budget create`. **Preview council**
+lists each seat’s configured instance, underlying adapter, model and price per
+attempt. The three counts distinguish voting seats, configured routes and
+adapter/model pairs. Two instances serving the same model can appear as two
+routes. Final agreement also checks the model reported by each response.
+
+Use Tab to focus the scrollable brief. **Edit brief** returns to the question and
+alternatives. **Start recorded vote** submits the displayed roster. **Edit run
+command in chat** places the command in the composer, where you can attach
+`--cite-read` evidence or a `--trace-file` before sending it. **Return to chat**
+closes the picker. Opening, previewing and closing it creates no council and
+sends no ballot.
+
+For the same preview in a script, use the same run arguments in both steps.
+
+```sh
+wairu council run --preset migration --question-file migration.md \
+    --option expand-first --option cutover --preview-roster > preview.json
+wairu council run --preset migration --question-file migration.md \
+    --option expand-first --option cutover --record \
+    --expect-roster "$(jq -r '.roster_preview.sha256' preview.json)"
+```
+
+The digest covers ordered participants, instance and adapter identities, model
+IDs, tariffs, round count, output limit and budget ID. The AVUI also pins the
+revision and content of a selected preset. Admission checks the roster again
+before the first vote. When it changes, reopen the preview. The picker preserves
+your question, options and budget. You can read the admitted roster in the saved memo.
+
+The displayed USD total assumes full priced input and one transport attempt per
+scheduled call. An unknown card price is shown as unknown. Actual charges depend
+on usage, retries and the provider’s receipts. A shared budget checks capacity
+at each enrolled send. Its displayed available balance can change after preview.
+
 ### Review a council between rounds
 
 Add `--review-between-rounds` to a two- or three-round council. Wairu records
