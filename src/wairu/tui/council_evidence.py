@@ -9,7 +9,6 @@ from avui.layout import Axis, Length
 from avui.widget import WidgetConfig
 from avui.widgets import Label, ListView, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
 
-
 _FIELDS = {
     "rationale": "Rationale",
     "strongest_objection": "Objection",
