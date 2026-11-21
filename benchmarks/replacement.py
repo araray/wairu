@@ -463,13 +463,15 @@ def run_arm(arm, command, build, root, timeout):
     }
 
 
-def run_suite(runner, description):
+def run_suite(runner, description, *, cuts=()):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--output", type=Path, required=True, help="New private results directory")
     parser.add_argument("--timeout", type=float, default=90, help="Subprocess wall limit in seconds")
     for arm in TOOLS:
         parser.add_argument(f"--{arm}", nargs=2, metavar=("COMMAND", "BUILD"),
                             help="Absolute executable path and exact revision or artifact label")
+    if cuts:
+        parser.add_argument("--cut", choices=cuts, default=cuts[0], help="Withhold this model response before killing the host")
     options = parser.parse_args()
     selected = {arm: getattr(options, arm) for arm in TOOLS if getattr(options, arm)}
     if not selected or not math.isfinite(options.timeout) or options.timeout <= 0:
@@ -481,7 +483,10 @@ def run_suite(runner, description):
     options.output.mkdir(mode=0o700)
     results = []
     for arm, (command, build) in selected.items():
-        result = runner(arm, command, build, options.output.resolve() / arm, options.timeout)
+        result = runner(
+            arm, command, build, options.output.resolve() / arm, options.timeout,
+            **({"cut": options.cut} if cuts else {}),
+        )
         results.append(result)
         failed = [name for name, passed in result.get("checked", {}).items() if not passed]
         detail = f" Failed checks: {', '.join(failed)}" if failed else ""
