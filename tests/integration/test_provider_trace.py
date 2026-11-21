@@ -362,6 +362,65 @@ async def test_required_feedback_preflight_respects_pool_and_distinguishes_prior
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize("fallback_fits", [True, False])
+async def test_request_guidance_is_required_across_native_sdk_routes(routes, monkeypatch, fallback_fits):
+    from llmcore.api import LLMCore
+    from llmcore.exceptions import RequiredContextOverflow
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.routing import pools
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.trace import TraceRecorder, inspect_trace
+
+    if "request_guidance" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore mandatory request guidance")
+    config, sends = routes
+    with config.open("a") as stream:
+        stream.write(
+            '\n[routing]\nenabled=true\ndefault_pool="review"\n'
+            '[routing.pools.review]\nstrategy="priority"\n'
+            'targets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\n'
+        )
+
+    async def window(self, adapter, model):
+        return 4096 if model == "kimi-fixture" and fallback_fits else 768
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", window)
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    monkeypatch.setattr(pools, "context_window", lambda *args, **kwargs: None)
+    backend = await _create_llmcore(config, None, None)
+    capture = config.parent / "guidance.jsonl"
+    sink = TraceRecorder(capture, provider_attempts=True)
+    guidance = "Private project rule. " + "boundary " * 740
+    try:
+        with sink.attempt(0, 0, 0):
+            options = {
+                "request_guidance": guidance, "session_id": "scope",
+                **sink.provider_options(backend.chat_with_usage),
+            }
+            if fallback_fits:
+                text, usage = await backend.chat_with_usage("Verify.", **options)
+                assert text.startswith("Checked.") and usage.configured_instance == "kimi"
+                [(_, body)] = sends
+                assert body["messages"][-1] == {"role": "user", "content": guidance + "\n\nVerify."}
+                stored = await backend.get_session("scope")
+                assert stored.messages[-2].content == "Verify."
+            else:
+                with pytest.raises(RequiredContextOverflow) as error:
+                    await backend.chat_with_usage("Verify.", **options)
+                assert error.value.source == "request_guidance" and error.value.request_not_sent
+                assert not sends
+    finally:
+        sink.close(0 if fallback_fits else 1)
+        await backend.close()
+    rejected = [item for item in inspect_trace(capture)["provider_attempts"] if item["outcome"] == "failed"]
+    assert len(rejected) == (1 if fallback_fits else 2)
+    assert all(item["required_context_source"] == "request_guidance" for item in rejected)
+    assert "Private project rule" not in capture.read_text()
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize("mode", ["larger_route", "all_denied", "prior_sdk_send", "both_fit"])
 async def test_history_handoff_preserves_bound_history_across_sdk_routes(routes, monkeypatch, mode):
     from contextlib import asynccontextmanager

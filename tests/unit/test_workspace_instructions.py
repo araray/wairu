@@ -74,3 +74,27 @@ def test_chain_rejects_nonregular_sources_and_invalid_encoding(tmp_path, unsafe_
         source.write_bytes(b"x\xff")
     with pytest.raises(ValueError, match="Could not capture workspace instructions from AGENTS.md"):
         capture_workspace_instructions(root)
+
+
+def test_descriptor_walk_rejects_a_swapped_parent_directory(tmp_path, monkeypatch):
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires directory descriptors")
+    root = tmp_path / "checkout"
+    task = root / "subproject"
+    foreign = tmp_path / "foreign"
+    task.mkdir(parents=True)
+    foreign.mkdir()
+    (root / ".git").mkdir()
+    (foreign / "AGENTS.md").write_text("Private outside source")
+    real_open = os.open
+
+    def swapped_open(path, flags, *args, dir_fd=None):
+        if path == "subproject" and dir_fd is not None:
+            task.rename(root / "original")
+            task.symlink_to(foreign, target_is_directory=True)
+        return real_open(path, flags, *args, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swapped_open)
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {swapped_open})
+    with pytest.raises(ValueError, match="Could not open the workspace instruction directory chain"):
+        capture_workspace_instructions(task)

@@ -271,8 +271,8 @@ def _start(root, command, *, prompt=None, cut=None):
     return process, reached, output
 
 
-def _complete(root, command, *, cut=None):
-    process, _, output = _start(root, command, cut=cut)
+def _complete(root, command, *, cut=None, prompt=None):
+    process, _, output = _start(root, command, cut=cut, prompt=prompt)
     try:
         code, text, exception = output.get(timeout=50)
         assert code == 0, (text, exception)
@@ -488,6 +488,47 @@ def test_interactive_trace_keeps_an_unconfirmed_dispatch_across_restart(workspac
     assert diagnostic["kind"] == "recovery.blocked"
     assert diagnostic["body"]["state"] == "provider_outcome_unknown"
     assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 1
+
+
+def test_only_the_next_turn_refreshes_admitted_workspace_guidance(workspace, monkeypatch):
+    from inspect import signature
+
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.trace import format_trace, inspect_trace
+
+    if "request_guidance" not in signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore mandatory request guidance")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.project]\nscoped_instructions=true\n")
+    source = workspace / "AGENTS.md"
+    source.write_text("Keep the original local rule.")
+    captures = workspace / "captures"
+    captures.mkdir()
+    profile = ["run", "--engine", "lite", "--no-tui", "--trace-dir", str(captures)]
+    new = [*profile, "--record-turns", "--session", "owner"]
+    text = _complete(workspace, new, cut="narrow", prompt="Check the file.")
+    assert "context_instructions_overflow" in text
+    [first] = captures.glob("*.jsonl")
+    trace = inspect_trace(first)
+    assert trace["counts"]["turn.suspended"] == 1
+    assert trace["provider_attempts"][0]["required_context_source"] == "request_guidance"
+    assert "Workspace guidance preflight" in format_trace(trace)
+    assert '"required_context_source_v2":"request_guidance"' in first.read_text()
+    turn_id = trace["turn_id"]
+    assert _command(["turn", "show", turn_id])["last_context_preflight"]["context_source"] == "request_guidance"
+    assert not (workspace / "normalized.jsonl").exists()
+
+    source.write_text("Apply the newer local rule.")
+    assert "Verified across the handoff." in _complete(workspace, [*profile, "--resume-turn", turn_id])
+    assert "Verified across the handoff." in _complete(workspace, new, prompt="Verify again.")
+    sent = [json.loads(line) for line in (workspace / "normalized.jsonl").read_text().splitlines()]
+    assert len(sent) == 3
+    assert all("original local rule" in request[-1]["content"] for request in sent[:2])
+    assert all("original local rule" not in row["content"] for row in sent[-1])
+    assert "newer local rule" in sent[-1][-1]["content"]
 
 
 @pytest.mark.parametrize("artifact_available", [True, False])
