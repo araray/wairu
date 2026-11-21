@@ -323,7 +323,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=REVISION_LINE_READER_DESCRIPTION + " Set max_chars to bound the returned characters.",
+        description="Read numbered text lines. Limit each page with max_chars and continue the same revision with next_read.",
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
