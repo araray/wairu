@@ -217,6 +217,32 @@ If a route cannot fit the required handoff, `last_context_preflight` reports the
 refusal. A handoff belongs to its original conversation, so a recovery fork can
 get a new handoff after a turn in that fork settles.
 
+To request a model draft, set an exact llmcore target in your Wairu config.
+This sends the bounded extracts of the selected history to that configured
+instance, including the covered user messages. Enable it when that route may
+receive the conversation.
+
+```toml
+[wairu.compaction]
+summary_route = "review-deepseek:deepseek-chat"
+```
+
+```sh
+wairu turn handoff "$turn" --session "$parent" --keep-recent 8 --summarize
+wairu turn handoff "$turn" --session "$parent" --keep-recent 8 --commit "$proposal"
+```
+
+You can add `--budget "$budget"` to the draft command to require a reservation
+against an existing workspace budget. Inspect `summary.outcome`, the actual
+route, usage, and the literal citations before committing. The draft keeps
+covered user messages verbatim. An unavailable route during dispatch, invalid
+citation, or draft with no additional token savings returns the literal extract
+for review when it reduces the estimate. If neither version reduces it, the
+result has no proposal ID. A repeat of the same draft reopens its result. If the host
+was killed before recording a result, it offers the literal extract and marks
+the summary attempt interrupted. Committing a saved proposal uses its exact
+text and can run after the summary route has been removed.
+
 #### Recover a headless coding turn
 
 Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,

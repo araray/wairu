@@ -127,10 +127,10 @@ class BudgetLedger:
                 ]
             return summary
 
-    def bind(self, budget: str, owner: str) -> BudgetGuard:
+    def bind(self, budget: str, owner: str, *, attempt_limit: int | None = None) -> BudgetGuard:
         with self.journal.transaction() as db:
             output = self._budget(db, budget)["output_limit"]
-        return BudgetGuard(self, budget, owner, output)
+        return BudgetGuard(self, budget, owner, output, attempt_limit=attempt_limit)
 
     def reserve(self, budget, owner, attempt, quote, *, dispatch=False):
         ceiling = quote.ceiling_nusd
@@ -215,12 +215,14 @@ class BudgetLedger:
 
 
 class BudgetGuard:
-    def __init__(self, ledger, budget, owner, output_limit):
+    def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None):
         self.ledger = ledger
         self.budget = budget
         self.owner = owner
         self.output_limit = output_limit
         self.admissions = 0
+        self.attempt_limit = attempt_limit
+        self._slots_taken = 0
 
     @staticmethod
     def failure_status(exc: Exception) -> str | None:
@@ -231,6 +233,11 @@ class BudgetGuard:
         return "budget_denied" if isinstance(exc, SpendError) else None
 
     async def admit(self, attempt, quote):
+        if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
+            raise ValueError("This operation reached its spending attempt limit")
+        # Consume the slot before awaiting the writer. A reservation may still
+        # commit if the caller is cancelled during that await.
+        self._slots_taken += 1
         await asyncio.to_thread(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True
         )

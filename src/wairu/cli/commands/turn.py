@@ -1,4 +1,4 @@
-"""Read local coding turn receipts without starting plugins or contacting a model."""
+"""Inspect local coding receipts and review history handoffs."""
 
 import asyncio
 import json
@@ -118,11 +118,26 @@ def handoff(
         DEFAULT_KEEP_RECENT, "--keep-recent", min=1, help="Minimum number of recent messages outside the handoff.",
     ),
     commit: str | None = typer.Option(None, "--commit", help="Commit the exact reviewed proposal ID."),
+    summarize: bool = typer.Option(False, "--summarize", help="Ask the configured summary route once for a draft."),
+    budget: str | None = typer.Option(None, "--budget", help="Charge the draft to this existing workspace budget."),
 ) -> None:
-    """Preview a private conversation handoff, or commit the exact reviewed extract."""
+    """Preview a private conversation handoff, or commit the exact reviewed text."""
+    if summarize and commit:
+        raise typer.BadParameter("Request a summary first, then use --commit by itself")
+    if budget and not summarize:
+        raise typer.BadParameter("--budget requires --summarize")
+    app_config = ctx.obj or {}
+    route = None
+    if summarize:
+        settings = app_config.get("early_config", {}).get("wairu", {}).get("compaction")
+        route = settings.get("summary_route") if isinstance(settings, dict) else None
+        if not isinstance(route, str) or not route.strip():
+            raise typer.BadParameter("Set wairu.compaction.summary_route to a configured instance and model")
     try:
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id, parent=session)
-        result = asyncio.run(review_handoff(turn, keep_recent, commit, (ctx.obj or {}).get("config_path")))
+        result = asyncio.run(review_handoff(
+            turn, keep_recent, commit, app_config.get("config_path"), summary_route=route, budget=budget,
+        ))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result, ensure_ascii=True))

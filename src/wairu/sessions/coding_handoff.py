@@ -10,10 +10,16 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, _pending_interactive
+from wairu.sessions.handoff_summary import (
+    INPUT_BYTES, ask_for_summary, json_line, render_summary, resolve_summary_route, summary_request,
+)
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 CATEGORY = "coding-context"
 KIND = "context.compacted"
+REVIEW_CATEGORY = "coding-context-review"
+REVIEW_READY = "context.proposed"
+REVIEW_REJECTED = "context.proposal_rejected"
 POLICY = 1
 DEFAULT_KEEP_RECENT = 8
 
@@ -79,6 +85,7 @@ def _literal_extract(sources, byte_limit):
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
     ]
+    excerpts = []
     remaining = byte_limit - len("\n".join(lines).encode())
     for message in sources:
         content = message.content
@@ -89,12 +96,13 @@ def _literal_extract(sources, byte_limit):
             quote.update(head=content[:256], tail=content[-512:], omitted_chars=len(content) - 768)
         else:
             quote["text"] = content
-        line = json.dumps(quote, ensure_ascii=False, separators=(",", ":"))
+        line = json_line(quote)
         remaining -= 1 + len(line.encode())
         if remaining < 0:
             raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
         lines.append(line)
-    return "\n".join(lines)
+        excerpts.append(quote)
+    return "\n".join(lines), excerpts
 
 
 def _select_sources(messages, keep_recent):
@@ -120,12 +128,11 @@ def _select_sources(messages, keep_recent):
     return messages[start:end], len(messages) - end
 
 
-async def _propose(client, turn, keep_recent, head, previous, store):
-    from llmcore.context import HistoryHandoff, history_handoff_digest
-    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+async def _review_source(client, turn, keep_recent, head, previous, store):
+    from llmcore.context import history_handoff_digest
+    from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.context.messages import sanitize_tool_message_pairs
-    from llmcore.models import Message, Role
-    from llmcore.tokens import LocalMessageCounter
+    from llmcore.models import Role
 
     source = turn.opened["llmcore_session_id"]
     session = await client.get_session(source)
@@ -150,21 +157,25 @@ async def _propose(client, turn, keep_recent, head, previous, store):
         if len(ids) <= len(old) or list(ids[:len(old)]) != old:
             raise ValueError("A new handoff must extend the previously reviewed cut")
         resolve_history_handoff(session, _handoff(previous))
-    handoff = HistoryHandoff(ids, history_handoff_digest(covered), _literal_extract(covered, MAX_HANDOFF_BYTES))
-    resolve_history_handoff(session, handoff)
-    counter = LocalMessageCounter()
-    original = await counter.count_message_tokens(covered)
-    replacement = await counter.count_message_tokens([Message(role=Role.ASSISTANT, content=handoff.text)])
-    if replacement >= original:
-        raise ValueError("This handoff would not reduce the local token estimate")
-    return {
+    review = {
         "policy": POLICY, "source_turn": turn.id, "through_seq": turn.tail, "source_session": source,
         "storage": store, "previous": contract_digest(previous) if previous else None,
         "previous_sequence": head, "reviewed_history": history_handoff_digest(messages),
-        "source_ids": list(ids), "source_digest": handoff.source_digest, "text": handoff.text,
+        "source_ids": list(ids), "source_digest": history_handoff_digest(covered),
         "keep_recent": keep_recent, "retained_messages": retained,
-        "estimate": {"method": "local", "source_tokens": original, "handoff_tokens": replacement},
     }
+    return session, covered, review
+
+
+async def _local_estimate(covered, text, *, source_tokens=None):
+    from llmcore.models import Message, Role
+    from llmcore.tokens import LocalMessageCounter
+
+    counter = LocalMessageCounter()
+    if source_tokens is None:
+        source_tokens = await counter.count_message_tokens(covered)
+    replacement = await counter.count_message_tokens([Message(role=Role.ASSISTANT, content=text)])
+    return {"method": "local", "source_tokens": source_tokens, "handoff_tokens": replacement}
 
 
 def _handoff(body):
@@ -208,12 +219,112 @@ async def attached_handoff(client, turn, session_id):
     return prepared
 
 
-async def _review(client, turn, keep_recent, commit):
+def _staged_review(db, turn, proposal):
+    row = db.execute(
+        """SELECT e.body FROM streams s JOIN events e ON s.id=e.stream
+           WHERE s.workspace=? AND s.parent=? AND s.category=? AND e.kind=? AND e.command=?""",
+        (turn.workspace, turn.parent, REVIEW_CATEGORY, REVIEW_READY, f"review/{proposal}"),
+    ).fetchone()
+    return json.loads(row["body"]) if row else None
+
+
+def _check_review(db, turn, review):
+    head, _ = _review_state(db, turn)
+    if head != review["previous_sequence"]:
+        raise JournalConflict("Stale handoff preview. Review the current conversation again.")
+
+
+async def _model_proposal(client, turn, session, covered, baseline, excerpts, route, budget):
+    from llmcore.context import history_handoff_digest
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+
+    target, cap, guard = resolve_summary_route(client, turn, route, budget)
+    evidence = baseline["text"]
+    request = summary_request(target, cap, evidence, budget)
+    key = contract_digest({"cut": contract_digest(baseline), "request": request})
+    scope = uuid5(NAMESPACE_URL, json_line([REVIEW_CATEGORY, turn.workspace, turn.parent, key])).hex
+    writer = JournalWriter(turn.journal, turn.workspace, turn.parent, REVIEW_CATEGORY, scope)
+
+    def check(db):
+        _check_review(db, turn, baseline)
+
+    with writer.claim():
+        with turn.journal.transaction() as db:
+            db.execute("BEGIN")
+            check(db)
+            existing = db.execute(
+                "SELECT seq, kind, body FROM events WHERE stream=? ORDER BY seq DESC LIMIT 1", (scope,),
+            ).fetchone()
+        if existing is not None:
+            if existing["kind"] == REVIEW_READY:
+                saved = json.loads(existing["body"])
+                return {"proposal": contract_digest(saved), **saved}
+            if existing["kind"] == REVIEW_REJECTED:
+                return {"proposal": None, **json.loads(existing["body"])}
+            if existing["kind"] != "summary.started" or existing["seq"] != 1:
+                raise ValueError("Invalid saved summary review")
+            writer.tail = existing["seq"]
+            result = {"outcome": "interrupted"}
+        elif request["input_bytes"] > INPUT_BYTES:
+            result = {"outcome": "input_limit_exceeded"}
+        else:
+            await writer.record("start", "summary.started", {
+                "source_turn": turn.id, "source_digest": baseline["source_digest"], "request": request,
+            }, before_insert=check)
+            result = await ask_for_summary(client, target, cap, guard, evidence, excerpts)
+
+        candidate = baseline
+        baseline_estimate = baseline["estimate"]
+        original, literal = baseline_estimate["source_tokens"], baseline_estimate["handoff_tokens"]
+        if result["outcome"] == "validated":
+            text = render_summary(result["entries"], excerpts)
+            if len(text.encode()) > MAX_HANDOFF_BYTES:
+                result["outcome"] = "projection_limit_exceeded"
+            else:
+                estimate = await _local_estimate(covered, text, source_tokens=original)
+                if estimate["handoff_tokens"] < min(original, literal):
+                    candidate = {**baseline, "text": text, "estimate": estimate}
+                else:
+                    result["outcome"] = "no_additional_reduction"
+            if result["outcome"] != "validated":
+                result.pop("entries")
+        accepted = candidate["estimate"]["handoff_tokens"] < original
+        projection = None
+        if accepted:
+            projection = "model" if result["outcome"] == "validated" else "literal"
+        body = {
+            **candidate, "summary": {
+                "request": request, **result, "literal_tokens": literal, "projection": projection,
+            },
+        }
+        if accepted:
+            resolve_history_handoff(session, _handoff(body))
+        else:
+            body.pop("text")
+        if (
+            baseline["storage"] != storage_binding(client)
+            or baseline["reviewed_history"] != history_handoff_digest(
+                (await client.get_session(baseline["source_session"])).messages
+            )
+        ):
+            raise JournalConflict("The conversation changed during summary generation")
+        if accepted:
+            proposal = contract_digest(body)
+            await writer.record(f"review/{proposal}", REVIEW_READY, body, before_insert=check)
+            return {"proposal": proposal, **body}
+        await writer.record("rejected", REVIEW_REJECTED, body, before_insert=check)
+        return {"proposal": None, **body}
+
+
+async def _review(client, turn, keep_recent, commit, summary_route, budget):
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+
     if not supports_handoff(client):
         raise ValueError("Update llmcore to a build that accepts a verified history handoff")
     journal, workspace, parent = turn.journal, turn.workspace, turn.parent
     session_id = turn.opened["llmcore_session_id"]
     store = storage_binding(client)
+    staged = None
     with journal.transaction() as db:
         db.execute("BEGIN")
         if commit:
@@ -222,10 +333,25 @@ async def _review(client, turn, keep_recent, commit):
                 if existing["storage"] != store:
                     raise JournalConflict("The reviewed llmcore session store changed")
                 return {"sequence": seq, "proposal": commit, **existing}
+            staged = _staged_review(db, turn, commit)
         head, previous = _review_state(db, turn)
     if previous is not None and previous["storage"] != store:
         raise JournalConflict("The previous handoff belongs to a different llmcore session store")
-    body = await _propose(client, turn, keep_recent, head, previous, store)
+    session, covered, review = await _review_source(client, turn, keep_recent, head, previous, store)
+    if staged is not None:
+        if any(staged.get(key) != value for key, value in review.items()):
+            raise JournalConflict("Stale handoff preview. Review the current conversation again.")
+        resolve_history_handoff(session, _handoff(staged))
+        body = staged
+    else:
+        literal, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES)
+        estimate = await _local_estimate(covered, literal)
+        body = {**review, "text": literal, "estimate": estimate}
+        resolve_history_handoff(session, _handoff(body))
+        if summary_route:
+            return await _model_proposal(client, turn, session, covered, body, excerpts, summary_route, budget)
+        if estimate["handoff_tokens"] >= estimate["source_tokens"]:
+            raise ValueError("This handoff would not reduce the local token estimate")
     proposal = contract_digest(body)
     if not commit:
         return {"proposal": proposal, **body}
@@ -235,8 +361,7 @@ async def _review(client, turn, keep_recent, commit):
         raise JournalConflict("The reviewed llmcore session store changed")
 
     def check(db):
-        if _review_state(db, turn)[0] != head:
-            raise JournalConflict("Stale handoff preview. Review the current conversation again.")
+        _check_review(db, turn, review)
 
     writer = JournalWriter(journal, workspace, parent, CATEGORY, handoff_stream(workspace, parent, session_id))
     writer.tail = head
@@ -244,7 +369,7 @@ async def _review(client, turn, keep_recent, commit):
     return {"sequence": writer.tail, "proposal": proposal, **body}
 
 
-async def review_handoff(turn, keep_recent, commit, config_path):
+async def review_handoff(turn, keep_recent, commit, config_path, *, summary_route=None, budget=None):
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
@@ -264,7 +389,7 @@ async def review_handoff(turn, keep_recent, commit, config_path):
             } or None,
         )
         try:
-            return await _review(client, turn, keep_recent, commit)
+            return await _review(client, turn, keep_recent, commit, summary_route, budget)
         finally:
             await client.close()
     except LLMCoreError as exc:

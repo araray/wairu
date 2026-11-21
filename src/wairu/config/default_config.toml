@@ -273,6 +273,11 @@ warn_tokens = 0
 # without pricing data never trigger this).
 warn_usd = 0.0
 
+# Opt-in route for `wairu turn handoff --summarize`. Use one configured
+# llmcore instance and explicit model. Ordinary handoffs remain local.
+# [wairu.compaction]
+# summary_route = "review-deepseek:deepseek-chat"
+
 # -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------
