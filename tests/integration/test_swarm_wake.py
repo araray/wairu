@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 
+import pytest
 from typer.testing import CliRunner
 
 from tests.integration.test_shared_spending import (
@@ -184,6 +185,41 @@ async def test_wake_offline_creator_coalesces_two_messages_and_recovers_first_re
         original = read_swarm(journal, workspace, source["batch_id"])
         assert original["members"][0]["state"] == "completed"
         assert original["members"][1]["continued_as"] == f"{destination}/1"
+    finally:
+        await client.close()
+
+
+async def test_wake_requires_a_host_that_can_deliver_the_saved_input(tmp_path, monkeypatch):
+    require_steering()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    workspace, journal = str(tmp_path), default_journal()
+    sends = []
+
+    async def scripted_review(*, context, **kwargs):
+        sends.append(context[-1].content)
+        return {"content": "Reviewed. GOAL_COMPLETE", "model": "review"}
+
+    client, swarm = await open_swarm(tmp_path, generate_override=scripted_review)
+    swarm.journal = journal
+    try:
+        source = await swarm.run("first review", "Review {{item}}", ["alpha", "beta"])
+        assert source["ok"], source
+        worker = source["members"][0]["agent_id"]
+        wake = request_wake(journal, workspace, "parent", worker, worker, 1, "first", FIRST)
+        with monkeypatch.context() as older:
+            older.setattr(swarm.plugin, "supports_steering", lambda: False)
+            with pytest.raises(ValueError, match="Worker wakes require native steering"):
+                swarm.set_enabled(True, accept_worker_wakes=True)
+            refused = await swarm.accept_wake(wake["id"])
+            assert not refused["ok"] and "Worker wakes require native steering" in refused["error"]
+            assert refused["wake"]["state"] == "blocked"
+            assert len(sends) == 2
+            assert len(journal.streams(workspace, "swarm")) == 1
+        activated = await swarm.accept_wake(wake["id"])
+        assert activated["ok"] and activated["wake"]["delivery"] == "delivered"
+        assert len(sends) == 3 and FIRST in sends[-1]
     finally:
         await client.close()
 

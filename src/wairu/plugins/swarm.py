@@ -188,6 +188,8 @@ class LocalSwarm:
             split_route(grant)
         if enabled and (allow_peers or peer_group) and not self._can_steer():
             raise ValueError("Peer messaging requires native steering support")
+        if enabled and accept_worker_wakes and not self._can_steer():
+            raise ValueError("Worker wakes require native steering support")
         if enabled and peer_group is not None:
             peer_group = read_peer_group(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, peer_group,
@@ -687,6 +689,8 @@ class LocalSwarm:
                 group = self.peer_group
                 if group and not steering:
                     raise ValueError("Peer group requires native steering")
+                if _wake_request and not steering:
+                    raise ValueError("Worker wakes require native steering support")
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
                     wake=bool(_wake_request),
