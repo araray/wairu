@@ -10,8 +10,8 @@ from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
 from wairu.plugins.text_edits import byte_revision
-from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.swarm_reads import read_receipts
 
 # Hooks and wrappers can export these for a different worktree or object store.
 # Discover the repository from the actual workspace, including linked worktrees.

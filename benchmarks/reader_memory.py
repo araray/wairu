@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import tempfile
 import tracemalloc
 from pathlib import Path
@@ -29,11 +30,12 @@ async def measure(path: Path, continuation: bool) -> dict:
 
     with path.open("rb") as raw:
         revision = "sha256:" + hashlib.file_digest(raw, "sha256").hexdigest()
+        source_bytes = os.fstat(raw.fileno()).st_size
     assert page["revision"] == revision
     if continuation:
         assert args["expected_revision"] == revision
     return {
-        "bytes": path.stat().st_size,
+        "bytes": source_bytes,
         "page": "continuation" if continuation else "first",
         "total_lines": page["total_lines"],
         "numbered_characters": sum(map(len, page["lines"])),
@@ -51,8 +53,9 @@ async def measure_preview(path: Path) -> dict:
     finally:
         tracemalloc.stop()
     with path.open("r", encoding="utf-8", errors="replace") as stream:
+        source_bytes = os.fstat(stream.fileno()).st_size
         expected = stream.read(256) + "\n... (truncated at 256 chars)"
-    assert preview == {"size": path.stat().st_size, "content": expected}
+    assert preview == {"size": source_bytes, "content": expected}
     return {"bytes": preview["size"], "preview_characters": 256, "peak_python_bytes": peak}
 
 
