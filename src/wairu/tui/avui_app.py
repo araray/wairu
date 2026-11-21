@@ -357,6 +357,8 @@ class WairuAvui:
                 self._append(TranscriptRole(row["role"]), str(row.get("content", "")))
         self.session.attach_ui(self)
         try:
+            if getattr(self.session, "has_turn_to_resume", False):
+                self.turn = asyncio.create_task(self.session.resume_recorded_turn())
             await self.app.run_until_stopped()
         finally:
             if self.picker is not None:

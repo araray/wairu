@@ -479,6 +479,8 @@ def run(
         "--engine",
         help="Runtime engine to start in: lite (default), darwin, or auto",
     ),
+    record_turns: bool = typer.Option(False, "--record-turns", help="Record recoverable lite conversation turns."),
+    resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -508,6 +510,8 @@ def run(
         **({"tui_backend": tui_backend} if tui_backend else {}),
         persona=persona,
         engine=engine,
+        **({"record_turns": True} if record_turns else {}),
+        **({"resume_turn": resume_turn} if resume_turn else {}),
     )
 
 

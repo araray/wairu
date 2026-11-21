@@ -6,10 +6,10 @@ from pathlib import Path
 
 import typer
 
-from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.journal import default_journal
+from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
+from wairu.sessions.journal import UninitializedJournal, default_journal
 
-app = typer.Typer(help="Inspect recorded coding turns in this workspace.")
+app = typer.Typer(help="Inspect recorded coding turns and decide pending interactive approvals.")
 
 
 @app.command("list")
@@ -17,7 +17,7 @@ def list_turns(limit: int = typer.Option(50, min=1, max=500)) -> None:
     """Show recent turn IDs, newest first."""
     try:
         rows = default_journal().streams(str(Path.cwd().resolve()), "coding", limit=limit)
-    except FileNotFoundError:
+    except (FileNotFoundError, UninitializedJournal):
         rows = []
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -37,3 +37,24 @@ def show_turn(turn_id: str, events: bool = False) -> None:
             typer.echo(json.dumps(turn.status(), ensure_ascii=False))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("decide")
+def decide(
+    turn_id: str,
+    request_id: str,
+    decision: str,
+    session: str = typer.Option(..., "--session", help="Parent session from the recorded turn."),
+    at: int = typer.Option(..., "--at", min=1, help="Current through_seq from turn show."),
+) -> None:
+    """Decide one pending interactive approval without starting a model or tool."""
+    if decision not in {"allow", "deny"}:
+        raise typer.BadParameter("Choose allow or deny")
+    try:
+        result = decide_interactive_approval(
+            default_journal(), str(Path.cwd().resolve()), turn_id, session, request_id, at,
+            decision == "allow",
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=True))

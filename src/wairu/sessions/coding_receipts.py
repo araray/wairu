@@ -1,17 +1,25 @@
-"""Crash receipts for an opt-in headless coding turn."""
+"""Crash receipts for recorded coding turns."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
 from wairu.plugins.text_edits import file_revision
-from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.journal import (
+    JournalConflict,
+    JournalWriter,
+    SessionJournal,
+    UninitializedJournal,
+    contract_digest,
+)
 from wairu.sessions.mutation_preview import mutation_target_path
 
 CODING_RECEIPT_VERSION = 2
+INTERACTIVE_RECEIPT_VERSION = 3
 
 
 class UnsettledTurn(ValueError):
@@ -20,6 +28,42 @@ class UnsettledTurn(ValueError):
     def __init__(self, state: str, detail: str) -> None:
         self.state = state
         super().__init__(detail)
+
+
+async def saved_history(client, session_id, *, allow_empty=False) -> dict:
+    from llmcore.exceptions import SessionNotFoundError
+
+    try:
+        session = await client.get_session(session_id)
+        messages = [message.model_dump(mode="json") for message in session.messages]
+    except SessionNotFoundError as exc:
+        if not allow_empty:
+            raise UnsettledTurn("history_unavailable", "The saved llmcore session is unavailable") from exc
+        messages = []
+    except Exception as exc:
+        raise UnsettledTurn("history_unavailable", "Recorded turns require readable llmcore session history") from exc
+    if not messages and not allow_empty:
+        raise UnsettledTurn("history_unavailable", "The saved llmcore session is empty")
+    return {"count": len(messages), "digest": contract_digest({"messages": messages})}
+
+
+def _pending_interactive(db, workspace, parent):
+    row = db.execute(
+        """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
+           AND EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.opened')
+           AND NOT EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.closed')
+           LIMIT 1""",
+        (workspace, parent),
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def pending_interactive(journal, workspace, parent):
+    try:
+        with journal.transaction() as db:
+            return _pending_interactive(db, workspace, parent)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
 
 
 def local_edit(definition: Any) -> bool:
@@ -68,23 +112,27 @@ def reconcile_edit(
 class CodingReceipts(JournalWriter):
     """Project the last model step and ordered tool receipts while holding a writer lease."""
 
-    def __init__(self, journal: SessionJournal, workspace: str, stream: str | None = None) -> None:
-        super().__init__(journal, workspace, "", "coding", stream)
+    def __init__(
+        self, journal: SessionJournal, workspace: str, stream: str | None = None, *, parent: str = "",
+    ) -> None:
+        super().__init__(journal, workspace, parent, "coding", stream)
         self.opened: dict[str, Any] = {}
         self.steps: dict[int, dict[str, Any]] = {}
         self.results: dict[str, dict[str, Any]] = {}
         self.approvals: dict[str, dict[str, Any]] = {}
+        self.requests: dict[str, dict[str, Any]] = {}
+        self.approval_sequences: dict[str, int] = {}
         self.blocked: dict[str, str] | None = None
         self.effects: dict[str, dict[str, Any]] = {}
         self.inflight: int | None = None
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
 
-    def _apply(self, kind: str, body: dict[str, Any]) -> None:
+    def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         if kind != "recovery.blocked":
             self.blocked = None
         if kind == "turn.opened":
-            if body.get("version") not in (1, CODING_RECEIPT_VERSION):
+            if body.get("version") not in (1, CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION):
                 raise ValueError("Unsupported coding turn receipt version")
             self.opened = body
         elif kind == "attempt.started":
@@ -93,7 +141,12 @@ class CodingReceipts(JournalWriter):
             self.steps[body["step"]] = body
             self.inflight = None
         elif kind == "approval.decided":
-            self.approvals[self.call_key(body.get("step"), body["call_id"])] = body
+            key = self.call_key(body.get("step"), body["call_id"])
+            self.approvals[key] = body
+            self.approval_sequences[key] = sequence
+        elif kind == "approval.requested" and self.interactive:
+            key = self.call_key(body["step"], body["call_id"])
+            self.requests[key] = {**body, "sequence": sequence}
         elif kind == "recovery.blocked":
             self.blocked = body
         elif kind == "effect.started":
@@ -109,20 +162,21 @@ class CodingReceipts(JournalWriter):
 
     def load(self) -> None:
         for event in self.journal.replay(self.workspace, self.category, self.id):
-            self._apply(event["kind"], event["body"])
+            self._apply(event["kind"], event["body"], event["seq"])
             self.tail = event["seq"]
         if not self.opened:
             raise ValueError("Missing coding turn admission")
 
-    async def add(self, kind: str, key: str, **body: Any) -> None:
-        await self.record(f"{kind}/{key}", kind, body)
-        self._apply(kind, body)
+    async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
+        if before_insert is None:
+            await self.record(f"{kind}/{key}", kind, body)
+        else:
+            await self.record(f"{kind}/{key}", kind, body, before_insert=before_insert)
+        self._apply(kind, body, self.tail)
 
     @contextmanager
     def coordinate(self) -> Iterator[None]:
         """Keep a durable diagnostic for an unsettled turn before releasing its lease."""
-        import asyncio
-
         with self.claim():
             try:
                 yield
@@ -132,9 +186,34 @@ class CodingReceipts(JournalWriter):
                     asyncio.run(self.add("recovery.blocked", str(self.tail), **diagnostic))
                 raise
 
+    @asynccontextmanager
+    async def coordinate_interactive(self) -> AsyncIterator[None]:
+        with self.claim():
+            try:
+                yield
+            except UnsettledTurn as exc:
+                diagnostic = {"state": exc.state, "detail": str(exc)}
+                if self.opened and self.blocked != diagnostic:
+                    await self.add("recovery.blocked", str(self.tail), **diagnostic)
+                raise
+
+    async def open_interactive(self, **body) -> None:
+        def require_idle(db):
+            if pending := _pending_interactive(db, self.workspace, self.parent):
+                raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
+
+        await self.add(
+            "turn.opened", "", version=INTERACTIVE_RECEIPT_VERSION, parent_session=self.parent,
+            before_insert=require_idle, **body,
+        )
+
+    @property
+    def interactive(self) -> bool:
+        return self.opened.get("version") == INTERACTIVE_RECEIPT_VERSION
+
     @property
     def step_scoped(self) -> bool:
-        return self.opened.get("version") == 2
+        return self.opened.get("version") in (CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION)
 
     def call_key(self, step: int | None, call_id: str) -> str:
         if not self.step_scoped:
@@ -171,6 +250,53 @@ class CodingReceipts(JournalWriter):
             return
         await self.add("approval.decided", key, **decision)
 
+    async def interactive_approval(self, call, step: int, preview, prompt) -> bool:
+        key = self.call_key(step, call["id"])
+        identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
+        request = {
+            **identity, "request_id": contract_digest(identity),
+            "tool": call["name"], "arguments_sha256": contract_digest(call["arguments"]),
+            "file": {
+                "path": preview.path, "before": preview.revision, "after": preview.proposed_revision,
+            } if preview else None,
+            "diff": preview.diff if preview else None,
+        }
+        if saved := self.requests.get(key):
+            if {k: v for k, v in saved.items() if k != "sequence"} != request:
+                raise UnsettledTurn("approval_changed", "The recorded approval or its file preview changed")
+        else:
+            await self.add("approval.requested", key, **request)
+        if key in self.approvals:
+            return self.approvals[key]["approved"]
+        task = asyncio.create_task(prompt())
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=0.1)
+                if done:
+                    try:
+                        await asyncio.to_thread(
+                            decide_interactive_approval, self.journal, self.workspace, self.id,
+                            self.parent, request["request_id"], self.tail, task.result(),
+                        )
+                    except JournalConflict:
+                        # A second client can commit while the prompt was open.
+                        pass
+                rows = await asyncio.to_thread(
+                    self.journal.events, self.workspace, self.category, self.id, after=self.tail, limit=1,
+                )
+                if rows:
+                    event = rows[0]
+                    if event["kind"] != "approval.decided" or event["body"].get("request_id") != request["request_id"]:
+                        raise UnsettledTurn("approval_changed", "The pending approval boundary changed")
+                    self.tail = event["seq"]
+                    self._apply(event["kind"], event["body"], event["seq"])
+                    return self.approvals[key]["approved"]
+                if done:
+                    raise UnsettledTurn("approval_changed", "The approval had no durable decision")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def check_pending(self) -> None:
         if self.inflight is not None:
             raise UnsettledTurn(
@@ -203,4 +329,39 @@ class CodingReceipts(JournalWriter):
             "session_hook": self.session_hook,
             "last_recovery_block": self.blocked,
             "calls": calls,
+            **({
+                "parent_session": self.opened["parent_session"],
+                "pending_approvals": [
+                    {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
+                    for key, request in self.requests.items() if key not in self.approvals
+                ],
+            } if self.interactive else {}),
         }
+
+
+def decide_interactive_approval(journal, workspace, turn_id, parent, request_id, cursor, approved):
+    turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+    turn.load()
+    if not turn.interactive or turn.opened["parent_session"] != parent:
+        raise ValueError("This approval belongs to a different interactive session")
+    match = next(
+        ((key, request) for key, request in turn.requests.items() if request["request_id"] == request_id),
+        None,
+    )
+    if not match:
+        raise ValueError("Stale approval request")
+    key, request = match
+    body = {field: request[field] for field in ("request_id", "step", "call_id", "file")}
+    body.update(approved=approved, reviewed_at=cursor)
+    if key in turn.approvals:
+        if body != turn.approvals[key]:
+            raise JournalConflict("The approval already has a different decision")
+        committed = turn.approval_sequences[key]
+    else:
+        if turn.closed or turn.tail != cursor or key in turn.effects or key in turn.results:
+            raise JournalConflict("Stale approval cursor")
+        committed = journal.append(
+            stream=turn.id, workspace=workspace, parent=parent, category=turn.category,
+            expected_tail=cursor, command=f"approval.decided/{key}", kind="approval.decided", body=body,
+        )
+    return {**body, "turn_id": turn.id, "sequence": committed}

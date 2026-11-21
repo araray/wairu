@@ -123,6 +123,8 @@ def run_command(
     persona: Optional[str] = None,
     engine: Optional[str] = None,
     tui_backend: Optional[str] = None,
+    record_turns: bool = False,
+    resume_turn: str | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -181,6 +183,8 @@ def run_command(
                 engine=engine,
                 launch_textual=launch_textual,
                 **({"launch_avui": True} if launch_avui else {}),
+                **({"record_turns": True} if record_turns else {}),
+                **({"resume_turn": resume_turn} if resume_turn else {}),
             )
         )
     except KeyboardInterrupt:
@@ -202,6 +206,8 @@ async def _run_interactive(
     engine: Optional[str] = None,
     launch_textual: bool = False,
     launch_avui: bool = False,
+    record_turns: bool = False,
+    resume_turn: str | None = None,
 ) -> None:
     """
     Run the interactive session.
@@ -214,6 +220,24 @@ async def _run_interactive(
     from wairu import __version__
     from wairu.repl.session import VALID_ENGINES, normalize_engine
     from wairu.router import is_auto_model
+
+    receipts = None
+    if resume_turn:
+        from wairu.sessions.coding_receipts import CodingReceipts
+        from wairu.sessions.journal import default_journal
+
+        workspace, journal = str(Path.cwd().resolve()), default_journal()
+        receipts = CodingReceipts(journal, workspace, resume_turn)
+        await asyncio.to_thread(receipts.load)
+        if not receipts.interactive:
+            raise ConfigurationError("Resume a headless turn with wairu --resume-turn ID.")
+        parent = receipts.opened["parent_session"]
+        if session_id is not None and session_id != parent:
+            raise ConfigurationError("The recorded turn belongs to a different session.")
+        receipts.parent = session_id = parent
+        provider = provider if provider is not None else receipts.opened["provider"]
+        model = model if model is not None else receipts.opened["model"]
+        persona = persona if persona is not None else receipts.opened["persona"]
 
     # F2 "Full": if the full-screen app was requested but textual is not
     # installed, degrade gracefully to the standard REPL with a clear message
@@ -289,6 +313,8 @@ async def _run_interactive(
         router_enabled=router_enabled,
         persona=persona,
         engine=engine,
+        **({"record_turns": True} if record_turns else {}),
+        **({"resume_turn": receipts} if receipts else {}),
     )
 
     try:

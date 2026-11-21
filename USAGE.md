@@ -86,6 +86,37 @@ an edit in a later assignment, and compare both results even when the service
 reuses a tool-call ID. Recorded coding turns check the feedback protocol on
 recovery. Resume with a build that supports the protocol used to save the turn.
 
+#### Recover an interactive coding turn
+
+Start the lite client with `--record-turns`. Each prompt gets a durable turn ID
+before dispatch. Use the same workspace and persistent llmcore session store
+when reopening it. The command works in the classic REPL and in AVUI.
+
+```sh
+wairu run --engine lite --tui-backend avui --record-turns
+wairu turn list
+wairu turn show "$turn"
+wairu run --engine lite --tui-backend avui --resume-turn "$turn"
+```
+
+A pending approval shows a `request_id` and its tool. Use `turn show "$turn"
+--events` to inspect the saved diff and arguments before deciding. In a second
+terminal in the same workspace, submit one decision using the reported
+`parent_session` and current `through_seq`. The original client sees the winning
+decision as soon as it reads the receipt. You can also decide while the
+coordinator is offline.
+
+```sh
+wairu turn decide "$turn" "$request" allow --session "$parent" --at "$cursor"
+```
+
+Use `deny` to reject the request. Changing the approved preview or saved model
+history stops recovery at the affected step. If an approved built-in patch
+already produced its recorded post-image, resume sends that observed result to
+the model and continues. An interrupted provider request or an unconfirmed
+shell effect remains visible in `turn show`. A closed turn reopens its recorded
+answer without another model request.
+
 #### Recover a headless coding turn
 
 Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,

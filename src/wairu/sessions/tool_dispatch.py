@@ -58,6 +58,7 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
     local_edit,
     reconcile_edit,
+    saved_history,
 )
 from wairu.sessions.context_window import (
     ContextWindowPolicy,
@@ -1377,6 +1378,10 @@ class ToolDispatcher:
         start = 0
         if receipts:
             receipts.check_pending()
+            if receipts.interactive and not receipts.steps:
+                history = await saved_history(self._llmcore, self._session_id, allow_empty=True)
+                if history != receipts.opened["history"]:
+                    raise UnsettledTurn("history_changed", "The saved llmcore history changed before dispatch")
             active_provider = self._llmcore.get_provider(provider or self._provider)
             runtime = {
                 "provider": active_provider.get_name(),
@@ -1638,16 +1643,7 @@ class ToolDispatcher:
 
     async def _history_digest(self) -> str:
         """Bind recovery to the exact messages that will prefix the next model request."""
-        try:
-            session = await self._llmcore.get_session(self._session_id)
-            messages = [m.model_dump(mode="json") for m in session.messages]
-            if not messages:
-                raise ValueError("Empty history")
-        except Exception as exc:
-            raise UnsettledTurn(
-                "history_unavailable", "Recorded turns require readable llmcore session history"
-            ) from exc
-        return contract_digest({"messages": messages})
+        return (await saved_history(self._llmcore, self._session_id))["digest"]
 
     async def _recorded_call(
         self,
@@ -1801,9 +1797,15 @@ class ToolDispatcher:
                     expected_post = preview.proposed_revision
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
-                approved = await self._request_approval(tool_def, call["arguments"], context)
-                if receipts:
-                    await receipts.approval(call["id"], approved, preview, step=step)
+                if receipts and receipts.interactive:
+                    approved = await receipts.interactive_approval(
+                        call, step, preview,
+                        lambda: self._request_approval(tool_def, call["arguments"], context),
+                    )
+                else:
+                    approved = await self._request_approval(tool_def, call["arguments"], context)
+                    if receipts:
+                        await receipts.approval(call["id"], approved, preview, step=step)
                 if recorder:
                     recorder.tool_event("approval.granted" if approved else "approval.denied", ref)
                 if not approved:

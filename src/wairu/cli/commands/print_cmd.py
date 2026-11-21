@@ -269,6 +269,8 @@ def print_command(
             if receipts:
                 if resume_turn is not None:
                     receipts.load()
+                    if receipts.interactive:
+                        raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                     if receipts.closed is not None:
                         if recorder:
                             recorder.receipt("turn.replayed", receipts.tail)

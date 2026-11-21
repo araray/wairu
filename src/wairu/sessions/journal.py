@@ -30,6 +30,10 @@ class CoordinatorBusy(ValueError):
     """Another live process or task holds the stream's coordinator lease."""
 
 
+class UninitializedJournal(ValueError):
+    """A creator opened the database file but has yet to publish the schema."""
+
+
 class SessionJournal:
     """Private local journal. Opening a reader never creates a database."""
 
@@ -70,7 +74,7 @@ class SessionJournal:
                     )""")
                     db.execute(f"PRAGMA user_version={_VERSION}")
             elif version == 0:
-                raise ValueError("Uninitialized Wairu journal")
+                raise UninitializedJournal("Uninitialized Wairu journal")
             yield db
             if write:
                 db.commit()

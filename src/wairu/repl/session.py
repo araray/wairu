@@ -34,7 +34,11 @@ from wairu.repl.commands import REPLCommandHandler
 # wairu.sessions.signals (the same constants the wairu-core spells receive
 # as conjure variables), so prompts and parsers cannot drift.
 from wairu.sessions import signals as _signals
+from wairu.sessions.coding_receipts import (
+    CodingReceipts, UnsettledTurn, pending_interactive, saved_history,
+)
 from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
@@ -175,6 +179,8 @@ class REPLSession:
         router_enabled: Optional[bool] = None,
         persona: Optional[str] = None,
         engine: Optional[str] = None,
+        record_turns: bool = False,
+        resume_turn: CodingReceipts | None = None,
     ):
         self.config_path = config_path
         self.provider = provider
@@ -199,6 +205,8 @@ class REPLSession:
         # re-attached from the persisted value so both runs append to the
         # SAME llmcore session instead of forking a parallel one.
         self.llmcore_session_id: str = self.session_id
+        self._record_coding_turns = record_turns or resume_turn is not None
+        self._resume_coding_turn = resume_turn
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
@@ -321,6 +329,9 @@ class REPLSession:
         # F5: smart router (heuristic classification → model tier).
         self._router = self._build_router()
 
+        # Reopening a recorded turn uses the original session's start hook.
+        if self._resume_coding_turn or await self._pending_recorded_turn():
+            self._session_start_hook_fired = True
         # F3: [wairu.hooks] — build the runner and fire session_start once.
         await self._init_hooks()
 
@@ -331,9 +342,15 @@ class REPLSession:
         # attaches to the recorded llmcore session id (PR-2).
         if await self._session_exists(self.session_id):
             await self._restore_session()
+        if self._resume_coding_turn:
+            self.llmcore_session_id = self._resume_coding_turn.opened["llmcore_session_id"]
 
         # Initialize llmcore components
         await self._init_llmcore()
+        if self._resume_coding_turn:
+            opening = self._resume_coding_turn.opened
+            await self._rebuild_transcript_from_llmcore(limit=opening["history"]["count"])
+            self._record_turn("user", opening["display_prompt"])
 
         # Initialize plugins + tool dispatcher (enables tool calling in REPL)
         await self._init_plugins_and_dispatcher()
@@ -354,6 +371,8 @@ class REPLSession:
         # F7: resolve + apply the CLI --persona (or the [wairu.persona]
         # default). Off by default; a bad name warns and leaves no persona.
         self._apply_initial_persona()
+        if self._record_coding_turns and self.active_engine != "lite":
+            raise SessionError("Recorded interactive turns require the lite engine")
 
         # Initialize prompt toolkit session
         self._prompt_session = PromptSession(
@@ -384,6 +403,8 @@ class REPLSession:
                 f"[dim]Engine: {self.active_engine} — /engine to switch[/dim]"
             )
         console.print()
+        if self._resume_coding_turn:
+            await self.resume_recorded_turn()
 
         while self._running:
             try:
@@ -492,6 +513,12 @@ class REPLSession:
         is always printed permanently after the live region clears, so
         transcript output is identical whether or not streaming happened.
         """
+        if pending := await self._pending_recorded_turn():
+            self._recorded_notice(f"Resume the pending turn with wairu run --resume-turn {pending}")
+            return
+        if self._record_coding_turns and (self.active_engine != "lite" or self._tool_dispatcher is None):
+            self._recorded_notice("Recorded interactive turns require the lite dispatcher")
+            return
         self._turn_count += 1
         self._record_turn("user", message)
 
@@ -541,6 +568,10 @@ class REPLSession:
             # F2: compact plan panel when the todos plugin holds items.
             await self._maybe_show_todo_panel()
 
+        except UnsettledTurn as e:
+            if renderer is not None:
+                renderer.stop()
+            self._recorded_notice(f"{e.state}: {e}")
         except Exception as e:
             if renderer is not None:
                 renderer.stop()
@@ -551,6 +582,86 @@ class REPLSession:
             logger.exception("Error in cognitive cycle")
         finally:
             self._stream_renderer = None
+
+    async def _pending_recorded_turn(self):
+        return await asyncio.to_thread(
+            pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
+        )
+
+    def _recorded_notice(self, message: str) -> None:
+        if self._ui is None:
+            display_system_message(message)
+        else:
+            self._ui.system(message)
+
+    def _recorded_binding(self) -> str:
+        return contract_digest({
+            "config": self._config,
+            "project_context": self._project_context_block,
+            "engine": self.active_engine,
+            "provider": self.provider, "model": self.model,
+            "persona": self._active_persona.name if self._active_persona else None,
+        })
+
+    async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options):
+        receipts = CodingReceipts(
+            default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
+        )
+        async with receipts.coordinate_interactive():
+            history = await saved_history(self._llmcore, self.llmcore_session_id, allow_empty=True)
+            await receipts.open_interactive(
+                llmcore_session_id=self.llmcore_session_id,
+                provider=self.provider, model=self.model,
+                persona=self._active_persona.name if self._active_persona else None,
+                display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
+                options=options, binding=self._recorded_binding(), history=history,
+            )
+            self._recorded_notice(f"Recorded coding turn {receipts.id}")
+            return await self._drive_recorded_turn(receipts)
+
+    async def _drive_recorded_turn(self, receipts: CodingReceipts) -> str:
+        opened = receipts.opened
+        if self._tool_dispatcher is None or self._tool_dispatcher.session_id != opened["llmcore_session_id"]:
+            raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
+        if self._recorded_binding() != opened["binding"]:
+            raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
+        receipts.check_pending()
+        turn = await self._tool_dispatcher.run_turn(
+            opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
+        )
+        response = clean_assistant_text(turn.response_text)
+        await receipts.add(
+            "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
+        )
+        return response
+
+    @property
+    def has_turn_to_resume(self) -> bool:
+        return self._resume_coding_turn is not None
+
+    async def resume_recorded_turn(self) -> None:
+        receipts, self._resume_coding_turn = self._resume_coding_turn, None
+        if receipts is None:
+            return
+        try:
+            self._recorded_notice(f"Reopening recorded turn {receipts.id}")
+            async with receipts.coordinate_interactive():
+                await asyncio.to_thread(receipts.load)
+                if receipts.closed is not None:
+                    response = receipts.closed["response"]
+                else:
+                    response = await self._drive_recorded_turn(receipts)
+            if response:
+                self._record_turn("assistant", response)
+                if self._ui is None:
+                    display_assistant_message(response)
+                else:
+                    self._ui.assistant_message(response)
+            self._show_usage_footer()
+        except UnsettledTurn as exc:
+            self._recorded_notice(f"{exc.state}: {exc}")
+        except ValueError as exc:
+            self._recorded_notice(str(exc))
 
     async def _run_cognitive_cycle(self, user_message: str, route: Optional[Any] = None) -> str:
         """
@@ -569,7 +680,7 @@ class REPLSession:
         # ([wairu.darwin] repl_routing, default OFF).  ``None`` means
         # "handle normally" — gate off, turn not complex, or Darwin
         # unavailable/failed before producing an answer.
-        darwin_response = await self._maybe_run_darwin_turn(user_message)
+        darwin_response = None if self._record_coding_turns else await self._maybe_run_darwin_turn(user_message)
         if darwin_response is not None:
             return clean_assistant_text(darwin_response)
 
@@ -623,11 +734,15 @@ class REPLSession:
                     run_kwargs["attachments"] = attachments
                 if self._swarm is not None and self._swarm.enabled and self._swarm.allow_fork:
                     await self._swarm.prepare_parent_turn(run_kwargs["provider"], run_kwargs["model"])
+                if self._record_coding_turns:
+                    return await self._open_recorded_turn(user_message, message, system_prompt, run_kwargs)
                 turn = await self._tool_dispatcher.run_turn(
                     message, system_prompt, **run_kwargs
                 )
                 return clean_assistant_text(turn.response_text)
             except Exception as e:
+                if self._record_coding_turns:
+                    raise
                 last_error = e
                 logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
 
@@ -763,7 +878,7 @@ class REPLSession:
                 hooks=self._hook_runner,
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
-                coding_loop=coding_loop_from_config(self._wairu_config_section("protocol")),
+                coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
                 moderation=self._moderation_guard,
                 # Interactive chat: answer the user directly with the tool
@@ -2169,7 +2284,7 @@ class REPLSession:
             self._tool_dispatcher.attach_session(llmcore_session_id)
         await self._save_session()
 
-    async def _rebuild_transcript_from_llmcore(self) -> None:
+    async def _rebuild_transcript_from_llmcore(self, *, limit: int | None = None) -> None:
         """Rebuild the conversation transcript from llmcore's stored session.
 
         Best-effort: any failure (llmcore unavailable, session id not found,
@@ -2186,7 +2301,7 @@ class REPLSession:
             logger.debug(f"No llmcore transcript for {self.llmcore_session_id}: {e}")
             return
 
-        for message in getattr(chat_session, "messages", None) or []:
+        for message in (getattr(chat_session, "messages", None) or [])[:limit]:
             role = getattr(message, "role", None)
             role = str(getattr(role, "value", role) or "")
             if role not in ("user", "assistant"):

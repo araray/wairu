@@ -249,6 +249,20 @@ class WairuTuiApp(App):
         # Reflect any pre-existing plan/todo state up front (best-effort).
         self.run_worker(self.refresh_plan(), exclusive=False)
         self.query_one("#prompt", Input).focus()
+        if getattr(self._session, "has_turn_to_resume", False):
+            prompt = self.query_one("#prompt", Input)
+            prompt.disabled = True
+            self.run_worker(self._resume_turn(prompt), group="turn", exclusive=True)
+
+    async def _resume_turn(self, prompt: Input) -> None:
+        try:
+            self._begin_assistant_turn()
+            await self._session.resume_recorded_turn()
+            self._flush_captured()
+            self.refresh_status()
+        finally:
+            prompt.disabled = False
+            prompt.focus()
 
     def on_unmount(self) -> None:
         # Detach the bridge and restore the rich consoles the app borrowed.

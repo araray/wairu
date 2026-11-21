@@ -37,11 +37,10 @@ def install_pre_column_reader():
     FilesPlugin.get_tools = tools
 
 
-def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
+def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False):
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
 
-    from wairu.cli.main import app
     from wairu.sessions import tool_dispatch
 
     if legacy_feedback:
@@ -135,6 +134,12 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         return returned
 
     tool_dispatch.execute_tool = tracked
+
+
+def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
+    from wairu.cli.main import app
+
+    install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
     response = CliRunner().invoke(
         app,
         [
