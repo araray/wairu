@@ -77,24 +77,35 @@ def council_roster(
 
     pinned = [seat.pin(llm, output_limit) for seat in seats]
     moderator = facilitator.pin(llm, output_limit) if facilitator else None
+    participants = [(s, rounds, "voter") for s in pinned]
+    if moderator:
+        participants.append((moderator, rounds - 1, "facilitator"))
     rows = []
-    for seat, count, role in [(s, rounds, "voter") for s in pinned] + (
-        [(moderator, rounds - 1, "facilitator")] if moderator else []
-    ):
-        get_card = getattr(llm, "get_model_card", None)
+    get_card = getattr(llm, "get_model_card", None)
+    for seat, count, role in participants:
         card = get_card(seat.adapter, seat.model) if get_card else None
         if card and card.model_type not in TEXT_COUNCIL_TYPES:
-            raise ValueError(f"{seat.target} has a {card.model_type} card and cannot vote in a text council")
+            raise ValueError(f"{seat.target} has a {card.model_type} card and cannot join a text council")
         try:
             quote = SpendQuote.from_card(seat.adapter, seat.model, card, output_limit or 1200)
         except SpendError:
             quote = None
-        rows.append({**asdict(seat), "role": role, "calls": count,
-                     "attempt_ceiling_nusd": quote.ceiling_nusd if quote else None,
-                     "tariff_sha256": quote.price_revision if quote else None})
+        rows.append({
+            **asdict(seat),
+            "role": role,
+            "calls": count,
+            "attempt_ceiling_nusd": quote.ceiling_nusd if quote else None,
+            "tariff_sha256": quote.price_revision if quote else None,
+        })
     projection = {
-        "schema": "wairu.council.roster.v1", "seats": rows, "rounds": rounds,
-        "budget_id": budget_id, "output_token_limit": output_limit or 1200,
+        "schema": "wairu.council.roster.v1",
+        "seats": rows,
+        "rounds": rounds,
+        "budget_id": budget_id,
+        "output_token_limit": output_limit or 1200,
+        "voting_seats": len(pinned),
+        "distinct_voting_routes": len({(s.instance, s.model) for s in pinned}),
+        "distinct_adapter_models": len({(s.adapter, s.model) for s in pinned}),
         "max_model_calls": sum(row["calls"] for row in rows),
         "one_attempt_total_nusd": (
             sum(row["calls"] * row["attempt_ceiling_nusd"] for row in rows)

@@ -604,7 +604,8 @@ if __name__ == "__main__":
         asyncio.run(WairuAvui(ReviewSession()).run())
 
 
-def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change_preset", [False, True], ids=["original", "changed-after-preview"])
+def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path, monkeypatch, change_preset):
     import os
     import sys
     from pathlib import Path
@@ -621,6 +622,23 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
         '[wairu.council.presets.pair]\nrevision=2\nseats=["reader=fixture/one","critic=fixture/two"]\n'
     )
     down = b"\x1b[B"
+    def start_vote():
+        assert recorded_councils() == []
+        if change_preset:
+            cfg.write_text(cfg.read_text().replace("revision=2", "revision=3").replace("fixture/two", "fixture/three"))
+        return down + b"\r"
+
+    def choose_again():
+        assert recorded_councils() == []
+        return b"\r"
+
+    after_preview = [(b"Start recorded vote", start_vote)]
+    if change_preset:
+        after_preview.extend([
+            (b"changed since inspection", choose_again),
+            (b"brief", down * 5 + b"\r"),
+            (b"Start recorded vote", down + b"\r"),
+        ])
     run_terminal_case(
         [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg),
          "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
@@ -629,10 +647,12 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
          (b"Decision question", b"Ship the parser?\r"), (b"brief", down + b"\r"),
          (b"option", b"A\r"), (b"brief", down * 2 + b"\r"),
          (b"option", b"B\r"), (b"brief", down * 5 + b"\r"),
-         (b"Start recorded vote", down + b"\r"), (b"Recommendation", b"/quit\r")],
+         *after_preview, (b"Recommendation", b"/quit\r")],
         cwd=tmp_path, dimensions=(24, 80), line_input=False,
     )
     [row] = recorded_councils()
     memo = recorded_memo(row["id"])
     assert memo["question"] == "Ship the parser?" and memo["recommendation"] == "A"
-    assert memo["preset"]["name"] == "pair"
+    assert memo["preset"]["name"] == "pair" and memo["preset"]["revision"] == (3 if change_preset else 2)
+    assert memo["roster_preview"]["one_attempt_total_nusd"] is None
+    assert memo["roster_preview"]["seats"][1]["model"] == ("three" if change_preset else "two")

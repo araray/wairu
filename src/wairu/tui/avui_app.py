@@ -38,7 +38,7 @@ class WairuAvui:
             AgentComposerConfig(persist_history=False),
         )
         self.composer.set_submission_handler(self.submit)
-        self.status = Label("Enter sends a message · /cancel interrupts · /quit exits")
+        self.status = Label("Enter sends · /council chooses models · /cancel interrupts · /quit exits")
         self.root = Stack(self.transcript, self.status, self.composer)
         self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(3)])
         self.surface = Stack(self.root, id="wairu-workspace")

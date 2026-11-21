@@ -194,6 +194,8 @@ async def consult_options(
             moderator = Seat.from_spec("facilitator=" + facilitator)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
+    if source_ref is not None and not (cite or cite_read):
+        raise ValueError("--source-ref requires --cite or --cite-read")
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -207,8 +209,6 @@ async def consult_options(
                 await client.close()
         return {"roster_preview": result, "question": brief, "options": options}
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
-    if source_ref is not None and not (cite or cite_read):
-        raise ValueError("--source-ref requires --cite or --cite-read")
     source_packet = (
         await asyncio.to_thread(freeze_sources, cite or [], [s.name for s in seats], source_ref or "HEAD", cite_read)
         if cite or cite_read

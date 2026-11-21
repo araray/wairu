@@ -366,9 +366,15 @@ class CouncilPicker:
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
             if self.selected:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
+            lines.append(
+                f"{report['voting_seats']} voting seats · {report['distinct_voting_routes']} configured routes"
+                f" · {report['distinct_adapter_models']} adapter/model identities"
+            )
             for row in report["seats"]:
+                tariff = row["attempt_ceiling_nusd"]
+                price = "unknown" if tariff is None else format_usd(tariff)
                 lines.append(
-                    f"{row['name']} ({row['role']}) · {row['instance']}/{row['model']} · adapter {row['adapter']}"
+                    f"{row['name']} ({row['role']}) · {row['instance']}/{row['model']} · adapter {row['adapter']} · {price}/attempt"
                 )
             ceiling = report["one_attempt_total_nusd"]
             lines.extend(

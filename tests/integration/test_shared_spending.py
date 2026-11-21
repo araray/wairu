@@ -1450,8 +1450,14 @@ def test_council_named_instances_of_one_adapter_do_not_supply_model_diversity(pi
         cfg.write('\n[wairu.council.presets.regional]\nrevision=1\n'
                   'seats=["east=review-east/kimi-fixture","west=review-west/kimi-fixture"]\n')
     budget = create("0.0001")
-    memo = cli(["--config", str(config), "council", "run", "--preset", "regional",
-                "--question", "Release?", "--option", "A", "--option", "B", "--budget", budget])
+    args = ["--config", str(config), "council", "run", "--preset", "regional",
+            "--question", "Release?", "--option", "A", "--option", "B", "--budget", budget]
+    preview = cli([*args, "--preview-roster"])["roster_preview"]
+    assert [(r["instance"], r["adapter"]) for r in preview["seats"]] == [
+        ("review-east", "kimi"), ("review-west", "kimi")]
+    assert not calls and preview["one_attempt_total_nusd"] == 16434
+    assert (preview["voting_seats"], preview["distinct_voting_routes"], preview["distinct_adapter_models"]) == (2, 2, 1)
+    memo = cli([*args, "--expect-roster", preview["sha256"]])
     assert [(r["configured_instance"], r["resolved"]) for r in memo["seats"]] == [
         ("review-east", "kimi:kimi-fixture"), ("review-west", "kimi:kimi-fixture"),
     ]
