@@ -5,7 +5,7 @@ import json
 import pytest
 
 from wairu.sessions.trace import inspect_trace
-from wairu.sessions.trace_context import compare_contexts, validate_manifest
+from wairu.sessions.trace_context import compare_contexts, format_context_diff, validate_manifest
 
 
 def manifest(messages, tools, *, total=None, omitted=None, budget=None, truncated=None):
@@ -89,7 +89,30 @@ def test_incomplete_capture_limits_comparison_claims():
         compare_contexts(original, "1", "2")
 
 
-def write_context_trace(path):
+def test_compare_equal_messages_with_different_assembly_sources():
+    rows = [[1, "user", "2" * 32, "b" * 32, None]]
+    before = manifest(rows, [])
+    after = manifest(rows, [])
+    before["preparation"] = {"source_counts": {"staged": 1}, "positions": ["staged"], "changes": []}
+    after["preparation"] = {
+        "source_counts": {"retrieval": 1}, "positions": ["retrieval"],
+        "changes": [["item_clipped", "retrieval", 1]],
+    }
+    diff = compare_contexts(report(validate_manifest(before), validate_manifest(after)), "1", "2")
+    [row] = diff["messages"]["changes"]
+    assert row["changes"] == ["source_changed"]
+    assert (row["source_before"], row["source_after"]) == ("staged", "retrieval")
+    assert "Clipped at item size limit" in format_context_diff(diff)
+    older = manifest(rows, [])
+    assert "Before · source evidence unavailable" in format_context_diff(
+        compare_contexts(report(older, validate_manifest(after)), "1", "2")
+    )
+    after["preparation"]["positions"] = ["private-path"]
+    with pytest.raises(ValueError, match="Invalid context preparation coverage"):
+        validate_manifest(after)
+
+
+def write_context_trace(path, *, preparation=False):
     """Emit a minimal two-attempt file for reader and terminal tests."""
     first = manifest(
         [[1, "assistant", "1" * 32, "a" * 32, None],
@@ -101,6 +124,13 @@ def write_context_trace(path):
         [], [[1, "read_file", "3" * 32, "d" * 32]],
         budget={"max_tokens_for_model": 4096},
     )
+    if preparation:
+        first["preparation"] = {
+            "source_counts": {"tool_exchange": 2}, "positions": ["tool_exchange", "tool_exchange"], "changes": [],
+        }
+        second["preparation"] = {
+            "source_counts": {}, "positions": [], "changes": [["history_budget", "tool_exchange", 2]],
+        }
     records = [{"kind": "run.started", "context_comparison": True}]
     for number, evidence in enumerate((first, second), 1):
         records.append({

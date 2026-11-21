@@ -23,6 +23,7 @@ from wairu.sessions.trace_context import (
     PUBLIC_TOOLS,
     compare_contexts,
     format_context_diff,
+    format_preparation_changes,
     manifest_fields,
 )
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
@@ -32,6 +33,7 @@ _SCHEMA = "wairu.trace.v1"
 _TURN_SCHEMA = "wairu.trace.v2"
 _COUNCIL_SCHEMA = "wairu.trace.council.v1"
 _PROVIDER_SCHEMA = "wairu.trace.v3"
+_RECORD_LIMIT = 8192
 _PROVIDER_KINDS = frozenset({"provider.observation", "provider.unavailable"})
 _COUNCIL_KINDS = frozenset(
     {
@@ -167,7 +169,14 @@ class TraceRecorder:
             while (row := self._queue.get()) is not None:
                 if not failed:
                     try:
-                        self._file.write(json.dumps(row, separators=(",", ":")) + "\n")
+                        encoded = json.dumps(row, separators=(",", ":")) + "\n"
+                        if len(encoded) > _RECORD_LIMIT and (manifest := row.get("context_manifest")):
+                            manifest.pop("preparation", None)
+                            encoded = json.dumps(row, separators=(",", ":")) + "\n"
+                            if len(encoded) > _RECORD_LIMIT:
+                                row.pop("context_manifest")
+                                encoded = json.dumps(row, separators=(",", ":")) + "\n"
+                        self._file.write(encoded)
                     except OSError as exc:
                         logger.warning("Session trace writer failed (%s)", type(exc).__name__)
                         failed = True
@@ -313,8 +322,8 @@ def inspect_trace(
     context_comparison = False
     schema = _SCHEMA
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
-        while line := stream.readline(8193):
-            if len(line) > 8192:
+        while line := stream.readline(_RECORD_LIMIT + 1):
+            if len(line) > _RECORD_LIMIT:
                 raise ValueError("oversize trace record")
             if closed:
                 raise ValueError("data after closed trace")
@@ -491,6 +500,8 @@ def format_trace(summary: dict) -> str:
             if manifest := attempt.get("context"):
                 lines.append(f"  Prepared context · {manifest['messages']['observed']} messages and "
                              f"{manifest['tools']['observed']} tools observed")
+                if preparation := manifest.get("preparation"):
+                    lines.extend(f"  {change}" for change in format_preparation_changes(preparation))
             else:
                 lines.append("  Prepared context unavailable")
     capture = summary.get("provider_capture")

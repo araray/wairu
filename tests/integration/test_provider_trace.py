@@ -139,6 +139,77 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
         ))
 
 
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+async def test_real_fallback_explains_native_exchange_budget_pruning(routes, monkeypatch):
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.models import Message
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+    from wairu.sessions.trace import TraceRecorder
+
+    if "observe_preparation" not in inspect.signature(MemoryManager.prepare_context).parameters:
+        pytest.skip("requires llmcore preparation provenance")
+    config, sends = routes
+    with config.open("a") as stream:
+        stream.write(
+            '\n[routing]\nenabled=true\ndefault_pool="review"\n'
+            '[routing.pools.review]\nstrategy="priority"\n'
+            'targets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\n'
+        )
+
+    async def context_window(self, provider, model):
+        return 8192 if model == "deepseek-fixture" else 1200
+
+    original = DeepSeekProvider.chat_completion
+
+    async def one_sdk_attempt(self, **kwargs):
+        return await original(self, **{**kwargs, "disable_sdk_retries": True})
+
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", context_window)
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    monkeypatch.setattr(DeepSeekProvider, "chat_completion", one_sdk_attempt)
+    native = Message(role="assistant", content="", tool_calls=[{
+        "id": "private-fixture-tool-id", "type": "function",
+        "function": {"name": "read_file_lines", "arguments": "{}"},
+    }])
+    feedback = Message(role="tool", content="x " * 800, tool_call_id="private-fixture-tool-id")
+    backend = await _create_llmcore(config, None, None)
+    trace_file = config.parent / "provenance.jsonl"
+    recorder = TraceRecorder(trace_file, provider_attempts=True, trace_context=True)
+    try:
+        dispatcher = ToolDispatcher(backend, "prep-fixture", recorder=recorder, continuation_instruction="")
+        reply = await dispatcher._chat_once(message="pressure-first", system_message=None, tools=None,
+                                            save_session=False, extra_messages=[native, feedback])
+        assert reply.startswith("Checked.")
+    finally:
+        recorder.close(0)
+        await backend.close()
+    assert [[message["role"] for message in body["messages"]] for _, body in sends] == [
+        ["assistant", "tool", "user"], ["user"],
+    ]
+    report = cli(["trace", "diff", str(trace_file), "1", "2"])
+    before, after = (report["preparation"][side] for side in ("before", "after"))
+    assert before == {"source_counts": {"query": 1, "tool_exchange": 2}, "changes": []}
+    assert after == {"source_counts": {"query": 1}, "changes": [["history_budget", "tool_exchange", 2]]}
+    assert report["truncation_observed"] == {"before": False, "after": True}
+    removed = [row for row in report["messages"]["changes"] if row["changes"] == ["removed"]]
+    assert [item["source_before"] for item in removed] == ["tool_exchange", "tool_exchange"]
+    assert removed[1]["paired_before"] == removed[0]["before"]
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+
+    tree = CliRunner().invoke(app, ["trace", "diff", str(trace_file), "1", "2", "--tree"])
+    assert tree.exit_code == 0 and "Omitted by history budget · 2 messages" in tree.stdout
+    exported = config.parent / "portable.jsonl"
+    cli(["trace", "export", str(trace_file), "--output", str(exported)])
+    assert "private-fixture-tool-id" not in trace_file.read_text()
+    assert "history_budget" not in exported.read_text() and "tool_exchange" not in exported.read_text()
+
+
 @pytest.mark.parametrize("capture_context", [False, True])
 def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observations, capture_context):
     if capture_context:

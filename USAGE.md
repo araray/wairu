@@ -727,6 +727,11 @@ tool arguments and raw message or tool-call IDs stay outside the trace.
 Only allowlisted built-in tool names appear. Incomplete capture is shown
 explicitly, including unobserved positions and unavailable comparisons.
 
+With preparation provenance available, the private report shows message sources
+and where history policy, context budgets, item limits or tool repairs changed
+the input. A native assistant request and its contiguous results are counted as
+separate messages in one budget unit.
+
 ### Export a shareable trace
 
 ```sh

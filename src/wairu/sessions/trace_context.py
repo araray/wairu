@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 
 # Catalog extensions may carry local or service-specific names.
 PUBLIC_TOOLS = frozenset({
@@ -21,6 +21,25 @@ _BUDGET_LABELS = {
 }
 _CAP = {"messages": 32, "tools": 16}
 _HASH = re.compile(r"[a-f0-9]{32}")
+_SOURCE_LABELS = {
+    "system": "system instructions", "history": "conversation history", "tool_exchange": "native tool exchange",
+    "staged": "staged context", "active_item": "active context item", "retrieval": "retrieved context",
+    "query": "current user query", "retrieval_query": "query with retrieval",
+}
+_ACTION_LABELS = {
+    "history_policy": "Excluded by history policy",
+    "history_budget": "Omitted by history budget",
+    "late_budget": "Pruned during final budgeting",
+    "item_clipped": "Clipped at item size limit",
+    "orphan_result": "Removed orphan tool result",
+    "request_repaired": "Repaired tool declaration",
+}
+_HISTORY_SOURCES = frozenset({"history", "tool_exchange"})
+_ACTION_SOURCES = {
+    "history_policy": _HISTORY_SOURCES,
+    "history_budget": _HISTORY_SOURCES,
+    "item_clipped": {"staged", "active_item", "retrieval"},
+}
 
 
 def _count(value):
@@ -33,7 +52,7 @@ def manifest_fields(manifest):
         or len(manifest.estimated_budget) > len(_BUDGET_LABELS)
     ):
         raise ValueError("Oversize context manifest")
-    return validate_manifest({
+    result = validate_manifest({
         "version": 1,
         "messages": {
             "total": manifest.messages_total, "omitted": list(manifest.messages_omitted or ()),
@@ -46,6 +65,21 @@ def manifest_fields(manifest):
         "estimated_budget": dict(manifest.estimated_budget),
         "truncation_observed": manifest.truncation_observed,
     })
+    if (preparation := getattr(manifest, "preparation", None)) is not None:
+        try:
+            if (
+                len(preparation.source_counts) <= len(_SOURCE_LABELS)
+                and len(preparation.positions) <= _CAP["messages"]
+                and len(preparation.changes) <= len(_ACTION_LABELS) * len(_SOURCE_LABELS)
+            ):
+                result["preparation"] = _validate_preparation({
+                    "source_counts": dict(preparation.source_counts),
+                    "positions": list(preparation.positions),
+                    "changes": [list(row) for row in preparation.changes],
+                }, result["messages"])
+        except (AttributeError, TypeError, ValueError):
+            pass  # Older or incompatible provenance must not hide the attempt or its base manifest.
+    return result
 
 
 def _validate_blocks(collection, kind):
@@ -89,6 +123,36 @@ def _validate_blocks(collection, kind):
     return {"total": total, "blocks": blocks, "omitted": omitted}
 
 
+def _validate_preparation(preparation, messages):
+    if not isinstance(preparation, dict) or preparation.keys() != {"source_counts", "positions", "changes"}:
+        raise ValueError("Invalid context preparation shape")
+    counts, positions, changes = (preparation[key] for key in ("source_counts", "positions", "changes"))
+    if (
+        not isinstance(counts, dict) or counts.keys() - _SOURCE_LABELS.keys()
+        or not all(_count(value) and value > 0 for value in counts.values())
+        or sum(counts.values()) != messages["total"]
+        or not isinstance(positions, list) or len(positions) != len(messages["blocks"])
+        or not all(isinstance(label, str) and label in counts for label in positions)
+        or any(value > counts[label] for label, value in Counter(positions).items())
+    ):
+        raise ValueError("Invalid context preparation coverage")
+    if not isinstance(changes, list) or len(changes) > len(_ACTION_LABELS) * len(_SOURCE_LABELS):
+        raise ValueError("Invalid context preparation actions")
+    seen = set()
+    for row in changes:
+        if not isinstance(row, list) or len(row) != 3:
+            raise ValueError("Invalid context preparation action")
+        action, label, count = row
+        if (
+            not isinstance(action, str) or action not in _ACTION_LABELS
+            or not isinstance(label, str) or label not in _ACTION_SOURCES.get(action, _SOURCE_LABELS)
+            or (action, label) in seen or not _count(count) or count == 0
+        ):
+            raise ValueError("Invalid context preparation action")
+        seen.add((action, label))
+    return preparation
+
+
 def validate_manifest(manifest):
     if not isinstance(manifest, dict) or type(manifest.get("version")) is not int or manifest["version"] != 1:
         raise ValueError("Invalid context manifest version")
@@ -100,12 +164,15 @@ def validate_manifest(manifest):
     truncation = manifest.get("truncation_observed")
     if truncation is not None and type(truncation) is not bool:
         raise ValueError("Invalid context truncation evidence")
-    return {
+    result = {
         "version": 1,
         **{kind: _validate_blocks(manifest.get(kind), kind) for kind in _CAP},
         "estimated_budget": budget,
         "truncation_observed": truncation,
     }
+    if "preparation" in manifest:
+        result["preparation"] = _validate_preparation(manifest["preparation"], result["messages"])
+    return result
 
 
 def _coverage(collection):
@@ -116,12 +183,19 @@ def _coverage(collection):
     }
 
 
+def _preparation_summary(manifest):
+    if preparation := manifest.get("preparation"):
+        return {key: preparation[key] for key in ("source_counts", "changes")}
+    return None
+
+
 def context_summary(manifest):
     return {
         **{kind: _coverage(manifest[kind]) for kind in _CAP},
         "native_pairs_observed": sum(row[4] is not None for row in manifest["messages"]["blocks"]),
         "estimated_budget": manifest["estimated_budget"],
         "truncation_observed": manifest["truncation_observed"],
+        **({"preparation": preparation} if (preparation := _preparation_summary(manifest)) is not None else {}),
     }
 
 
@@ -165,7 +239,7 @@ def _one_side(row, *, before, other, messages):
     }
 
 
-def _compare_blocks(before, after, *, messages):
+def _compare_blocks(before, after, *, messages, before_sources=None, after_sources=None):
     pairs, missing, added = _match(before["blocks"], after["blocks"], messages=messages)
     after_rank = {new[0]: i for i, (_, new) in enumerate(sorted(pairs, key=lambda pair: pair[1][0]))}
     position_map = {old[0]: new[0] for old, new in pairs}
@@ -173,6 +247,10 @@ def _compare_blocks(before, after, *, messages):
     unchanged = 0
     for rank, (old, new) in enumerate(sorted(pairs, key=lambda pair: pair[0][0])):
         kinds = []
+        old_source = before_sources.get(old[0]) if before_sources else None
+        new_source = after_sources.get(new[0]) if after_sources else None
+        if old_source and new_source and old_source != new_source:
+            kinds.append("source_changed")
         if old[3] is None or new[3] is None:
             kinds.append("equality_unavailable")
         elif old[3] != new[3]:
@@ -193,6 +271,11 @@ def _compare_blocks(before, after, *, messages):
             unchanged += 1
     changes.extend(_one_side(row, before=True, other=after, messages=messages) for row in missing)
     changes.extend(_one_side(row, before=False, other=before, messages=messages) for row in added)
+    for row in changes:
+        if before_sources is not None and row["before"] in before_sources:
+            row["source_before"] = before_sources[row["before"]]
+        if after_sources is not None and row["after"] in after_sources:
+            row["source_after"] = after_sources[row["after"]]
     changes.sort(key=lambda row: (row["before"] is None, row["before"] or row["after"]))
     return {
         "before": _coverage(before), "after": _coverage(after),
@@ -212,6 +295,14 @@ def _select_attempt(attempts, selector):
     raise ValueError("Use an attempt number or ID from this trace")
 
 
+def _origins(manifest):
+    if preparation := manifest.get("preparation"):
+        return {row[0]: origin for row, origin in zip(
+            manifest["messages"]["blocks"], preparation["positions"], strict=True,
+        )}
+    return None
+
+
 def compare_contexts(report, left, right):
     attempts = report.get("provider_attempts", ())
     a_number, a = _select_attempt(attempts, left)
@@ -223,7 +314,11 @@ def compare_contexts(report, left, right):
         "boundary": "normalized_adapter_input",
         "before": {"number": a_number, **{k: a[k] for k in ("provider_attempt", "configured_instance", "model")}},
         "after": {"number": b_number, **{k: b[k] for k in ("provider_attempt", "configured_instance", "model")}},
-        **{kind: _compare_blocks(before[kind], after[kind], messages=kind == "messages") for kind in _CAP},
+        "messages": _compare_blocks(
+            before["messages"], after["messages"], messages=True,
+            before_sources=_origins(before), after_sources=_origins(after),
+        ),
+        "tools": _compare_blocks(before["tools"], after["tools"], messages=False),
         "estimated_budget_changes": {
             key: {"before": old, "after": new, "delta": new - old if old is not None and new is not None else None}
             for key in _BUDGET_LABELS
@@ -232,7 +327,18 @@ def compare_contexts(report, left, right):
         "truncation_observed": {
             "before": before["truncation_observed"], "after": after["truncation_observed"],
         },
+        **(
+            {"preparation": {"before": _preparation_summary(before), "after": _preparation_summary(after)}}
+            if "preparation" in before or "preparation" in after else {}
+        ),
     }
+
+
+def format_preparation_changes(preparation):
+    return [
+        f"{_ACTION_LABELS[action]} · {count} message{'s' if count != 1 else ''} · {_SOURCE_LABELS[source]}"
+        for action, source, count in preparation["changes"]
+    ]
 
 
 def format_context_diff(report):
@@ -255,7 +361,26 @@ def format_context_diff(report):
             pair = ""
             if row.get("paired_before") is not None or row.get("paired_after") is not None:
                 pair = f" · request {row.get('paired_before') or '—'} → {row.get('paired_after') or '—'}"
-            lines.append(f"  {label} {old} → {new} · {changes}{pair}")
+            origin = ""
+            if "source_before" in row or "source_after" in row:
+                first = _SOURCE_LABELS.get(row.get("source_before"), "—")
+                second = _SOURCE_LABELS.get(row.get("source_after"), "—")
+                origin = f" · {first}" if first == second else f" · {first} → {second}"
+            lines.append(f"  {label} {old} → {new} · {changes}{pair}{origin}")
+    if preparation := report.get("preparation"):
+        lines.append("Preparation by source")
+        left, right = (preparation[side] for side in ("before", "after"))
+        left_counts, right_counts = (entry["source_counts"] if entry is not None else {} for entry in (left, right))
+        for label in _SOURCE_LABELS:
+            if label in left_counts or label in right_counts:
+                old = left_counts.get(label, 0) if left is not None else "unknown"
+                new = right_counts.get(label, 0) if right is not None else "unknown"
+                lines.append(f"  {_SOURCE_LABELS[label]} · {old} → {new} messages")
+        for side, entry in (("Before", left), ("After", right)):
+            if entry is None:
+                lines.append(f"  {side} · source evidence unavailable")
+            elif changes := format_preparation_changes(entry):
+                lines.extend(f"  {side} · {change}" for change in changes)
     if budget := report["estimated_budget_changes"]:
         lines.append("Estimated context budget")
         for field, change in budget.items():

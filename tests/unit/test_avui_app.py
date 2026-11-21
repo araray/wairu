@@ -114,6 +114,7 @@ async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path, p
 @pytest.mark.parametrize(("subcommand", "expected"), [
     ('"provider trace.jsonl"', "HTTP 429"),
     ('diff "provider trace.jsonl" 1 2', "schema changed"),
+    ('diff "preparation trace.jsonl" 1 2', "Omitted by history budget"),
     ('"exported trace.jsonl"', "Shareable trace"),
 ])
 def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected):
@@ -124,9 +125,13 @@ def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected)
     from tests.unit.test_trace_context import write_context_trace
     from wairu.sessions.trace_export import export_shareable_trace
 
-    fixture = write_context_trace if subcommand.startswith("diff ") else write_provider_trace
     path = tmp_path / "provider trace.jsonl"
-    fixture(path)
+    if "preparation trace" in subcommand:
+        write_context_trace(tmp_path / "preparation trace.jsonl", preparation=True)
+    elif subcommand.startswith("diff "):
+        write_context_trace(path)
+    else:
+        write_provider_trace(path)
     if "exported trace" in subcommand:
         export_shareable_trace(path, tmp_path / "exported trace.jsonl")
         path.unlink()
