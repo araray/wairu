@@ -167,6 +167,7 @@ def native_feedback(messages, call_id):
 class CodingScript:
     def __init__(self, arm, workspace):
         self.steps = tool_steps(arm)
+        self.call_ids = [f"q01_{index}" for index in range(1, len(self.steps) + 1)]
         self.workspace = workspace
         self.requests = []
         self.checks = []
@@ -192,7 +193,7 @@ class CodingScript:
             raise ValueError("Extra main request")
         if step:
             previous = self.steps[step - 1][0]
-            match native_feedback(messages, f"q01_{step}"):
+            match native_feedback(messages, self.call_ids[step - 1]):
                 case [("call", name), ("reply", reply, False)] if name == previous:
                     pass
                 case _:
@@ -209,7 +210,7 @@ class CodingScript:
             if name not in advertised:
                 raise ValueError(f"Required tool {name} missing at {MAIN_STEPS[step]}")
             self.checks.append(MAIN_STEPS[step])
-            return f"q01_{step + 1}", name, args
+            return self.call_ids[step], name, args
         self.checks.append("finish")
         return FINAL
 
