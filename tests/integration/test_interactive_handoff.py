@@ -199,6 +199,7 @@ def _install_handoff_provider(root, cut=None, reached=None):
     async def response(*, context, **kwargs):
         if context[-1].content.endswith(QUERY):
             assert summary_configured
+            assert not (root / "summary-offline").exists()
             assert not kwargs.get("tools")
             return {"message": {"role": "assistant", "content": json.dumps({"entries": [{
                 "kind": "verification", "text": "The earlier verifier reported a result.",
@@ -560,13 +561,17 @@ def test_only_the_next_turn_refreshes_admitted_workspace_guidance(workspace, mon
     assert "newer local rule" in sent[-1][-1]["content"]
 
 
-@pytest.mark.parametrize("artifact_available", [True, False])
-def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatch, artifact_available):
+@pytest.mark.parametrize(
+    ("artifact_available", "automatic"), [(True, False), (False, False), (True, True), (False, True)],
+)
+def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatch, artifact_available, automatic):
     from inspect import signature
 
     from llmcore.api import LLMCore
     from llmcore.models import ChatSession, Message
 
+    from wairu.sessions.coding_handoff import CATEGORY
+    from wairu.sessions.journal import contract_digest
     from wairu.sessions.trace import inspect_trace
 
     if "request_guidance" not in signature(LLMCore.chat).parameters:
@@ -584,7 +589,11 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     refinement.write_text("Client refinement: keep the original byte encoding.")
     cfg = (outer / "fixture.toml").read_text()
     cfg = cfg.replace(json.dumps(str(outer / "sessions")), json.dumps(str(workspace / "sessions")))
-    (workspace / "fixture.toml").write_text(cfg + "\n[wairu.project]\nscoped_instructions=true\n")
+    cfg += "\n[wairu.project]\nscoped_instructions=true\n"
+    if automatic:
+        cfg += ('\n[wairu.compaction]\nauto="model"\nkeep_recent=2\nthreshold=0.7\n'
+                'summary_route="fixture:fixture-model"\n')
+    (workspace / "fixture.toml").write_text(cfg)
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     (workspace / "handoff-artifact").touch()
@@ -615,9 +624,11 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     store = workspace / "sessions/owner.json"
     store.write_text(source.model_dump_json())
     closed = _closed_turn(workspace, source.messages)
-    args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
-    preview = json.loads(_complete(workspace, args))
-    _complete(workspace, [*args, "--commit", preview["proposal"]])
+    preview = None
+    if not automatic:
+        args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
+        preview = json.loads(_complete(workspace, args))
+        _complete(workspace, [*args, "--commit", preview["proposal"]])
     captures = workspace / "captures"
     captures.mkdir()
     profile = ["run", "--engine", "lite", "--no-tui", "--trace-dir", str(captures), "--trace-context"]
@@ -635,6 +646,15 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     assert not interrupted["closed"]
     status = _command(["turn", "show", turn_id])
     assert status["last_context_preflight"]["compacted_feedback"]
+    if automatic:
+        pressure = status["context_pressure"]
+        assert pressure["outcome"] == "compacted" and pressure["summary_outcome"] == "validated"
+        assert pressure["before_tokens"] > pressure["watermark_tokens"] > pressure["after_tokens"]
+        assert pressure["media_tokens"] > 0
+        stream, = closed.journal.streams(closed.workspace, CATEGORY)
+        [saved] = closed.journal.events(closed.workspace, CATEGORY, stream["id"])
+        preview = {"proposal": contract_digest(saved["body"]), "text": saved["body"]["text"]}
+        (workspace / "summary-offline").touch()
     assert status["unsettled_model_step"] is None and status["history_handoff"]["proposal"] == preview["proposal"]
     instructions = status["workspace_instructions"]
     assert instructions["scope"] == "packages/client"
@@ -677,6 +697,10 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     [second] = set(captures.glob("*.jsonl")) - previous_captures
     reopened = inspect_trace(second, include_context=True)
     assert reopened["turn_id"] == turn_id and reopened["closed"]
+    if automatic:
+        assert reopened["pressure_bindings"] == [
+            {"attempt": number, "journal_seq": status["context_pressure"]["sequence"]} for number in (1, 2)
+        ]
     assert reopened["counts"]["feedback.compacted"] == 1
     first_reply, final_reply = reopened["provider_attempts"]
     assert first_reply["context"]["native_pairs_observed"] == 1
