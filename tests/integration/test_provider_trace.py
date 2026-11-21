@@ -18,8 +18,9 @@ routes = _routes
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+@pytest.mark.parametrize("file_scopes", [False, True])
 def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
-    routes, observations, monkeypatch, provider,
+    routes, observations, monkeypatch, provider, file_scopes,
 ):
     from typer.testing import CliRunner
 
@@ -34,13 +35,30 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
 
     if not supports_handoff(LLMCore):
         pytest.skip("requires llmcore verified handoffs")
+    if file_scopes and "request_guidance" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore mandatory request guidance")
     require_context_capture()
     config, sends = routes
     model = provider + "-fixture"
     root = config.parent
     with config.open("a") as stream:
         stream.write('\n[wairu.plugins.files]\nallowed_dirs=["."]\n')
-    (root / "example.py").write_text("value = 42\n")
+        if file_scopes:
+            stream.write("\n[wairu.project]\nscoped_instructions=true\n")
+    if file_scopes:
+        (root / "section").mkdir()
+        (root / "AGENTS.md").write_text("Launch guidance.")
+        (root / "section" / "AGENTS.md").write_text("Section guidance.")
+        (root / "section" / "example.py").write_text("value = 42\n")
+
+        async def nested_file(payload, message):
+            if requests := message.get("tool_calls"):
+                requests[0]["function"]["arguments"] = json.dumps({"path": "section/example.py"})
+            return message
+
+        sends.scripted_reply = nested_file
+    else:
+        (root / "example.py").write_text("value = 42\n")
     store, captures = root / "sessions", root / "prepared traces"
     store.mkdir()
     captures.mkdir()
@@ -84,6 +102,13 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
     assert sorted(
         [event["context"]["native_pairs_observed"] for event in report["provider_attempts"]] for report in reports
     ) == [[0, 1], [1]]
+    if file_scopes:
+        queries = [payload["messages"][-1]["content"] for _, payload in full_input[0]]
+        assert all("Launch guidance." in query for query in queries)
+        assert "Section guidance." not in queries[0]
+        assert "Section guidance." in queries[1]
+        assert "Section guidance." not in queries[2]
+        assert sorted(len(report["instruction_bindings"]) for report in reports) == [1, 2]
 
 
 @pytest.fixture
