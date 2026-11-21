@@ -1890,9 +1890,14 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         ).stdout.strip()
 
     git("init", "-q")
+    starts = {}
     for model, marker in markers.items():
-        # The same quote also appears outside the admitted window.
-        Path(model).write_bytes(f"{marker}\nignored\u2028é|{marker}\r\nend\nexcluded".encode())
+        # The first copy is outside the granted window. The UTF-8 row separator in
+        # the ignored line straddles two 64 KiB reads in the production reader.
+        header = (marker + "\n").encode()
+        prefix = header + b"x" * (2 * 65536 - 1 - len(header)) + "\u2028é|".encode()
+        starts[model] = len(prefix)
+        Path(model).write_bytes(prefix + (marker + "\r\nend\nexcluded").encode())
     git("add", "--", *markers)
     git("commit", "-qm", "worker inputs")
     original = git("rev-parse", "HEAD")
@@ -1988,7 +1993,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
             quote = "replacement-only"
         else:
             assert entry["text"] == markers[model] + "\r\nend"
-            assert entry["start"] == len((markers[model] + "\nignored\u2028é|").encode())
+            assert entry["start"] == starts[model]
             quote = markers[model]
         ballot = json.loads(default["content"])
         ballot.update(rationale=quote, citations=[{"field": "rationale", "entry_id": entry["entry_id"], "quote": quote}])
