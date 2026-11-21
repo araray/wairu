@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
+from os import fstat
 from pathlib import Path
 from threading import Event
 
 _BLOCK_BYTES = 64 * 1024
 _LINE_ENDS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_CHANGED = "File changed during read. Start a new read to inspect the current file."
 _COLUMN_ERROR = "Column offset is outside the starting line."
 
 
@@ -92,10 +94,17 @@ def read_line_page(
     finished_rows = 0
     open_row = previous_cr = False
     with path.open("rb") as stream:
+        initial = fstat(stream.fileno())
+        scanned = 0
         while True:
             if stop.is_set():
                 raise asyncio.CancelledError
             raw = stream.read(_BLOCK_BYTES)
+            scanned += len(raw)
+            # A growing log may never reach EOF. Some virtual files legitimately
+            # report zero size, so require an observed size change before refusing.
+            if scanned > initial.st_size and fstat(stream.fileno()).st_size != initial.st_size:
+                return {"error": _CHANGED}
             digest.update(raw)
             block = decoder.decode(raw, final=not raw)
             if block:
@@ -119,6 +128,13 @@ def read_line_page(
                             break
             if not raw:
                 break
+        final = fstat(stream.fileno())
+        if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
+            final.st_size,
+            final.st_mtime_ns,
+            final.st_ctime_ns,
+        ):
+            return {"error": _CHANGED}
     revision = "sha256:" + digest.hexdigest()
     if expected and revision != expected:
         return {"error": "File revision changed. Start a new read to inspect the current file."}
@@ -126,4 +142,3 @@ def read_line_page(
     if open_row and page.first <= total <= page.last and not page.error and not page.continuation:
         page.add(total, "", complete=True)
     return page.result(path, revision, total, limit)
-

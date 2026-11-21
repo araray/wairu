@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import io
+import os
 import threading
 import tracemalloc
 from pathlib import Path
@@ -117,12 +118,12 @@ async def test_cancelled_scan_closes_file_without_reading_another_block(
     reader, tmp_path, monkeypatch
 ):
     path = tmp_path / "data"
-    path.touch()
+    path.write_bytes(b"a" * (line_reader._BLOCK_BYTES + 1))
     started, release, closed = (threading.Event() for _ in range(3))
     sizes = []
     event_loop_thread = threading.get_ident()
 
-    class PausedStream(io.BytesIO):
+    class PausedStream(io.FileIO):
         def read(self, size=-1):
             assert threading.get_ident() != event_loop_thread
             sizes.append(size)
@@ -134,9 +135,7 @@ async def test_cancelled_scan_closes_file_without_reading_another_block(
             super().close()
             closed.set()
 
-    monkeypatch.setattr(
-        Path, "open", lambda *args: PausedStream(b"a" * (line_reader._BLOCK_BYTES + 1))
-    )
+    monkeypatch.setattr(Path, "open", lambda *args: PausedStream(path, "rb"))
     task = asyncio.create_task(reader.read_file_lines(str(path)))
     try:
         assert await asyncio.to_thread(started.wait, 5)
@@ -153,15 +152,66 @@ async def test_io_failure_after_selected_text_returns_no_partial_page(
     reader, tmp_path, monkeypatch
 ):
     path = tmp_path / "data"
-    path.touch()
+    path.write_bytes(b"selected\n")
 
-    class InterruptedStream(io.BytesIO):
+    class InterruptedStream(io.FileIO):
         def read(self, size=-1):
             assert size == line_reader._BLOCK_BYTES
             if self.tell():
                 raise OSError("fixture read interrupted")
             return super().read(size)
 
-    monkeypatch.setattr(Path, "open", lambda *args: InterruptedStream(b"selected\n"))
+    monkeypatch.setattr(Path, "open", lambda *args: InterruptedStream(path, "rb"))
     result = await reader.read_file_lines(str(path), limit=1)
     assert result == {"error": "Could not read file: fixture read interrupted"}
+
+
+@pytest.mark.parametrize("change", ["append", "truncate", "rewrite"])
+async def test_file_changed_during_scan_never_returns_selected_bytes(
+    reader, tmp_path, monkeypatch, change
+):
+    path = tmp_path / "shared"
+    path.write_bytes(b"old\n" + b"x" * 96)
+    original = path.stat()
+    monkeypatch.setattr(line_reader, "_BLOCK_BYTES", 16)
+    reads = []
+
+    class ChangingStream(io.FileIO):
+        def read(self, size=-1):
+            block = super().read(size)
+            reads.append(len(block))
+            if change == "append":
+                # A writer appends faster than the scanner can consume.
+                assert len(reads) <= 8
+                with io.FileIO(path, "ab") as writer:
+                    writer.write(b"y" * 32)
+            elif len(reads) == 1:
+                with io.FileIO(path, "r+b") as writer:
+                    if change == "truncate":
+                        writer.truncate(5)
+                    else:
+                        writer.write(b"new\n")
+                if change == "rewrite":
+                    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns + 10**9))
+            return block
+
+    monkeypatch.setattr(Path, "open", lambda *args: ChangingStream(path, "rb"))
+    result = await reader.read_file_lines(str(path), limit=1)
+    assert result == {
+        "error": "File changed during read. Start a new read to inspect the current file."
+    }
+    if change == "append":
+        assert sum(reads) <= original.st_size + 16
+
+
+async def test_readable_file_with_zero_reported_size_is_scanned(reader, tmp_path, monkeypatch):
+    # procfs and other virtual files often report a size of zero.
+    from types import SimpleNamespace
+
+    path = tmp_path / "virtual"
+    path.write_bytes(b"first\r\nsecond\n")
+    monkeypatch.setattr(line_reader, "_BLOCK_BYTES", 1)
+    fake_stat = SimpleNamespace(st_size=0, st_mtime_ns=1, st_ctime_ns=1)
+    monkeypatch.setattr(line_reader, "fstat", lambda fd: fake_stat)
+    page = await reader.read_file_lines(str(path), offset=2)
+    assert page["lines"] == ["2|second"] and page["total_lines"] == 2
