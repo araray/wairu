@@ -31,10 +31,12 @@ class GuardedWorker:
     budget: str
     route: MemberRoute
     retry_unknown: bool = False
+    forked: bool = False
 
     @property
     def session(self) -> str:
-        return f"swarm-{self.batch}-{self.member}-{self.origin}"
+        name = f"swarm-{self.batch}-{self.member}-{self.origin}"
+        return str(uuid5(NAMESPACE_URL, f"wairu:{name}")) if self.forked else name
 
     def owner(self, generation: int) -> str:
         return f"swarm/{self.batch}/generation/{generation}/member/{self.member}"

@@ -1249,9 +1249,10 @@ class LocalSwarm:
             guarded_workers = [
                 GuardedWorker(
                     self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
-                    receipt.generation, stream_origins[ordinal], budget_id, route, retry_unknown,
+                    receipt.generation, stream_origins[ordinal], budget_id, route,
+                    retry_unknown=retry_unknown, forked=prefix is not None,
                 )
-                for ordinal, route in zip(ordinals, routes or (), strict=True)
+                for ordinal, route, prefix in zip(ordinals, routes or (), histories or [history] * len(items), strict=True)
             ] if stream_origins else None
             systems = []
             for pos, packet in enumerate(packets or []):

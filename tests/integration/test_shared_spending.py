@@ -2339,6 +2339,23 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
         assert {record["call"] for record in reads} == {"same-read"}
         assert {record["confirmation"]["provider"] for record in reads} == {"kimi", "deepseek"}
         assert len(calls) == 6
+
+        async def revisit(wire, default):
+            feedback = [message for message in wire["messages"] if message["role"] == "tool"]
+            assert [json.loads(message["content"])["lines"] for message in feedback] == [
+                ["1|first café"], ["2|second réglage"],
+            ]
+            assert wire["messages"][-1]["content"].endswith("Review the preserved evidence.")
+            return default
+
+        calls.scripted_reply = revisit
+        continued = await swarm.run("Revisit", resume_agent_ids={
+            member["agent_id"]: "Review the preserved evidence." for member in result["members"]
+        })
+        assert continued["ok"], continued.get("error") or [m.get("error") for m in continued.get("members", [])]
+        assert [m["agent_id"] for m in continued["members"]] == [m["agent_id"] for m in result["members"]]
+        assert {wire["model"] for _, wire in calls[-2:]} == {"kimi-fixture", "deepseek-fixture"}
+        assert len(calls) == 8
     finally:
         await client.close()
 

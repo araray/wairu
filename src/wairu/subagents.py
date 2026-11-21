@@ -623,7 +623,7 @@ class SubagentRunner:
         self._fold_usage(dispatcher, result)
 
     async def _open_guarded_session(self, history, instruction):
-        from wairu.sessions.swarm_history import fork_worker, verify_review_prefix
+        from wairu.sessions.swarm_history import content_digest, conversation, fork_worker, verify_review_prefix
 
         session_id = self._guarded_worker.session
         client = self._llmcore
@@ -640,6 +640,8 @@ class SubagentRunner:
         saved = await client.get_session(session_id)
         if [message.content for message in saved.messages if message.role == "system"] != [instruction]:
             raise ValueError("The guarded worker's saved system instruction changed")
+        if history and content_digest(conversation(saved)[:history["messages"]]) != history["digest"]:
+            raise ValueError("The guarded worker's admitted conversation prefix changed")
         return session_id, instruction
 
     async def _run_guarded_turn(self, dispatcher, iteration, prompt, system, previous_output):
