@@ -1374,12 +1374,11 @@ class ToolDispatcher:
                     llmcore_tools = prior or None
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
-        if worker_inbox and worker_inbox.checkpoint:
-            required = tuple(worker_inbox.checkpoint.get("required_tool_result_ids", ()))
-            if required:
-                if not self._supports_required_feedback():
-                    raise SteeringError("The saved worker feedback requires a compatible llmcore")
-                request_options["required_tool_result_ids"] = required
+        if (
+            worker_inbox and worker_inbox.checkpoint and "required_feedback_start" in worker_inbox.checkpoint
+            and not self._supports_required_feedback()
+        ):
+            raise SteeringError("The saved worker feedback requires a compatible llmcore")
         tools_executed: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
         call_owners: dict[str, set[str | None]] = {}
@@ -1488,10 +1487,13 @@ class ToolDispatcher:
                     except Exception as exc:
                         raise SteeringError(f"Cannot deliver worker instruction: {exc}") from exc
                     if steered:
-                        request_text, self._member_route, self._session_id = steered
+                        request_text, self._member_route, self._session_id, required = steered
                         # The working fork already contains this round's complete tool group.
                         request_options.pop("extra_messages", None)
                         request_options.pop("window_record_text", None)
+                        request_options.pop("required_tool_result_ids", None)
+                        if required:
+                            request_options["required_tool_result_ids"] = required
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)

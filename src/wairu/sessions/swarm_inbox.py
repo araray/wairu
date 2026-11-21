@@ -413,6 +413,24 @@ class WorkerInbox:
         self.replay = (seq, checkpoint, route)
         return checkpoint
 
+    async def _fork_feedback_ids(self, client, session_id: str, checkpoint: dict) -> tuple[str, ...]:
+        if "required_feedback_start" not in checkpoint:
+            return ()
+        from llmcore.context.tool_feedback import required_tool_exchange
+
+        start = checkpoint["required_feedback_start"]
+        history = checkpoint["history"]
+        session = await client.get_session(session_id)
+        messages = conversation(session)
+        if (
+            type(start) is not int or not 0 < start < len(messages)
+            or len(messages) != history["messages"] or content_digest(messages) != history["digest"]
+        ):
+            raise ValueError("Required feedback differs from the verified worker prefix")
+        result_ids = tuple(message.id for message in messages[start:])
+        required_tool_exchange(session.messages, result_ids)
+        return result_ids
+
     async def prepare(
         self,
         client,
@@ -426,20 +444,21 @@ class WorkerInbox:
         iteration: int,
         *,
         required_tool_result_ids: tuple[str, ...] = (),
-    ) -> tuple[str, MemberRoute, str] | None:
+    ) -> tuple[str, MemberRoute, str, tuple[str, ...]] | None:
         if self.replay is not None:
             seq, checkpoint, route = self.replay
             if (
                 checkpoint["tools"] != tools
                 or checkpoint["rounds"] != rounds
                 or checkpoint["prompt"] != base
-                or tuple(checkpoint.get("required_tool_result_ids", ())) != required_tool_result_ids
+                or required_tool_result_ids
             ):
                 raise ValueError("Worker retry differs from its saved request")
             await asyncio.to_thread(self.check_route, checkpoint["service"])
+            required = await self._fork_feedback_ids(client, session_id, checkpoint)
             await asyncio.to_thread(self._record_dispatch, seq, checkpoint)
             self.replay = None
-            return base, route, session_id
+            return base, route, session_id, required
         initial = service is None and self.initial_route is not None
         if service is None and not initial:
             return None
@@ -501,9 +520,18 @@ class WorkerInbox:
                 "tools": tools,
                 "rounds": rounds,
                 "iteration": iteration,
-                **({"required_tool_result_ids": list(required_tool_result_ids)} if required_tool_result_ids else {}),
                 **({"wake_messages": sequences} if initial else {}),
             }
+            if required_tool_result_ids:
+                count = len(required_tool_result_ids)
+                replies = extras[-count:] if extras else []
+                if (
+                    tuple(message.id for message in replies) != required_tool_result_ids
+                    or content_digest(messages[-count:]) != content_digest(replies)
+                ):
+                    raise ValueError("Worker checkpoint lost the required tool feedback")
+                checkpoint["required_feedback_start"] = len(messages) - count
+            required = await self._fork_feedback_ids(client, working_copy, checkpoint)
             if await asyncio.to_thread(self.check_route, service) != route:
                 raise ValueError("Worker route changed while capturing its checkpoint")
             await asyncio.to_thread(self._record_dispatch, sequences[0], checkpoint)
@@ -512,7 +540,7 @@ class WorkerInbox:
                 await client.delete_session(working_copy)
             await client.delete_session(snapshot)
             raise
-        return prompt, route, working_copy
+        return prompt, route, working_copy, required
 
 
 def _append_instruction(base, row):
