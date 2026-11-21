@@ -92,7 +92,9 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
 
 def continuation_records(opened: dict[str, Any]) -> list[dict]:
     """Validate the durable prefix of continuing members before reading or recovering a v3 batch."""
-    if opened.get("version") != 3:
+    if opened.get("version") == 4 and "continuations" not in opened:
+        return []
+    if opened.get("version") not in (3, 4):
         return []
     sources, prompts, items = (opened.get(k) for k in ("continuations", "member_prompts", "items"))
     if (

@@ -53,13 +53,13 @@ class MemberRoute:
 
 def manifest_routes(opened: dict) -> list[MemberRoute | None]:
     version = opened.get("version")
-    if type(version) is not int or version not in (1, 2, 3):
+    if type(version) is not int or version not in (1, 2, 3, 4):
         raise ValueError("Unsupported swarm receipt version")
-    if version == 1 and "member_routes" not in opened:
+    if (version == 1 or (version == 4 and "continuations" not in opened)) and "member_routes" not in opened:
         return []
     records = opened.get("member_routes")
     if (
-        version not in (2, 3)
+        version not in (2, 3, 4)
         or not isinstance(records, list)
         or not isinstance(opened.get("items"), list)
         or len(records) != len(opened["items"])
@@ -71,7 +71,7 @@ def manifest_routes(opened: dict) -> list[MemberRoute | None]:
 
     continuing = len(continuation_records(opened))
     for pos, record in enumerate(records):
-        if version == 3 and pos >= continuing and record is None:
+        if version >= 3 and pos >= continuing and record is None:
             routes.append(None)
         elif isinstance(record, dict) and set(record) in (
             {"grant", "provider"},
@@ -86,7 +86,7 @@ def manifest_routes(opened: dict) -> list[MemberRoute | None]:
     if "fork" in opened:
         history = opened["fork"]
         first = routes[0]
-        if not isinstance(history, dict) or not first.instance or any(r != first for r in routes):
+        if not isinstance(history, dict) or first is None or not first.instance or any(r != first for r in routes):
             raise ValueError("Invalid inherited swarm route")
         if (history.get("instance"), history.get("provider"), history.get("model")) != (
             first.instance,

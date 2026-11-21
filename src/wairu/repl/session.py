@@ -845,7 +845,8 @@ class REPLSession:
             from wairu.sessions.journal import SessionJournal
 
             self._swarm = LocalSwarm(
-                self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal")
+                self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal"),
+                runtime=self._require_grimoire_runtime(),
             )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:

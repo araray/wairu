@@ -44,6 +44,10 @@ _STATES = {
 def _summary(record: dict) -> str:
     result = record.get("result") or {}
     lines = []
+    if role := record.get("role"):
+        lines.append(f"Role {role['id']} · {role['name']} {role['version']} · {role['layer']}")
+        lines.append(f"Role SHA256 {role['sha256']}")
+        lines.append(f"System SHA256 {role['system_sha256']}")
     if service := result.get("last_service"):
         lines.append(f"Last service {service.get('provider') or '?'}/{service.get('model') or '?'}")
         if (instance := service.get("configured_instance")) and instance != service.get("provider"):

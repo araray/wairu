@@ -16,6 +16,23 @@ from wairu.sessions.swarm_receipts import read_swarm
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
 
 
+@app.command("roles")
+def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> None:
+    """List review roles or inspect the exact system message of a selected worker."""
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.swarm_roles import bind_worker, role_packet, worker_catalog
+    from wairu.subagents import subagent_system_prompt
+
+    try:
+        section = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("grimoire", {})
+        runtime = build_grimoire_runtime(section)
+        info = (role_packet(bind_worker(runtime, role_id), subagent_system_prompt())
+                if role_id else worker_catalog(runtime))
+        typer.echo(json.dumps(info, ensure_ascii=False, indent=2))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("list")
 def list_batches(limit: int = typer.Option(50, min=1, max=500)) -> None:
     """List recent authorized batches in this workspace, newest first."""

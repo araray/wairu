@@ -266,6 +266,17 @@ class GrimoireRuntime:
             for diagnostic in getattr(result, "diagnostics", [])
             if str(getattr(diagnostic, "severity", "")).lower().endswith("error")
         ]
+        # Plugin runes are registered after startup. A review role's required
+        # runes resolve against the actual worker tool scope at batch admission.
+        from wairu.sessions.swarm_roles import REVIEW
+
+        def host_requirement(diagnostic):
+            if getattr(diagnostic, "field", None) != "requires_runes":
+                return False
+            role = self._grimoire.get_spell(diagnostic.artifact_id).attributes.get("grimoire_role")
+            return isinstance(role, dict) and role.get("schema") == "grimoire.role.v1" and role.get("output") == REVIEW
+
+        errors = [error for error in errors if not host_requirement(error)]
         if errors:
             raise ConfigurationError(
                 f"Grimoire layer {layer_name!r} has {len(errors)} validation "

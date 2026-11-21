@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
-from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.journal import SessionJournal, contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_continuations import continuation_records, current_member, member_ref
 from wairu.sessions.swarm_control import member_stops, request_member_stop
@@ -24,6 +24,9 @@ from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.swarm_roles import (
+    bind_worker, check_readers, freeze_roles, manifest_roles, public_role, reader_catalog, role_packet,
+)
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
 
@@ -96,7 +99,10 @@ class LocalSwarm:
         plugin: SubagentsPlugin,
         *,
         journal: SessionJournal | None = None,
+        runtime=None,
     ) -> None:
+        self.runtime = runtime
+        self.role_grants: tuple[str, ...] = ()
         self.dispatcher = dispatcher
         self.plugin = plugin
         self.journal = journal or default_journal()
@@ -150,6 +156,7 @@ class LocalSwarm:
         allow_peers: bool = False,
         budget_id: str | None = None,
         routes: list[str] | None = None,
+        roles: list[str] | None = None,
     ) -> None:
         if enabled and budget_id is not None:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
@@ -157,6 +164,10 @@ class LocalSwarm:
             split_route(grant)
         if enabled and allow_peers and not self._can_steer():
             raise ValueError("Peer messaging requires native steering support")
+        pins = {}
+        for selector in roles or []:
+            bound = bind_worker(self.runtime, selector)
+            pins[bound.descriptor.id] = f"{bound.descriptor.id}@{bound.sha256}"
         if self._active_peers and self._active_batch and not (allow_peers and enabled):
             receipt, _ = self._active_batch
             revoke_peers(self.journal, receipt.workspace, receipt.parent, receipt.id, receipt.generation)
@@ -181,6 +192,20 @@ class LocalSwarm:
             self._tool.parameters["required"] = ["description", "prompt_template", "items"]
             properties["items"]["minItems"] = 2
             properties.pop("resume_agent_ids", None)
+        self.role_grants = tuple(pins.values()) if enabled else ()
+        if self.role_grants:
+            properties["role"] = {
+                "type": "string", "enum": list(self.role_grants),
+                "description": "Use this granted review role for every fresh item.",
+            }
+            properties["member_roles"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
+                "items": {"anyOf": [{"type": "string", "enum": list(self.role_grants)}, {"type": "null"}]},
+                "description": "One role per fresh item in input order. Use null for the ordinary worker.",
+            }
+        else:
+            properties.pop("role", None)
+            properties.pop("member_roles", None)
         if self.route_grants:
             choice = {"type": "string", "enum": list(self.route_grants)}
             properties["model"] = {
@@ -210,6 +235,8 @@ class LocalSwarm:
         if not self.enabled:
             return "Local swarm off."
         lines = ["Local swarm on."]
+        if self.role_grants:
+            lines.append("Granted roles: " + ", ".join(self.role_grants))
         if self.allow_peers:
             lines.append("New batches can exchange peer observations.")
         if self.route_grants:
@@ -361,8 +388,8 @@ class LocalSwarm:
             )
         return resolved
 
-    async def _continuations(self, receipt, requests, policy, budget_id):
-        sources, routes, items = [], [], []
+    async def _continuations(self, receipt, requests, policy, budget_id, scoped):
+        sources, routes, items, packets = [], [], [], []
         batches = {}
         seen = set()
         for ref in requests:
@@ -381,8 +408,10 @@ class LocalSwarm:
                     )
                 if roster.get("budget_id") and roster["budget_id"] != budget_id:
                     raise ValueError("Continue this worker under its original spending budget")
-                batches[batch] = roster, continuation_records(opened["body"])
-            roster, ancestry = batches[batch]
+                if opened["body"].get("version") == 4 and opened["body"]["reader_catalog"] != reader_catalog(scoped):
+                    raise ValueError("Source worker reader schemas differ from the admitted catalog")
+                batches[batch] = roster, continuation_records(opened["body"]), manifest_roles(opened["body"])
+            roster, ancestry, archived = batches[batch]
             if ordinal > len(roster["members"]):
                 raise ValueError("Unknown source member ordinal")
             member = roster["members"][ordinal - 1]
@@ -425,6 +454,10 @@ class LocalSwarm:
                 prefix.get(k) != v for k, v in result["transcript"].items()
             ):
                 raise ValueError("Source worker conversation changed after its terminal receipt")
+            packet = archived[ordinal - 1] if archived else None
+            if packet and prefix.get("instruction_digest") != contract_digest({"system": packet["system"]}):
+                raise ValueError("Source worker instruction differs from its archived Grimoire role")
+            packets.append(packet)
             sources.append(
                 dict(
                     agent_id=member["agent_id"],
@@ -437,7 +470,31 @@ class LocalSwarm:
             )
             routes.append(resolved)
             items.append(member["item"])
-        return sources, routes, items
+        return sources, routes, items, packets
+
+    def _fresh_roles(self, role, member_roles, count, offset):
+        if role is _OMITTED and member_roles is _OMITTED:
+            return [None] * count
+        if not count or (role is not _OMITTED and member_roles is not _OMITTED):
+            raise ValueError("Choose either role or member_roles for fresh items only")
+        choices = [role] * count if role is not _OMITTED else member_roles
+        if not isinstance(choices, list) or len(choices) != count:
+            raise ValueError("member_roles requires one entry per fresh item")
+        bound = {}
+        selected = []
+        for ordinal, selector in enumerate(choices, offset + 1):
+            if selector is None and member_roles is not _OMITTED and self.role_grants:
+                selected.append(None)
+                continue
+            if selector not in self.role_grants:
+                raise ValueError(f"Member {ordinal} requested an ungranted worker role")
+            if selector not in bound:
+                try:
+                    bound[selector] = bind_worker(self.runtime, selector)
+                except ValueError as exc:
+                    raise ValueError(f"Member {ordinal}: {exc}") from exc
+            selected.append(bound[selector])
+        return selected
 
     async def run(
         self,
@@ -448,6 +505,8 @@ class LocalSwarm:
         model: object = _OMITTED,
         member_models: object = _OMITTED,
         resume_agent_ids: object = _OMITTED,
+        role: object = _OMITTED,
+        member_roles: object = _OMITTED,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -508,22 +567,35 @@ class LocalSwarm:
                     routes = await asyncio.to_thread(self._resolve_routes, choices, budget_id)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
+            selected_roles = await asyncio.to_thread(
+                self._fresh_roles, role, member_roles, len(items), len(requests)
+            )
             receipt = SwarmReceipts(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id
             )
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
-                sources = []
+                sources, packets = [], []
                 if requests:
                     try:
-                        sources, prior_routes, prior_items = await self._continuations(
-                            receipt, requests, policy, budget_id
+                        sources, prior_routes, prior_items, packets = await self._continuations(
+                            receipt, requests, policy, budget_id, scoped
                         )
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return {"ok": False, "error": str(exc)}
                     routes = prior_routes + (routes or [None] * len(items))
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
+                role_manifest = {}
+                if any(packets) or any(selected_roles):
+                    from wairu.subagents import subagent_system_prompt
+
+                    base = subagent_system_prompt()
+                    packets.extend(role_packet(bound, base) if bound else None for bound in selected_roles)
+                    for ordinal, packet in enumerate(packets, 1):
+                        if packet:
+                            check_readers(packet, scoped, ordinal)
+                    role_manifest = freeze_roles(packets, base, scoped)
                 schedule = self._can_schedule()
                 history = None
                 if fork:
@@ -547,7 +619,8 @@ class LocalSwarm:
                     "open",
                     "batch.opened",
                     {
-                        "version": 3 if sources else 2 if routes else 1,
+                        "version": 4 if role_manifest else 3 if sources else 2 if routes else 1,
+                        **role_manifest,
                         **(
                             {"continuations": sources, "member_prompts": prompts} if sources else {}
                         ),
@@ -579,6 +652,8 @@ class LocalSwarm:
                     ordinals,
                     history=history,
                     sources=sources,
+                    packets=packets if role_manifest else None,
+                    default_system=role_manifest.get("default_system"),
                     routes=routes,
                     deadline=deadline,
                     controls=controls,
@@ -624,6 +699,8 @@ class LocalSwarm:
                         f"Stale generation {generation}. This swarm is on generation {roster['generation']}"
                     )
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                if manifest["version"] == 4 and manifest["reader_catalog"] != reader_catalog(scoped):
+                    raise ValueError("Worker reader schemas differ from the admitted catalog")
                 if manifest.get("policy") != policy:
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
@@ -701,6 +778,11 @@ class LocalSwarm:
                     m["state"] == "started" or needs_replay_authority(m)
                     for m in pending
                 )
+                archived = manifest_roles(manifest)
+                packets = [archived[n - 1] for n in ordinals] if archived else None
+                for member, packet in zip(ordinals, packets or []):
+                    if packet:
+                        check_readers(packet, scoped, member)
                 routes = []
                 sources = continuation_records(manifest)
                 selected_sources = [sources[n - 1] if n <= len(sources) else None for n in ordinals]
@@ -784,6 +866,8 @@ class LocalSwarm:
                     inboxes=inboxes,
                     history=manifest.get("fork"),
                     sources=selected_sources if sources else None,
+                    packets=packets,
+                    default_system=manifest.get("default_system"),
                     routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,
@@ -859,6 +943,8 @@ class LocalSwarm:
         remaining_members: list[int] | None = None,
         routes: list[MemberRoute | None] | None = None,
         sources: list[dict | None] | None = None,
+        packets: list[dict | None] | None = None,
+        default_system: str | None = None,
         schedule: bool = False,
         history: dict[str, Any] | None = None,
         budget_id: str | None = None,
@@ -928,6 +1014,8 @@ class LocalSwarm:
                     **({"inboxes": inboxes} if inboxes else {}),
                     **({"request_schedules": schedules} if schedules else {}),
                     **({"member_routes": routes} if routes else {}),
+                    **({"member_systems": [p["system"] if p else default_system for p in packets]}
+                       if packets else {}),
                     **({"spend_guards": guards} if guards else {}),
                     **({"member_histories": histories} if histories else {}),
                     **({"history": history} if history else {}),
@@ -952,6 +1040,8 @@ class LocalSwarm:
             for member in result.get("members", []):
                 position = member["ordinal"] - 1
                 ordinal = ordinals[position]
+                if packets and packets[position]:
+                    member["role"] = public_role(packets[position])
                 if routes and routes[position]:
                     member["requested_route"] = routes[position].record()
                 source = sources[position] if sources and position < len(sources) else None

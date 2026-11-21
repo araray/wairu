@@ -863,7 +863,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL]|off|status|stop MEMBER|steer MEMBER TEXT|revoke-peers GENERATION or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|status|stop MEMBER|steer MEMBER TEXT|revoke-peers GENERATION or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -921,7 +921,7 @@ class REPLCommandHandler:
             if choice.split()[:1] == ["on"]:
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers = None, False, False
-                routes = []
+                routes, roles = [], []
                 try:
                     while tokens:
                         option = tokens.pop(0)
@@ -933,11 +933,14 @@ class REPLCommandHandler:
                             budget_id = tokens.pop(0)
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
                             routes.append(tokens.pop(0))
+                        elif option == "--role" and tokens and not tokens[0].startswith("-"):
+                            roles.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL]")
+                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]")
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
                         **({"routes": routes} if routes else {}),
+                        **({"roles": roles} if roles else {}),
                         **({"allow_peers": True} if allow_peers else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
@@ -946,7 +949,7 @@ class REPLCommandHandler:
             elif choice == "off":
                 swarm.set_enabled(False)
             else:
-                console.print("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL] | off | status", markup=False)
+                console.print("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE] | off | status", markup=False)
                 return True
             if swarm.enabled and swarm.budget_id:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)

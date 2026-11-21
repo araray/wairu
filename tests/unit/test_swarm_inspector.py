@@ -48,6 +48,8 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
         messages=[{"source": {"kind": "peer", "member": 5, "generation": 7}, "message_id": "peer:abc",
                    "sequence": 3, "state": "delivered", "attempts": [{"generation": 7, "state": "delivered"}]}],
         agent_id="origin/7", source_id="previous/3", source_generation=4, continued_as="successor/1",
+        role={"id": "reviews/cursor", "name": "Cursor", "version": "1.2.0", "layer": "user",
+              "sha256": "a" * 64, "system_sha256": "b" * 64},
         requested_route={"grant": "local/fast", "provider": "adapter"},
         result={"summary": "Verified 履歴", "last_service": {
             "provider": "adapter", "model": "fast", "reported_model": "fast-2026"
@@ -61,6 +63,8 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     model = inspector.graph.model
     assert model.node("batch/1").state == AgentTaskState.SUCCEEDED
     detail = model.node("batch/1").detail
+    assert "Role reviews/cursor · Cursor 1.2.0 · user" in detail
+    assert "Role SHA256 " + "a" * 64 in detail and "System SHA256 " + "b" * 64 in detail
     assert "Message 3 · from member 5" in detail
     for text in ("Verified 履歴", "Requested local/fast", "Last service adapter/fast", "Provider reported fast-2026"):
         assert text in detail

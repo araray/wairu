@@ -35,6 +35,10 @@ async def open_swarm(root, started=None, *, generate_override=None, max_parallel
         prompts = [m.content for m in context if m.role == "user"]
         with (root / "sends.jsonl").open("a") as out:
             out.write(json.dumps(prompts) + "\n")
+        if (root / "role-pack").exists():
+            systems = [m.content for m in context if m.role == "system"]
+            with (root / "systems.jsonl").open("a") as out:
+                out.write(json.dumps(systems) + "\n")
         if started is not None and prompts[-1].endswith("Check beta again"):
             started.set()
             await asyncio.Event().wait()
@@ -72,13 +76,20 @@ def start_original(root, started):
     async def run():
         client, swarm = await open_swarm(root, started)
         try:
-            source = await swarm.run("first", "Review {{item}}", ["alpha", "beta"])
+            role_options = {}
+            if (root / "role-pack").exists():
+                from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+                swarm.runtime = build_grimoire_runtime({"user_repo_path": str(root / "role-pack")})
+                swarm.set_enabled(True, roles=["reviews/crash"])
+                role_options = {"role": swarm.role_grants[0]}
+            source = await swarm.run("first", "Review {{item}}", ["alpha", "beta"], **role_options)
             assert source["ok"], source
             alpha, beta = source["members"]
             result = await swarm.run(
                 "mixed",
                 "Review {{item}}",
                 ["gamma"],
+                **role_options,
                 resume_agent_ids={
                     beta["agent_id"]: "Check beta again",
                     alpha["agent_id"]: "Check alpha again",
@@ -92,8 +103,9 @@ def start_original(root, started):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("with_roles", [False, True], ids=["ordinary", "role-pack"])
 async def test_hard_kill_recovers_continued_and_new_workers_without_crossing_conversations(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, with_roles
 ):
     from llmcore.usage import ChatUsage
 
@@ -102,6 +114,16 @@ async def test_hard_kill_recovers_continued_and_new_workers_without_crossing_con
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    if with_roles:
+        pack = tmp_path / "role-pack"
+        (pack / "spells").mkdir(parents=True)
+        (pack / "grimoire.yaml").write_text("name: personal\nversion: 1.0.0\n")
+        role_file = pack / "spells" / "crash.spell.md"
+        role_file.write_text(
+            "---\nid: reviews/crash\nname: Interruptions\nversion: 1.0.2\nattributes:\n"
+            "  grimoire_role:\n    schema: grimoire.role.v1\n    output: wairu.swarm.review.v1\n"
+            "    effects: [read_fs]\n---\n\n# SYSTEM\nInspect the durable cursor.\n"
+        )
     ctx = multiprocessing.get_context("spawn")
     started = ctx.Event()
     process = ctx.Process(target=start_original, args=(tmp_path, started))
@@ -113,6 +135,9 @@ async def test_hard_kill_recovers_continued_and_new_workers_without_crossing_con
             process.kill()
         process.join(10)
     assert not process.is_alive()
+    if with_roles:
+        role_file.unlink()
+        monkeypatch.setattr("wairu.subagents.subagent_system_prompt", lambda: "Changed generic instructions")
 
     client, swarm = await open_swarm(tmp_path)
     try:
@@ -143,6 +168,15 @@ async def test_hard_kill_recovers_continued_and_new_workers_without_crossing_con
         ]
         assert sends[2] == sends[5] and sends[2][:-1] == ["Task: Review beta"]
         assert sends[3][:-1] == ["Task: Review alpha"] and len(sends[4]) == 1
+        if with_roles:
+            import hashlib
+            systems = [json.loads(line) for line in (tmp_path / "systems.jsonl").read_text().splitlines()]
+            assert len(systems) == 6 and all(s == systems[0] for s in systems)
+            instruction, = systems[0]
+            assert "Inspect the durable cursor." in instruction and "GOAL_COMPLETE" in instruction
+            for m in final["members"]:
+                assert m["role"]["system_sha256"] == hashlib.sha256(instruction.encode()).hexdigest()
+                assert m["role"]["id"] == "reviews/crash" and m["role"]["layer"] == "user"
     finally:
         await client.close()
 

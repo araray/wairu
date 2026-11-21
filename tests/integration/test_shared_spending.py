@@ -45,7 +45,8 @@ def routes(tmp_path, monkeypatch, request):
     calls = Calls()
     calls.hosts = []
     calls.waiting_for_operator = asyncio.Event()
-    budgeted = getattr(request, "param", "budgeted") == "budgeted"
+    mode = getattr(request, "param", "budgeted")
+    budgeted = mode == "budgeted"
 
     async def transport(_transport, request):
         payload = json.loads(await request.aread()) if request.method == "POST" else {}
@@ -132,7 +133,7 @@ def routes(tmp_path, monkeypatch, request):
                 "id": "completion",
                 "object": "chat.completion",
                 "created": 1,
-                "model": model if budgeted else f"{model}-revision",
+                "model": f"{model}-revision" if mode == "unbudgeted" else model,
                 "choices": [
                     {
                         "index": 0,
@@ -379,15 +380,21 @@ def test_uncertain_counts_stay_unknown_in_the_published_vote(routes):
         }
 
 
-async def make_guarded_swarm(config, client, journal, budget, parent, provider, max_parallel=1, approval_callback=None):
+async def make_guarded_swarm(config, client, journal, budget, parent, provider, max_parallel=1, approval_callback=None, runtime=None):
     files = FilesPlugin({"allowed_dirs": [str(config.parent)]})
     await files.initialize()
     plugin = SubagentsPlugin({"max_parallel": max_parallel})
     await plugin.initialize()
     plugin.set_llmcore(client)
-    dispatcher = ToolDispatcher(client, parent, tools=files.get_tools(), approval_callback=approval_callback)
+    tools = files.get_tools()
+    catalog = None
+    if runtime is not None:
+        from wairu.plugins.rune_catalog import RuneCatalog
+        catalog = RuneCatalog(runtime)
+        catalog.register_plugin("files", tools)
+    dispatcher = ToolDispatcher(client, parent, tools=tools, approval_callback=approval_callback, rune_catalog=catalog)
     plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=provider + "-fixture")
-    result = LocalSwarm(dispatcher, plugin, journal=journal)
+    result = LocalSwarm(dispatcher, plugin, journal=journal, runtime=runtime)
     result.set_enabled(True, budget_id=budget)
     return result
 
@@ -2451,3 +2458,129 @@ def test_role_preset_fences_changed_pack_and_recovers_frozen_seat_instructions(p
     admitted = cli([*direct, "--seat", f"critic={DEEP}"])
     assert [r["configured_instance"] for r in admitted["seats"]] == ["kimi", "deepseek"]
     assert set(admitted["voter_roles"]) == {"critic"} and len(calls) == 6
+
+
+@pytest.mark.parametrize("routes", ["metered-workers"], indirect=True)
+async def test_granted_worker_roles_at_native_admission_and_mixed_continuation(pinned_routes, monkeypatch):
+    import hashlib
+    from unittest.mock import AsyncMock
+
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.kimi_provider import KimiProvider
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+    config, sends = pinned_routes
+    root = config.parent
+    (root / "example.py").write_text("frozen_evidence = 27\n")
+    pack = root / "reviewers"
+    (pack / "spells").mkdir(parents=True)
+    (pack / "grimoire.yaml").write_text("name: reviewers\nversion: 1.0.0\n")
+    path = pack / "spells" / "reader.spell.md"
+    role_id = "reviews/reader"
+    required = "wairu/plugins/files/read_file_lines"
+
+    def write(body, rune=required, effects="read_fs"):
+        path.write_text(
+            "---\nid: reviews/reader\nname: Reader\nversion: 1.2.0\n"
+            f"requires_runes: [{rune}]\nattributes:\n  grimoire_role:\n"
+            f"    schema: grimoire.role.v1\n    output: wairu.swarm.review.v1\n    effects: [{effects}]\n"
+            f"---\n\n# SYSTEM\n{body}\n"
+        )
+
+    write("Verify the original receipt.")
+    with config.open("a") as cfg:
+        cfg.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(pack))}\n')
+    section = {"user_repo_path": str(pack)}
+    runtime = build_grimoire_runtime(section)
+    cmd = ["--config", str(config), "swarm", "roles"]
+    preview = cli([*cmd, role_id])
+    assert preview["required_runes"] == [required] and preview["layer"] == "user"
+    assert role_id in {d["id"] for d in cli(cmd)}
+    pin = f"{role_id}@{preview['sha256']}"
+    budget = create("0.001")
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+    monkeypatch.setattr(KimiProvider, "estimate_tokens", AsyncMock(return_value=None))
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        approve = AsyncMock(return_value=True)
+        swarm = await make_guarded_swarm(config, client, default_journal(), budget, "roles", "deepseek",
+                                         approval_callback=approve, runtime=runtime)
+        swarm.dispatcher.add_source(swarm)
+        repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+        enable = f"/swarm on --role {role_id} --route {KIMI} --budget {budget}"
+        await repl.handle(enable)
+        props = swarm.get_tool_definitions()[0].parameters["properties"]
+        assert props["role"]["enum"] == [pin]
+
+        def holds():
+            return cli(["budget", "show", budget, "--attempts"])["attempts"]
+
+        async def fresh(**options):
+            return await swarm.run("files", "Inspect {{item}}", ["request a file", "other"], model=KIMI, **options)
+
+        for options in ({"role": role_id}, {"role": None}, {"member_roles": [pin]},
+                        {"role": pin, "member_roles": [pin, pin]}, {"member_roles": [pin, "unknown"]}):
+            assert not (await fresh(**options))["ok"]
+        write("Different effective instructions.")
+        runtime.reload()
+        refused = await fresh(member_roles=[None, pin])
+        assert not refused["ok"] and "Member 2" in refused["error"] and "changed" in refused["error"]
+        write("Different effective instructions.", rune="wairu/plugins/files/write_file")
+        runtime.reload()
+        await repl.handle(enable)
+        refused = await fresh(member_roles=[None, props["role"]["enum"][0]])
+        assert not refused["ok"] and "Member 2 requires ungranted reader runes" in refused["error"]
+        write("Illegal effects.", effects="write_fs")
+        runtime.reload()
+        with pytest.raises(ValueError, match="read-only effects"):
+            swarm.set_enabled(True, roles=[role_id])
+        assert not sends and not holds() and not cli(["swarm", "list"])
+
+        write("Verify the original receipt.")
+        runtime.reload()
+        await repl.handle(enable)
+        origin = await fresh(member_roles=[pin, None])
+        assert origin["ok"], origin
+        first, ordinary = origin["members"]
+        assert "role" not in ordinary and first["role"]["sha256"] == preview["sha256"]
+        assert "system" not in first["role"]
+        write("Verify the successor receipt.")
+        runtime.reload()
+        await repl.handle(enable)
+        latest = props["role"]["enum"][0]
+        assert latest != pin
+        request = {"description": "mixed", "items": ["fresh peer"], "prompt_template": "Inspect {{item}}",
+                   "resume_agent_ids": {first["agent_id"]: "Interpret the earlier evidence"}, "role": latest}
+        offset = len(sends)
+        turn = await swarm.dispatcher.run_turn("Delegate " + json.dumps(request), "Parent review")
+        result = turn.tools_executed[0]["result"]
+        assert result["ok"], result
+        parent, old, new, feedback = [payload for _, payload in sends[offset:]]
+        grant_schema = next(t["function"]["parameters"] for t in parent["tools"] if t["function"]["name"] == "agent_swarm")
+        assert grant_schema["properties"]["role"]["enum"] == [latest]
+        assert any(m["role"] == "tool" for m in feedback["messages"]) and approve.await_count == 1
+        roster = cli(["swarm", "status", result["batch_id"]])
+        for member, body, expected in zip(roster["members"], [old, new], [pin, latest], strict=True):
+            role = member["role"]
+            assert role["sha256"] == expected.split("@")[1] and "system" not in role
+            (system,) = [m["content"] for m in body["messages"] if m["role"] == "system"]
+            assert hashlib.sha256(system.encode()).hexdigest() == role["system_sha256"]
+            assert "GOAL_COMPLETE" in system and "NEEDS_ESCALATION" in system
+        assert old["model"] == "kimi-fixture" and new["model"] == "deepseek-fixture"
+        assert old["tools"] == new["tools"]
+        assert {t["function"]["name"] for t in old["tools"]} <= {"list_dir", "glob", "grep", "read_file", "read_file_lines"}
+        assert old["messages"][0]["content"] == preview["system"]
+        assert "Verify the successor receipt." in new["messages"][0]["content"]
+        (i,) = [i for i, m in enumerate(old["messages"]) if m["role"] == "tool"]
+        assert old["messages"][i-1]["tool_calls"][0]["id"] == old["messages"][i]["tool_call_id"]
+        assert "frozen_evidence = 27" in old["messages"][i]["content"] and "frozen_evidence" not in json.dumps(new)
+        assert any(a["state"] == "settled" for a in holds())
+        path.unlink()
+        runtime.reload()
+        await repl.handle(f"/swarm on --route {KIMI} --budget {budget}")
+        assert "role" not in props and "member_roles" not in props
+        continued = await swarm.run("finish", resume_agent_ids={first["agent_id"]: "Finish the review"})
+        assert continued["ok"] and continued["members"][0]["role"]["sha256"] == preview["sha256"]
+        assert sends[-1][1]["messages"][0]["content"] == preview["system"]
+    finally:
+        await client.close()

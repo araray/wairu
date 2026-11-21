@@ -11,6 +11,7 @@ from wairu.sessions.swarm_control import member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
+from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.subagents import SubagentResult
@@ -25,8 +26,10 @@ class SwarmReceipts(JournalWriter):
 
     async def record(self, command: str, kind: str, body: dict[str, Any]) -> None:
         claim = None
-        if kind == "batch.opened" and body.get("version") == 3:
+        if kind == "batch.opened":
+            manifest_roles(body)
             manifest_routes(body)
+        if kind == "batch.opened" and continuation_records(body):
             claim = partial(
                 claim_sources,
                 destination=self.id,
@@ -70,6 +73,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]
     routes = manifest_routes(opened)
+    packets = manifest_roles(opened)
     members = [
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
         for i, item in enumerate(opened["items"], 1)
@@ -78,6 +82,8 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     sources = continuation_records(opened)
     for member in members:
         pos = member["ordinal"]
+        if packets and packets[pos - 1]:
+            member["role"] = public_role(packets[pos - 1])
         member["agent_id"] = member["id"]
         if pos in links:
             member["continued_as"] = links[pos]
