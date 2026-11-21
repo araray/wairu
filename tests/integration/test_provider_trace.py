@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import json
 import multiprocessing
 import time
 from types import SimpleNamespace
@@ -407,6 +408,10 @@ async def test_history_handoff_preserves_bound_history_across_sdk_routes(routes,
         assert len(prepared) == len(sends)
         assert all(details["source_counts"]["compacted_history"] == 1 for details in prepared)
         assert all(["history_handoff", "tool_exchange", 2] in details["changes"] for details in prepared)
+        manifests = [row["context_manifest"] for line in path.read_text().splitlines()
+                     if "context_manifest" in (row := json.loads(line))]
+        assert len(manifests) == len(sends)
+        assert all("preparation_v2" in manifest and "preparation" not in manifest for manifest in manifests)
     portable = config.parent / "history-portable.jsonl"
     export_shareable_trace(path, portable)
     for capture in (path.read_text(), portable.read_text()):

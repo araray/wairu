@@ -75,11 +75,14 @@ def manifest_fields(manifest):
                 and len(preparation.positions) <= _CAP["messages"]
                 and len(preparation.changes) <= len(_ACTION_LABELS) * len(_SOURCE_LABELS)
             ):
-                result["preparation"] = _validate_preparation({
+                validated = _validate_preparation({
                     "source_counts": dict(preparation.source_counts),
                     "positions": list(preparation.positions),
                     "changes": [list(row) for row in preparation.changes],
                 }, result["messages"])
+                # Earlier readers can still open the base manifest for handoff traces.
+                key = "preparation_v2" if "compacted_history" in validated["source_counts"] else "preparation"
+                result[key] = validated
         except (AttributeError, TypeError, ValueError):
             pass  # Older or incompatible provenance must not hide the attempt or its base manifest.
     return result
@@ -173,8 +176,11 @@ def validate_manifest(manifest):
         "estimated_budget": budget,
         "truncation_observed": truncation,
     }
-    if "preparation" in manifest:
-        result["preparation"] = _validate_preparation(manifest["preparation"], result["messages"])
+    if "preparation" in manifest and "preparation_v2" in manifest:
+        raise ValueError("Multiple context preparation representations")
+    for key in ("preparation", "preparation_v2"):
+        if key in manifest:
+            result["preparation"] = _validate_preparation(manifest[key], result["messages"])
     return result
 
 
