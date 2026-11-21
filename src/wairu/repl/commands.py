@@ -16,8 +16,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import sqlite3
 import logging
+import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
@@ -863,7 +863,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|accept REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -883,7 +883,7 @@ class REPLCommandHandler:
                 console.print(json.dumps(info, ensure_ascii=False, indent=2), markup=False, highlight=False)
             except (ValueError, OSError) as exc:
                 console.print(str(exc), markup=False)
-        elif choice.split()[:1] in (["address"], ["steer-worker"]):
+        elif choice.split()[:1] in (["address"], ["steer-worker"], ["wake-worker"]):
             from wairu.sessions.swarm_addresses import worker_message_args
 
             operation, *values = args.split(maxsplit=1)
@@ -893,6 +893,8 @@ class REPLCommandHandler:
                     if len(payload.split()) != 1:
                         raise ValueError("Usage: /swarm address WORKER")
                     receipt = await swarm.worker_address(payload.strip())
+                elif operation == "wake-worker":
+                    receipt = await swarm.request_worker_wake(*worker_message_args(payload))
                 else:
                     receipt = await swarm.steer_worker(*worker_message_args(payload))
                 console.print(json.dumps(receipt, ensure_ascii=False), markup=False, highlight=False)
@@ -934,15 +936,17 @@ class REPLCommandHandler:
                 console.print(f"Stop requested for member {receipt['member']} in generation {receipt['generation']}.")
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
-        elif choice.split()[:1] == ["accept"]:
+        elif choice.split()[:1] in (["accept"], ["activate"]):
             tokens = args.split()
+            operation = tokens[0].lower()
             if len(tokens) != 2:
-                console.print("Usage: /swarm accept REQUEST", markup=False)
+                console.print(f"Usage: /swarm {operation} REQUEST", markup=False)
             elif self.session.active_engine != "lite":
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
-                    result = await swarm.accept_retry(tokens[1])
+                    handler = swarm.accept_wake if operation == "activate" else swarm.accept_retry
+                    result = await handler(tokens[1])
                     console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
@@ -966,6 +970,7 @@ class REPLCommandHandler:
             if choice.split()[:1] == ["on"]:
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
+                accept_wakes = False
                 peer_group = None
                 routes, roles = [], []
                 try:
@@ -979,6 +984,8 @@ class REPLCommandHandler:
                             peer_group = tokens.pop(0)
                         elif option == "--accept-retries" and not accept_retries:
                             accept_retries = True
+                        elif option == "--accept-wakes" and not accept_wakes:
+                            accept_wakes = True
                         elif option == "--budget" and budget_id is None and tokens and not tokens[0].startswith("-"):
                             budget_id = tokens.pop(0)
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
@@ -986,7 +993,7 @@ class REPLCommandHandler:
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
                             roles.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]")
+                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--route PROVIDER/MODEL] [--role ROLE]")
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
                         **({"routes": routes} if routes else {}),
@@ -994,6 +1001,7 @@ class REPLCommandHandler:
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
                         **({"accept_attached_retries": True} if accept_retries else {}),
+                        **({"accept_worker_wakes": True} if accept_wakes else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
@@ -1014,6 +1022,8 @@ class REPLCommandHandler:
                 console.print("Parent-history forks are enabled for this session.")
             if swarm.enabled and getattr(swarm, "accept_attached_retries", False) is True:
                 console.print("Idle AVUI can accept selected retry requests for this parent.")
+            if swarm.enabled and getattr(swarm, "accept_worker_wakes", False) is True:
+                console.print("Idle AVUI can activate queued wakes for this parent.")
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 

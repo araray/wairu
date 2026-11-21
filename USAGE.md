@@ -460,6 +460,33 @@ after inspection returns a stale-address error with the current target.
 Inspect it before sending again. A settled worker can be continued with a
 new assignment before receiving another message.
 
+### Wake a parked reviewer from a saved review
+
+Run `wairu swarm address WORKER --parent PARENT` and use the returned
+`target` and `wake_generation`. Queue an instruction from the same workspace
+and parent. Two instructions queued against the same completed review before
+activation travel together in journal order.
+
+```sh
+wairu swarm wake-worker "$worker" "Inspect the queued change" --parent "$parent" \
+  --target "$target" --generation "$wake_generation" --message-id queued-change
+wairu swarm wakes --parent "$parent"
+wairu swarm wake-status "$request" --parent "$parent"
+```
+
+In an attached graph, the Tab composer accepts
+`/wake-worker WORKER TARGET WAKE_GENERATION MESSAGE`. The parent composer
+accepts the same command with the `/swarm` prefix. Use `/swarm activate REQUEST`
+in the original parent session, with the worker's original routes, readers
+and budget. A replacement coordinator can reopen that parent after the
+creator exits. To accept queued requests while AVUI is idle, opt in with
+`/swarm on --accept-wakes` and the same route and budget options.
+
+Once admitted, the receipt names the new batch. If its first request has an
+unknown outcome, inspect the receipt and use `/swarm resume NEW_BATCH --member 1
+--retry-unknown` to authorize replay. A recorded budget denial keeps the
+instruction available for a retry after funds become available.
+
 ### Share observations between batches
 
 Create a peer group for the same workspace and parent session as both batches.

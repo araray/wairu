@@ -158,7 +158,8 @@ class WairuAvui:
                 self.inspection = asyncio.create_task(self._inspect_swarm())
         elif command.split()[:2] in (
             ["/swarm", "steer"], ["/swarm", "revoke-peers"],
-            ["/swarm", "address"], ["/swarm", "steer-worker"], ["/swarm", "revoke-peer-group"],
+            ["/swarm", "address"], ["/swarm", "steer-worker"], ["/swarm", "wake-worker"],
+            ["/swarm", "revoke-peer-group"],
         ):
             tokens = command.split(maxsplit=3)
             swarm = getattr(self.session, "_swarm", None)
@@ -177,11 +178,13 @@ class WairuAvui:
                     if len(tokens) != 3:
                         raise ValueError("Usage: /swarm address WORKER")
                     request = swarm.worker_address(tokens[2])
-                elif tokens[1] == "steer-worker":
+                elif tokens[1] in {"steer-worker", "wake-worker"}:
                     from wairu.sessions.swarm_addresses import worker_message_args
 
                     payload = command.split(maxsplit=2)
-                    request = swarm.steer_worker(*worker_message_args(payload[2] if len(payload) == 3 else ""))
+                    fields = worker_message_args(payload[2] if len(payload) == 3 else "")
+                    operation = swarm.steer_worker if tokens[1] == "steer-worker" else swarm.request_worker_wake
+                    request = operation(*fields)
                 else:
                     if len(tokens) != 4 or not tokens[2].isascii() or not tokens[2].isdecimal():
                         raise ValueError("Usage: /swarm steer MEMBER TEXT")
@@ -310,6 +313,10 @@ class WairuAvui:
                 f"Worker {receipt['worker_id']} · {receipt['target']} "
                 f"· generation {receipt['generation']} · {availability}"
             )
+            if receipt.get("can_wake"):
+                text += f" · wake generation {receipt['wake_generation']}"
+        elif "source_generation" in receipt and "id" in receipt:
+            text = f"Wake {receipt['state']} · request {receipt['id']}"
         elif "worker_id" in receipt:
             text = (
                 f"Queued message {receipt['sequence']} · {receipt['target']} "
@@ -380,11 +387,11 @@ class WairuAvui:
         finally:
             self._settle_stream(TranscriptStatus.COMPLETE)
 
-    def _retry_owner(self):
+    def _retry_owner(self, grant="accept_attached_retries"):
         swarm = getattr(self.session, "_swarm", None)
         if (
             swarm is not None
-            and getattr(swarm, "accept_attached_retries", False) is True
+            and getattr(swarm, grant, False) is True
             and swarm.enabled
             and self.session.active_engine == "lite"
             and self.picker is None
@@ -398,18 +405,39 @@ class WairuAvui:
         while True:
             await asyncio.sleep(0.5)
             swarm = self._retry_owner()
-            if swarm is None:
+            wake_owner = self._retry_owner("accept_worker_wakes")
+            if swarm is None and wake_owner is None:
                 continue
             try:
-                request = await swarm.queued_retry()
+                request = await swarm.queued_retry() if swarm else None
+                wake = await wake_owner.queued_wake() if not request and wake_owner else None
             except Exception as exc:
                 if str(exc) != last_error:
-                    self.error(f"Could not read retry requests: {exc}")
+                    self.error(f"Could not read swarm requests: {exc}")
                     last_error = str(exc)
                 continue
             last_error = None
             if request and self._retry_owner() is swarm:
                 self.turn = asyncio.create_task(self._accept_attached_retry(swarm, request))
+            elif wake and self._retry_owner("accept_worker_wakes") is wake_owner:
+                self.turn = asyncio.create_task(self._accept_worker_wake(wake_owner, wake))
+
+    async def _accept_worker_wake(self, swarm, request) -> None:
+        try:
+            result = await swarm.accept_wake(request["id"])
+            receipt = result.get("wake", {})
+            if receipt.get("destination"):
+                self._append(
+                    TranscriptRole.SYSTEM,
+                    f"Wake {receipt.get('delivery', 'admitted')} · batch {receipt['destination']}",
+                )
+            elif not result["ok"]:
+                self.error(f"Worker wake: {result['error']}")
+        except asyncio.CancelledError:
+            self.status.set_text("Wake interrupted")
+            raise
+        except Exception as exc:
+            self.error(f"Worker wake: {exc}")
 
     async def _accept_attached_retry(self, swarm, request) -> None:
         try:

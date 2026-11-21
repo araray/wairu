@@ -635,6 +635,66 @@ async def test_attached_terminal_revokes_an_inspected_peer_group(tmp_path, monke
     assert read_swarm(journal, workspace, batch.id)["peer_group_revoked"]
 
 
+async def test_attached_terminal_queues_a_wake_for_an_opted_in_parent(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from tests.integration.test_swarm_continuation_recovery import open_swarm
+    from tests.integration.test_swarm_steering import require_steering
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_wake import list_wakes, read_wake
+
+    require_steering()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal, workspace = default_journal(), str(tmp_path)
+    client, original = await open_swarm(tmp_path)
+    original.journal = journal
+    try:
+        source = await original.run("seed", "Review {{item}}", ["alpha", "beta"])
+        assert source["ok"], source
+    finally:
+        await client.close()
+    worker = source["members"][0]["agent_id"]
+    calls = []
+
+    async def activated(*, context, **kwargs):
+        calls.append(context[-1].content)
+        return {"content": "Reviewed. GOAL_COMPLETE", "model": "review"}
+
+    client, swarm = await open_swarm(tmp_path, generate_override=activated)
+    swarm.journal = journal
+    session = ReviewSession()
+    session.active_engine = "lite"
+    session._swarm = swarm
+    session._command_handler = REPLCommandHandler(session)
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(95, 25))))
+    mounted = asyncio.create_task(host.run())
+    command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", source["batch_id"]]
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        await asyncio.to_thread(
+            run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
+            [(b"Tab to steer", f"\t/address {worker}\r".encode()),
+             (b"wake generation 1", f"/wake-worker {worker} {worker} 1 Review later\r".encode()),
+             (b"Wake queued", b"\x11")],
+            cwd=tmp_path, dimensions=(26, 92), line_input=False,
+        )
+        [queued] = list_wakes(journal, workspace, "parent")
+        assert queued["state"] == "queued" and calls == []
+        host.composer.set_text("/swarm on --accept-wakes")
+        assert host.composer.submit()
+        await wait_for(lambda: any("Wake delivered" in block.content for block in host.model.blocks))
+        finished = read_wake(journal, workspace, "parent", queued["id"])
+        assert finished["delivery"] == "delivered"
+        assert len(calls) == 1 and calls[0].endswith("Review later")
+    finally:
+        host.app.stop(reason="test complete")
+        await mounted
+        await client.close()
+
+
 @pytest.mark.parametrize("mode", ["automatic", "redirect", "sources"])
 def test_real_cli_can_select_a_layered_council_preset_at_80_columns(tmp_path, monkeypatch, mode):
     import os

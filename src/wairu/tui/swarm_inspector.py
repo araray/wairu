@@ -26,7 +26,11 @@ from avui.widgets import (
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
-from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message, worker_message_args
+from wairu.sessions.swarm_addresses import (
+    inspect_worker_address,
+    submit_worker_message,
+    worker_message_args,
+)
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_peer_groups import revoke_peer_group
@@ -38,6 +42,7 @@ from wairu.sessions.swarm_retry import (
     needs_replay_authority,
     request_retry,
 )
+from wairu.sessions.swarm_wake import request_wake
 
 _STATES = {
     "queued": AgentTaskState.PENDING,
@@ -76,6 +81,8 @@ def _summary(record: dict) -> str:
                      (f" · {attempts}" if attempts else ""))
         if "worker_id" in msg:
             lines.append(f"Addressed {msg['worker_id']} at {msg['target']}")
+        if "wake_id" in msg:
+            lines.append(f"Wake request {msg['wake_id']}")
         if source and source.get("batch_id"):
             lines.append(f"Sender {source['batch_id']}/{source['member']} · generation {source['generation']}")
     lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
@@ -150,14 +157,14 @@ class SwarmInspector(AgentTaskActionService):
             target = parts[1]
             operation = inspect_worker_address
             arguments = (target,)
-        elif parts[:1] == ["/steer-worker"]:
+        elif parts[:1] in (["/steer-worker"], ["/wake-worker"]):
             try:
                 payload = draft.split(maxsplit=1)[1] if len(parts) > 1 else ""
                 worker, target, generation, text = worker_message_args(payload)
             except ValueError as exc:
                 done(False, str(exc))
                 return
-            operation = submit_worker_message
+            operation = request_wake if parts[0] == "/wake-worker" else submit_worker_message
             arguments = (worker, target, generation, uuid.uuid4().hex, text)
         elif parts[:1] == ["/revoke-peer-group"]:
             if len(parts) != 2 or parts[1] != self.last_roster.get("peer_group"):
@@ -208,8 +215,13 @@ class SwarmInspector(AgentTaskActionService):
                 elif receipt.get("revoked") and "group_id" in receipt:
                     self.status.set_text(f"Peer group {receipt['group_id']} revoked")
                 elif "accepts_messages" in receipt:
-                    phase = "open" if receipt["accepts_messages"] else "unavailable"
-                    self.status.set_text(f"Head {receipt['target']} · generation {receipt['generation']} · {phase}")
+                    if receipt.get("can_wake"):
+                        self.status.set_text(f"Head {receipt['target']} · wake generation {receipt['wake_generation']}")
+                    else:
+                        phase = "open" if receipt["accepts_messages"] else "unavailable"
+                        self.status.set_text(f"Head {receipt['target']} · generation {receipt['generation']} · {phase}")
+                elif "source_generation" in receipt and "id" in receipt:
+                    self.status.set_text(f"Wake {receipt['state']} · request {receipt['id']}")
                 else:
                     self.status.set_text(f"Queued message {receipt['sequence']} for member {receipt['member']}")
                 done(True, "")
@@ -480,6 +492,7 @@ class SwarmInspector(AgentTaskActionService):
         if self.composer is None and (
             roster.get("steering") == 1 or self.retryable
             or any(member.get("continued_as") for member in roster["members"])
+            or any((member.get("result") or {}).get("transcript") for member in roster["members"])
         ):
             self._show_composer()
 
