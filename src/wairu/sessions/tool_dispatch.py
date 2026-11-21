@@ -1417,7 +1417,7 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         handoff = None
-        if receipts and receipts.opened.get("history_handoff"):
+        if receipts and receipts.active_handoff:
             from wairu.sessions.coding_handoff import attached_handoff
 
             if self._context_window is not None or worker_inbox is not None:
@@ -1568,6 +1568,19 @@ class ToolDispatcher:
                             tools_executed.append(settled["result"])
                         if settled["pending"]:
                             pending_approvals.append(settled["pending"])
+
+        if receipts and receipts.opened.get("compaction") and receipts.context_pressure is None:
+            from wairu.sessions.automatic_compaction import record_context_pressure
+            from wairu.sessions.coding_handoff import attached_handoff
+
+            old_pin = receipts.active_handoff
+            await record_context_pressure(
+                self._llmcore, receipts, handoff, provider=provider or self._provider,
+                model=model or self._model, tools=llmcore_tools, prompt=request_text,
+                guidance=guidance, attachments=attachment_messages,
+            )
+            if receipts.active_handoff != old_pin:
+                handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
 
         pending_reads = {}
         observe_reads = False
@@ -1855,14 +1868,16 @@ class ToolDispatcher:
             elif refusal is not None:
                 raise UnsettledTurn("context_feedback_overflow", str(refusal)) from refusal
             attempt = receipts.attempt_key(step)
+            pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
             await receipts.add(
                 "attempt.started", attempt, step=step,
                 **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
+                **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
             )
             try:
                 with (
-                    self._recorder.bind_instruction_sequence(receipts.instruction_sequence)
-                    if self._recorder and receipts.tracks_file_instructions else nullcontext()
+                    self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence)
+                    if self._recorder and (receipts.tracks_file_instructions or pressure_sequence) else nullcontext()
                 ):
                     return await self._chat(request_text, system_prompt, **options)
             except RequiredContextOverflow as exc:

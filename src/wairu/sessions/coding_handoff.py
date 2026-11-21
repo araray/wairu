@@ -62,19 +62,32 @@ def handoff_pin(db, workspace, parent, session_id):
     return {"sequence": seq, "proposal": contract_digest(body)} if body is not None else None
 
 
-def _review_state(db, turn):
+def _latest_closed(db, workspace, parent):
+    return db.execute(
+        """SELECT s.id, s.tail FROM streams s JOIN events e ON s.id=e.stream
+           WHERE s.workspace=? AND s.parent=? AND s.category='coding' AND e.kind='turn.closed'
+           ORDER BY e.rowid DESC LIMIT 1""",
+        (workspace, parent),
+    ).fetchone()
+
+
+def _review_state(db, turn, *, admission=None):
     source_session = turn.opened["llmcore_session_id"]
-    if pending := _pending_interactive(db, turn.workspace, turn.parent):
+    pending = _pending_interactive(db, turn.workspace, turn.parent)
+    if admission is not None:
+        active = db.execute("SELECT tail FROM streams WHERE id=?", (pending,)).fetchone()
+        if (
+            pending != admission.id or active is None or active["tail"] != admission.tail
+            or admission.opened["llmcore_session_id"] != source_session or admission.context_pressure is not None
+            or admission.steps or admission.inflight is not None or admission.rejections
+        ):
+            raise JournalConflict("The recorded turn changed during automatic compaction")
+    elif pending:
         raise JournalConflict(f"Settle or archive the pending turn {pending} before preparing a handoff")
     archive = _archive_binding(db, turn.workspace, turn.parent, source_session)
     if archive and archive["destination_session"] != source_session:
         raise JournalConflict("The conversation was archived. Use a closed turn in the current conversation.")
-    closed = db.execute(
-        """SELECT s.id, s.tail FROM streams s JOIN events e ON s.id=e.stream
-           WHERE s.workspace=? AND s.parent=? AND s.category='coding' AND e.kind='turn.closed'
-           ORDER BY e.rowid DESC LIMIT 1""",
-        (turn.workspace, turn.parent),
-    ).fetchone()
+    closed = _latest_closed(db, turn.workspace, turn.parent)
     if closed is None or (closed["id"], closed["tail"]) != (turn.id, turn.tail):
         raise JournalConflict("Use the latest closed turn in the recorded conversation")
     return _event(db, turn.workspace, turn.parent, source_session)
@@ -188,7 +201,7 @@ async def attached_handoff(client, turn, session_id):
     """Load the exact event admitted for this turn and verify against the current store."""
     from llmcore.exceptions import LLMCoreError
 
-    pin = turn.opened["history_handoff"]
+    pin = turn.active_handoff
     if not supports_handoff(client):
         raise UnsettledTurn("handoff_unavailable", "The recorded handoff requires a compatible llmcore")
     from llmcore.context.history_handoff import resolve_history_handoff
@@ -228,13 +241,13 @@ def _staged_review(db, turn, proposal):
     return json.loads(row["body"]) if row else None
 
 
-def _check_review(db, turn, review):
-    head, _ = _review_state(db, turn)
+def _check_review(db, turn, review, *, admission=None):
+    head, _ = _review_state(db, turn, admission=admission)
     if head != review["previous_sequence"]:
         raise JournalConflict("Stale handoff preview. Review the current conversation again.")
 
 
-async def _model_proposal(client, turn, session, covered, baseline, excerpts, route, budget):
+async def _model_proposal(client, turn, session, covered, baseline, excerpts, route, budget, *, admission=None):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
@@ -246,7 +259,7 @@ async def _model_proposal(client, turn, session, covered, baseline, excerpts, ro
     writer = JournalWriter(turn.journal, turn.workspace, turn.parent, REVIEW_CATEGORY, scope)
 
     def check(db):
-        _check_review(db, turn, baseline)
+        _check_review(db, turn, baseline, admission=admission)
 
     with writer.claim():
         with turn.journal.transaction() as db:
@@ -316,8 +329,18 @@ async def _model_proposal(client, turn, session, covered, baseline, excerpts, ro
         return {"proposal": None, **body}
 
 
-async def _review(client, turn, keep_recent, commit, summary_route, budget):
+async def _literal_proposal(session, covered, review):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+
+    literal, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES)
+    estimate = await _local_estimate(covered, literal)
+    body = {**review, "text": literal, "estimate": estimate}
+    resolve_history_handoff(session, _handoff(body))
+    return body, excerpts
+
+
+async def _review(client, turn, keep_recent, commit, summary_route, budget):
+    from llmcore.context.history_handoff import resolve_history_handoff
 
     if not supports_handoff(client):
         raise ValueError("Update llmcore to a build that accepts a verified history handoff")
@@ -344,12 +367,10 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget):
         resolve_history_handoff(session, _handoff(staged))
         body = staged
     else:
-        literal, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES)
-        estimate = await _local_estimate(covered, literal)
-        body = {**review, "text": literal, "estimate": estimate}
-        resolve_history_handoff(session, _handoff(body))
+        body, excerpts = await _literal_proposal(session, covered, review)
         if summary_route:
             return await _model_proposal(client, turn, session, covered, body, excerpts, summary_route, budget)
+        estimate = body["estimate"]
         if estimate["handoff_tokens"] >= estimate["source_tokens"]:
             raise ValueError("This handoff would not reduce the local token estimate")
     proposal = contract_digest(body)

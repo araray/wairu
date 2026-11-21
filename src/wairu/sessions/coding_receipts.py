@@ -27,10 +27,22 @@ INTERACTIVE_RECEIPT_VERSION = 3
 HANDOFF_RECEIPT_VERSION = 4
 INSTRUCTION_RECEIPT_VERSION = 5
 FILE_INSTRUCTION_RECEIPT_VERSION = 6
+COMPACTION_RECEIPT_VERSION = 7
 _INSTRUCTION_VERSIONS = (INSTRUCTION_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION)
-_INTERACTIVE_VERSIONS = (INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, *_INSTRUCTION_VERSIONS)
+_INTERACTIVE_VERSIONS = (
+    INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, *_INSTRUCTION_VERSIONS, COMPACTION_RECEIPT_VERSION,
+)
 OUTPUT_READER_VERSION = 1
 OUTPUT_READER_TOOL = "read_tool_output"
+
+
+def _valid_handoff_pin(pin):
+    return (
+        isinstance(pin, dict) and set(pin) == {"sequence", "proposal"}
+        and type(pin["sequence"]) is int and pin["sequence"] > 0
+        and isinstance(pin["proposal"], str) and len(pin["proposal"]) == 64
+        and all(char in "0123456789abcdef" for char in pin["proposal"])
+    )
 
 
 class UnsettledTurn(ValueError):
@@ -189,6 +201,7 @@ class CodingReceipts(JournalWriter):
         self.file_instruction_targets: dict[str, dict[str, Any]] = {}
         self.instruction_activations: dict[str, dict[str, Any]] = {}
         self.instruction_sequence: int | None = None
+        self.context_pressure: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
@@ -199,20 +212,23 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported coding turn receipt version")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
+            if version == COMPACTION_RECEIPT_VERSION:
+                from wairu.sessions.automatic_compaction import compaction_policy
+
+                if not isinstance(body.get("compaction"), dict) or compaction_policy(body["compaction"]) != body["compaction"]:
+                    raise ValueError("Invalid recorded compaction policy")
+            elif "compaction" in body:
+                raise ValueError("Unsupported automatic compaction receipt version")
             if version == HANDOFF_RECEIPT_VERSION or (
-                version in _INSTRUCTION_VERSIONS and "history_handoff" in body
+                version in (*_INSTRUCTION_VERSIONS, COMPACTION_RECEIPT_VERSION) and "history_handoff" in body
             ):
-                pin = body.get("history_handoff")
-                if (
-                    not isinstance(pin, dict) or set(pin) != {"sequence", "proposal"}
-                    or type(pin["sequence"]) is not int or pin["sequence"] < 1
-                    or not isinstance(pin["proposal"], str) or len(pin["proposal"]) != 64
-                    or any(char not in "0123456789abcdef" for char in pin["proposal"])
-                ):
+                if not _valid_handoff_pin(body.get("history_handoff")):
                     raise ValueError("An admitted handoff requires a valid journal pointer")
             elif "history_handoff" in body:
                 raise ValueError("Unsupported coding handoff receipt version")
-            if version in _INSTRUCTION_VERSIONS:
+            if version in _INSTRUCTION_VERSIONS or (
+                version == COMPACTION_RECEIPT_VERSION and "workspace_instructions" in body
+            ):
                 if "workspace_instructions" not in body:
                     raise ValueError("Missing recorded workspace instruction scope")
                 snapshot = body["workspace_instructions"]
@@ -223,7 +239,7 @@ class CodingReceipts(JournalWriter):
                     or not isinstance(snapshot.get("sources"), list)
                 ):
                     raise ValueError("Invalid recorded workspace instructions")
-                if version == FILE_INSTRUCTION_RECEIPT_VERSION:
+                if version != INSTRUCTION_RECEIPT_VERSION:
                     if snapshot is None or not isinstance(snapshot.get("scanned"), list):
                         raise ValueError("Missing workspace directory scope")
                     self.instruction_sequence = sequence
@@ -231,6 +247,10 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported workspace instruction receipt version")
             self.opened = body
         elif kind == "attempt.started":
+            if self.opened.get("compaction") and (
+                not self.context_pressure or body.get("pressure_sequence") != self.context_pressure["sequence"]
+            ):
+                raise ValueError("The model step did not bind the recorded context decision")
             if self.tracks_file_instructions and body.get("instruction_sequence") != self.instruction_sequence:
                 raise ValueError("The model step did not bind the admitted instruction scope")
             self.inflight = body["step"]
@@ -239,7 +259,7 @@ class CodingReceipts(JournalWriter):
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
             source = body.get("context_source")
             valid_source = (
-                source is None or (source == "history_handoff" and self.opened.get("history_handoff"))
+                source is None or (source == "history_handoff" and self.active_handoff)
                 or (source == "request_guidance" and self.opened.get("workspace_instructions"))
             )
             if (
@@ -255,6 +275,22 @@ class CodingReceipts(JournalWriter):
                 self.last_preflight["context_source"] = source
             if step in self.compact_feedback:
                 self.last_preflight["compacted_feedback"] = True
+        elif kind == "context.pressure":
+            pin = body.get("handoff")
+            initial = self.opened.get("history_handoff")
+            if (
+                not self.opened.get("compaction") or self.context_pressure is not None
+                or self.steps or self.inflight is not None or self.rejections
+                or not isinstance(body.get("outcome"), str)
+                or (body["outcome"] == "compacted") != (pin is not None)
+                or (pin is not None and (
+                    not _valid_handoff_pin(pin) or pin["sequence"] != (initial["sequence"] + 1 if initial else 1)
+                    or type(body.get("before_tokens")) is not int or type(body.get("after_tokens")) is not int
+                    or not 0 <= body["after_tokens"] < body["before_tokens"]
+                ))
+            ):
+                raise ValueError("Invalid recorded automatic compaction decision")
+            self.context_pressure = {**body, "sequence": sequence}
         elif kind == "feedback.compacted":
             step = body.get("step")
             projected = body.get("feedback")
@@ -380,7 +416,9 @@ class CodingReceipts(JournalWriter):
                 return None
 
         pin = await asyncio.to_thread(read_pin)
-        if "workspace_instructions" in body:
+        if "compaction" in body:
+            version = COMPACTION_RECEIPT_VERSION
+        elif "workspace_instructions" in body:
             version = FILE_INSTRUCTION_RECEIPT_VERSION
         else:
             version = HANDOFF_RECEIPT_VERSION if pin else INTERACTIVE_RECEIPT_VERSION
@@ -410,7 +448,13 @@ class CodingReceipts(JournalWriter):
 
     @property
     def tracks_file_instructions(self) -> bool:
-        return self.opened.get("version") == FILE_INSTRUCTION_RECEIPT_VERSION
+        return self.opened.get("version") in (FILE_INSTRUCTION_RECEIPT_VERSION, COMPACTION_RECEIPT_VERSION) and (
+            "workspace_instructions" in self.opened
+        )
+
+    @property
+    def active_handoff(self) -> dict | None:
+        return (self.context_pressure or {}).get("handoff") or self.opened.get("history_handoff")
 
     @property
     def instruction_captures(self) -> list[dict[str, Any]]:
@@ -568,7 +612,8 @@ class CodingReceipts(JournalWriter):
             "session_hook": self.session_hook,
             "last_recovery_block": self.blocked,
             **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
-            **({"history_handoff": self.opened["history_handoff"]} if "history_handoff" in self.opened else {}),
+            **({"history_handoff": self.active_handoff} if self.active_handoff else {}),
+            **({"context_pressure": self.context_pressure} if self.context_pressure else {}),
             **({"workspace_instructions": {key: instructions[key] for key in ("scope", "sources")}}
                if instructions else {}),
             **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}

@@ -659,10 +659,13 @@ class REPLSession:
         return self._record_coding_turns and project.get("enabled", True) and project.get("scoped_instructions") is True
 
     async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options):
+        from wairu.sessions.automatic_compaction import compaction_policy
+
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+            compaction = compaction_policy(self._wairu_config_section("compaction"))
             instruction_options = {}
             if self._scoped_recorded_instructions():
                 from wairu.workspace_instructions import capture_workspace_instructions
@@ -680,6 +683,7 @@ class REPLSession:
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding=self._recorded_binding(),
                 archive_history_digest=history.pop("archive_digest"), history=history,
+                **({"compaction": compaction} if compaction else {}),
                 **instruction_options,
             )
             self._recorded_notice(f"Recorded coding turn {receipts.id}")

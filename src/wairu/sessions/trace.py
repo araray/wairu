@@ -128,7 +128,7 @@ class TraceRecorder:
         self._queue = queue.Queue(maxsize=capacity)
         self._seq = 0
         self._attempt = 0
-        self._instruction_sequence: int | None = None
+        self._context_sequences: dict[str, int] = {}
         self._call = 0
         self._dropped = 0
         self._run = uuid.uuid4().hex
@@ -190,13 +190,16 @@ class TraceRecorder:
                         failed = True
 
     @contextmanager
-    def bind_instruction_sequence(self, sequence: int | None):
-        previous = self._instruction_sequence
-        self._instruction_sequence = sequence
+    def bind_context_sequences(self, instructions: int | None, pressure: int | None):
+        previous = self._context_sequences
+        self._context_sequences = {
+            f"{kind}_sequence": at for kind, at in (("instruction", instructions), ("pressure", pressure))
+            if at is not None
+        }
         try:
             yield
         finally:
-            self._instruction_sequence = previous
+            self._context_sequences = previous
 
     @contextmanager
     def attempt(self, schemas: int, feedback: int, staged: int):
@@ -204,7 +207,7 @@ class TraceRecorder:
         attempt = self._attempt
         self._event(
             "attempt.started", attempt=attempt, schemas=schemas, feedback=feedback, staged=staged,
-            **({"instruction_sequence": self._instruction_sequence} if self._turn and self._instruction_sequence else {}),
+            **(self._context_sequences if self._turn else {}),
         )
         try:
             yield
@@ -338,7 +341,7 @@ def inspect_trace(
     participants: dict[tuple[int, int, int], dict] = {}
     provider_projection = ProviderProjection(include_context=include_context)
     context_comparison = False
-    instruction_bindings: dict[int, int] = {}
+    context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}}
     schema = _SCHEMA
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         while line := stream.readline(_RECORD_LIMIT + 1):
@@ -404,14 +407,16 @@ def inspect_trace(
                 kind in _RECEIPT_KINDS or (council_id and "journal_seq" in row)
             ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
                 raise ValueError("invalid trace journal cursor")
-            if "instruction_sequence" in row:
-                attempt, at = row.get("attempt"), row["instruction_sequence"]
+            for source, bindings in context_bindings.items():
+                if (field := f"{source}_sequence") not in row:
+                    continue
+                attempt, at = row.get("attempt"), row[field]
                 if (
                     kind != "attempt.started" or turn_id is None or type(attempt) is not int
-                    or attempt < 1 or type(at) is not int or at < 1 or attempt in instruction_bindings
+                    or attempt < 1 or type(at) is not int or at < 1 or attempt in bindings
                 ):
-                    raise ValueError("Invalid trace instruction binding")
-                instruction_bindings[attempt] = at
+                    raise ValueError(f"Invalid trace {source} binding")
+                bindings[attempt] = at
             if kind in _PROVIDER_KINDS:
                 if ("participant" in row) != bool(council_id):
                     raise ValueError("Invalid provider trace host")
@@ -491,8 +496,10 @@ def inspect_trace(
         "counts": dict(kinds),
         **(provider_projection.result() if schema == _PROVIDER_SCHEMA else {}),
         **({"context_comparison": True} if context_comparison else {}),
-        **({"instruction_bindings": [{"attempt": attempt, "journal_seq": at}
-                                     for attempt, at in instruction_bindings.items()]} if instruction_bindings else {}),
+        **{
+            f"{source}_bindings": [{"attempt": attempt, "journal_seq": at} for attempt, at in bindings.items()]
+            for source, bindings in context_bindings.items() if bindings
+        },
     }
 
 
@@ -506,6 +513,7 @@ def format_trace(summary: dict) -> str:
         if summary["counts"].get("turn.suspended"):
             lines.append("Turn suspended. Inspect the recorded turn for details.")
     instructions = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("instruction_bindings", ())}
+    pressure = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("pressure_bindings", ())}
     for number, attempt in enumerate(summary.get("provider_attempts", ()), 1):
         if role := attempt.get("participant"):
             position = f" {attempt['seat']}" if role == "seat" else ""
@@ -520,6 +528,8 @@ def format_trace(summary: dict) -> str:
         lines.append(f"{host} · route {attempt['route_ordinal']} · {target} · {attempt['outcome']}{timing}")
         if at := instructions.get(attempt["attempt"]):
             lines.append(f"  Workspace instructions · journal sequence {at}")
+        if at := pressure.get(attempt["attempt"]):
+            lines.append(f"  Context pressure · journal sequence {at}")
         details = []
         if reported := attempt.get("reported_model"):
             if reported != attempt["model"]:

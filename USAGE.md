@@ -243,6 +243,17 @@ was killed before recording a result, it offers the literal extract and marks
 the summary attempt interrupted. Committing a saved proposal uses its exact
 text and can run after the summary route has been removed.
 
+For recorded lite sessions, set `auto = "literal"` in `[wairu.compaction]`
+to enable automatic handoffs before the first model request of a turn.
+`auto = "model"` explicitly enables use of `summary_route` and can bind an
+existing workspace budget by its `summary_budget` ID. The default threshold
+is `0.8` of locally estimated usable input and `keep_recent` defaults to eight
+messages. The estimate includes current guidance and tool schemas. Wairu
+keeps a candidate only when it reduces the current projection and fits the
+estimated input ceiling. `wairu turn show "$turn"` reports the decision,
+the estimates, and the handoff pinned for replay. The provider still applies
+its actual context limit.
+
 #### Recover a headless coding turn
 
 Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,
