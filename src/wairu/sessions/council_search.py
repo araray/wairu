@@ -28,6 +28,7 @@ def _vector_from_file(path: Path | str):
 async def _embed(index, query, model, session, config):
     from llmcore.exceptions import LLMCoreError
     from semantiscan.adapters.llmcore_adapter import LLMCoreEmbedderAdapter
+
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     if not query.strip() or len(query.encode()) > 8192:
