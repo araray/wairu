@@ -435,22 +435,37 @@ def trace(
     left: str | None = typer.Argument(None, help="First attempt number or ID for a comparison."),
     right: str | None = typer.Argument(None, help="Second attempt number or ID for a comparison."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
+    profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
+    output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local export file."),
 ) -> None:
-    """Show a local trace or compare two attempts in it."""
+    """Show a trace, compare attempts, or export shareable evidence."""
     import json
 
-    from wairu.sessions.trace import format_trace, inspect_trace
+    from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_context import compare_contexts, format_context_diff
+    from wairu.sessions.trace_export import (
+        export_shareable_trace,
+        format_trace_report,
+        read_trace_report,
+    )
 
     try:
+        if action == "export" and left is None and right is None and not tree:
+            if profile not in (None, "shareable") or output is None:
+                raise ValueError("Use wairu trace export FILE --profile shareable --output NEW_FILE.")
+            report = export_shareable_trace(path, output)
+            typer.echo(json.dumps({key: report[key] for key in ("schema", "sha256")}))
+            return
+        if profile is not None or output is not None:
+            raise ValueError("--profile and --output apply to trace export.")
         if action == "show" and left is None and right is None:
-            summary = inspect_trace(path)
-            typer.echo(format_trace(summary) if tree else json.dumps(summary, indent=2))
+            summary = read_trace_report(path)
+            typer.echo(format_trace_report(summary) if tree else json.dumps(summary, indent=2))
         elif action == "diff" and left is not None and right is not None:
             comparison = compare_contexts(inspect_trace(path, include_context=True), left, right)
             typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))
         else:
-            raise ValueError("Use wairu trace show FILE or wairu trace diff FILE LEFT RIGHT.")
+            raise ValueError("Use wairu trace show FILE, trace diff FILE LEFT RIGHT, or trace export FILE --output NEW_FILE.")
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

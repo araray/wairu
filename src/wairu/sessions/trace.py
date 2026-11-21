@@ -14,8 +14,10 @@ import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import BinaryIO
 
 from wairu.sessions.trace_context import (
     PUBLIC_TOOLS,
@@ -88,6 +90,8 @@ _KINDS = frozenset(
         "effect.failed",
     }
 )
+
+
 class TraceRecorder:
     """One ordered producer on the host loop and one private file writer."""
 
@@ -292,7 +296,12 @@ class TraceRecorder:
         self._thread.join()
 
 
-def inspect_trace(path: Path, *, include_context: bool = False) -> dict:
+def inspect_trace(
+    path: Path | BinaryIO,
+    *,
+    include_context: bool = False,
+    on_record: Callable[[dict], None] | None = None,
+) -> dict:
     """Summarize a partial or closed run without echoing untrusted file contents."""
     kinds: Counter = Counter()
     seq = gaps = 0
@@ -300,10 +309,10 @@ def inspect_trace(path: Path, *, include_context: bool = False) -> dict:
     run_id = turn_id = council_id = None
     outcomes: Counter = Counter()
     participants: dict[tuple[int, int, int], dict] = {}
-    provider_projection = ProviderProjection()
+    provider_projection = ProviderProjection(include_context=include_context)
     context_comparison = False
     schema = _SCHEMA
-    with path.open("rb") as stream:
+    with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         while line := stream.readline(8193):
             if len(line) > 8192:
                 raise ValueError("oversize trace record")
@@ -426,6 +435,8 @@ def inspect_trace(path: Path, *, include_context: bool = False) -> dict:
             closed = kind == "run.closed"
             if closed and gaps != row.get("dropped"):
                 raise ValueError("trace drop count disagrees with sequence gaps")
+            if on_record is not None:
+                on_record(row)
     return {
         "schema": schema,
         "run": run_id,
@@ -442,7 +453,7 @@ def inspect_trace(path: Path, *, include_context: bool = False) -> dict:
         "closed": closed,
         "missing_events": gaps,
         "counts": dict(kinds),
-        **(provider_projection.result(include_context=include_context) if schema == _PROVIDER_SCHEMA else {}),
+        **(provider_projection.result() if schema == _PROVIDER_SCHEMA else {}),
         **({"context_comparison": True} if context_comparison else {}),
     }
 
@@ -496,10 +507,12 @@ def format_trace(summary: dict) -> str:
 
 
 def inspect_trace_command(args: str) -> str:
+    from wairu.sessions.trace_export import format_trace_report, read_trace_report
+
     parts = shlex.split(args)
     if len(parts) == 4 and parts[0] == "diff":
         _, path, left, right = parts
         return format_context_diff(compare_contexts(inspect_trace(Path(path).expanduser(), include_context=True), left, right))
     if len(parts) != 1:
         raise ValueError("Usage: /trace FILE or /trace diff FILE LEFT RIGHT")
-    return format_trace(inspect_trace(Path(parts[0]).expanduser()))
+    return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

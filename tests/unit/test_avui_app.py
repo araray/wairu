@@ -69,11 +69,18 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
-async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path):
+@pytest.mark.parametrize("portable", [False, True])
+async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path, portable):
     from tests.unit.test_trace import write_provider_trace
+    from wairu.sessions.trace_export import export_shareable_trace
 
     path = tmp_path / "provider trace.jsonl"
     write_provider_trace(path)
+    if portable:
+        shareable = tmp_path / "shareable trace.jsonl"
+        export_shareable_trace(path, shareable)
+        path.unlink()
+        path = shareable
     session = ReviewSession()
     host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(98, 24))))
     run = asyncio.create_task(host.run())
@@ -90,7 +97,11 @@ async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path):
         await submit(f'/trace "{path}"')
         await wait_for(lambda: any("HTTP 429" in block.content for block in host.model.blocks))
         detail = next(block.content for block in host.model.blocks if "HTTP 429" in block.content)
-        assert "review-seat/review" in detail and "fallback-seat/review" in detail
+        if portable:
+            assert "Shareable trace" in detail and "request 1 · route 1" in detail
+            assert "review-seat" not in detail and "fallback-seat" not in detail
+        else:
+            assert "review-seat/review" in detail and "fallback-seat/review" in detail
         assert "unconfirmed" in detail and "1 missing provider observations" in detail
         assert not host.pending.done()
         await submit("/deny 1")
@@ -103,6 +114,7 @@ async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path):
 @pytest.mark.parametrize(("subcommand", "expected"), [
     ('"provider trace.jsonl"', "HTTP 429"),
     ('diff "provider trace.jsonl" 1 2', "schema changed"),
+    ('"exported trace.jsonl"', "Shareable trace"),
 ])
 def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected):
     import os
@@ -110,9 +122,14 @@ def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected)
 
     from tests.unit.test_trace import write_provider_trace
     from tests.unit.test_trace_context import write_context_trace
+    from wairu.sessions.trace_export import export_shareable_trace
 
     fixture = write_context_trace if subcommand.startswith("diff ") else write_provider_trace
-    fixture(tmp_path / "provider trace.jsonl")
+    path = tmp_path / "provider trace.jsonl"
+    fixture(path)
+    if "exported trace" in subcommand:
+        export_shareable_trace(path, tmp_path / "exported trace.jsonl")
+        path.unlink()
     program = """import asyncio
 from wairu.tui.avui_app import WairuAvui
 

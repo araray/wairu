@@ -99,7 +99,8 @@ def validate_provider_fields(row):
 
 
 class ProviderProjection:
-    def __init__(self):
+    def __init__(self, *, include_context=False):
+        self.include_context = include_context
         self.requests = {}
         self.attempts = {}
         self.unavailable = []
@@ -155,20 +156,15 @@ class ProviderProjection:
         if "context_manifest" in row:
             if phase != "adapter_entered":
                 raise ValueError("Invalid context manifest boundary")
-            item["context_manifest"] = validate_manifest(row["context_manifest"])
+            context = validate_manifest(row["context_manifest"])
+            item["context"] = context_summary(context)
+            if self.include_context:
+                item["context_manifest"] = context
         item["producer_dropped_before"] = event["dropped_before"]
 
-    def result(self, *, include_context=False):
-        attempts = []
-        for captured in self.attempts.values():
-            attempt = dict(captured)
-            if context := attempt.pop("context_manifest", None):
-                attempt["context"] = context_summary(context)
-                if include_context:
-                    attempt["context_manifest"] = context
-            attempts.append(attempt)
+    def result(self):
         return {
-            "provider_attempts": attempts,
+            "provider_attempts": list(self.attempts.values()),
             "provider_capture": {
                 "missing_observations": self.missing,
                 "unavailable_calls": self.unavailable,

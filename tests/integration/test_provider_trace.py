@@ -119,6 +119,24 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
         "pressure-first", "Checked.", str(config), "offline-fixture",
         "fixture-read", "private earlier result", "earlier-private-source.txt",
     ))
+    if capture_context:
+        output = config.parent / "shareable.jsonl"
+        exported = cli(["trace", "export", str(path), "--profile", "shareable", "--output", str(output)])
+        path.unlink()
+        portable = cli(["trace", "show", str(output)])
+        assert portable["sha256"] == exported["sha256"]
+        first, second = portable["attempts"]
+        assert first["status_code"] == 429 and first["request"] == second["request"] == 1
+        assert (first["route_ordinal"], second["route_ordinal"]) == (1, 2)
+        assert (first["outcome"], second["outcome"]) == ("failed", "returned")
+        assert first["directions"]["request"]["completeness"] == "partial"
+        assert second["directions"]["response"]["boundary"] == "adapter_response"
+        assert all(secret not in output.read_text() for secret in (
+            "pressure-first", "fixture-read", "earlier-private-source.txt", str(config),
+            "deepseek", "kimi", "deepseek-fixture", "kimi-fixture-revision", "review",
+            returned["provider_attempt"], failed["provider_attempt"], failed["provider_request"],
+            "context_manifest", "estimated_budget", "fingerprint",
+        ))
 
 
 @pytest.mark.parametrize("capture_context", [False, True])
@@ -209,3 +227,15 @@ def test_killed_council_leaves_a_provider_attempt_linked_to_the_held_reservation
     [held] = [row for row in ledger["attempts"] if row["id"] == item["reservation_id"]]
     assert held["state"] in {"started", "unknown"} and ledger["held"] >= held["ceiling"]
     assert "Interrupted private question" not in path.read_text()
+    output = config.parent / "interrupted-shareable.jsonl"
+    cli(["trace", "export", str(path), "--output", str(output)])
+    path.unlink()
+    portable = cli(["trace", "show", str(output)])
+    [seat] = [entry for entry in portable["attempts"] if entry["host"].get("ordinal") == 1]
+    assert portable["kind"] == "council" and not portable["closed"]
+    assert seat["host"] == {"kind": "seat", "ordinal": 1, "round": 1, "attempt": 1, "brief_revision": 1}
+    assert seat["outcome"] == "unconfirmed" and seat["reservation_observed"]
+    assert seat["directions"]["response"]["completeness"] == "missing"
+    assert all(value not in output.read_text() for value in (
+        "kimi", "deepseek", item["reservation_id"], result["council_id"], result["run"], budget,
+    ))

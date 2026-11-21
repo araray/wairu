@@ -727,6 +727,25 @@ tool arguments and raw message or tool-call IDs stay outside the trace.
 Only allowlisted built-in tool names appear. Incomplete capture is shown
 explicitly, including unobserved positions and unavailable comparisons.
 
+### Export a shareable trace
+
+```sh
+wairu trace export run.jsonl --profile shareable --output portable.jsonl
+wairu trace show portable.jsonl --tree
+```
+
+The export is a new local file. It retains event order, step and seat positions,
+route order, observed outcomes and HTTP status, and capture gaps. It replaces
+private request and attempt IDs with numbers scoped to the export. Provider and
+tool names, paths, ledger and journal IDs, timestamps, token counts, context
+fingerprints and payloads stay outside the shareable profile.
+
+`wairu trace show` verifies the report checksum and opens it by itself. In
+AVUI or the classic terminal, use `/trace portable.jsonl`. An interrupted
+recording can be exported. A missing terminal event stays unconfirmed, and the
+report labels request and response evidence at their observed boundaries.
+Keep the private trace when you need `trace diff` or journal correlation.
+
 ### Run the AVUI terminal preview
 
 Install the wheel built from the local AVUI checkout into the Python environment
