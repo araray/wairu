@@ -45,6 +45,8 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     root = config.parent
     base_config = config.read_text()
     model = f"{provider}-fixture"
+    parent_provider = "deepseek" if provider == "kimi" else "kimi"
+    parent_model = f"{parent_provider}-fixture"
     store = root / "sessions"
     store.mkdir()
     transcript = conversation()
@@ -54,7 +56,7 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     saved_result.content = saved_result.content[:middle] + omitted + saved_result.content[middle:]
     path = store / "owner.json"
     path.write_text(transcript.model_dump_json())
-    turn = _closed_turn(root, transcript.messages, provider=provider, model=model)
+    turn = _closed_turn(root, transcript.messages, provider=parent_provider, model=parent_model)
     args = ["--config", str(config), "turn", "handoff", turn.id, "--session", "owner", "--keep-recent", "2"]
     adapter_limit = AsyncMock(return_value=800 if outcome == "context_refused" else 8192)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", adapter_limit)
@@ -139,10 +141,11 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     monkeypatch.setattr(repl, "PromptSession", Prompts)
     continued = CliRunner().invoke(app, [
         "--config", str(config), "run", "--engine", "lite", "--no-tui", "--record-turns",
-        "--session", "owner", "--provider", provider, "--model", model,
+        "--session", "owner", "--provider", parent_provider, "--model", parent_model,
     ])
     assert continued.exit_code == 0 and "Checked." in continued.output, (continued.output, continued.exception)
     assert len(calls) == sends + 1
+    assert calls[-1][1]["model"] == parent_model
     assert any(msg["content"] == proposal["text"] for msg in calls[-1][1]["messages"])
     head = _command(["turn", "list"])[0]
     assert _command(["turn", "show", head["id"]])["history_handoff"]["proposal"] == proposal["proposal"]
