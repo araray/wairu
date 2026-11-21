@@ -21,6 +21,7 @@ from wairu.sessions.swarm_peer_groups import (
     read_peer_group,
     revoke_peer_group,
 )
+from wairu.sessions.swarm_peer_wakes import grant_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
@@ -270,6 +271,23 @@ def link_peers(group: str, sender: str, recipient: str, parent: str = typer.Opti
 def revoke_group(group: str, parent: str = typer.Option(...)) -> None:
     """Revoke future cross-batch sends by members of a local peer group."""
     _peer_group_command(revoke_peer_group, parent, group)
+
+
+@app.command("grant-peer-wake")
+def grant_wake(
+    group: str, sender: str, recipient: str,
+    parent: str = typer.Option(...),
+    activations: int = typer.Option(..., min=1, help="Maximum activations that can include this grant."),
+    ttl_seconds: int = typer.Option(..., min=1, help="Lifetime of this directed wake grant in seconds."),
+) -> None:
+    """Allow a linked reviewer to wake a parked recipient on its original budget."""
+    _peer_group_command(grant_peer_wake, parent, group, sender, recipient, activations, ttl_seconds)
+
+
+@app.command("revoke-peer-wake")
+def revoke_wake(group: str, grant: str, parent: str = typer.Option(...)) -> None:
+    """Revoke a single grant and block its pending native wake requests."""
+    _peer_group_command(revoke_peer_wake, parent, group, grant)
 
 
 @app.command("message")

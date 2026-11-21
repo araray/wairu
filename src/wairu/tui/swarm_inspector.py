@@ -69,7 +69,14 @@ def _summary(record: dict) -> str:
             lines.append(f"Provider reported {reported}")
     for msg in record.get("sent_messages", []):
         target = msg.get("worker_id") or f"member {msg['member']}"
-        lines.append(f"Sent {msg['sequence']} to {target} · {msg['state']}")
+        if wake := msg.get("wake_id"):
+            lines.append(f"Wake request {wake} for {target} · {msg['state']}")
+            if msg.get("sequence"):
+                lines.append(f"Delivered through message {msg['sequence']}")
+            if msg.get("detail"):
+                lines.append(msg["detail"])
+        else:
+            lines.append(f"Sent {msg['sequence']} to {target} · {msg['state']}")
         if msg.get("batch_id"):
             lines.append(f"Target {msg['batch_id']}/{msg['member']} · generation {msg['target_generation']}")
     for msg in record.get("messages", []):

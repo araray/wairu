@@ -24,6 +24,7 @@ from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_peer_groups import read_peer_group, revoke_peer_group
+from wairu.sessions.swarm_peer_wakes import next_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
@@ -130,6 +131,9 @@ class LocalSwarm:
         self.peer_group: str | None = None
         self.accept_attached_retries = False
         self.accept_worker_wakes = False
+        self._peer_wake_task: asyncio.Task | None = None
+        self._peer_wake_requested = False
+        self._wake_parent: LocalSwarm | None = None
         self._active_peers = False
         self.route_grants: tuple[str, ...] = ()
         self.budget_id: str | None = None
@@ -167,7 +171,14 @@ class LocalSwarm:
 
     @property
     def enabled(self) -> bool:
-        return self._enabled_for is not None and self._enabled_for == self.dispatcher.session_id
+        parent = self._wake_parent
+        return (
+            self._enabled_for is not None and self._enabled_for == self.dispatcher.session_id
+            and (parent is None or (
+                parent.enabled and parent.peer_group == self.peer_group
+                and parent.route_grants == self.route_grants and parent.allow_fork == self.allow_fork
+            ))
+        )
 
     def set_enabled(
         self,
@@ -313,7 +324,8 @@ class LocalSwarm:
             for member in roster["members"]:
                 for msg in member.get("sent_messages", [])[-3:]:
                     target = msg.get("worker_id") or f"member {msg['member']}"
-                    lines.append(f"Member {member['ordinal']} · sent {msg['sequence']} to {target} · {msg['state']}")
+                    action = f"wake {msg['wake_id']}" if "wake_id" in msg else f"sent {msg['sequence']}"
+                    lines.append(f"Member {member['ordinal']} · {action} to {target} · {msg['state']}")
                 for msg in member.get("messages", [])[-3:]:
                     source = msg.get("source")
                     origin = f"from {source.get('worker_id') or 'member ' + str(source['member'])}" if source else "from operator"
@@ -693,7 +705,7 @@ class LocalSwarm:
                     raise ValueError("Worker wakes require native steering support")
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
-                    wake=bool(_wake_request),
+                    wake=bool(_wake_request), native_wakes=bool(group),
                 ) if steering else None
                 await receipt.record(
                     "open",
@@ -712,7 +724,7 @@ class LocalSwarm:
                         "generation_deadline": deadline,
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
-                        **({"peer_group": group} if group else {}),
+                        **({"peer_group": group, "peer_wake_tools": 1} if group else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
@@ -880,9 +892,11 @@ class LocalSwarm:
                     raise ValueError("Resume this batch with its original /swarm on --peer-group ID")
                 inboxes = None
                 wake = manifest.get("wake_request")
+                native_wakes = manifest.get("peer_wake_tools") == 1
                 if steering:
                     inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
-                                                  manifest.get("fork"), budget_id, peers, group, wake=bool(wake))
+                                                  manifest.get("fork"), budget_id, peers, group,
+                                                  wake=bool(wake), native_wakes=native_wakes)
                     for inbox in inboxes:
                         await self.plugin.prepare_steering_retry(inbox)
                 await receipt.record(
@@ -895,6 +909,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
+                        **({"peer_wake_tools": 1} if native_wakes else {}),
                         **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
@@ -946,6 +961,54 @@ class LocalSwarm:
         )
         return rows[0] if rows else None
 
+    def start_peer_wakes(self) -> None:
+        if not self.enabled or not self.peer_group:
+            return
+        if self._wake_parent:
+            self._wake_parent.start_peer_wakes()
+            return
+        self._peer_wake_requested = True
+        if self._peer_wake_task is None or self._peer_wake_task.done():
+            self._peer_wake_task = asyncio.create_task(self._drain_peer_wakes(
+                str(Path.cwd().resolve()), self.dispatcher.session_id, self.peer_group,
+            ))
+            self._peer_wake_task.add_done_callback(self._peer_wake_finished)
+
+    def _peer_wake_finished(self, task):
+        if not task.cancelled() and task.exception():
+            logging.getLogger(__name__).error("Native wake queue failed", exc_info=task.exception())
+        if self._peer_wake_requested:
+            self.start_peer_wakes()
+
+    async def _drain_peer_wakes(self, workspace, parent, group):
+        try:
+            while (self.enabled and self.peer_group == group and self.dispatcher.session_id == parent
+                   and str(Path.cwd().resolve()) == workspace):
+                self._peer_wake_requested = False
+                request = await asyncio.to_thread(next_peer_wake, self.journal, workspace, parent, group)
+                if request is None:
+                    if self._peer_wake_requested:
+                        continue
+                    return
+                if (not self.enabled or self.peer_group != group or self.dispatcher.session_id != parent
+                        or str(Path.cwd().resolve()) != workspace):
+                    return
+                coordinator = LocalSwarm(self.dispatcher, self.plugin, journal=self.journal, runtime=self.runtime)
+                coordinator._wake_parent = self
+                coordinator.set_enabled(
+                    True, allow_fork=self.allow_fork, peer_group=group,
+                    budget_id=request["budget"], routes=list(self.route_grants),
+                )
+                await coordinator.accept_wake(request["id"])
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            logging.getLogger(__name__).warning("Native wake queue interrupted: %s", exc)
+
+    async def stop_peer_wakes(self) -> None:
+        self._peer_wake_requested = False
+        if self._peer_wake_task and not self._peer_wake_task.done():
+            self._peer_wake_task.cancel()
+            await asyncio.gather(self._peer_wake_task, return_exceptions=True)
+
     async def accept_wake(self, request_id):
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -955,7 +1018,9 @@ class LocalSwarm:
             return {"ok": True, "wake": request}
         result = await self.run(
             "Wake parked reviewer",
-            resume_agent_ids={request["worker_id"]: "Continue your saved review using the operator instructions below."},
+            resume_agent_ids={request["worker_id"]: (
+                "Continue your saved review. Consider the operator instructions and peer observations below."
+            )},
             _wake_request=request["id"],
         )
         if "error" in result:
@@ -992,7 +1057,10 @@ class LocalSwarm:
     def _can_stop_members(self) -> bool:
         return "requested_stops" in inspect.signature(self.plugin.review_items).parameters
 
-    def _worker_inboxes(self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None, group=None, *, wake=False):
+    def _worker_inboxes(
+        self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None, group=None,
+        *, wake=False, native_wakes=False,
+    ):
         def active():
             return (self.enabled and self.dispatcher.session_id == receipt.parent
                     and self._active_batch is not None and self._active_batch[0] is receipt)
@@ -1019,6 +1087,7 @@ class LocalSwarm:
                     inbox, peers, lambda: active() and self.allow_peers, group=group,
                     worker_id=source["agent_id"] if source else f"{receipt.id}/{ordinal}",
                     group_enabled=lambda: active() and self.peer_group == group,
+                    on_wake=self.start_peer_wakes if native_wakes else None,
                 )
             inboxes.append(inbox)
         return inboxes
@@ -1073,6 +1142,8 @@ class LocalSwarm:
         state = "failed"
         self._active_batch = (receipt, budget_id)
         self._active_peers = bool(inboxes and inboxes[0].peers and inboxes[0].peers.grant)
+        if self._wake_parent is None:
+            self.start_peer_wakes()
 
         async def member_event(position, result):
             if (

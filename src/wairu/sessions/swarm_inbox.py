@@ -250,16 +250,22 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
 
 def outgoing_peer_receipts(journal, workspace, parent, batch):
     """Project a sender's receipts using the destination delivery state."""
+    from wairu.sessions.swarm_peer_wakes import pending_wakes_from
+
     with journal.transaction() as db:
         db.execute("BEGIN")
         if not has_cross_peer_messages(db):
             return {}
+        wakes = has_wakes(db)
+        wake_fields = ",w.id AS wake_id,w.sequence AS wake_sequence,w.source AS wake_origin" if wakes else ""
+        wake_join = "LEFT JOIN swarm_wakes w ON w.message=m.seq" if wakes else ""
         rows = db.execute(
-            """SELECT p.sender_member,p.sender_generation,p.recipient_worker,p.group_id,
+            f"""SELECT p.sender_member,p.sender_generation,p.recipient_worker,p.group_id,
                m.seq,m.batch,m.member,m.origin,m.message_id,
                EXISTS(SELECT 1 FROM swarm_deliveries x WHERE x.message=m.seq AND x.delivered=1) AS delivered,
-               d.generation AS attempted,json_extract(d.checkpoint,'$.budget_denied') AS budget_denied
+               d.generation AS attempted,json_extract(d.checkpoint,'$.budget_denied') AS budget_denied{wake_fields}
                FROM swarm_cross_peer_messages p JOIN swarm_messages m ON m.seq=p.message
+               {wake_join}
                JOIN streams s ON s.id=p.sender_batch
                LEFT JOIN swarm_deliveries d ON d.message=m.seq AND d.generation=(
                    SELECT MAX(x.generation) FROM swarm_deliveries x WHERE x.message=m.seq)
@@ -284,7 +290,11 @@ def outgoing_peer_receipts(journal, workspace, parent, batch):
                 "generation": row["sender_generation"], "target_generation": row["origin"],
                 "group_id": row["group_id"], "sequence": row["seq"], "message_id": row["message_id"],
                 "state": state,
+                **({"wake_id": row["wake_id"], "wake_sequence": row["wake_sequence"],
+                    "wake_origin": row["wake_origin"]} if wakes and row["wake_id"] else {}),
             })
+        for ordinal, pending in pending_wakes_from(db, workspace, parent, batch):
+            sent.setdefault(ordinal, []).append(pending)
         return sent
 
 

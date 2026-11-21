@@ -529,7 +529,7 @@ class SubagentRunner:
                 break
 
             peers = self._inbox.peers if self._inbox else None
-            last_peer_sequence = peers.last_sequence if peers else 0
+            last_peer_receipt = peers.last_receipt if peers else None
             try:
                 turn = await dispatcher.run_turn(
                     message,
@@ -549,8 +549,8 @@ class SubagentRunner:
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
                     result.error = f"{status}: {e}"
                     break
-                if peers and peers.last_sequence > last_peer_sequence:
-                    result.error = f"Turn failed after sending peer message {peers.last_sequence}: {e}"
+                if peers and peers.last_receipt != last_peer_receipt:
+                    result.error = f"Turn failed after sending {peers.last_receipt}: {e}"
                     break
                 if self._inbox and (self._inbox.inflight is not None or self._inbox.checkpoint
                                     or isinstance(e, SteeringError)):

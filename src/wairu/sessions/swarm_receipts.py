@@ -10,6 +10,7 @@ from wairu.sessions.swarm_continuations import claim_sources, continuation_recor
 from wairu.sessions.swarm_control import member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
+from wairu.sessions.swarm_peer_wakes import require_wake_tools_on_resume
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import admit_retry, select_retry_members
@@ -48,6 +49,10 @@ class SwarmReceipts(JournalWriter):
                 if body.get("steering") != 1:
                     raise ValueError("A peer group requires native steering")
                 bind_peer_group(db, self.workspace, self.parent, body["peer_group"])
+            if kind == "batch.opened" and "peer_wake_tools" in body:
+                if not body.get("peer_group") or body["peer_wake_tools"] != 1:
+                    raise ValueError("Native wake tools require a bound peer group")
+                require_wake_tools_on_resume(db)
             if kind == "batch.opened" and body.get("steering") == 1:
                 enable_inbox(db)
                 if "peer_messages" in body:
@@ -206,7 +211,9 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                 members[ordinal - 1].setdefault("sent_messages", []).extend(records)
         for member in members:
             if "sent_messages" in member:
-                member["sent_messages"].sort(key=lambda msg: msg["sequence"])
+                member["sent_messages"].sort(
+                    key=lambda msg: (msg["sequence"] is None, msg["sequence"] or msg.get("wake_sequence", 0)),
+                )
     return {
         **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(
             journal, workspace, opened["session_id"], batch, generation

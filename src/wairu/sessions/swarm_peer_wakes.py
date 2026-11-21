@@ -6,7 +6,7 @@ import json
 import time
 from uuid import UUID, uuid4
 
-from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.journal import JournalConflict, UninitializedJournal, contract_digest
 from wairu.sessions.swarm_peer_groups import (
     PENDING_LIMIT,
     SENDER_LIMIT,
@@ -67,6 +67,31 @@ def _initialize(db):
         AND EXISTS(SELECT 1 FROM swarm_wakes w JOIN swarm_peer_wakes p ON p.wake=w.sequence
                    WHERE w.destination=NEW.stream)
         BEGIN SELECT RAISE(ABORT,'This wake requires native peer recovery'); END""")
+
+
+def require_wake_tools_on_resume(db):
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_wake_tools BEFORE INSERT ON events
+        WHEN NEW.kind='batch.resumed' AND coalesce(json_extract(NEW.body,'$.peer_wake_tools'),0)!=1
+        AND EXISTS(SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.kind='batch.opened'
+                   AND json_extract(e.body,'$.peer_wake_tools')=1)
+        BEGIN SELECT RAISE(ABORT,'This batch requires its original native wake tools'); END""")
+
+
+def next_peer_wake(journal, workspace, parent, group):
+    try:
+        with journal.transaction() as db:
+            if not _exists(db):
+                return None
+            row = db.execute(
+                """SELECT w.id,g.budget FROM swarm_wakes w JOIN swarm_peer_wakes p ON p.wake=w.sequence
+                   JOIN swarm_peer_wake_grants g ON g.id=p.grant_id
+                   WHERE w.workspace=? AND w.parent=? AND g.group_id=? AND w.destination IS NULL AND w.detail IS NULL
+                   ORDER BY w.sequence LIMIT 1""",
+                (workspace, parent, group),
+            ).fetchone()
+            return dict(row) if row else None
+    except (FileNotFoundError, UninitializedJournal):
+        return None
 
 
 def _used(db, grant):
@@ -222,6 +247,27 @@ def _provenance(actor):
 def actor_receipt(db, sequence):
     actor = _actor(db, sequence)
     return _provenance(actor) if actor is not None else {}
+
+
+def pending_wakes_from(db, workspace, parent, batch):
+    if not _exists(db):
+        return ()
+    rows = db.execute(
+        """SELECT w.id,w.sequence,w.worker,w.source,w.member,w.generation,w.client_id,w.detail,
+                  p.sender_member,p.sender_generation,g.group_id
+           FROM swarm_peer_wakes p JOIN swarm_wakes w ON w.sequence=p.wake
+           JOIN swarm_peer_wake_grants g ON g.id=p.grant_id
+           WHERE p.sender_batch=? AND w.workspace=? AND w.parent=? AND w.destination IS NULL
+           ORDER BY w.sequence""",
+        (batch, workspace, parent),
+    )
+    return [(row["sender_member"], {
+        "wake_id": row["id"], "wake_sequence": row["sequence"], "worker_id": row["worker"],
+        "batch_id": row["source"], "member": row["member"], "generation": row["sender_generation"],
+        "target_generation": row["generation"], "group_id": row["group_id"], "sequence": None,
+        "message_id": row["client_id"], "state": "blocked" if row["detail"] else "queued",
+        **({"detail": row["detail"]} if row["detail"] else {}),
+    }) for row in rows]
 
 
 def queue_peer_wake(source, group, worker, request, wire_id, arguments, enabled):

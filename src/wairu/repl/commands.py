@@ -1018,6 +1018,7 @@ class REPLCommandHandler:
             group = getattr(swarm, "peer_group", None)
             if swarm.enabled and isinstance(group, str):
                 console.print(f"New batches can join peer group {group}.", markup=False)
+                swarm.start_peer_wakes()
             if swarm.enabled and swarm.allow_fork:
                 console.print("Parent-history forks are enabled for this session.")
             if swarm.enabled and getattr(swarm, "accept_attached_retries", False) is True:

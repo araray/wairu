@@ -14,6 +14,7 @@ from wairu.sessions.swarm_peer_groups import (
     discover_peer_workers,
     peer_group_active,
 )
+from wairu.sessions.swarm_peer_wakes import WAKE_PEER_TOOL, discover_parked_peers, queue_peer_wake
 
 
 def peer_grant(members):
@@ -75,14 +76,15 @@ class PeerMessenger:
 
     name = "swarm-peers"
 
-    def __init__(self, inbox, grant, enabled, *, group=None, worker_id=None, group_enabled=None):
+    def __init__(self, inbox, grant, enabled, *, group=None, worker_id=None, group_enabled=None, on_wake=None):
         self.inbox = inbox
         self.grant = grant
         self.enabled = enabled
         self.group = group
         self.worker_id = worker_id
         self.group_enabled = group_enabled
-        self.last_sequence = 0
+        self.on_wake = on_wake
+        self.last_receipt = None
         self.tool = ToolDefinition(
             name="send_peer_message",
             description="Share a file observation with a running reviewer in this batch. A receipt means queued.",
@@ -119,7 +121,21 @@ class PeerMessenger:
             },
             handler=self.execute,
         )
-        self.tool_names = {self.tool.name, self.discover_tool.name, self.cross_tool.name}
+        self.parked_tool = ToolDefinition(
+            name="list_parked_peer_workers",
+            description="Inspect parked reviewers that an explicit owner grant allows this worker to wake.",
+            parameters=self.discover_tool.parameters,
+            handler=self.execute,
+        )
+        self.wake_tool = ToolDefinition(
+            name=WAKE_PEER_TOOL,
+            description="Queue an observation for a parked reviewer using its address from list_parked_peer_workers.",
+            parameters=self.cross_tool.parameters,
+            handler=self.execute,
+        )
+        self.tool_names = {tool.name for tool in (
+            self.tool, self.discover_tool, self.cross_tool, self.parked_tool, self.wake_tool,
+        )}
 
     def get_tool_definitions(self):
         worker = self.inbox
@@ -132,6 +148,8 @@ class PeerMessenger:
             worker.journal, worker.workspace, worker.parent, self.group,
         ):
             tools.extend((self.discover_tool, self.cross_tool))
+            if self.on_wake:
+                tools.extend((self.parked_tool, self.wake_tool))
         return tools
 
     async def execute(self, tool_name, arguments):
@@ -139,16 +157,19 @@ class PeerMessenger:
 
     async def send(self, client, session_id, wire_id, arguments, *, expected_request_id=None, tool_name=None):
         tool_name = tool_name or self.tool.name
+        discovery = tool_name in {self.discover_tool.name, self.parked_tool.name}
         if tool_name == self.tool.name:
             if not self.grant or set(arguments) != {"member", "generation", "text"}:
                 raise ValueError("Peer messages require exactly member, generation and text")
             member = arguments["member"]
             if type(member) is not int or member < 1:
                 raise ValueError("Peer member must be a positive integer")
-        elif tool_name in {self.discover_tool.name, self.cross_tool.name}:
+        elif tool_name in {self.discover_tool.name, self.cross_tool.name, self.parked_tool.name, self.wake_tool.name}:
             if not self.group or not expected_request_id:
                 raise ValueError("Cross-batch peers require a bound group and native request")
-            if tool_name == self.discover_tool.name:
+            if tool_name in {self.parked_tool.name, self.wake_tool.name} and not self.on_wake:
+                raise ValueError("This batch lacks native wake authority")
+            if discovery:
                 if arguments:
                     raise ValueError("Peer discovery takes no arguments")
             else:
@@ -158,7 +179,7 @@ class PeerMessenger:
                 member_ref(arguments["target"])
         else:
             raise ValueError("Unknown peer tool")
-        if tool_name != self.discover_tool.name:
+        if not discovery:
             generation, text = arguments["generation"], arguments["text"]
             validate_message_text(text)
             if type(generation) is not int or generation < 1:
@@ -178,10 +199,19 @@ class PeerMessenger:
         decoded = json.loads(original) if isinstance(original, str) else original
         if contract_digest(decoded) != contract_digest(arguments):
             raise ValueError("Peer invocation differs from the saved request")
-        if tool_name == self.discover_tool.name:
+        if discovery:
             if not self.group_enabled():
                 raise ValueError("Peer group is inactive in this coordinator")
-            return await asyncio.to_thread(discover_peer_workers, self.inbox, self.group, self.worker_id)
+            inspect_workers = discover_parked_peers if tool_name == self.parked_tool.name else discover_peer_workers
+            return await asyncio.to_thread(inspect_workers, self.inbox, self.group, self.worker_id)
+        if tool_name == self.wake_tool.name:
+            receipt = await asyncio.to_thread(
+                queue_peer_wake, self.inbox, self.group, self.worker_id,
+                request.id, wire_id, arguments, self.group_enabled,
+            )
+            self.last_receipt = f"wake request {receipt['id']}"
+            self.on_wake()
+            return receipt
         if tool_name == self.cross_tool.name:
             receipt = await asyncio.to_thread(
                 admit_cross_peer, self.inbox, self.group, self.worker_id,
@@ -189,7 +219,7 @@ class PeerMessenger:
             )
         else:
             receipt = await asyncio.to_thread(self.admit, request.id, wire_id, member, generation, text)
-        self.last_sequence = max(self.last_sequence, receipt["sequence"])
+        self.last_receipt = f"peer message {receipt['sequence']}"
         return receipt
 
     def admit(self, request_id, wire_id, member, generation, text):

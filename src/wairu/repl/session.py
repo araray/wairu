@@ -2013,6 +2013,9 @@ class REPLSession:
         """
         logger.info(f"Cleaning up session: {self.session_id}")
 
+        if self._swarm is not None:
+            await self._swarm.stop_peer_wakes()
+
         # Save session state
         await self._save_session()
 
