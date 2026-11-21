@@ -1855,6 +1855,7 @@ class ToolDispatcher:
                         **({"request_id": request_id} if receipts.step_scoped and request_id else {}),
                         **({"before_insert": worker_turn.delivery(
                             reply, binding.get("spend"), self._observed_results if not saved else (),
+                            recovered=saved is not None,
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
                         history=history if tool_calls or worker_turn else None,

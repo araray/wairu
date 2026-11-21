@@ -21,7 +21,7 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, message_source
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
-from wairu.sessions.swarm_reads import confirm_guarded_reads, prepare_reads
+from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_routes import WorkerRoute
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
@@ -446,15 +446,16 @@ class RecordedWorkerTurn(CodingReceipts):
     def usage_record(cls, usage):
         return {field: getattr(usage, field) for field in cls._USAGE_FIELDS}
 
-    def delivery(self, completion, spend, observations):
+    def delivery(self, completion, spend, observations, *, recovered):
         attempt = self.provider_attempt
 
         def confirm(db):
             if self.worker.guarded:
                 ledger = BudgetLedger(self.journal, self.workspace)
                 self.check_spend(ledger, spend, db=db)
-            confirm_guarded_reads(
+            confirm_recorded_reads(
                 db, self.worker, attempt["observe_results"], completion, spend["attempt"] if spend else None, observations,
+                request_generation=attempt["worker_generation"], recovered=recovered,
             )
             self._confirm_input(db, attempt)
 

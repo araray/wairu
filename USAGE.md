@@ -1647,15 +1647,17 @@ options to inspect the sealed original after a store has retired.
 
 A native swarm worker can supply the exact file fragment behind a vote. From the swarm’s workspace, run `wairu council reads BATCH --member 1` to inspect the worker’s numbered reads. Each row gives the source path, file revision, first and last row, character columns and a receipt ID. A non-null `confirmation` identifies the assistant response and service whose prepared context contained the paired tool result. The list supports `--generation`, `--after` and `--limit`. In a lite or AVUI session, `/council reads BATCH` displays the same addresses.
 
-Grant an individual read to a named seat with the following command, substituting the batch and receipt IDs from your own run.
+Grant an individual read to a named seat with the following command. Substitute your batch ID and the `#` number from the read listing. You can also use the full receipt ID after the slash.
 
 ```sh
 wairu council run --question "Which migration should we ship?" \
   --option incremental --option atomic --preset migration \
-  --cite-read "analyst=$batch/$read_id" --source-ref HEAD
+  --cite-read "analyst=$batch/#7" --source-ref HEAD
 ```
 
 Wairu checks the worker’s entire file revision against the selected Git blob and reconstructs precisely the displayed rows, including partial Unicode lines. A worker may have read an uncommitted file. Choose a commit containing those exact bytes to use that receipt. Each voter receives only its assigned passages. The saved memo links its delivery to the worker, generation and original read. A replacement selected in a later round has its own Git evidence. The worker’s original read remains inspectable on the earlier round. The read listing contains coordinates and digests. Worker-written summaries can contain source text. This path needs llmcore’s paired tool-result observations and Semantiscan’s source display windows.
+
+After a crash, the AVUI read listing and council evidence view can show a saved reply confirmed in a later generation. The original read and request retain their generation. A confirmation recovered from the saved reply can grant the same source passage without executing the read again.
 
 Use `--cite SEAT=PATH:FIRST-LAST` to send selected lines of a committed Git file to a seat. Lines are one-based and inclusive. Paths are relative to the current workspace. The source defaults to `HEAD`; use `--source-ref REF` to select a branch, tag or commit. Wairu resolves that name once for the whole packet and records the exact UTF-8 bytes in its private journal. This feature uses the Semantiscan source-passage API. The example assumes the migration preset above and two committed Markdown files.
 

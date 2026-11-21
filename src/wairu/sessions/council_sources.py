@@ -111,13 +111,20 @@ def _blob(commit: str, source: str) -> tuple[bytes | None, str | None]:
     return content, revision
 
 
-def _checked_read(batch, identifier):
-    rows = read_receipts(default_journal(), str(Path.cwd().resolve()), batch, identifier=identifier)
+def _checked_read(batch: str, address: str) -> dict:
+    sequence = int(address[1:]) if address.startswith("#") else None
+    if sequence is not None and not 0 < sequence < 2**63:
+        raise ValueError("Worker read sequence is outside the supported range")
+    rows = read_receipts(
+        default_journal(), str(Path.cwd().resolve()), batch,
+        identifier=address if sequence is None else None, sequence=sequence,
+    )
     if not rows or not rows[0]["confirmation"]:
         raise ValueError("Worker read is unknown or has no confirmed tool-result delivery")
     row = rows[0]
     body = {k: v for k, v in row.items() if k not in {"id", "sequence", "confirmation"}}
-    if row["id"] != identifier or row["batch"] != batch or contract_digest(body) != identifier:
+    expected = row["id"] if sequence is None else f"#{row['sequence']}"
+    if expected != address or row["batch"] != batch or contract_digest(body) != row["id"]:
         raise ValueError("Stored worker read differs from its receipt")
     return row
 
@@ -161,11 +168,12 @@ def freeze_sources(
         seat, source, first, last = match.groups()
         selections.append((seat, source, (int(first), int(last))))
     for spec in reads or []:
-        match = re.fullmatch(r"([\w.-]+)=([A-Za-z0-9_.-]{1,128})/([a-f0-9]{64})", spec)
+        match = re.fullmatch(r"([\w.-]+)=([A-Za-z0-9_.-]{1,128})/([a-f0-9]{64}|#[1-9][0-9]{0,18})", spec)
         if not match:
-            raise ValueError("Use --cite-read SEAT=BATCH/READ_ID")
-        seat, batch, key = match.groups()
-        row = _checked_read(batch, key)
+            raise ValueError("Use --cite-read SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE")
+        seat, batch, address = match.groups()
+        row = _checked_read(batch, address)
+        key = row["id"]
         receipts[key] = row
         selections.append((seat, row["source"], key))
     for seat, source, selection in selections:

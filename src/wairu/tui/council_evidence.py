@@ -9,6 +9,8 @@ from avui.layout import Axis, Length
 from avui.widget import WidgetConfig
 from avui.widgets import Label, ListView, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
 
+from wairu.sessions.swarm_reads import read_confirmation_label
+
 _FIELDS = {
     "rationale": "Rationale",
     "strongest_objection": "Objection",
@@ -222,6 +224,8 @@ class CouncilEvidence:
                 f"Worker {read['member']} · generation {read['generation']} · "
                 f"{read['batch']}/{read['id']}"
             )
+            if (confirmation := read_confirmation_label(read)) != "confirmed":
+                details.append(f"Read {confirmation}")
         for hit in row.get("search_hits", []):
             details.append(f"Search rank {hit['rank']} · {hit['search_id']}")
             details.append(f"Search index {hit['index']['id']}")

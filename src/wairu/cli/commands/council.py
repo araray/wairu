@@ -32,7 +32,7 @@ from wairu.sessions.council_sources import (
     select_claim_pair,
 )
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, default_journal
-from wairu.sessions.swarm_reads import read_receipts
+from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
 
@@ -863,7 +863,7 @@ def run(
         help="Send SEAT=PATH:FIRST-LAST from the selected Git commit and record the council.",
     ),
     cite_read: list[str] = typer.Option(
-        [], "--cite-read", help="Grant SEAT=BATCH/READ_ID after verifying the worker read against Git."
+        [], "--cite-read", help="Grant SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE after verifying the worker read against Git."
     ),
     cite_index: list[str] = typer.Option(
         [], "--cite-index", help="Send SEAT=INDEX_ID/CHUNK_ID from a registered exact generation."
@@ -1064,6 +1064,8 @@ def format_memo(report: dict) -> str:
                         f"  Worker {read['member']} · generation {read['generation']} · "
                         f"{read['batch']}/{read['id']} · passage {entry}"
                     )
+                    if (confirmation := read_confirmation_label(read)) != "confirmed":
+                        lines.append(f"  Read {confirmation}")
             hits = row.get("source_basis_searches") or (delivery or {}).get("search_hits", {})
             for entry, ranks in hits.items():
                 for hit in ranks:
@@ -1160,7 +1162,7 @@ async def council_command(session: REPLSession, args: str) -> str:
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
-            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0] == "index-register":
         raise ValueError("Run wairu council index-register from the workspace terminal")
@@ -1186,7 +1188,7 @@ async def council_command(session: REPLSession, args: str) -> str:
                 f"#{r['sequence']} · member {r['member']} · generation {r['generation']} · "
                 f"{json.dumps(r['source'], ensure_ascii=True)} · {r['first']}:{r['first_column']}–"
                 f"{r['last']}:{r['end_column']} · "
-                f"{'confirmed' if r['confirmation'] else 'unconfirmed'} · {r['batch']}/{r['id']}"
+                f"{read_confirmation_label(r)} · {r['batch']}/{r['id']}"
                 for r in rows
             ) or "No matching worker reads."
         if verb == "sources":

@@ -151,7 +151,9 @@ def verify_buffered_feedback(worker, calls, results):
         raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {path!r}")
 
 
-def confirm_guarded_reads(db, worker, feedback_ids, completion, spending, observations=()):
+def confirm_recorded_reads(
+    db, worker, feedback_ids, completion, spending, observations, *, request_generation, recovered,
+):
     observed = completion.usage.tool_results or observations
     if not feedback_ids or not observed:
         return
@@ -170,6 +172,9 @@ def confirm_guarded_reads(db, worker, feedback_ids, completion, spending, observ
         "configured_instance": completion.usage.configured_instance,
         "model": completion.usage.model,
         "reported_model": completion.usage.reported_model,
+        "request_generation": request_generation,
+        "confirmed_generation": worker.generation,
+        "recovered": recovered,
         **({"spend_attempt": spending} if spending else {}),
     })
 
@@ -207,7 +212,7 @@ def read_counts(journal, workspace, batch):
 
 
 def read_receipts(
-    journal, workspace, batch, *, member=None, generation=None, after=0, limit=100, identifier=None
+    journal, workspace, batch, *, member=None, generation=None, after=0, limit=100, identifier=None, sequence=None,
 ):
     if after < 0 or not 1 <= limit <= 500:
         raise ValueError("Invalid read receipt cursor or limit")
@@ -222,7 +227,7 @@ def read_receipts(
         ).fetchone():
             return []
         where, args = ["batch=?", "seq>?"], [batch, after]
-        for column, value in (("member", member), ("generation", generation), ("id", identifier)):
+        for column, value in (("member", member), ("generation", generation), ("id", identifier), ("seq", sequence)):
             if value is not None:
                 where.append(column + "=?")
                 args.append(value)
@@ -242,3 +247,15 @@ def read_receipts(
                     receipt["legacy_observation"] = observed
             receipts.append(receipt)
         return receipts
+
+
+def read_confirmation_label(read: dict) -> str:
+    if not (confirmation := read.get("confirmation")):
+        return "unconfirmed"
+    if confirmation.get("recovered"):
+        return (
+            f"saved reply confirmed in generation {confirmation['confirmed_generation']} "
+            f"(request generation {confirmation['request_generation']})"
+        )
+    confirmed = confirmation.get("confirmed_generation", read["generation"])
+    return f"confirmed in generation {confirmed}" if confirmed != read["generation"] else "confirmed"
