@@ -32,6 +32,7 @@ from wairu.cli.commands.budget import app as budget_app
 from wairu.cli.commands.council import app as council_app
 from wairu.cli.commands.swarm import app as swarm_app
 from wairu.cli.commands.turn import app as turn_app
+from wairu.cli.commands.worktree import app as worktree_app
 from wairu.exceptions import WairuError
 
 
@@ -86,6 +87,7 @@ app.add_typer(budget_app, name="budget")
 app.add_typer(council_app, name="council")
 app.add_typer(swarm_app, name="swarm")
 app.add_typer(turn_app, name="turn")
+app.add_typer(worktree_app, name="worktree")
 
 # Rich console for output
 console = Console()

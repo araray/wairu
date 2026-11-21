@@ -9,6 +9,7 @@ import subprocess
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
+from wairu.git_environment import repository_environment
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_reads import read_receipts
@@ -20,30 +21,6 @@ MIXED_SCHEMA = "wairu.council.mixed-passages.v1"
 
 def source_origin(row: dict) -> str:
     return "index" if "chunk_id" in row else "git"
-
-
-# Hooks and wrappers can export these for a different worktree or object store.
-# Discover the repository from the actual workspace, including linked worktrees.
-_REPO_ENV = frozenset(
-    {
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_DIR",
-        "GIT_GRAFT_FILE",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_NAMESPACE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_PREFIX",
-        "GIT_QUARANTINE_PATH",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_SHALLOW_FILE",
-        "GIT_WORK_TREE",
-    }
-)
 
 
 def passage_type():
@@ -59,15 +36,13 @@ def passage_type():
 
 
 def _git(*args: str) -> bytes:
-    env = {key: value for key, value in os.environ.items() if key not in _REPO_ENV}
-    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "--literal-pathspecs", *args],
             capture_output=True,
             timeout=10,
             check=True,
-            env=env,
+            env=repository_environment(),
         )
     except (subprocess.SubprocessError, FileNotFoundError) as exc:
         raise ValueError("Could not read the selected Git revision in this workspace") from exc
