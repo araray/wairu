@@ -441,7 +441,10 @@ class CodingReceipts(JournalWriter):
             source = body.get("context_source")
             valid_source = (
                 source is None or (source == "history_handoff" and self.active_handoff)
-                or (source == "request_guidance" and self.opened.get("workspace_instructions"))
+                or (source == "request_guidance" and (
+                    self.opened.get("workspace_instructions")
+                    or (self.stream_category == "swarm-turn" and (self.provider_attempt or {}).get("guarded_input"))
+                ))
             )
             if (
                 type(step) is not int or self.inflight != step

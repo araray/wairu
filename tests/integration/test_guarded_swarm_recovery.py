@@ -44,6 +44,8 @@ async def save(self, conversation):
     await persist(self, conversation)
     if observed and cut == 'after-save':
         await pause()
+    if cut == 'after-followup' and conversation.messages[-1].content == 'Latest instruction applied. GOAL_COMPLETE':
+        await pause()
 
 async def journal_attempt(self, kind, key, **body):
     await add(self, kind, key, **body)
@@ -52,9 +54,13 @@ async def journal_attempt(self, kind, key, **body):
 
 class Prompts:
     def __init__(self, **kwargs):
-        budget = os.environ['WAIRU_TEST_BUDGET']
-        self.inputs = iter([f'/swarm on --budget {budget} --guarded-stream --route deepseek/deepseek-chat',
-                            'Review the fixture files.'])
+        if cut == 'after-followup':
+            batch = os.environ['WAIRU_TEST_BATCH']
+            self.inputs = iter(['/swarm on --route deepseek/deepseek-chat', f'/swarm resume {batch} --member 2'])
+        else:
+            budget = os.environ['WAIRU_TEST_BUDGET']
+            self.inputs = iter([f'/swarm on --budget {budget} --guarded-stream --route deepseek/deepseek-chat',
+                                'Review the fixture files.'])
 
     async def prompt_async(self, *args, **kwargs):
         if args and args[0].startswith('Approve agent_swarm'):
@@ -104,6 +110,10 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
     git("commit", "-qm", "Test evidence")
     commit = git("rev-parse", "HEAD")
     calls = []
+    proposing_read = threading.Event()
+    release_read = threading.Event()
+    first_instruction = 'Check the "café" row before replying.'
+    late_instruction = "Apply the latest correction."
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -134,13 +144,22 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 assert wire["stream_options"] == {"include_usage": True} and wire["max_tokens"] == 100
                 header["object"] = "chat.completion.chunk"
                 feedback = [message for message in messages if message["role"] == "tool"]
-                if feedback:
+                if late_instruction in query:
+                    history = [json.loads(message["content"].split("Operator instruction:\n", 1)[1])["text"]
+                               for message in messages[:-1] if "Operator instruction:\n" in (message["content"] or "")]
+                    assert history == [first_instruction]
+                    assert json.loads(query.split("Operator instruction:\n", 1)[1])["text"] == late_instruction
+                    delta, finish = {"content": "Latest instruction applied. GOAL_COMPLETE"}, "stop"
+                elif feedback:
                     assert len(feedback) == 1 and json.loads(feedback[0]["content"])["lines"] == ["1|verified café"]
+                    assert json.loads(query.split("Operator instruction:\n", 1)[1])["text"] == first_instruction
                     delta, finish = {"content": "Read verified. GOAL_COMPLETE"}, "stop"
                 elif query.endswith("sibling"):
                     delta, finish = {"content": "Sibling finished. GOAL_COMPLETE"}, "stop"
                 else:
                     assert query.endswith("evidence.py") and "read_file_lines" in tools
+                    proposing_read.set()
+                    assert release_read.wait(20)
                     delta = {"tool_calls": [{"index": 0, **function("read_file_lines", {"path": "evidence.py"})}]}
                     finish = "tool_calls"
                 frames = [
@@ -183,30 +202,46 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
 
+    def wait_for_cut(process, deadline):
+        while not (tmp_path / "saved-worker-feedback").exists():
+            if process.poll() is not None:
+                pytest.fail(process.stdout.read().decode())
+            assert time.monotonic() < deadline, cut
+            time.sleep(.025)
+
     try:
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        journal = default_journal()
+        workspace = str(tmp_path)
         launch = ["run", "--engine", "lite", "--session", "owner", "--provider", "deepseek", "--model", "deepseek-chat"]
         command = [sys.executable, "-c", CUT, *base[3:], *launch, "--no-tui"]
         with subprocess.Popen(command, cwd=tmp_path, env={**env, "WAIRU_TEST_BUDGET": budget, "WAIRU_TEST_WORKER_CUT": cut},
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as worker:
             try:
                 deadline = time.monotonic() + 25
-                while not (tmp_path / "saved-worker-feedback").exists():
+                while not proposing_read.wait(.025):
                     if worker.poll() is not None:
                         pytest.fail(worker.stdout.read().decode())
                     assert time.monotonic() < deadline, cut
-                    time.sleep(.025)
+                [batch] = journal.streams(workspace, "swarm")
+                ident = batch["id"]
+                address = ["--member", "2", "--generation", "1", "--parent", "owner"]
+                first = cli("swarm", "steer", ident, first_instruction, *address, "--message-id", "first")
+                release_read.set()
+                wait_for_cut(worker, deadline)
+                late = cli("swarm", "steer", ident, late_instruction, *address, "--message-id", "late")
             finally:
+                release_read.set()
                 if worker.poll() is None:
                     worker.kill()
                 worker.wait(timeout=5)
 
-        journal = default_journal()
-        workspace = str(tmp_path)
-        [batch] = journal.streams(workspace, "swarm")
-        ident = batch["id"]
         initial = cli("swarm", "status", ident)
         assert [member["state"] for member in initial["members"]] == ["completed", "started"]
+        initial_messages = initial["members"][1]["messages"]
+        assert [(m["sequence"], m["state"]) for m in initial_messages] == [
+            (first["sequence"], "unconfirmed"), (late["sequence"], "queued"),
+        ]
         [pending] = read_receipts(journal, workspace, ident)
         assert not pending["confirmation"] and pending["generation"] == 1
         grant = f"reader={ident}/{pending['id']}"
@@ -233,22 +268,57 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             with journal.transaction(write=True) as db:
                 db.execute("UPDATE spend_attempts SET state=? WHERE budget=? AND attempt=?", (state, budget, spending))
 
+        def set_fixture_instruction(text):
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_messages SET text=? WHERE seq=?", (text, first["sequence"]))
+
         if cut == "after-save":
             set_fixture_spend("unknown")
             try:
                 reopen(b"budget_unconfirmed")
             finally:
                 set_fixture_spend("settled")
+            set_fixture_instruction("Different source text.")
+            try:
+                reopen(b"worker_input_changed")
+            finally:
+                set_fixture_instruction(first_instruction)
         elif cut == "before-save":
             reopen(b"provider_outcome_unknown")
         assert len(calls) == prior_sends and read_receipts(journal, workspace, ident) == [pending]
+        if cut != "before-dispatch":
+            blocked = cli("swarm", "status", ident)["members"][1]["messages"]
+            assert all(message["state"] != "delivered" for message in blocked)
+        if cut == "after-save":
+            (tmp_path / "saved-worker-feedback").unlink()
+            followup_env = {**env, "WAIRU_TEST_WORKER_CUT": "after-followup", "WAIRU_TEST_BATCH": ident}
+            with subprocess.Popen(command, cwd=tmp_path, env=followup_env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT) as worker:
+                try:
+                    wait_for_cut(worker, time.monotonic() + 25)
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+                    worker.wait(timeout=5)
+            before_reopen = cli("swarm", "status", ident)["members"][1]["messages"]
+            assert [message["state"] for message in before_reopen] == ["delivered", "unconfirmed"]
+            assert len(calls) == 5
         reopen(authorize=cut == "before-save")
 
         final = cli("swarm", "status", ident)
-        assert final["state"] == "completed" and final["generation"] == (2 if cut == "before-dispatch" else 3)
+        final_generation = {"before-dispatch": 2, "before-save": 3, "after-save": 5}[cut]
+        assert final["state"] == "completed" and final["generation"] == final_generation
         assert final["members"][0] == initial["members"][0]
         resumed = final["members"][1]
-        assert resumed["result"]["summary"] == "Read verified." and resumed["result"]["tools_used"] == ["read_file_lines"]
+        assert resumed["result"]["summary"] == "Latest instruction applied."
+        assert resumed["result"]["tools_used"] == ["read_file_lines"]
+        first_receipt, late_receipt = resumed["messages"]
+        assert first_receipt["attempts"][-1] == {
+            "generation": 1 if cut == "after-save" else final["generation"], "state": "delivered",
+        }
+        assert late_receipt["attempts"] == [{
+            "generation": final_generation - 1 if cut == "after-save" else final_generation, "state": "delivered",
+        }]
         [confirmed] = read_receipts(journal, workspace, ident)
         assert confirmed["id"] == pending["id"] and confirmed["generation"] == 1
         ledger_after = cli("budget", "show", budget, "--attempts")
@@ -257,10 +327,11 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         assert ledger_after["attempts"][:len(ledger["attempts"])] == ledger["attempts"]
         assert (confirmed["confirmation"]["spend_attempt"] == spending) == (cut == "after-save")
         assert "verified café" in json.dumps(freeze_sources([], ["reader"], commit, [grant]), ensure_ascii=False)
-        assert len(calls) == (5 if cut == "before-save" else 4)
+        assert len(calls) == (6 if cut == "before-save" else 5)
         if cut == "before-save":
             original, retried = [
-                request for request in calls if any(message["role"] == "tool" for message in request["messages"])
+                request for request in calls if "Operator instruction" in request["messages"][-1]["content"]
+                and late_instruction not in request["messages"][-1]["content"]
             ]
             assert original == retried
     finally:

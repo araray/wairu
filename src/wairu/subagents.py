@@ -586,6 +586,10 @@ class SubagentRunner:
 
             text = turn.response_text or ""
             if self._guarded_worker and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
+                if self._guarded_worker.steering and await asyncio.to_thread(self._guarded_worker.turn(turns).started):
+                    # A later closed or reserved turn already claimed the next instruction.
+                    message = ""
+                    continue
                 pin = asdict(await self._llmcore.get_session_input_pin(result.session_id))
                 if pin != worker_output:
                     result.error = "history_changed: The terminal guarded worker reply changed"

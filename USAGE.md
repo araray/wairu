@@ -948,9 +948,22 @@ for the current generation and member ordinals.
 
 If the original request was admitted and its reply is missing, use
 `--retry-unknown` only to authorize another send at the original input. An
-earlier hold or charge remains in the ledger. The guarded profile currently
-supports file reviews, selected stops and retries. Steering, peer messages and
-worker wakes remain available in the buffered swarm profile.
+earlier hold or charge remains in the ledger.
+
+While a new guarded batch runs, enter `/swarm steer 2 Review the changed range.`
+in the parent AVUI session or send the instruction from another terminal.
+
+```sh
+wairu swarm steer BATCH_ID 'Review the changed range.' \
+  --member 2 --generation CURRENT_GENERATION --parent PARENT_SESSION
+```
+
+`wairu swarm status` shows queued, unconfirmed and delivered instructions.
+Wairu confirms an instruction when its model reply and charge are verified.
+A correction queued after dispatch waits for the next round, even when the
+current reply signals completion. Batches opened with the original guarded
+transport before steering was added retain their original policy. Peer
+messages and worker wakes remain available in the buffered swarm profile.
 
 ### File revision checks
 

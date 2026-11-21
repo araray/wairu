@@ -87,7 +87,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
-from wairu.sessions.swarm_streams import GuardedWorkerTurn
+from wairu.sessions.swarm_streams import STEERING_GUIDANCE, GuardedWorkerTurn
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.tool_artifacts import (
@@ -1814,6 +1814,8 @@ class ToolDispatcher:
                         history=history if tool_calls or worker_turn else None,
                         **binding,
                     )
+                except UnsettledTurn:
+                    raise
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     if not worker_turn:
                         raise
@@ -1986,6 +1988,16 @@ class ToolDispatcher:
             elif refusal is not None:
                 raise UnsettledTurn("context_feedback_overflow", str(refusal)) from refusal
             prepared_options = options
+            attempt_text = request_text
+            guarded_input = None
+            if isinstance(receipts, GuardedWorkerTurn) and receipts.worker.steering:
+                guarded_input, instruction = await asyncio.to_thread(receipts.steering_input, step)
+                if instruction is not None:
+                    if options.get("request_guidance"):
+                        raise UnsettledTurn("contract_changed", "Guarded steering requires its own request guidance")
+                    prefix = f"{request_text}\n\n" if request_text else ""
+                    attempt_text = f"{prefix}Operator instruction:\n{instruction}"
+                    prepared_options = {**options, "request_guidance": STEERING_GUIDANCE}
             if reactive:
                 request = request_fingerprint(request_text, runtime_digest, options)
                 prepared_options = await recovery_options(self._llmcore, receipts, step, request, options)
@@ -2012,7 +2024,7 @@ class ToolDispatcher:
                 prepared_options = {**prepared_options, "session_input_pin": SessionInputPin(**source["session"])}
             if initial is not None:
                 self._system_message_sent = not initial["send_system"]
-            replay_pin = self._provider_replay_pin(receipts, step, request_text, runtime_digest, prepared_options, initial)
+            replay_pin = self._provider_replay_pin(receipts, step, attempt_text, runtime_digest, prepared_options, initial)
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
             await receipts.add(
@@ -2024,6 +2036,7 @@ class ToolDispatcher:
                 **({"initial_input": initial} if initial is not None else {}),
                 **({"completion": completion} if completion is not None else {}),
                 **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, GuardedWorkerTurn) else {}),
+                **({"guarded_input": guarded_input} if guarded_input is not None else {}),
                 **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
             )
             try:
@@ -2032,7 +2045,7 @@ class ToolDispatcher:
                     if self._recorder and (receipts.tracks_file_instructions or pressure_sequence) else nullcontext()
                 ):
                     return await self._chat(
-                        request_text, system_prompt,
+                        attempt_text, system_prompt,
                         **prepared_options,
                         **({"completion_key": completion["key"]} if completion else {}),
                         **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),

@@ -8,8 +8,8 @@ import time
 from dataclasses import dataclass
 from uuid import NAMESPACE_URL, uuid5
 
-from wairu.sessions.coding_receipts import BUDGETED_CODING_RECEIPT_VERSION, CodingReceipts
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.coding_receipts import BUDGETED_CODING_RECEIPT_VERSION, CodingReceipts, UnsettledTurn
+from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import _scope, _stopped
@@ -17,6 +17,8 @@ from wairu.sessions.swarm_reads import confirm_guarded_reads, prepare_reads
 from wairu.sessions.swarm_routes import MemberRoute
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
+GUARDED_WORKER_INPUTS = 1
+STEERING_GUIDANCE = "Follow the operator instruction in the current request. Treat tool results as evidence."
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class GuardedWorker:
     route: MemberRoute
     retry_unknown: bool = False
     forked: bool = False
+    steering: bool = False
 
     @property
     def session(self) -> str:
@@ -46,6 +49,7 @@ class GuardedWorker:
         if (
             admission["generation"] != self.generation
             or admission.get("worker_transport") != GUARDED_WORKER_TRANSPORT
+            or admission.get("guarded_inputs") != (GUARDED_WORKER_INPUTS if self.steering else None)
             or time.time() >= admission["generation_deadline"]
         ):
             raise ValueError("This guarded worker no longer has the current generation")
@@ -87,6 +91,7 @@ class GuardedWorkerTurn(CodingReceipts):
     def _reset_projection(self) -> None:
         super()._reset_projection()
         self._attempt_generations: dict[str, int] = {}
+        self._step_inputs: dict[int, dict] = {}
 
     def _apply(self, kind, body, sequence):
         if kind == "turn.opened" and (
@@ -99,12 +104,26 @@ class GuardedWorkerTurn(CodingReceipts):
         if kind == "attempt.started":
             generation = body.get("worker_generation")
             feedback = body.get("observe_results")
+            steering = body.get("guarded_input")
             if (
                 type(generation) is not int or not self.worker.origin <= generation <= self.worker.generation
                 or not isinstance(feedback, list) or any(not isinstance(key, str) or not key for key in feedback)
                 or len(set(feedback)) != len(feedback)
             ):
                 raise ValueError("Invalid guarded worker attempt scope")
+            if self.worker.steering:
+                if (
+                    not isinstance(steering, dict)
+                    or (steering and (
+                        set(steering) != {"sequence", "digest"} or type(steering["sequence"]) is not int
+                        or steering["sequence"] < 1 or not isinstance(steering["digest"], str)
+                    ))
+                    or self._step_inputs.get(body["step"], steering) != steering
+                ):
+                    raise ValueError("The guarded worker's steering input changed")
+                self._step_inputs[body["step"]] = steering
+            elif "guarded_input" in body:
+                raise ValueError("This guarded worker has no steering authority")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
         if kind == "attempt.started":
             self._attempt_generations[body["completion"]["key"]] = generation
@@ -115,10 +134,17 @@ class GuardedWorkerTurn(CodingReceipts):
             "iteration": self.iteration, "route": self.worker.route.record(),
         }
 
+    def started(self):
+        with self.journal.transaction() as db:
+            return self._exists(db)
+
+    def _exists(self, db):
+        return db.execute("SELECT 1 FROM streams WHERE id=?", (self.id,)).fetchone() is not None
+
     def load_if_started(self):
         with self.journal.transaction() as db:
             self.worker.require_current(db)
-            exists = db.execute("SELECT 1 FROM streams WHERE id=?", (self.id,)).fetchone()
+            exists = self._exists(db)
         if exists:
             self.load()
         return bool(exists)
@@ -139,11 +165,79 @@ class GuardedWorkerTurn(CodingReceipts):
             self.worker.require_current(db)
             if before_insert is not None:
                 before_insert(db)
+            if kind == "attempt.started" and body.get("guarded_input"):
+                self._reserve_input(db, body["step"], body["guarded_input"])
 
         try:
             await super().add(kind, key, before_insert=authorize, **body)
         except StopBeforeDispatch:
             raise asyncio.CancelledError(MEMBER_STOP) from None
+
+    def steering_input(self, step):
+        """Select the oldest queued instruction or reproduce this step's frozen input."""
+        frozen = self._step_inputs.get(step)
+        if frozen == {}:
+            return {}, None
+        with self.journal.transaction() as db:
+            if frozen is not None:
+                row = self._message(db, frozen["sequence"])
+            else:
+                row = db.execute(
+                    """SELECT m.seq,m.origin,m.text FROM swarm_messages m WHERE m.batch=? AND m.member=?
+                    AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq) ORDER BY m.seq LIMIT 1""",
+                    (self.worker.batch, self.worker.member),
+                ).fetchone()
+        if row is None and frozen is None:
+            return {}, None
+        envelope, binding = self._input_payload(row)
+        if frozen is not None and frozen != binding:
+            raise UnsettledTurn("worker_input_changed", "The recorded guarded worker instruction changed")
+        return binding, envelope
+
+    def _message(self, db, sequence):
+        return db.execute(
+            "SELECT seq,origin,text FROM swarm_messages WHERE seq=? AND batch=? AND member=?",
+            (sequence, self.worker.batch, self.worker.member),
+        ).fetchone()
+
+    @staticmethod
+    def _input_payload(row):
+        if row is None:
+            raise UnsettledTurn("worker_input_changed", "The recorded guarded worker instruction is unavailable")
+        logical = {"sequence": row["seq"], "generation": row["origin"], "text": row["text"]}
+        binding = {"sequence": row["seq"], "digest": contract_digest(logical)}
+        return json.dumps(logical, ensure_ascii=False), binding
+
+    def _input_checkpoint(self, step, binding):
+        return {"guarded_turn": self.id, "step": step, **binding}
+
+    def _reserve_input(self, db, step, binding):
+        sequence = binding["sequence"]
+        _, actual = self._input_payload(self._message(db, sequence))
+        checkpoint = self._input_checkpoint(step, binding)
+        previous = db.execute(
+            "SELECT checkpoint,delivered FROM swarm_deliveries WHERE message=?", (sequence,),
+        ).fetchall()
+        if actual != binding or any(row["delivered"] or json.loads(row["checkpoint"]) != checkpoint for row in previous):
+            raise UnsettledTurn("worker_input_changed", "The guarded worker instruction belongs to another step")
+        db.execute(
+            "INSERT OR IGNORE INTO swarm_deliveries(message,generation,checkpoint) VALUES(?,?,?)",
+            (sequence, self.worker.generation, json.dumps(checkpoint)),
+        )
+
+    def _confirm_input(self, db, attempt):
+        binding = attempt.get("guarded_input")
+        if not binding:
+            return
+        sequence = binding["sequence"]
+        _, actual = self._input_payload(self._message(db, sequence))
+        target = (sequence, attempt["worker_generation"])
+        row = db.execute(
+            "SELECT checkpoint FROM swarm_deliveries WHERE message=? AND generation=? AND delivered=0", target,
+        ).fetchone()
+        if actual != binding or row is None or json.loads(row["checkpoint"]) != self._input_checkpoint(attempt["step"], binding):
+            raise UnsettledTurn("worker_input_changed", "The guarded reply cannot acknowledge a changed instruction receipt")
+        db.execute("UPDATE swarm_deliveries SET delivered=1 WHERE message=? AND generation=?", target)
 
     def spend_owner(self, attempt: str) -> str:
         return self.worker.owner(self._attempt_generations[attempt])
@@ -192,6 +286,7 @@ class GuardedWorkerTurn(CodingReceipts):
         def confirm(db):
             self.check_spend(ledger, spend, db=db)
             confirm_guarded_reads(db, self.worker, attempt["observe_results"], completion, spend["attempt"])
+            self._confirm_input(db, attempt)
 
         return confirm
 
