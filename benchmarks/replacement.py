@@ -219,11 +219,11 @@ def completion(body, answer):
     message = {"role": "assistant", "content": answer if isinstance(answer, str) else None}
     finish = "stop"
     if not isinstance(answer, str):
-        call_id, name, args = answer
+        calls = answer if isinstance(answer, list) else [answer]
         message["tool_calls"] = [{
             "id": call_id, "type": "function",
             "function": {"name": name, "arguments": json.dumps(args)},
-        }]
+        } for call_id, name, args in calls]
         finish = "tool_calls"
     usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
     envelope = {"id": "q01", "created": 1, "model": MODEL}
@@ -233,7 +233,8 @@ def completion(body, answer):
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         })
     if "tool_calls" in message:
-        message["tool_calls"][0]["index"] = 0
+        for index, call in enumerate(message["tool_calls"]):
+            call["index"] = index
     frames = [
         {"choices": [{"index": 0, "delta": message, "finish_reason": None}]},
         {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage},
@@ -248,23 +249,31 @@ def messages_response(answer):
     if isinstance(answer, str):
         content = {"type": "text", "text": ""}
         delta = {"type": "text_delta", "text": answer}
+        blocks = [(content, delta)]
         stop = "end_turn"
     else:
-        call_id, name, args = answer
-        content = {"type": "tool_use", "id": call_id, "name": name, "input": {}}
-        delta = {"type": "input_json_delta", "partial_json": json.dumps(args)}
+        calls = answer if isinstance(answer, list) else [answer]
+        blocks = [(
+            {"type": "tool_use", "id": call_id, "name": name, "input": {}},
+            {"type": "input_json_delta", "partial_json": json.dumps(args)},
+        ) for call_id, name, args in calls]
         stop = "tool_use"
     events = [
         ("message_start", {"message": {
             "id": "q01", "type": "message", "role": "assistant", "model": MODEL,
             "content": [], "usage": {"input_tokens": 20, "output_tokens": 0},
         }}),
-        ("content_block_start", {"index": 0, "content_block": content}),
-        ("content_block_delta", {"index": 0, "delta": delta}),
-        ("content_block_stop", {"index": 0}),
+    ]
+    for index, (content, delta) in enumerate(blocks):
+        events.extend([
+            ("content_block_start", {"index": index, "content_block": content}),
+            ("content_block_delta", {"index": index, "delta": delta}),
+            ("content_block_stop", {"index": index}),
+        ])
+    events.extend([
         ("message_delta", {"delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}),
         ("message_stop", {}),
-    ]
+    ])
     return "text/event-stream", "".join(
         f"event: {kind}\ndata: {json.dumps({'type': kind, **event})}\n\n" for kind, event in events
     )
@@ -307,7 +316,10 @@ def serve(script):
                     answer = script.answer(body)
                     if answer is None:
                         return
-                    response = completion(body, answer) if chat_completions else messages_response(answer)
+                # Let independent requests reach a fixture barrier before any response is sent.
+                if callable(answer):
+                    answer = answer()
+                response = completion(body, answer) if chat_completions else messages_response(answer)
             except (KeyError, TypeError, ValueError) as exc:
                 script.failures.append(str(exc))
                 self.send(400, "application/json", json.dumps({
