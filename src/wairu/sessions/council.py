@@ -14,13 +14,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from wairu.sessions.council_review import CouncilReview
+from wairu.sessions.council_review import LIVE_VERSION, CouncilReview
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
     MIXED_SCHEMA, bind_citations, granted_references, passage_type, scoped_material, source_origin,
 )
-from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.trace import TraceRecorder
 
@@ -277,7 +277,8 @@ async def _facilitate(
     }
     if not any(r["status"] in {"voted", "abstained"} for r in prior):
         return {**receipt, "status": "no_source_ballots", "challenges": []}
-    await publish(f"facilitator-start-{number}", "facilitator.started", receipt)
+    if not await publish(f"facilitator-start-{number}", "facilitator.started", receipt):
+        return None
     reply = await _ask(llm, facilitator, brief, system, seat_seconds, guard)
     receipt.update(reply)
     receipt["challenges"] = []
@@ -437,6 +438,12 @@ async def deliberate(
                 "brief_revision": decision["brief_revision"],
             }
     if previous:
+        if active := previous.active_boundary():
+            first_round, revision = active["round"], active["brief_revision"]
+        if trace and previous.events[-1]["kind"] == "owner.pause_resolved":
+            trace.council_event(
+                "owner.pause_resolved", number=first_round, revision=revision, journal_seq=writer.tail,
+            )
         tail = writer.tail
         await previous.authorize_retry(writer, intent, retry_unknown_at)
         if trace and writer.tail != tail:
@@ -447,7 +454,7 @@ async def deliberate(
                 journal_seq=writer.tail,
             )
         attempts = previous.attempt_numbers()
-        for event in previous.pending_events():
+        for event in previous.eligible_events():
             if event["kind"] in {"seat.returned", "seat.carried"}:
                 row = event["body"]["record"]
                 returned[row["seat"]] = row
@@ -455,11 +462,17 @@ async def deliberate(
                 prior_agenda = event["body"]
     if review_between_rounds:
         material["brief_revision"] = revision
-        if intent and intent["action"] == "redirect":
+        if previous and (redirect := previous.live_redirect):
+            material["redirect_reason"] = redirect["body"]["request"]["reason"]
+        elif intent and intent["action"] == "redirect":
             material["redirect_reason"] = intent["reason"]
     ordinals = {seat.name: pos for pos, seat in enumerate(seats, 1)}
+    live = review_between_rounds and (previous is None or previous.live)
+    pause_seq = None
+    publication = asyncio.Lock()
 
-    async def publish(command: str, kind: str, body: dict) -> None:
+    async def publish(command: str, kind: str, body: dict) -> bool:
+        nonlocal pause_seq
         if review_between_rounds and kind != "owner.decided":
             body = {**body, "brief_revision": revision}
             role = kind.partition(".")[0]
@@ -470,7 +483,35 @@ async def deliberate(
                 if attempt > 1:
                     command += f":attempt-{attempt}"
         if writer:
-            if kind == "council.opened" and source_packet and source_packet.get("search_hits"):
+            if live and kind not in {"council.opened", "council.closed"}:
+                async with publication:
+                    while True:
+                        if pause_seq is not None and kind in {
+                            "seat.started", "seat.carried", "facilitator.started", "round.sealed",
+                        }:
+                            return False
+                        stored = body
+                        if pause_seq is not None and kind in {"seat.returned", "facilitator.returned"}:
+                            stored = {**body, "late_at": pause_seq}
+                        tail = writer.tail
+                        try:
+                            await writer.record(command, kind, stored)
+                        except JournalConflict:
+                            snapshot = await asyncio.to_thread(CouncilReview.read, writer)
+                            if snapshot.events[-1]["seq"] <= tail or not snapshot.pause:
+                                raise
+                            writer.tail = snapshot.events[-1]["seq"]
+                            pause = snapshot.pause
+                            pause_seq = pause["seq"]
+                            if trace:
+                                trace.council_event(
+                                    "owner.paused", number=pause["body"]["round"], revision=revision,
+                                    journal_seq=pause_seq,
+                                )
+                        else:
+                            body = stored
+                            break
+            elif kind == "council.opened" and source_packet and source_packet.get("search_hits"):
                 await writer.record(
                     command, kind, body,
                     before_insert=partial(check_search_grants, workspace=writer.workspace,
@@ -493,7 +534,9 @@ async def deliberate(
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
                 journal_seq=writer.tail if writer else None,
+                late_at=body.get("late_at"),
             )
+        return True
 
     if previous:
         if intent and not any(e["kind"] == "owner.decided" for e in previous.pending_events()):
@@ -513,12 +556,13 @@ async def deliberate(
             "open",
             "council.opened",
             {
-                "version": review_version
+                "version": LIVE_VERSION
                 if review_between_rounds
                 else (2 if facilitator or preset or trace else 1),
                 **(
                     {
                         "owner_parent": writer.parent,
+                        "source_protocol": review_version,
                         "brief_encoding": "sorted-json-v1",
                         "seat_seconds": seat_seconds,
                         "voter_system": system,
@@ -562,15 +606,15 @@ async def deliberate(
             )
         return None
 
-    async def consult(seat: Seat, brief: str, number: int) -> dict:
+    async def consult(seat: Seat, brief: str, number: int) -> dict | None:
         if seat.name in returned:
             return returned[seat.name]
         if seat.name in carried:
             record = carried[seat.name]
-            await publish(
+            accepted = await publish(
                 f"carry:{number}:{seat.name}", "seat.carried", {"round": number, "record": record}
             )
-            return record
+            return record if accepted else None
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
@@ -580,7 +624,7 @@ async def deliberate(
             if trace or (
                 writer and (facilitator or preset or review_between_rounds or source_packet)
             ):
-                await publish(
+                accepted = await publish(
                     f"start:{number}:{seat.name}",
                     "seat.started",
                     {
@@ -591,6 +635,8 @@ async def deliberate(
                         **({"source_entries": source_ids} if source_packet else {}),
                     },
                 )
+                if not accepted:
+                    return None
             role = roles.get(seat.name)
             seat_system = system + "\n\n" + role["instructions"] if role else system
             reply = await _ask(llm, seat, brief, seat_system, seat_seconds, guard)
@@ -667,6 +713,8 @@ async def deliberate(
                 publish,
                 sort_brief_keys=sort_brief_keys,
             )
+            if agenda is None:
+                return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
             if sort_brief_keys:
                 agenda["brief_revision"] = revision
             elif prior_agenda is not None:
@@ -687,6 +735,8 @@ async def deliberate(
                 )
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
+        if pause_seq is not None:
+            return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
         records = [task.result() for task in tasks]
         decision = summarize_round(question, options, seats, records)
         decision["publication"] = "independent" if number == 1 else "previous-round"
@@ -726,11 +776,13 @@ async def deliberate(
             if budget_id:
                 seal["budget"] = await asyncio.to_thread(ledger.status, budget_id)
         if writer or trace:
-            await publish(
+            accepted = await publish(
                 f"seal-{number}",
                 "round.sealed",
                 seal,
             )
+            if not accepted:
+                return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
         if review_between_rounds:
             recorded = await asyncio.to_thread(CouncilReview.read, writer)
             memo = recorded.report(recorded.seals, awaiting=number < rounds)

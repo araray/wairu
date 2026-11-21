@@ -769,6 +769,38 @@ in the private local journal. From the same working directory, `wairu council li
 finds prior requests and `wairu council show COUNCIL_ID` reopens a memo or shows
 the partial seat receipts if the process stopped.
 
+### Pause a live council
+
+For an owner-reviewed council, run `wairu council list` in a second terminal
+to find the active ID. `wairu council show "$id"` reports the active round,
+brief revision and preceding seal. Use those values to pause. The first round
+has seal zero.
+
+```sh
+wairu council pause "$id" --round 1 --revision 1 --seal 0
+wairu council show "$id"
+wairu council resume "$id" --pause-seq "$pause"
+```
+
+Pause stops new starts and sealing. In-flight requests can finish. Their late
+outcomes and spend stay visible in the journal and trace. A continuation
+reuses the ballots settled before the fence. A slot that returned late gets
+a fresh attempt if it is needed again. If `show` lists an unconfirmed request,
+include its current `--retry-unknown-at` cursor to authorize a fresh attempt.
+Wait for the original coordinator to finish its in-flight work or exit
+before starting a continuation.
+
+To change the decision, use `wairu council review "$id" redirect --pause-seq
+"$pause" --question 'New question?' --reason 'What changed'`. To close at the
+pause, use `wairu council review "$id" end --pause-seq "$pause"`. The memo keeps
+earlier sealed rounds and reports the interrupted round. If you pause a
+continued round again, include its `active.resume_seq` as `--after`. Repeat the
+same pause arguments to reopen its receipt.
+
+For an interactive council, enter the corresponding `/council` commands in
+the originating session. In AVUI, `/council show` and `/council pause` work while
+the council is busy.
+
 ### Cite a registered Semantiscan index in a council
 
 Install the `index-evidence` extra with the Semantiscan build that provides

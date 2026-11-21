@@ -148,7 +148,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._open_evidence(command.split(maxsplit=1)[1]))
         elif command.split()[:2] in (["/council", "list"], ["/council", "show"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "presets"],
-                                     ["/council", "index-search-revoke"]):
+                                     ["/council", "index-search-revoke"], ["/council", "pause"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return

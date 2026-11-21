@@ -1266,8 +1266,13 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
     assert cli(["council", "show", memo["council_id"]]) == memo and len(calls) == 5
 
 
-@pytest.mark.parametrize(("interrupt", "reviewed"), [(False, False), (True, False), (True, True)])
-async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pinned_routes, interrupt, reviewed):
+@pytest.mark.parametrize(
+    ("interrupt", "reviewed", "live_pause"),
+    [(False, False, False), (True, False, False), (True, True, False), (False, True, True)],
+)
+async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(
+    pinned_routes, interrupt, reviewed, live_pause,
+):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.core import Size
@@ -1287,6 +1292,11 @@ async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pin
         if text.startswith("{") and "source_round" in json.loads(text):
             entered.set()
             await release.wait()
+            if live_pause and json.loads(text)["brief_revision"] == 1:
+                return {"role": "assistant", "content": json.dumps({"challenges": [{
+                    "source": "reader", "target": "reviewer", "field": "strongest_objection",
+                    "question": "Only the late facilitator sent this question",
+                }]})}
             return {"role": "assistant", "content": '{"challenges":[]}'}
         return default
 
@@ -1351,7 +1361,37 @@ async def test_parent_avui_can_inspect_a_running_moderator_and_keep_chatting(pin
         await submit(f"/council show {identifier}")
         await until(lambda: seen("facilitator · outcome unconfirmed"))
         assert seen("Round 1 sealed") and len(calls) == 3 and not host.turn.done()
-        if interrupt:
+        if live_pause:
+            bound = cli(["council", "show", identifier])["active"]
+            pause = (
+                f"pause {identifier} --round {bound['round']} --revision {bound['brief_revision']}"
+                f" --seal {bound['seal_seq']}"
+            )
+            foreign = await asyncio.to_thread(CliRunner().invoke, app, ["council", *pause.split()])
+            assert foreign.exit_code != 0 and "different parent session" in foreign.output
+            await submit("/council " + pause)
+            await until(lambda: seen("Round 2 paused at #"))
+            assert not host.turn.done() and len(calls) == 3
+            release.set()
+            await until(lambda: host.turn.done() and seen("late after pause"))
+            paused = cli(["council", "show", identifier])
+            assert paused["status"] == "paused" and paused["unconfirmed"] == []
+            assert len(calls) == 3
+            balance = cli(["budget", "show", budget, "--attempts"])
+            assert (balance["held"], balance["settled"]) == (0, 33)
+            await submit(f"/council review {identifier} redirect --pause-seq {paused['pause']['pause_seq']} "
+                         '--question "Check again?" --reason "New constraint"')
+            await until(lambda: host.turn.done() and seen("Round 2 · advisory"))
+            memo = cli(["council", "show", identifier])
+            assert memo["question"] == "Check again?" and memo["brief_revision"] == 2
+            assert memo["rounds"][0] == first["rounds"][0]
+            assert len(calls) == 6 and "Only the late facilitator" not in json.dumps(calls[3:])
+            balance = cli(["budget", "show", budget, "--attempts"])
+            assert (balance["held"], balance["settled"]) == (0, 66)
+            owners = {a["owner"] for a in balance["attempts"]}
+            assert f"council/{identifier}/revision/1/round/2/facilitator" in owners
+            assert f"council/{identifier}/revision/2/round/2/facilitator/attempt/2" in owners
+        elif interrupt:
             await submit("/cancel")
             await until(lambda: host.turn.cancelled())
             balance = cli(["budget", "show", budget, "--attempts"])
@@ -2790,7 +2830,7 @@ def test_admitted_ranked_evidence_survives_host_death_revocation_and_index_retir
         [opening] = cli([*base, "list"])
         council_id = opening["id"]
         [event] = default_journal().replay(str(fixture.workspace), "council", council_id)
-        assert event["body"]["version"] == 9
+        assert event["body"]["version"] == 10 and event["body"]["source_protocol"] == 9
         assert set(event["body"]["source_packet"]["search_hits"]) == {"reader"}
         assert not (fixture.workspace / "calls").exists()
 

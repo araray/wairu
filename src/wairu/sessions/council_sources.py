@@ -330,7 +330,8 @@ def packet_at(events, through):
         ):
             packet = event["body"]["applied_sources"]["packet"]
             break
-    version = events[0]["body"].get("version")
+    opening = events[0]["body"]
+    version = opening.get("source_protocol", opening.get("version"))
     expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA}.get(version)
     if version == 9 or expected or (packet and packet.get("schema") in {INDEX_SCHEMA, MIXED_SCHEMA}):
         body = {key: value for key, value in (packet or {}).items() if key != "sha256"}

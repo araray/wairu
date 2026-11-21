@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 
 from wairu.sessions.council_sources import packet_at
-from wairu.sessions.journal import JournalWriter, contract_digest
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
 def owner_decision(
@@ -49,6 +49,10 @@ def owner_decision(
             intent["against_index"] = against_index
     elif comparison is not None or against is not None or against_index is not None or allow_source or replace:
         raise ValueError("Source comparison options belong to a refresh")
+    return _operation(intent, operation)
+
+
+def _operation(intent: dict, operation: str | None) -> dict:
     if operation is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", operation):
         raise ValueError(
             "Choose an operation ID of at most 128 letters, digits, dots, dashes or underscores"
@@ -56,7 +60,58 @@ def owner_decision(
     return {**intent, "operation": operation if operation is not None else contract_digest(intent)}
 
 
-OWNER_VERSIONS = frozenset({3, 4, 5, 6, 7, 8, 9})
+LIVE_VERSION = 10
+OWNER_VERSIONS = frozenset(range(3, LIVE_VERSION + 1))
+
+
+def pause_council(writer, number, revision, seal, after=0, operation=None):
+    """Append the owner's pause independently of the coordinator lease."""
+    boundary = {"round": number, "brief_revision": revision, "seal_seq": seal, "resume_seq": after}
+    request = _operation(boundary, operation)
+    while True:
+        council = CouncilReview.read(writer)
+        council.require_owner(writer.parent)
+        if not council.live:
+            raise ValueError("Live pause requires a council opened with the live control protocol")
+        for event in council.events:
+            if event["kind"] == "owner.paused" and event["body"]["operation"] == request["operation"]:
+                if event["body"] != request:
+                    raise ValueError("Operation ID already used for a different pause")
+                return council.pause_receipt(event)
+        if council.active_boundary() != boundary:
+            raise ValueError("Stale council round, brief revision or seal")
+        if council.pause is not None:
+            raise ValueError("This council is already paused")
+        tail = council.events[-1]["seq"]
+        try:
+            seq = writer.journal.append(
+                stream=writer.id, workspace=writer.workspace, parent=writer.parent,
+                category=writer.category, expected_tail=tail, command=f"pause-{request['operation']}",
+                kind="owner.paused", body=request,
+            )
+        except JournalConflict:
+            if CouncilReview.read(writer).events[-1]["seq"] <= tail:
+                raise
+        else:
+            return council.pause_receipt({"seq": seq, "body": request})
+
+
+def pause_decision(action, pause_seq, operation=None, question=None, reason=None, retry=None):
+    if action not in {"continue", "redirect", "end"}:
+        raise ValueError("Choose redirect or end for review of a live pause")
+    if action == "redirect":
+        if not question or not question.strip() or not reason or not reason.strip():
+            raise ValueError("Redirect requires a new question and a reason")
+    elif question is not None or reason is not None:
+        raise ValueError("A new question and reason belong to a redirect")
+    request = {"action": action, "pause_seq": pause_seq}
+    if action == "redirect":
+        request.update(question=question.strip(), reason=reason.strip())
+    if retry is not None:
+        if action == "end":
+            raise ValueError("Closing a paused council does not retry a request")
+        request["retry_unknown_at"] = retry
+    return _operation(request, operation)
 
 
 @dataclass
@@ -71,11 +126,14 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
-        if self.opened["version"] in {7, 8, 9}:
+        version = self.opened.get("source_protocol") if self.live else self.opened["version"]
+        if self.live and version not in range(3, LIVE_VERSION):
+            raise ValueError("Recorded council is missing its source protocol")
+        if version in {7, 8, 9}:
             opening_packet = packet_at(self.events, self.events[0]["seq"])
-            if self.opened["version"] == 9 and not opening_packet.get("search_hits"):
+            if version == 9 and not opening_packet.get("search_hits"):
                 raise ValueError("Recorded ranked evidence packet has no search origins")
-        if self.opened["version"] == 6 or self.opened.get("voter_roles"):
+        if version == 6 or self.opened.get("voter_roles"):
             roles = self.opened.get("voter_roles")
             base = self.opened.get("voter_system")
             if (
@@ -105,6 +163,159 @@ class CouncilReview:
     def seals(self) -> list[dict]:
         return [e for e in self.events if e["kind"] == "round.sealed"]
 
+    @property
+    def live(self) -> bool:
+        return self.opened.get("version") == LIVE_VERSION
+
+    @property
+    def pause(self) -> dict | None:
+        if self.live and self.events[-1]["kind"] != "council.closed":
+            for event in reversed(self.pending_events()):
+                if event["kind"] == "owner.pause_resolved":
+                    break
+                if event["kind"] == "owner.paused":
+                    return event
+        return None
+
+    @property
+    def live_redirect(self) -> dict | None:
+        for event in reversed(self.pending_events()):
+            if event["kind"] == "owner.pause_resolved" and event["body"]["request"]["action"] == "redirect":
+                return event
+        return None
+
+    def active_boundary(self) -> dict | None:
+        if not self.live or self.events[-1]["kind"] in {"round.sealed", "council.closed"}:
+            return None
+        resume = next(
+            (e["seq"] for e in reversed(self.pending_events()) if e["kind"] == "owner.pause_resolved"),
+            0,
+        )
+        if redirect := self.live_redirect:
+            return {
+                **{key: redirect["body"][key] for key in ("round", "brief_revision", "seal_seq")},
+                "resume_seq": resume,
+            }
+        if self.seals:
+            seal = self.seals[-1]
+            decision = next(
+                (e["body"] for e in self.pending_events() if e["kind"] == "owner.decided"),
+                None,
+            )
+            if decision is None:
+                return None
+            return {
+                "round": seal["body"]["round"] + 1,
+                "brief_revision": decision["brief_revision"] + int(decision["action"] == "redirect"),
+                "seal_seq": seal["seq"],
+                "resume_seq": resume,
+            }
+        return {"round": 1, "brief_revision": 1, "seal_seq": 0, "resume_seq": resume}
+
+    def pause_receipt(self, event) -> dict:
+        return {"council_id": self.council_id, "pause_seq": event["seq"], **event["body"]}
+
+    def resolved_pause(self, request):
+        for event in self.events:
+            if event["kind"] == "owner.pause_resolved":
+                original = event["body"]["request"]
+            elif event["kind"] == "council.closed":
+                original = event["body"].get("ended_by_pause")
+            else:
+                continue
+            if original and original["operation"] == request["operation"]:
+                if original != request:
+                    raise ValueError("Operation ID already used for a different pause decision")
+                return event
+        return None
+
+    async def resolve_pause(self, writer, request):
+        """Consume an observed pause under the coordinator lease."""
+        self.require_owner(writer.parent)
+        if event := self.resolved_pause(request):
+            if event["kind"] == "council.closed":
+                return event["body"]
+            if seal := next((e for e in self.seals if e["seq"] > event["seq"]), None):
+                history = [e for e in self.seals if e["seq"] <= seal["seq"]]
+                if seal["body"]["round"] < self.opened["round_limit"]:
+                    return self.report(history, awaiting=True)
+                if self.events[-1]["kind"] == "council.closed":
+                    return self.inspect()
+            if self.pause:
+                return self.inspect()
+            return None
+        pause = self.pause
+        if not pause or pause["seq"] != request["pause_seq"]:
+            raise ValueError("Stale or unavailable council pause cursor")
+        action = request["action"]
+        pending = self.unconfirmed()
+        boundary = self.active_boundary()
+        if action == "end":
+            report = self.report(self.seals, awaiting=False) if self.seals else {
+                "council_id": self.council_id, "status": "ended", "rounds": [],
+                "seats": [], "question": self.opened["question"], "recommendation": None,
+            }
+            report.update(
+                ended_by_pause=request,
+                interrupted_round={
+                    **boundary, "unconfirmed": pending, "through_seq": writer.tail,
+                    **self.paused_slots(),
+                },
+            )
+            return report
+        retry = request.get("retry_unknown_at")
+        if pending and retry is None:
+            raise ValueError("A council request is unconfirmed. Use --retry-unknown-at with the current journal cursor.")
+        if retry is not None and (retry != writer.tail or not pending):
+            raise ValueError("Stale retry cursor or no unconfirmed requests")
+        if action == "redirect":
+            prior = self.live_redirect or next(
+                (event for event in self.pending_events() if event["kind"] == "owner.decided"),
+                None,
+            )
+            active_question = prior["body"].get("request", prior["body"]).get("question") if prior else None
+            if active_question is None:
+                active_question = self.seals[-1]["body"]["decision"]["question"] if self.seals else self.opened["question"]
+            if request["question"] == active_question:
+                raise ValueError("A redirect must change the question")
+            boundary["brief_revision"] += 1
+        body = {**boundary, "request": request, "requests": pending}
+        await writer.record(f"resolve-pause-{request['operation']}", "owner.pause_resolved", body)
+        self.events.append({"kind": "owner.pause_resolved", "body": body, "seq": writer.tail})
+        return None
+
+    def eligible_events(self) -> list[dict]:
+        redirect = self.live_redirect if self.live else None
+        floor = redirect["seq"] if redirect else 0
+        return [
+            e for e in self.pending_events()
+            if e["seq"] > floor and "late_at" not in e["body"]
+        ]
+
+    def paused_slots(self) -> dict:
+        eligible = {event["seq"] for event in self.eligible_events()}
+        slots = {"settled": [], "late": []}
+        for event in self.pending_events():
+            kind, body = event["kind"], event["body"]
+            if kind not in {"seat.returned", "seat.carried", "facilitator.returned"}:
+                continue
+            if "late_at" in body:
+                group = "late"
+            elif event["seq"] in eligible:
+                group = "settled"
+            else:
+                continue
+            record = body.get("record", body)
+            slots[group].append({
+                "role": kind.partition(".")[0],
+                "seat": record.get("seat"),
+                "status": record["status"],
+                "through_seq": event["seq"],
+                "brief_revision": body["brief_revision"],
+                **{key: body[key] for key in ("attempt", "late_at") if key in body},
+            })
+        return slots
+
     def report(self, seals: list[dict], *, awaiting: bool) -> dict:
         """Project a specific historical boundary. Later commands cannot change its votes."""
         last = seals[-1]
@@ -133,9 +344,11 @@ class CouncilReview:
             return last["body"]
         if last["kind"] == "round.sealed" and last["body"]["round"] < self.opened["round_limit"]:
             return self.report(self.seals, awaiting=True)
-        return {
+        pause = self.pause
+        active = self.active_boundary()
+        report = {
             "council_id": self.council_id,
-            "status": "incomplete",
+            "status": "paused" if pause else "incomplete",
             "through_seq": last["seq"],
             "owner_decision": next(
                 (
@@ -148,6 +361,12 @@ class CouncilReview:
             "unconfirmed": self.unconfirmed(),
             "events": self.events,
         }
+        if active is not None:
+            report["active"] = active
+        if pause:
+            report["pause"] = self.pause_receipt(pause)
+            report.update(self.paused_slots())
+        return report
 
     def command_event(self, operation: str) -> dict | None:
         for event in self.events:
@@ -212,7 +431,7 @@ class CouncilReview:
         return [e for e in self.events if e["seq"] > sealed]
 
     def ready_to_seal(self) -> bool:
-        events = self.pending_events()
+        events = self.eligible_events()
         returned = {e["body"]["record"]["seat"] for e in events if e["kind"] == "seat.returned"}
         for event in events:
             if event["kind"] == "owner.decided" and "applied_sources" in event["body"]:
@@ -241,17 +460,24 @@ class CouncilReview:
                 pending.pop(("seat", body["record"]["seat"]), None)
             elif kind == "facilitator.returned":
                 pending.pop(("facilitator", None), None)
-            elif kind == "owner.retry_authorized":
+            elif kind in {"owner.retry_authorized", "owner.pause_resolved"}:
                 for item in body["requests"]:
                     pending.pop((item["role"], item["seat"]), None)
         return list(pending.values())
 
     def attempt_numbers(self) -> dict[tuple[str, str | None], int]:
         numbers = {}
+        redirect = self.live_redirect
         for event in self.pending_events():
-            if event["kind"] == "owner.retry_authorized":
+            kind, body = event["kind"], event["body"]
+            if kind in {"owner.retry_authorized", "owner.pause_resolved"}:
                 for item in event["body"]["requests"]:
                     numbers[(item["role"], item["seat"])] = item["attempt"] + 1
+            elif self.live and kind in {"seat.started", "seat.returned", "facilitator.started", "facilitator.returned"}:
+                if "late_at" in body or (redirect and event["seq"] < redirect["seq"]):
+                    role = kind.partition(".")[0]
+                    key = (role, body.get("record", body).get("seat"))
+                    numbers[key] = max(numbers.get(key, 1), body["attempt"] + 1)
         return numbers
 
     async def authorize_retry(
@@ -286,5 +512,7 @@ class CouncilReview:
             if intent
             else 1,
         }
+        if active := self.active_boundary():
+            body.update(round=active["round"], brief_revision=active["brief_revision"])
         await writer.record(f"retry-{cursor}", "owner.retry_authorized", body)
         self.events.append({"kind": "owner.retry_authorized", "body": body, "seq": writer.tail})

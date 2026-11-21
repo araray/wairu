@@ -22,6 +22,8 @@ _COUNCIL_KINDS = frozenset(
     {
         "council.opened",
         "owner.decided",
+        "owner.paused",
+        "owner.pause_resolved",
         "owner.retry_authorized",
         "seat.carried",
         "seat.started",
@@ -48,6 +50,7 @@ _COUNCIL_STATUSES = frozenset(
         "no_source_ballots",
         "advisory",
         "unresolved",
+        "ended",
     }
 )
 _RECEIPT_KINDS = frozenset({"effect.reconciled", "turn.replayed", "turn.suspended"})
@@ -219,6 +222,7 @@ class TraceRecorder:
         prompt_tokens=None,
         completion_tokens=None,
         journal_seq=None,
+        late_at=None,
     ) -> None:
         """Queue only fixed vocabulary and numerical measurements from the host."""
         if self._schema != _COUNCIL_SCHEMA or kind not in _COUNCIL_KINDS:
@@ -231,6 +235,7 @@ class TraceRecorder:
                 ("attempt", attempt),
                 ("ordinal", ordinal),
                 ("journal_seq", journal_seq),
+                ("late_at", late_at),
             )
             if type(v) is int and v > 0
         }
@@ -357,6 +362,13 @@ def inspect_trace(path: Path) -> dict:
                         item["duration_ns"] = elapsed - item["started_ns"]
                 if "journal_seq" in row:
                     item["journal_seq"] = row["journal_seq"]
+                if "late_at" in row:
+                    if (
+                        event != "returned" or type(row["late_at"]) is not int
+                        or not 0 < row["late_at"] < row.get("journal_seq", 0)
+                    ):
+                        raise ValueError("Invalid council pause cursor")
+                    item["late_at"] = row["late_at"]
             gaps += number - seq - 1
             kinds[kind] += 1
             seq = number

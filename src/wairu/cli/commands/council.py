@@ -17,7 +17,9 @@ import typer
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
-from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview, owner_decision
+from wairu.sessions.council_review import (
+    OWNER_VERSIONS, CouncilReview, owner_decision, pause_council, pause_decision,
+)
 from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog, seat_roles, voter_roles
 from wairu.sessions.council_search import revoke_search, search_index
 from wairu.sessions.council_sources import (
@@ -28,7 +30,7 @@ from wairu.sessions.council_sources import (
     prepare_comparison,
     refresh_arguments,
 )
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, default_journal
 from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
@@ -343,7 +345,8 @@ def council_exit_code(report: dict) -> int:
         return 0
     return (
         0
-        if report["status"] in {"awaiting_owner", "running"}
+        if report["status"] in {"awaiting_owner", "running", "paused", "ended"}
+        or report.get("ended_by_pause")
         or any(r["status"] in {"voted", "abstained"} for r in report["seats"])
         else 1
     )
@@ -353,8 +356,8 @@ async def review_options(
     *,
     council_id: str,
     action: str,
-    seal: int,
-    revision: int,
+    seal: int | None,
+    revision: int | None,
     operation: str | None,
     question: str | None,
     reason: str | None,
@@ -365,9 +368,21 @@ async def review_options(
     against_index: str | None = None,
     allow_source: list[str] | None = None,
     replace: list[str] | None = None,
+    pause_seq: int | None = None,
     session=None,
     config=None,
 ) -> dict:
+    if pause_seq is not None:
+        if seal is not None or revision is not None:
+            raise ValueError("Choose the observed pause cursor or sealed boundary")
+        if action not in {"redirect", "end"}:
+            raise ValueError("Choose redirect or end to resolve a live pause")
+        if comparison or against or against_index or allow_source or replace:
+            raise ValueError("Source comparison options belong to an owner refresh")
+        control = pause_decision(action, pause_seq, operation, question, reason, retry_unknown_at)
+        return await _continue_council(council_id, None, None, trace_file, session, config, control)
+    if seal is None or revision is None:
+        raise ValueError("Review requires --seal and --revision")
     intent = owner_decision(
         action,
         seal,
@@ -393,22 +408,49 @@ async def resume_options(
     council_id: str,
     retry_unknown_at: int | None,
     trace_file: Path | None,
+    pause_seq: int | None = None,
     session=None,
     config=None,
 ) -> dict:
     """Recover the already admitted round, preserving every sealed owner boundary."""
-    return await _continue_council(council_id, None, retry_unknown_at, trace_file, session, config)
+    control = pause_decision("continue", pause_seq, retry=retry_unknown_at) if pause_seq is not None else None
+    return await _continue_council(
+        council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control
+    )
 
 
-async def _continue_council(council_id, intent, retry_unknown_at, trace_file, session, config):
+async def _close_council(writer, report, trace_file):
+    trace = TraceRecorder(trace_file, council_id=writer.id) if trace_file else None
+    code = 1
+    try:
+        await writer.record("memo", "council.closed", report)
+        code = council_exit_code(report)
+        if trace:
+            trace.council_event(
+                "council.closed",
+                revision=report.get("interrupted_round", report)["brief_revision"],
+                status=report["status"],
+                journal_seq=writer.tail,
+            )
+    finally:
+        if trace:
+            await asyncio.to_thread(trace.close, code)
+    return report
+
+
+async def _continue_council(council_id, intent, retry_unknown_at, trace_file, session, config, control=None):
     parent = review_owner(session)
     writer = JournalWriter(
         default_journal(), str(Path.cwd().resolve()), parent, "council", council_id
     )
     # Read and validate the stream before creating a lease for this identifier.
     initial = await asyncio.to_thread(CouncilReview.read, writer)
-    if intent is None:
-        initial.require_owner(parent)
+    initial.require_owner(parent)
+    if control is None and initial.pause and (intent is None or initial.command_event(intent["operation"])):
+        if intent is not None:
+            initial.admit(intent, parent)
+        return initial.inspect()
+    if control is None and intent is None:
         if initial.events[-1]["kind"] == "council.closed":
             return initial.inspect()
         if initial.seals:
@@ -419,14 +461,29 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 e["body"] for e in reversed(initial.events) if e["kind"] == "owner.decided"
             )
             intent = {k: v for k, v in accepted.items() if k != "applied_sources"}
-    if replay := initial.admit(intent, parent):
-        return replay
+    if control is None:
+        if replay := initial.admit(intent, parent):
+            return replay
     try:
         with writer.claim():
             saved = await asyncio.to_thread(CouncilReview.read, writer)
-            if replay := saved.admit(intent, parent):
-                return replay
             writer.tail = saved.events[-1]["seq"]
+            if control:
+                if replay := await saved.resolve_pause(writer, control):
+                    if replay.get("ended_by_pause") == control and saved.events[-1]["kind"] != "council.closed":
+                        return await _close_council(writer, replay, trace_file)
+                    return replay
+                accepted = next(
+                    (event["body"] for event in saved.pending_events() if event["kind"] == "owner.decided"),
+                    None,
+                )
+                if accepted:
+                    intent = {k: v for k, v in accepted.items() if k != "applied_sources"}
+            else:
+                if saved.pause and (intent is None or saved.command_event(intent["operation"])):
+                    return saved.inspect()
+                if replay := saved.admit(intent, parent):
+                    return replay
             opened, seals = saved.opened, saved.seals
             last = seals[-1]["body"] if seals else None
             ending = intent is not None and intent["action"] == "end"
@@ -434,29 +491,15 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 report = saved.report(seals, awaiting=False)
                 if ending:
                     report["ended_by_owner"] = intent
-                trace = TraceRecorder(trace_file, council_id=writer.id) if trace_file else None
-                code = 1
-                try:
-                    await writer.record("memo", "council.closed", report)
-                    code = council_exit_code(report)
-                    if trace:
-                        trace.council_event(
-                            "council.closed",
-                            revision=report["brief_revision"],
-                            status=report["status"],
-                            journal_seq=writer.tail,
-                        )
-                finally:
-                    if trace:
-                        await asyncio.to_thread(trace.close, code)
-                return report
+                return await _close_council(writer, report, trace_file)
             if saved.unconfirmed() and retry_unknown_at is None:
                 raise ValueError(
                     "A council request has an unconfirmed outcome. Inspect it and use --retry-unknown-at to authorize another attempt."
                 )
             source_packet = packet_at(saved.events, writer.tail)
             refresh = None
-            if intent and intent["action"] == "refresh":
+            redirect = saved.live_redirect
+            if intent and intent["action"] == "refresh" and not redirect:
                 accepted = saved.command_event(intent["operation"])
                 if accepted:
                     refresh = accepted["body"]["applied_sources"]
@@ -491,7 +534,8 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 seats,
                 writer,
                 trace_file,
-                question=intent.get("question", last["decision"]["question"])
+                question=redirect["body"]["request"]["question"] if redirect
+                else intent.get("question", last["decision"]["question"])
                 if intent
                 else opened["question"],
                 options=opened["options"],
@@ -509,6 +553,8 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 retry_unknown_at=retry_unknown_at,
             )
     except CoordinatorBusy:
+        if control:
+            raise
         snapshot = await asyncio.to_thread(CouncilReview.read, writer)
         if replay := snapshot.admit(intent, parent):
             return replay
@@ -521,6 +567,37 @@ async def _continue_council(council_id, intent, retry_unknown_at, trace_file, se
                 "operation": intent["operation"] if intent else None,
             }
         raise
+    except JournalConflict:
+        snapshot = await asyncio.to_thread(CouncilReview.read, writer)
+        if snapshot.pause:
+            return snapshot.inspect()
+        raise
+
+
+async def pause_options(*, council_id, number, revision, seal, after=0, operation=None, session=None):
+    writer = JournalWriter(
+        default_journal(), str(Path.cwd().resolve()), review_owner(session), "council", council_id,
+    )
+    return await asyncio.to_thread(pause_council, writer, number, revision, seal, after, operation)
+
+
+@app.command("pause")
+def pause(
+    ctx: typer.Context,
+    council_id: str,
+    number: int = typer.Option(..., "--round", min=1),
+    revision: int = typer.Option(..., "--revision", min=1),
+    seal: int = typer.Option(..., "--seal", min=0, help="Preceding sealed cursor. Use 0 in round one."),
+    after: int = typer.Option(0, "--after", min=0,
+                              help="Continuation cursor from council show. Defaults to 0 before continuation."),
+    operation: str | None = typer.Option(None, "--operation"),
+) -> None:
+    """Pause the observed live round without interrupting requests that already started."""
+    try:
+        receipt = asyncio.run(pause_options(**ctx.params))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, indent=2))
 
 
 @app.command("resume")
@@ -534,6 +611,8 @@ def resume(
         help="Authorize fresh attempts for unconfirmed requests at this observed journal cursor.",
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
+    pause_seq: int | None = typer.Option(None, "--pause-seq", min=1,
+                                        help="Continue the brief interrupted by this pause."),
 ) -> None:
     """Finish an interrupted owner-reviewed round or display its existing decision boundary."""
     try:
@@ -551,8 +630,10 @@ def review(
     ctx: typer.Context,
     council_id: str,
     action: str,
-    seal: int = typer.Option(..., "--seal", min=1),
-    revision: int = typer.Option(..., "--revision", min=1),
+    seal: int | None = typer.Option(None, "--seal", min=1),
+    revision: int | None = typer.Option(None, "--revision", min=1),
+    pause_seq: int | None = typer.Option(None, "--pause-seq", min=1,
+                                        help="Redirect or end the brief interrupted by this pause."),
     operation: str | None = typer.Option(None, "--operation"),
     retry_unknown_at: int | None = typer.Option(
         None,
@@ -812,7 +893,7 @@ def run(
 
 def format_memo(report: dict) -> str:
     """Render the council's evidence and explicit stances in the parent terminal."""
-    if report["status"] in {"incomplete", "running"}:
+    if report["status"] in {"incomplete", "running", "paused"}:
         lines = [f"Council {report['council_id']} · {report['status']}"]
         pending = {}
         for event in report["events"]:
@@ -829,7 +910,8 @@ def format_memo(report: dict) -> str:
                 seat = body["record"]
                 pending.pop(("seat", body["round"], seat["seat"]), None)
                 ballot = seat.get("ballot") or {}
-                lines.append(f"Round {body['round']} · {seat['seat']} · {seat['status']}")
+                status = f"{seat['status']} · late after pause #{body['late_at']}" if "late_at" in body else seat["status"]
+                lines.append(f"Round {body['round']} · {seat['seat']} · {status}")
                 if ballot:
                     lines.append(f"  {ballot['choice'] or 'abstained'} · {ballot['rationale']}")
                     lines.append(f"  Objection · {ballot['strongest_objection']}")
@@ -843,13 +925,34 @@ def format_memo(report: dict) -> str:
                 pending[("facilitator", body["for_round"], "")] = "facilitator"
             elif kind == "facilitator.returned":
                 pending.pop(("facilitator", body["for_round"], ""), None)
-                lines.append(f"Round {body['for_round']} · facilitator · {body['status']}")
+                status = f"{body['status']} · late after pause #{body['late_at']}" if "late_at" in body else body["status"]
+                lines.append(f"Round {body['for_round']} · facilitator · {status}")
+            elif kind == "owner.pause_resolved":
+                request = body["request"]
+                for item in body["requests"]:
+                    pending.pop((item["role"], body["round"], item["seat"] or ""), None)
+                if request["action"] == "redirect":
+                    lines.extend((f"Revised question · {request['question']}", f"Reason · {request['reason']}"))
         for (_, number, _), label in pending.items():
             lines.append(f"Round {number} · {label} · outcome unconfirmed")
         if report.get("through_seq"):
             lines.append(f"Journal cursor · {report['through_seq']}")
         if decision := report.get("owner_decision"):
             lines.append(f"Owner operation · {decision['operation']}")
+        if paused := report.get("pause"):
+            lines.append(f"Round {paused['round']} paused at #{paused['pause_seq']}")
+            resume = f"/council resume {report['council_id']} --pause-seq {paused['pause_seq']}"
+            if report["unconfirmed"]:
+                resume += f" --retry-unknown-at {report['through_seq']}"
+            lines.append(resume)
+        elif active := report.get("active"):
+            pause = (
+                f"/council pause {report['council_id']} --round {active['round']} "
+                f"--revision {active['brief_revision']} --seal {active['seal_seq']}"
+            )
+            if active["resume_seq"]:
+                pause += f" --after {active['resume_seq']}"
+            lines.append(pause)
         if report["status"] == "incomplete" and "through_seq" in report:
             command = ["/council", "resume", report["council_id"]]
             if report.get("unconfirmed"):
@@ -942,8 +1045,13 @@ def format_memo(report: dict) -> str:
         lines.append(
             f"/council review {report['council_id']} pass --seal {boundary['seal_seq']} --revision {boundary['brief_revision']}"
         )
-    if report.get("ended_by_owner"):
+    if report.get("ended_by_owner") or report.get("ended_by_pause"):
         lines.append("Ended by owner")
+    if interrupted := report.get("interrupted_round"):
+        lines.append(
+            f"Round {interrupted['round']} interrupted · {len(interrupted['settled'])} settled · "
+            f"{len(interrupted['late'])} late · {len(interrupted['unconfirmed'])} unconfirmed"
+        )
     return "\n".join(lines)
 
 
@@ -953,7 +1061,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
+        raise ValueError("Use /council run, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -983,6 +1091,7 @@ async def council_command(session: REPLSession, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
+            "Use /council show ID to get the active round and its pause command. "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0] == "index-register":
@@ -1061,6 +1170,9 @@ async def council_command(session: REPLSession, args: str) -> str:
             return "\n".join(lines)
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
+        if verb == "pause":
+            receipt = await pause_options(session=session, **context.params)
+            return f"Round {receipt['round']} paused at #{receipt['pause_seq']} · {receipt['council_id']}"
         if verb == "resume":
             return format_memo(await resume_options(session=session, **context.params))
         if verb == "review":

@@ -313,7 +313,8 @@ def test_killed_voter_replays_its_own_frozen_role_without_the_grimoire_pack(work
             assert time.monotonic() < deadline
     state = invoke(show)
     opened = state["events"][0]["body"]
-    assert opened["version"] == 6 and [r["seat"] for r in state["unconfirmed"]] == ["lead"]
+    assert opened["version"] == 10 and opened["source_protocol"] == 6
+    assert [r["seat"] for r in state["unconfirmed"]] == ["lead"]
 
     def missing_pack(*args):
         raise AssertionError("Recovery must use admitted instructions")

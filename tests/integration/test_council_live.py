@@ -1,0 +1,196 @@
+"""Live council control exercised from the journal through a second terminal."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from tests.integration.test_council_owner import (
+    install_provider,
+    invoke,
+    open_args,
+    sent,
+    stopped_command,
+)
+from tests.integration.test_council_owner import (
+    workspace as owner_workspace,
+)
+from wairu.cli.commands import council, print_cmd
+from wairu.sessions.trace import inspect_trace
+
+workspace = owner_workspace
+
+
+async def second_terminal(*args):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "from wairu.cli.main import main; main()", "council", *args,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    output, error = await asyncio.wait_for(process.communicate(), 20)
+    assert process.returncode == 0, error.decode()
+    return json.loads(output)
+
+
+async def consult(seats, trace_file=None):
+    return await council.consult_options(
+        question="Ship?", question_file=None, seat=seats, option=["A", "B"],
+        seat_seconds=20, rounds=2, record=True, facilitator=None, budget=None, swarm=None,
+        member=[], review_between_rounds=True, trace_file=trace_file,
+    )
+
+
+async def test_live_pause_gates_queued_seats_and_survives_two_continuations(workspace, monkeypatch):
+    create, _ = install_provider(workspace)
+    first_wave = asyncio.Event()
+    second_wave = asyncio.Event()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    calls = []
+
+    async def make_client(*args):
+        client = await create(*args)
+        generate = client.chat_with_usage
+
+        async def controlled(message, *, target, **kwargs):
+            role = target.split("#")[0].partition(":")[2]
+            calls.append(role)
+            if calls.count(role) == 1 and role in {"two", "three", "four"}:
+                if role == "four":
+                    first_wave.set()
+                await release_first.wait()
+            elif role == "two" and calls.count(role) == 2:
+                second_wave.set()
+                await release_second.wait()
+            return await generate(message, target=target, **kwargs)
+
+        client.chat_with_usage = controlled
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", make_client)
+    seats = [f"{name}=alpha/{name}" for name in ["one", "two", "three", "four", "five"]]
+    async with asyncio.TaskGroup() as group:
+        initial = group.create_task(consult(seats, workspace / "live.jsonl"))
+        await asyncio.wait_for(first_wave.wait(), 10)
+        [stream] = council.recorded_councils()
+        identifier = stream["id"]
+        command = ("pause", identifier, "--round", "1", "--revision", "1", "--seal", "0")
+        pause = await second_terminal(*command)
+        assert pause["round"] == 1 and pause["resume_seq"] == 0
+        assert pause == await asyncio.to_thread(invoke, ["council", *command])
+        assert council.recorded_memo(identifier)["status"] == "paused"
+        release_first.set()
+        first = await initial
+        assert first["status"] == "paused" and not first["unconfirmed"]
+        assert set(calls) == {"one", "two", "three", "four"}
+        late = [e["body"] for e in first["events"] if "late_at" in e["body"]]
+        assert {r["record"]["seat"] for r in late} == {"two", "three", "four"}
+        assert {r["late_at"] for r in late} == {pause["pause_seq"]}
+        assert not any(e["kind"] == "round.sealed" for e in first["events"])
+        assert "late after pause" in council.format_memo(first)
+        trace = inspect_trace(workspace / "live.jsonl")
+        assert trace["counts"]["owner.paused"] == 1
+        assert [p["late_at"] for p in trace["participants"] if "late_at" in p] == [pause["pause_seq"]] * 3
+        assert await council.resume_options(council_id=identifier, retry_unknown_at=None, trace_file=None) == first
+
+        resume = group.create_task(council.resume_options(
+            council_id=identifier, pause_seq=pause["pause_seq"], retry_unknown_at=None, trace_file=None,
+        ))
+        await asyncio.wait_for(second_wave.wait(), 10)
+        continued = council.recorded_memo(identifier)["active"]["resume_seq"]
+        # A retry of the old pause addresses the old epoch while the brief is still unchanged.
+        assert await asyncio.to_thread(invoke, ["council", *command]) == pause
+        again = await asyncio.to_thread(invoke, ["council", *command, "--after", str(continued)])
+        assert again["pause_seq"] != pause["pause_seq"]
+        release_second.set()
+        assert (await resume)["pause"] == again
+
+    result = await council.resume_options(
+        council_id=identifier, pause_seq=again["pause_seq"], retry_unknown_at=None, trace_file=None,
+    )
+    assert result["status"] == "awaiting_owner"
+    by_seat = {r["seat"]: r["attempt"] for r in result["seats"]}
+    assert by_seat["one"] == 1 and by_seat["two"] == 3
+    assert calls.count("one") == 1
+    assert calls.count("two") == 3
+    assert [r["seat"] for r in result["seats"]] == ["one", "two", "three", "four", "five"]
+
+
+def test_live_pause_survives_process_death_and_closes_without_voting(workspace, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    with stopped_command(workspace, open_args(), "first-one"):
+        identifier = council.recorded_councils()[0]["id"]
+        pause_command = [
+            "council", "pause", identifier, "--round", "1", "--revision", "1", "--seal", "0",
+            "--operation", "hold",
+        ]
+        pause = invoke(pause_command)
+        before = len(sent(workspace))
+    show = ["council", "show", identifier]
+    paused = invoke(show)
+    assert paused["pause"] == pause
+    assert any(row["seat"] == "lead" for row in paused["unconfirmed"])
+    resume = ["council", "resume", identifier, "--pause-seq", str(pause["pause_seq"])]
+    monkeypatch.setattr(print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0])
+    invoke(resume, error="unconfirmed")
+    invoke([*resume, "--retry-unknown-at", "1"], error="Stale retry")
+    end = ["council", "review", identifier, "end", "--pause-seq", str(pause["pause_seq"])]
+    closed = invoke(end)
+    assert closed == invoke(end) == invoke(show)
+    assert len(sent(workspace)) == before and closed["status"] == "ended"
+    assert closed["rounds"] == [] and closed["recommendation"] is None
+    assert closed["interrupted_round"]["unconfirmed"] == paused["unconfirmed"]
+    assert invoke(pause_command) == pause
+    invoke([*pause_command[:-1], "new-end"], error="Stale council round")
+    events = list(default_journal().replay(str(Path.cwd()), "council", identifier))
+    assert events[-1]["kind"] == "council.closed"
+
+
+def test_seal_wins_against_a_stale_pause_and_first_round_redirect_can_recover(workspace):
+    with stopped_command(workspace, open_args(), "council.opened"):
+        [opened] = council.recorded_councils()
+        identifier = opened["id"]
+        command = [
+            "council", "pause", identifier, "--round", "1", "--revision", "1", "--seal", "0",
+        ]
+        pause = invoke(command)
+        assert not (workspace / "calls").exists()
+    redirect = [
+        "council", "review", identifier, "redirect", "--pause-seq", str(pause["pause_seq"]),
+        "--question", "Defer?", "--reason", "New check",
+    ]
+    with stopped_command(workspace, redirect, "owner.pause_resolved"):
+        assert not (workspace / "calls").exists()
+    with stopped_command(workspace, ["council", "resume", identifier], "round.sealed"):
+        # A new operation against the unsealed incarnation is stale. The old receipt replays.
+        invoke([*command, "--operation", "after-seal"], error="Stale council round")
+        assert invoke(command) == pause
+    final = invoke(["council", "resume", identifier])
+    assert final == invoke(redirect)
+    assert final["question"] == "Defer?" and final["brief_revision"] == 2
+    receipts = [json.loads(row) for row in (workspace / "calls").read_text().splitlines()]
+    assert len(receipts) == 2 and all(row[1] == "Defer?" for row in receipts)
+
+
+def test_pause_accepts_the_observed_unknown_retry_as_part_of_continuation(workspace):
+    with stopped_command(workspace, open_args(), "first-one"):
+        [opened] = council.recorded_councils()
+        identifier = opened["id"]
+        pause = invoke([
+            "council", "pause", identifier, "--round", "1", "--revision", "1", "--seal", "0",
+        ])
+    status = invoke(["council", "show", identifier])
+    resume = [
+        "council", "resume", identifier, "--pause-seq", str(pause["pause_seq"]),
+        "--retry-unknown-at", str(status["through_seq"]),
+    ]
+    # The decision and exact retry consent must both survive a crash before dispatch.
+    with stopped_command(workspace, resume, "owner.pause_resolved"):
+        saved = invoke(["council", "show", identifier])
+        event = saved["events"][-1]
+        assert event["body"]["requests"] == status["unconfirmed"]
+        assert saved["unconfirmed"] == []
+    sealed = invoke(["council", "resume", identifier])
+    assert sealed == invoke(resume)
+    assert sent(workspace).count("one") == 2
+    assert sealed["seats"][0]["attempt"] == 2
