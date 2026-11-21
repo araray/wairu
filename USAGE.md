@@ -522,6 +522,20 @@ Once the batch seals, the same AVUI delivers the full report, including the
 settled findings, to the original parent turn. Its restored swarm grant expires
 when the turn exits. Run `/swarm on` before starting a new batch.
 
+Recorded buffered swarms with `worker_checkpoint` in their status can retain
+an interrupted worker's native file results. Wairu verifies the file revision
+before resending saved feedback. If the roster reports `worker_source_changed`
+or `worker_read_unverifiable`, inspect the current generation and restart the
+affected member in the reopened AVUI to collect fresh evidence.
+
+```text
+/swarm recover BATCH_ID --generation 2 --member 3 --restart --retry-unknown
+```
+
+The restart keeps the member's public identity and opens a new child session.
+Previous results and attempts stay in the roster history. Use `--retry-unknown`
+when authorizing another attempt for unresolved provider work.
+
 To retry the original assignment in its parent session and working directory, enter `/swarm on`
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
 and failed members under the original reader, route and budget settings.
