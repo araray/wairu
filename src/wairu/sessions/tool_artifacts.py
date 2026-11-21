@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
+import re
+import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
+
 STREAM_LIMIT = 64 * 1024 * 1024
 TURN_LIMIT = 128 * 1024 * 1024
+WORKSPACE_LIMIT = 512 * 1024 * 1024
 RANGE_LIMIT = 16 * 1024
 MODEL_RANGE_LIMIT = 4 * 1024
 MODEL_SPILL_MINIMUM = 4 * 1024
 RETENTION_SECONDS = 24 * 60 * 60
 _PREVIEW_BYTES = 256
+_TURN_DIRECTORY = re.compile(r"[a-f0-9]{32}")
 
 
 def _sync_directory(path: Path) -> None:
@@ -48,6 +55,120 @@ def artifact_directory(journal_path: Path, turn_id: str) -> Path:
     return journal_path.parent / "tool-output" / UUID(turn_id).hex
 
 
+def _output_files(directory: Path) -> list[tuple[Path, os.stat_result]]:
+    _private_directory(directory)
+    files = []
+    for path in directory.iterdir():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # A live publisher can have just renamed its staging file.
+            continue
+        if not stat.S_ISREG(info.st_mode) or path.suffix not in {".bin", ".part"}:
+            raise OSError("Unexpected tool output directory entry")
+        files.append((path, info))
+    return files
+
+
+def _reclaimable(path: Path, info: os.stat_result, now: float) -> bool:
+    return path.suffix == ".part" or now >= int(info.st_mtime) + RETENTION_SECONDS
+
+
+class WorkspaceOutputQuota:
+    """Reserve capture space under the journal writer lock and reclaim idle turns."""
+
+    def __init__(self, journal: SessionJournal, workspace: str) -> None:
+        self.journal = journal
+        self.workspace = workspace
+        self.root = journal.path.parent / "tool-output"
+
+    @staticmethod
+    def _prepare(db: sqlite3.Connection) -> None:
+        db.execute("""CREATE TABLE IF NOT EXISTS tool_output_allocations (
+            turn TEXT PRIMARY KEY REFERENCES streams(id), base_bytes INTEGER NOT NULL, reserved_bytes INTEGER NOT NULL
+        )""")
+
+    def reserve(self, directory: Path) -> int:
+        _private_directory(self.root, create=True)
+        _private_directory(directory, create=True)
+        with self.journal.transaction(write=True) as db:
+            used, current, _, _ = self._inventory(db, owner=directory)
+            granted = max(0, min(TURN_LIMIT - current, WORKSPACE_LIMIT - used))
+            if granted:
+                db.execute("INSERT INTO tool_output_allocations VALUES (?, ?, ?)", (directory.name, current, granted))
+        return granted
+
+    def release(self, directory: Path) -> None:
+        with self.journal.transaction(write=True) as db:
+            db.execute("DELETE FROM tool_output_allocations WHERE turn=?", (directory.name,))
+
+    def reclaim(self) -> dict[str, int]:
+        used = removed_files = removed_bytes = 0
+        if self.root.exists():
+            _private_directory(self.root)
+            with self.journal.transaction(write=True) as db:
+                used, _, removed_files, removed_bytes = self._inventory(db)
+        return {
+            "workspace_limit_bytes": WORKSPACE_LIMIT, "used_or_reserved_bytes": used,
+            "removed_files": removed_files, "removed_bytes": removed_bytes,
+        }
+
+    def _inventory(self, db: sqlite3.Connection, *, owner: Path | None = None) -> tuple[int, int, int, int]:
+        self._prepare(db)
+        now = time.time()
+        used = current = removed_files = removed_bytes = 0
+        for directory in self.root.iterdir():
+            if not _TURN_DIRECTORY.fullmatch(directory.name):
+                continue
+            scoped = db.execute(
+                "SELECT a.base_bytes, a.reserved_bytes FROM streams AS s "
+                "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id "
+                "WHERE s.id=? AND s.workspace=? AND s.category='coding'",
+                (directory.name, self.workspace),
+            ).fetchone()
+            if scoped is None:
+                continue
+            reservation = scoped["reserved_bytes"]
+            files = _output_files(directory)
+            total = sum(info.st_size for _, info in files)
+            if directory == owner:
+                total, removed, reclaimed = self._reclaim_turn(db, directory, now, keep_directory=True)
+                current = total
+            elif reservation or any(_reclaimable(path, info, now) for path, info in files) or not files:
+                lease = JournalWriter(self.journal, self.workspace, "", "coding", directory.name)
+                try:
+                    with lease.claim():
+                        total, removed, reclaimed = self._reclaim_turn(db, directory, now)
+                except CoordinatorBusy:
+                    removed = reclaimed = 0
+                    if reservation:
+                        total = scoped["base_bytes"] + reservation
+            else:
+                removed = reclaimed = 0
+            used += total
+            removed_files += removed
+            removed_bytes += reclaimed
+        return used, current, removed_files, removed_bytes
+
+    @staticmethod
+    def _reclaim_turn(
+        db: sqlite3.Connection, directory: Path, now: float, *, keep_directory: bool = False,
+    ) -> tuple[int, int, int]:
+        removed = reclaimed = remaining = remaining_bytes = 0
+        for path, info in _output_files(directory):
+            if _reclaimable(path, info, now):
+                path.unlink()
+                removed += 1
+                reclaimed += info.st_size
+            else:
+                remaining += 1
+                remaining_bytes += info.st_size
+        if not keep_directory and not remaining:
+            directory.rmdir()
+        db.execute("DELETE FROM tool_output_allocations WHERE turn=?", (directory.name,))
+        return remaining_bytes, removed, reclaimed
+
+
 class _SpillStream:
     def __init__(self) -> None:
         self.observed = 0
@@ -71,7 +192,8 @@ class _SpillStream:
                 raise OSError("Short tool output write")
         except OSError:
             self.failure = "storage_error"
-            return 0
+            # A failed write may still have consumed part of the reservation.
+            return len(kept)
         self.digest.update(kept)
         self.retained += len(kept)
         return len(kept)
@@ -112,6 +234,7 @@ class _SpillStream:
         if self.file is not None:
             with suppress(OSError):
                 self.file.close()
+            self.file = None
         if self.stage is not None:
             with suppress(OSError):
                 self.stage.unlink()
@@ -120,35 +243,39 @@ class _SpillStream:
 class ShellOutputSpill:
     """One command's two sinks. The recorded turn lease serializes publishers."""
 
-    def __init__(self, directory: Path, *, minimum: int | None = None) -> None:
+    def __init__(
+        self, directory: Path, *, minimum: int | None = None, quota: WorkspaceOutputQuota | None = None,
+    ) -> None:
         self.directory = directory
         self.minimum = minimum
+        self.quota = quota
+        self.reserved = False
         self.streams = {1: _SpillStream(), 2: _SpillStream()}
         self.remaining = 0
 
     def __enter__(self) -> ShellOutputSpill:
         try:
-            _private_directory(self.directory.parent, create=True)
-            _private_directory(self.directory, create=True)
-            used = 0
-            now = time.time()
-            for path in self.directory.iterdir():
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode):
-                    raise OSError("Unexpected tool output directory entry")
-                # No publisher for an earlier command can still be active under this lease.
-                if path.suffix == ".part" or now >= int(info.st_mtime) + RETENTION_SECONDS:
-                    path.unlink()
-                else:
-                    used += info.st_size
-            self.remaining = max(0, TURN_LIMIT - used)
+            if self.quota:
+                self.remaining = self.quota.reserve(self.directory)
+                self.reserved = bool(self.remaining)
+            else:
+                _private_directory(self.directory.parent, create=True)
+                _private_directory(self.directory, create=True)
+                used = 0
+                now = time.time()
+                for path, info in _output_files(self.directory):
+                    if _reclaimable(path, info, now):
+                        path.unlink()
+                    else:
+                        used += info.st_size
+                self.remaining = max(0, TURN_LIMIT - used)
             if self.remaining:
                 for stream in self.streams.values():
                     stream.file = tempfile.NamedTemporaryFile(
                         mode="wb", dir=self.directory, suffix=".part", delete=False,
                     )
                     stream.stage = Path(stream.file.name)
-        except OSError:
+        except (OSError, sqlite3.Error):
             for stream in self.streams.values():
                 stream.failure = "storage_error"
                 stream.close()
@@ -169,6 +296,20 @@ class ShellOutputSpill:
     def __exit__(self, *_exc) -> None:
         for stream in self.streams.values():
             stream.close()
+        if self.quota and self.reserved:
+            # If the database is temporarily unavailable the next scan can reclaim the allocation.
+            with suppress(OSError, sqlite3.Error):
+                self.quota.release(self.directory)
+
+    @asynccontextmanager
+    async def open(self):
+        """Keep disk inventory and cleanup off the subprocess event loop."""
+        startup = asyncio.create_task(asyncio.to_thread(self.__enter__))
+        try:
+            yield await asyncio.shield(startup)
+        finally:
+            await startup
+            await asyncio.to_thread(self.__exit__)
 
 
 def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> bytes:

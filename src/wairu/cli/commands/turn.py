@@ -10,7 +10,7 @@ import typer
 
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import UninitializedJournal, default_journal
-from wairu.sessions.tool_artifacts import RANGE_LIMIT
+from wairu.sessions.tool_artifacts import RANGE_LIMIT, WorkspaceOutputQuota
 
 app = typer.Typer(help="Inspect, approve and archive recorded coding turns.")
 
@@ -57,6 +57,16 @@ def tool_output(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps({**record, "start": offset, "end": offset + len(data), "base64": b64encode(data).decode()}))
+
+
+@app.command("clean-output")
+def clean_output() -> None:
+    """Reclaim expired output and abandoned staging bytes in this workspace."""
+    try:
+        result = WorkspaceOutputQuota(default_journal(), str(Path.cwd().resolve())).reclaim()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result))
 
 
 @app.command("decide")

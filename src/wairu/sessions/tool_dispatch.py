@@ -84,7 +84,12 @@ from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
-from wairu.sessions.tool_artifacts import MODEL_SPILL_MINIMUM, ShellOutputSpill, read_artifact
+from wairu.sessions.tool_artifacts import (
+    MODEL_SPILL_MINIMUM,
+    ShellOutputSpill,
+    WorkspaceOutputQuota,
+    read_artifact,
+)
 from wairu.sessions.usage import UsageTally
 
 try:
@@ -2100,7 +2105,8 @@ class ToolDispatcher:
         if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
         minimum = MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None
-        with ShellOutputSpill(receipts.output_directory, minimum=minimum) as spill:
+        quota = WorkspaceOutputQuota(receipts.journal, receipts.workspace)
+        async with ShellOutputSpill(receipts.output_directory, minimum=minimum, quota=quota).open() as spill:
             token = shell_output_sink.set(spill)
             try:
                 result = await execute_tool(tool, arguments, retry_policy=retry_policy)

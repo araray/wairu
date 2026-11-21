@@ -1,0 +1,103 @@
+"""Exercise shared shell retention against real coordinator leases."""
+
+import asyncio
+import json
+import multiprocessing
+import time
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from wairu.sessions import tool_artifacts as artifacts
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import SessionJournal, default_journal
+
+
+def open_turn(journal, workspace):
+    turn = CodingReceipts(journal, str(workspace))
+    asyncio.run(turn.add("turn.opened", "", version=2))
+    return turn
+
+
+def spill_for(turn):
+    quota = artifacts.WorkspaceOutputQuota(turn.journal, turn.workspace)
+    return artifacts.ShellOutputSpill(turn.output_directory, quota=quota)
+
+
+def hold_staged_capture(journal_directory, workspace, turn_id, ready):
+    artifacts.TURN_LIMIT = 8
+    artifacts.WORKSPACE_LIMIT = 12
+    turn = CodingReceipts(SessionJournal(journal_directory), workspace, turn_id)
+    with turn.claim(), spill_for(turn) as spill:
+        assert spill.remaining == 8
+        spill.append(1, b"abcdefgh")
+        spill.streams[1].file.flush()
+        ready.set()
+        time.sleep(30)
+
+
+def test_workspace_quota_counts_live_reservations_and_recovers_abandoned_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+    monkeypatch.setattr(artifacts, "WORKSPACE_LIMIT", 12)
+    journal = SessionJournal(tmp_path / "journal")
+    first = open_turn(journal, tmp_path / "workspace")
+    second = open_turn(journal, first.workspace)
+    independent = open_turn(journal, tmp_path / "other")
+    quota = artifacts.WorkspaceOutputQuota(journal, first.workspace)
+    mp = multiprocessing.get_context("spawn")
+    ready = mp.Event()
+    writer = mp.Process(
+        target=hold_staged_capture, args=(journal.path.parent, first.workspace, first.id, ready),
+    )
+    writer.start()
+    try:
+        assert ready.wait(10), f"capture did not start (exit code {writer.exitcode})"
+        with second.claim(), spill_for(second) as spill:
+            assert spill.remaining == 4
+            spill.append(2, b"123456789")
+            retained = spill.publish((False, True))["stderr"]
+        assert retained["retained_bytes"] == 4 and retained["gap"] == "quota"
+        assert quota.reclaim()["used_or_reserved_bytes"] == 12
+        assert any(path.stat().st_size == 8 for path in first.output_directory.glob("*.part"))
+        with independent.claim(), spill_for(independent) as spill:
+            assert spill.remaining == 8
+
+        writer.kill()
+        writer.join(10)
+        assert writer.exitcode is not None and writer.exitcode != 0
+        reclaimed = quota.reclaim()
+        assert reclaimed == {"workspace_limit_bytes": 12, "used_or_reserved_bytes": 4,
+                             "removed_files": 2, "removed_bytes": 8}
+        assert not first.output_directory.exists()
+        with first.claim(), spill_for(first) as spill:
+            assert spill.remaining == 8
+        assert artifacts.read_artifact(second.output_directory, retained, 0, 4) == b"1234"
+    finally:
+        if writer.is_alive():
+            writer.kill()
+        writer.join(5)
+
+
+def test_cleanup_command_only_reclaims_expired_artifacts_in_current_workspace(tmp_path, monkeypatch):
+    from wairu.cli.main import app
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    workspace = tmp_path / "first"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    owner = open_turn(default_journal(), Path.cwd())
+    other = open_turn(default_journal(), tmp_path / "second")
+    records = []
+    for turn in (owner, other):
+        with turn.claim(), spill_for(turn) as spill:
+            spill.append(1, b"private stdout")
+            records.append(spill.publish((True, False))["stdout"])
+    monkeypatch.setattr(artifacts.time, "time", lambda: max(record["expires_at"] for record in records))
+    result = CliRunner().invoke(app, ["turn", "clean-output"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["removed_bytes"] == len(b"private stdout")
+    assert not owner.output_directory.exists()
+    assert len(list(other.output_directory.glob("*.bin"))) == 1
+    with pytest.raises(ValueError, match="expired"):
+        artifacts.read_artifact(other.output_directory, records[1], 0, 4)

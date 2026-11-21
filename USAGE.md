@@ -178,7 +178,10 @@ The JSON page contains a half-open byte range and its `base64` data. Wairu
 verifies the stored stream against the settled receipt on each read. The
 capture caps are 64 MiB per stream and 128 MiB per turn. The receipt reports
 the number of observed and retained bytes and any storage or quota gap.
-Artifact reads expire after 24 hours.
+Artifact reads expire after 24 hours. A 512 MiB workspace limit includes
+retained files and active capture reservations. Wairu reclaims expired output
+and abandoned staging files before a new capture. To reclaim them from the
+original workspace without starting a turn, run `wairu turn clean-output`.
 
 New recorded turns can also advertise `read_tool_output` to the model when its
 current persona allows both that reader and `run_command`. The reader accepts
