@@ -1438,7 +1438,6 @@ class ToolDispatcher:
             getattr(self._llmcore, "chat_with_usage", None), "observe_tool_results"
         ):
             from wairu.plugins.builtin.files import FilesPlugin
-
             from wairu.subagents import ScopedToolSource
 
             reader, source = self._resolve_tool("read_file_lines", tool_entries)
@@ -1526,6 +1525,9 @@ class ToolDispatcher:
                                 raise ValueError("duplicate tool call ID without a distinct assistant request")
                         for wire_id in ids:
                             call_owners.setdefault(wire_id, set()).add(request_id)
+                    elif observe_reads and not cached and any(c["name"] == "read_file_lines" for c in tool_calls):
+                        # A native reader in the single-round profile can also prove its request.
+                        request_id = await self._native_request_id(tool_calls, raw_response)
                     if len(tool_calls) > 1 and any(
                         call["name"] in exclusive for call in tool_calls
                     ):

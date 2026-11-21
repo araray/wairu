@@ -25,6 +25,7 @@ from wairu.sessions.council_sources import (
     prepare_comparison,
 )
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, default_journal
+from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
 
@@ -86,7 +87,7 @@ def recorded_councils() -> list[dict]:
 
 def recorded_memo(council_id: str) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
-    if events and events[0]["body"].get("version") in {3, 4}:
+    if events and events[0]["body"].get("version") in {3, 4, 5}:
         return CouncilReview(council_id, events).inspect()
     if events and events[-1]["kind"] == "council.closed":
         return events[-1]["body"]
@@ -147,6 +148,7 @@ async def consult_options(
     trace_file: Path | None = None,
     review_between_rounds: bool = False,
     cite: list[str] | None = None,
+    cite_read: list[str] | None = None,
     source_ref: str | None = None,
 ) -> dict:
 
@@ -177,11 +179,11 @@ async def consult_options(
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
-    if source_ref is not None and not cite:
-        raise ValueError("--source-ref requires --cite")
+    if source_ref is not None and not (cite or cite_read):
+        raise ValueError("--source-ref requires --cite or --cite-read")
     source_packet = (
-        await asyncio.to_thread(freeze_sources, cite, [s.name for s in seats], source_ref or "HEAD")
-        if cite
+        await asyncio.to_thread(freeze_sources, cite or [], [s.name for s in seats], source_ref or "HEAD", cite_read)
+        if cite or cite_read
         else None
     )
     parent = (
@@ -535,6 +537,29 @@ def sources(
     typer.echo(json.dumps(report, ensure_ascii=show_passages, indent=2))
 
 
+def _workspace_reads(batch, member, generation, after, limit):
+    return read_receipts(
+        default_journal(), str(Path.cwd().resolve()), batch,
+        member=member, generation=generation, after=after, limit=limit,
+    )
+
+
+@app.command("reads")
+def reads(
+    batch: str = typer.Argument(...),
+    member: int | None = typer.Option(None, "--member", min=1),
+    generation: int | None = typer.Option(None, "--generation", min=1),
+    after: int = typer.Option(0, "--after", min=0),
+    limit: int = typer.Option(100, "--limit", min=1, max=500),
+) -> None:
+    """List local worker file-read receipts in sequence order."""
+    try:
+        rows = _workspace_reads(batch, member, generation, after, limit)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(rows, ensure_ascii=True, indent=2))
+
+
 @app.command("run")
 def run(
     ctx: typer.Context,
@@ -544,6 +569,9 @@ def run(
         [],
         "--cite",
         help="Send SEAT=PATH:FIRST-LAST from the selected Git commit and record the council.",
+    ),
+    cite_read: list[str] = typer.Option(
+        [], "--cite-read", help="Grant SEAT=BATCH/READ_ID after verifying the worker read against Git."
     ),
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Git revision for all selected passages. Defaults to HEAD."
@@ -685,6 +713,13 @@ def format_memo(report: dict) -> str:
                 lines.append(
                     f"  Source passages · {len(delivery['entries'])} · {delivery['status']}"
                 )
+            origins = row.get("source_basis_reads") or (delivery or {}).get("worker_reads", {})
+            for entry, reads in origins.items():
+                for read in reads:
+                    lines.append(
+                        f"  Worker {read['member']} · generation {read['generation']} · "
+                        f"{read['batch']}/{read['id']} · passage {entry}"
+                    )
             for claim in row.get("source_citations", []):
                 lines.append(
                     f"  Cited {claim['field']} · {claim['entry_id']} · bytes [{claim['start']}, {claim['end']})"
@@ -728,12 +763,12 @@ async def council_command(session: REPLSession, args: str) -> str:
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
-            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council sources ID --allow-source PATH checks it against HEAD. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/READ_ID. /council sources ID --allow-source PATH checks it against HEAD. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, review, resume, sources, presets, list or show")
+        raise ValueError("Use /council run, review, resume, sources, reads, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -743,6 +778,15 @@ async def council_command(session: REPLSession, args: str) -> str:
         if verb == "list":
             rows = await asyncio.to_thread(recorded_councils)
             return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
+        if verb == "reads":
+            rows = await asyncio.to_thread(_workspace_reads, **context.params)
+            return "\n".join(
+                f"#{r['sequence']} · member {r['member']} · generation {r['generation']} · "
+                f"{json.dumps(r['source'], ensure_ascii=True)} · {r['first']}:{r['first_column']}–"
+                f"{r['last']}:{r['end_column']} · "
+                f"{'confirmed' if r['confirmation'] else 'unconfirmed'} · {r['batch']}/{r['id']}"
+                for r in rows
+            ) or "No matching worker reads."
         if verb == "sources":
             report = await asyncio.to_thread(compare_sources, **context.params)
             lines = [f"Source comparison · round {report['round']} · seal {report['seal_seq']}"]

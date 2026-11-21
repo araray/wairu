@@ -130,7 +130,7 @@ class WairuAvui:
                 done(False, "No matching pending decision")
                 return
             self.pending.set_result(command.startswith("/allow "))
-        elif command.split()[:2] in (["/council", "list"], ["/council", "show"], ["/council", "sources"], ["/council", "presets"]):
+        elif command.split()[:2] in (["/council", "list"], ["/council", "show"], ["/council", "sources"], ["/council", "reads"], ["/council", "presets"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return

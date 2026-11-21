@@ -319,8 +319,15 @@ async def deliberate(
                 if row["seat"] in review_seats:
                     continue
                 basis = row.get("source_basis", row["source_delivery"]["entries"])
+                seat_origins = source_packet.get("worker_reads", {}).get(row["seat"], {})
+                basis_reads = {
+                    successor: seat_origins[successor]
+                    for key in basis
+                    if (successor := source_refresh["mapping"].get(key)) in seat_origins
+                }
                 carried[row["seat"]] = {
-                    **row,
+                    **{k: v for k, v in row.items() if k != "source_basis_reads"},
+                    **({"source_basis_reads": basis_reads} if basis_reads else {}),
                     "usage": None,
                     "carried_from": {"round": seal["round"], "seal_seq": intent["seal_seq"]},
                     "source_delivery": {"status": "carried", "entries": []},
@@ -398,11 +405,14 @@ async def deliberate(
             body = {**intent, "applied_sources": source_refresh} if source_refresh else intent
             await publish(f"owner-{intent['operation']}", "owner.decided", body)
     elif writer or trace:
+        review_version = 3
+        if source_packet:
+            review_version = 5 if source_packet.get("worker_reads") else 4
         await publish(
             "open",
             "council.opened",
             {
-                "version": (4 if source_packet else 3)
+                "version": review_version
                 if review_between_rounds
                 else (2 if facilitator or preset or trace else 1),
                 **(
@@ -491,6 +501,9 @@ async def deliberate(
                     "packet_sha256": source_packet["sha256"],
                     "brief_sha256": brief_digest,
                 }
+                reads = source_packet.get("worker_reads", {}).get(seat.name)
+                if reads and "response" in reply:
+                    record["source_delivery"]["worker_reads"] = reads
             if review_between_rounds:
                 record["attempt"] = attempt
             if writer or trace:

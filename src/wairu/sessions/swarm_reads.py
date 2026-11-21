@@ -83,12 +83,16 @@ def confirm_reads(inbox, pending, observations, response_id, service):
         record["id"]
         for observed in observations
         if (record := pending.get(observed.message_id)) is not None
+        and record["request"] == getattr(observed, "request_id", None)
         and (record["call"], record["feedback_sha256"])
         == (observed.call_id, observed.content_sha256)
     ]
     if not matched or not response_id or not service:
         return
     with inbox.journal.transaction(write=True) as db:
+        admission = _scope(db, inbox.workspace, inbox.parent, inbox.batch)
+        if admission["generation"] != inbox.generation:
+            return
         confirmation = json.dumps({"response": response_id, **service})
         db.executemany(
             "UPDATE swarm_file_reads SET confirmation=? WHERE id=? AND batch=? AND member=? AND generation=? AND confirmation IS NULL",

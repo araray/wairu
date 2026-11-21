@@ -1859,3 +1859,144 @@ async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_rou
         assert len(calls) == 6
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("coding_loop", [False, True], ids=["single-round", "coding"])
+def test_native_worker_reads_become_private_council_votes_and_selective_refresh(pinned_routes, coding_loop):
+    import hashlib
+    import subprocess
+    from pathlib import Path
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    from wairu.cli.commands.council import council_command
+    from wairu.sessions.council_sources import freeze_sources
+    from wairu.sessions.swarm_reads import read_receipts
+
+    config, calls = pinned_routes
+    markers = {"kimi-fixture": "résumé😀", "deepseek-fixture": "評価🔍"}
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *args],
+            capture_output=True, check=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    for model, marker in markers.items():
+        # The same quote also appears outside the admitted window.
+        Path(model).write_bytes(f"{marker}\nignored\u2028é|{marker}\r\nend\nexcluded".encode())
+    git("add", "--", *markers)
+    git("commit", "-qm", "worker inputs")
+    original = git("rev-parse", "HEAD")
+    budget = create("0.0009")
+    seen = {}
+
+    async def worker(payload, default):
+        model = payload["model"]
+        feedback = [m for m in payload["messages"] if m["role"] == "tool"]
+        if feedback:
+            [result] = feedback
+            batch = default_journal().streams(str(config.parent), "swarm")[0]["id"]
+            rows = read_receipts(default_journal(), str(config.parent), batch)
+            [row] = [r for r in rows if r["source"] == model]
+            assert row["confirmation"] is None
+            assert hashlib.sha256(result["content"].encode()).hexdigest() == row["feedback_sha256"]
+            with pytest.raises(ValueError, match="no confirmed"):
+                freeze_sources([], ["voter"], original, [f"voter={batch}/{row['id']}"])
+            seen[model] = row
+            return {"role": "assistant", "content": "Reviewed. GOAL_COMPLETE"}
+        arguments = {"path": model, "offset": 3, "column_offset": 2, "limit": 2}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "read", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": json.dumps(arguments)
+            }
+        }]}
+
+    calls.scripted_reply = worker
+
+    async def run_workers():
+        client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+        try:
+            swarm = await make_guarded_swarm(config, client, default_journal(), budget, "owner", "deepseek", 2)
+            swarm.dispatcher.coding_loop = coding_loop
+            swarm.set_enabled(True, budget_id=budget, routes=[KIMI, DEEP])
+            work = await swarm.run("review", "Inspect {{item}}", ["first", "second"], member_models=[KIMI, DEEP])
+            assert work["ok"], work["members"]
+            return work["batch_id"]
+        finally:
+            await client.close()
+
+    batch = asyncio.run(run_workers())
+    assert len(calls) == 4
+    base = ["--config", str(config), "council"]
+    rows = cli([*base, "reads", batch, "--generation", "1"])
+    assert {r["id"] for r in rows} == {r["id"] for r in seen.values()}
+    assert cli([*base, "reads", batch, "--after", str(rows[0]["sequence"]), "--limit", "1"]) == rows[1:]
+    assert all(r["confirmation"]["model"] == r["source"] for r in rows)
+    rendered = asyncio.run(council_command(SimpleNamespace(), f"reads {batch} --member 1"))
+    assert "confirmed" in rendered and seen["kimi-fixture"]["id"] in rendered
+    assert seen["deepseek-fixture"]["id"] not in rendered
+    with pytest.raises(ValueError, match="Unknown swarm in this workspace"):
+        read_receipts(default_journal(), str(config.parent / "elsewhere"), batch)
+
+    grants = []
+    for seat, model in zip(("reader", "critic"), markers, strict=True):
+        grants.extend(("--cite-read", f"{seat}={batch}/{seen[model]['id']}"))
+    args = [*base, "run", "--question", "Ship?", "--option", "A", "--option", "B",
+            "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}", "--budget", budget,
+            "--review-between-rounds", "--max-rounds", "2", *grants]
+    Path("kimi-fixture").write_text("replacement-only\n")
+    git("commit", "-qam", "amended evidence")
+    newer = git("rev-parse", "HEAD")
+    Path("kimi-fixture").write_text("uncommitted work")
+    denied = CliRunner().invoke(app, args)
+    assert denied.exit_code != 0 and "different file revision" in denied.output
+    assert len(calls) == 4 and cli([*base, "list"]) == []
+
+    async def vote(payload, default):
+        model = payload["model"]
+        wire = payload["messages"][-1]["content"]
+        [entry] = json.loads(wire)["source_passages"]
+        other = next(key for key in markers if key != model)
+        assert entry["source"] == model and markers[other] not in wire and other not in wire
+        assert batch not in wire and "uncommitted work" not in wire
+        if entry["text"] == "replacement-only\n":
+            assert model == "kimi-fixture" and markers[model] not in wire
+            quote = "replacement-only"
+        else:
+            assert entry["text"] == markers[model] + "\r\nend"
+            assert entry["start"] == len((markers[model] + "\nignored\u2028é|").encode())
+            quote = markers[model]
+        ballot = json.loads(default["content"])
+        ballot.update(rationale=quote, citations=[{"field": "rationale", "entry_id": entry["entry_id"], "quote": quote}])
+        return {"role": "assistant", "content": json.dumps(ballot)}
+
+    calls.scripted_reply = vote
+    first = cli([*args, "--source-ref", original])
+    assert first["source_commit"] == original and len(calls) == 6
+    for seat, model in zip(first["seats"], markers, strict=True):
+        [key] = seat["source_delivery"]["entries"]
+        [origin] = seat["source_delivery"]["worker_reads"][key]
+        assert origin["id"] == seen[model]["id"] and origin["commit"] == original
+        assert seat["source_citations"][0]["entry_id"] == key
+    key = first["seats"][0]["source_delivery"]["entries"][0]
+    selection = ["--allow-source", "kimi-fixture", "--allow-source", "deepseek-fixture", "--replace", f"{key}=1-1"]
+    identifier = first["council_id"]
+    preview = cli([*base, "sources", identifier, *selection, "--against", newer])
+    assert preview["review_seats"] == ["reader"]
+    refresh = [*base, "review", identifier, "refresh", "--seal", str(first["boundary"]["seal_seq"]),
+               "--revision", "1", "--comparison", preview["comparison_sha256"], "--against", newer, *selection]
+    from tests.integration.test_council_owner import stopped_command
+
+    with stopped_command(config.parent, refresh, "owner.decided"):
+        assert len(calls) == 6
+    git("commit", "-qam", "move HEAD after owner admission")
+    final = cli([*base, "resume", identifier])
+    assert len(calls) == 7
+    assert "worker_reads" not in final["seats"][0]["source_delivery"]
+    assert final["seats"][1]["carried_from"]["round"] == 1
+    assert final["seats"][1]["source_basis_reads"] == first["seats"][1]["source_delivery"]["worker_reads"]
+    assert final["rounds"][0] == first["rounds"][0]
+    assert cli([*base, "show", identifier]) == cli(refresh) == final
+    ledger = cli(["budget", "show", budget, "--attempts"])
+    assert len(ledger["attempts"]) == 7 and ledger["held"] == 0 and len(calls) == 7

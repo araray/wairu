@@ -26,7 +26,7 @@ def install_provider(directory, stop="", *, offline=False):
         await asyncio.Event().wait()
 
     class Client:
-        async def chat(self, message, *, target):
+        async def chat(self, message, *, target, spend_guard=None):
             raise AssertionError("council must request usage")
 
         def preview_chat_target(self, target, **kwargs):
@@ -34,7 +34,8 @@ def install_provider(directory, stop="", *, offline=False):
             provider, model = route.split(":")
             return SimpleNamespace(provider=provider, model=model, instance=instance)
 
-        async def chat_with_usage(self, message, *, target, **kwargs):
+        async def chat_with_usage(self, message, *, target, spend_guard=None, **kwargs):
+            assert spend_guard is None, "guarded process cut must precede provider admission"
             brief = json.loads(message)
             route = self.preview_chat_target(target)
             role = "moderator" if "source_round" in brief else route.model

@@ -9,6 +9,8 @@ import subprocess
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
+from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.journal import contract_digest, default_journal
 
 # Hooks and wrappers can export these for a different worktree or object store.
@@ -95,25 +97,70 @@ def _blob(commit: str, source: str) -> tuple[bytes | None, str | None]:
     return content, revision
 
 
-def freeze_sources(specs: list[str], seats: list[str], ref: str) -> dict:
+def _checked_read(batch, identifier):
+    rows = read_receipts(default_journal(), str(Path.cwd().resolve()), batch, identifier=identifier)
+    if not rows or not rows[0]["confirmation"]:
+        raise ValueError("Worker read is unknown or has no confirmed tool-result delivery")
+    row = rows[0]
+    body = {k: v for k, v in row.items() if k not in {"id", "sequence", "confirmation"}}
+    if row["id"] != identifier or row["batch"] != batch or contract_digest(body) != identifier:
+        raise ValueError("Stored worker read differs from its receipt")
+    return row
+
+
+def _read_passage(span_type, row, revision, content, file_digest):
+    if file_digest != row["revision"]:
+        raise ValueError(f"Worker read belongs to a different file revision: {row['source']}")
+    locate = getattr(span_type, "from_display_window", None)
+    if not callable(locate):
+        raise ValueError("Worker citations require Semantiscan with display window support")
+    span = locate(
+        row["source"],
+        revision,
+        content,
+        row["first"],
+        row["last"],
+        row["first_column"],
+        row["end_column"],
+    )
+    # Keep empty trailing display rows when the selected span ends at column zero.
+    lines = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", span.text)
+    numbered = [f"{n}|{line}" for n, line in enumerate(lines, row["first"])]
+    if contract_digest({"lines": numbered}) != row["rows_sha256"]:
+        raise ValueError("Git passage differs from the worker's displayed rows")
+    return span
+
+
+def freeze_sources(
+    specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None
+) -> dict:
     span_type = passage_type()
     commit = _commit(ref)
     by_source = {}
     grants = {seat: [] for seat in seats}
     selections = []
+    receipts = {}
     for spec in specs:
         match = re.fullmatch(r"([\w.-]+)=(.+):([0-9]+)-([0-9]+)", spec)
         if not match:
             raise ValueError("Use --cite SEAT=PATH:FIRST-LAST with inclusive line numbers")
         seat, source, first, last = match.groups()
+        selections.append((seat, source, (int(first), int(last))))
+    for spec in reads or []:
+        match = re.fullmatch(r"([\w.-]+)=([A-Za-z0-9_.-]{1,128})/([a-f0-9]{64})", spec)
+        if not match:
+            raise ValueError("Use --cite-read SEAT=BATCH/READ_ID")
+        seat, batch, key = match.groups()
+        row = _checked_read(batch, key)
+        receipts[key] = row
+        selections.append((seat, row["source"], key))
+    for seat, source, selection in selections:
         if seat not in grants:
             raise ValueError(f"Unknown citation recipient {seat}")
         path = PurePosixPath(source)
         if path.is_absolute() or ".." in path.parts or not path.parts or path.as_posix() != source:
             raise ValueError("Cited paths must be relative to this workspace")
-        selection = (source, int(first), int(last))
         by_source.setdefault(source, {})[selection] = None
-        selections.append((seat, selection))
 
     entries = {}
     packet_bytes = 0
@@ -121,32 +168,55 @@ def freeze_sources(specs: list[str], seats: list[str], ref: str) -> dict:
         content, revision = _blob(commit, source)
         if content is None:
             raise ValueError(f"Missing cited source {source}")
+        file_digest = (
+            byte_revision(content) if any(isinstance(key, str) for key in ranges) else None
+        )
         for selection in ranges:
-            _, first, last = selection
-            span = span_type.from_lines(source, revision, content, first, last)
+            if isinstance(selection, str):
+                span = _read_passage(span_type, receipts[selection], revision, content, file_digest)
+            else:
+                span = span_type.from_lines(source, revision, content, *selection)
             entry_id = span.entry_id
             ranges[selection] = entry_id
+            if entry_id in entries:
+                continue
             fields = {**asdict(span), "entry_id": entry_id, "content_sha256": span.content_sha256}
             packet_bytes += len(json.dumps(fields, ensure_ascii=False).encode())
             if packet_bytes > 65_536:
                 raise ValueError("Selected source passages exceed 64 KiB")
             entries[entry_id] = fields
-    for seat, selection in selections:
-        entry_id = by_source[selection[0]][selection]
-        if entry_id in grants[seat]:
+    origins = {}
+    order = []
+    seen = set()
+    for seat, source, selection in selections:
+        entry_id = by_source[source][selection]
+        if (seat, source, selection) in seen:
             raise ValueError("Duplicate passage for the same seat")
-        grants[seat].append(entry_id)
-    order = list(dict.fromkeys(by_source[s[0]][s] for _, s in selections))
-    return _packet(commit, order, entries, grants)
+        seen.add((seat, source, selection))
+        if entry_id not in grants[seat]:
+            grants[seat].append(entry_id)
+        if entry_id not in order:
+            order.append(entry_id)
+        if isinstance(selection, str):
+            row = receipts[selection]
+            origin = {
+                k: row[k]
+                for k in ("batch", "id", "member", "generation", "request", "call", "confirmation")
+            }
+            origins.setdefault(seat, {}).setdefault(entry_id, []).append(
+                {**origin, "commit": commit}
+            )
+    return _packet(commit, order, entries, grants, origins)
 
 
-def _packet(commit, order, entries, seats):
+def _packet(commit, order, entries, seats, origins=None):
     body = {
         "schema": "wairu.council.git-passages.v1",
         "commit": commit,
         "order": order,
         "entries": entries,
         "seats": seats,
+        **({"worker_reads": origins} if origins else {}),
     }
     if len(json.dumps(body, ensure_ascii=False).encode()) > 65_536:
         raise ValueError("Selected source packet exceeds 64 KiB")
@@ -412,8 +482,13 @@ def prepare_comparison(council_id, events, against, allow_source, number, replac
         seat: [comparisons[key]["status"] for key in ids if key not in mapping]
         for seat, ids in packet["seats"].items()
     }
+    origins = {}
+    for seat, records in packet.get("worker_reads", {}).items():
+        for key, reads in records.items():
+            if comparisons[key]["status"] in {"unchanged", "reanchored"}:
+                origins.setdefault(seat, {}).setdefault(mapping[key], []).extend(reads)
     return report, {
-        "packet": _packet(commit, order, successor_entries, seat_entries),
+        "packet": _packet(commit, order, successor_entries, seat_entries, origins),
         "mapping": mapping,
         "removed": removed,
         "review_seats": report["review_seats"],

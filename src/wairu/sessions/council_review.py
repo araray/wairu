@@ -60,7 +60,7 @@ class CouncilReview:
         if (
             not self.events
             or self.events[0]["kind"] != "council.opened"
-            or self.opened.get("version") not in {3, 4}
+            or self.opened.get("version") not in {3, 4, 5}
         ):
             raise ValueError("This council was not opened for owner review")
 
