@@ -220,12 +220,12 @@ class CouncilEvidence:
         if carried := row.get("carried_from"):
             details.append(f"Ballot carried from round {carried['round']}")
         for read in row.get("worker_reads", []):
-            details.append(
-                f"Worker {read['member']} · generation {read['generation']} · "
-                f"{read['batch']}/{read['id']}"
-            )
+            origin = f"Worker {read['member']} · generation {read['generation']}"
+            address = f"{read['batch']}/{read['id']}"
             if (confirmation := read_confirmation_label(read)) != "confirmed":
-                details.append(f"Read {confirmation}")
+                details.extend((f"{origin} · {confirmation}", address))
+            else:
+                details.append(f"{origin} · {address}")
         for hit in row.get("search_hits", []):
             details.append(f"Search rank {hit['rank']} · {hit['search_id']}")
             details.append(f"Search index {hit['index']['id']}")
