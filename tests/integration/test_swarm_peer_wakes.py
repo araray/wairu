@@ -92,7 +92,8 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
     ("guarded", "mode"),
     [(False, "live-sender"), (False, "budget-retry"), (False, "dispatch-kill"),
      (True, "live-sender"), (True, "budget-retry"), (True, "dispatch-kill"), (True, "saved-reply-cut"),
-     (True, "reserved-cut"), (True, "settled-cut"), (True, "sender-effect-loss")],
+     (True, "reserved-cut"), (True, "settled-cut"), (True, "sender-effect-loss"),
+     (True, "buffered-sender"), (True, "buffered-target")],
 )
 async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(pinned_routes, monkeypatch, mode, guarded):
     from llmcore.api import LLMCore
@@ -108,6 +109,8 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     config, calls = pinned_routes
     if guarded and not getattr(LLMCore, "supports_saved_stream_tool_results", False):
         pytest.skip("requires saved guarded tool-result observations")
+    guarded_sender = guarded and mode != "buffered-sender"
+    guarded_target = guarded and mode != "buffered-target"
     calls.stream_workers = guarded
     (config.parent / "schema.txt").write_text("The saved schema has two fields.\n")
     journal, workspace, parent = default_journal(), str(config.parent), "owner"
@@ -128,6 +131,8 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     async def respond(payload, default):
         messages = payload["messages"]
         text = messages[-1]["content"]
+        expected_stream = guarded_target if payload["model"] == "kimi-fixture" else guarded_sender
+        assert bool(payload.get("stream")) == expected_stream
         feedback = next((m for m in reversed(messages) if m["role"] == "tool"), None)
         if text.endswith("Task: Check parked target"):
             return native("read_file_lines", {"path": "schema.txt", "limit": 1})
@@ -164,9 +169,9 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     creator_client = await _create_llmcore(config, "kimi", "kimi-fixture")
     creator = await make_guarded_swarm(config, creator_client, journal, target_budget, parent, "kimi")
     try:
-        if guarded:
+        if guarded_target:
             creator.dispatcher.coding_loop = True
-        creator.set_enabled(True, peer_group=group, budget_id=target_budget, routes=[KIMI], guarded_streams=guarded)
+        creator.set_enabled(True, peer_group=group, budget_id=target_budget, routes=[KIMI], guarded_streams=guarded_target)
         parked = await creator.run("creator", "Check {{item}}", ["parked target", "creator sibling"], model=KIMI)
         assert parked["ok"], parked
     finally:
@@ -183,7 +188,7 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     sender_client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     sender = await make_guarded_swarm(config, sender_client, journal, sender_budget, parent, "kimi")
     sender.dispatcher.coding_loop = True
-    sender.set_enabled(True, peer_group=group, budget_id=sender_budget, routes=[DEEP, KIMI], guarded_streams=guarded)
+    sender.set_enabled(True, peer_group=group, budget_id=sender_budget, routes=[DEEP, KIMI], guarded_streams=guarded_sender)
     if killed or sender_lost:
         # Leave the same durable native receipt for a separate enrolled coordinator.
         sender.start_peer_wakes = lambda: None
@@ -348,7 +353,7 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
             [envelope] = delivered_inputs
         assert envelope == {
             **peer["sender"], "observation": OBSERVATION,
-            **({"sequence": saved["message_sequence"]} if guarded else {}),
+            **({"sequence": saved["message_sequence"]} if guarded_target else {}),
         }
         assert envelope["batch_id"] == result["batch_id"] and envelope["worker_id"] == source
         origin = read_swarm(journal, workspace, parked["batch_id"])
