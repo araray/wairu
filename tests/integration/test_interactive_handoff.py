@@ -70,11 +70,12 @@ def _command(args, *, error=None):
     return json.loads(result.stdout)
 
 
-def test_interactive_trace_options_require_a_recorded_turn_and_directory(tmp_path):
+def test_interactive_trace_options_require_a_recorded_turn_and_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     _command(["run", "--trace-context"], error="--trace-context requires --trace-dir")
-    _command(["run", "--trace-dir", str(tmp_path)], error="--trace-dir requires")
+    _command(["run", "--trace-dir", "."], error="--trace-dir requires")
     _command(
-        ["run", "--record-turns", "--trace-dir", str(tmp_path / "missing")],
+        ["run", "--record-turns", "--trace-dir", "missing"],
         error="does not exist",
     )
 
