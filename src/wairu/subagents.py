@@ -60,7 +60,8 @@ from wairu.sessions.signals import (
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
-from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots
+from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import GuardedWorker
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
@@ -473,16 +474,19 @@ class SubagentRunner:
         result.session_id = child_session_id
 
         source = ScopedToolSource(self._tool_entries)
+        route = self._guarded_worker.route if self._guarded_worker else None
+        pool = route if isinstance(route, CodingPool) else None
         dispatcher = ToolDispatcher(
             self._llmcore,
             child_session_id,
             coding_loop=self._coding_loop,
-            provider=self._provider,
-            model=self._model,
+            provider=None if pool else self._provider,
+            model=None if pool else self._model,
             sources=[source, self._inbox.peers] if self._inbox and self._inbox.peers else [source],
             spend_guard=self._spend_guard,
             request_schedule=self._request_schedule,
             member_route=self._member_route,
+            coding_pool=pool,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=None,
@@ -675,8 +679,6 @@ class SubagentRunner:
                         response_text=receipts.closed["response"],
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
                     ), receipts.closed["output_pin"])
-                if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
-                    await receipts.retry_unanswered()
             else:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._guarded_worker.session))
                 if previous_output is not None and pin != previous_output:
@@ -684,6 +686,9 @@ class SubagentRunner:
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None)
+            await receipts.admit_pool()
+            if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
+                await receipts.retry_unanswered()
             result = await dispatcher.run_turn(
                 prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
             )
@@ -723,7 +728,7 @@ class SubagentRunner:
             result.session_id = dispatcher.session_id
         if self._member_route or self._review:
             result.last_service = getattr(dispatcher, "last_service", None)
-            if self._guarded_worker and result.last_service:
+            if self._guarded_worker and self._member_route and result.last_service:
                 result.last_service = {**result.last_service, "adapter_provider": self._member_route.provider}
         tally = getattr(dispatcher, "usage_tally", None)
         if tally is None:
@@ -796,7 +801,7 @@ async def run_subagents_parallel(
     max_parallel: int = 3,
     observe_member: MemberObserver | None = None,
     requested_stops: MemberStops | None = None,
-    member_routes: list[MemberRoute] | None = None,
+    member_routes: list[WorkerRoute | None] | None = None,
 ) -> list[SubagentResult]:
     """Run several subagents concurrently, capped at ``max_parallel`` (F10).
 

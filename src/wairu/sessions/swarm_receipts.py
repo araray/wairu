@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+from collections import deque
 from functools import partial
 from typing import Any
 
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
@@ -15,7 +18,7 @@ from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import admit_retry, select_retry_members
 from wairu.sessions.swarm_roles import manifest_roles, public_role
-from wairu.sessions.swarm_routes import manifest_routes
+from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, manifest_routes, pinned_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
     GUARDED_PEER_EFFECTS, GUARDED_WAKE_INPUTS, GUARDED_WORKER_INPUTS, GUARDED_WORKER_TRANSPORT,
@@ -41,9 +44,11 @@ class SwarmReceipts(JournalWriter):
             if "worker_transport" in body and (
                 body["worker_transport"] != GUARDED_WORKER_TRANSPORT or not body.get("budget_id")
                 or body.get("route_schedule") != 1 or body.get("member_control") != 1
-                or not routes or any(route is None or route.instance is None for route in routes)
+                or not routes or not all(pinned_route(route) for route in routes)
             ):
                 raise ValueError("Invalid scheduled guarded worker manifest")
+            if body.get("version") == SWARM_POOL_VERSION and not body.get("worker_transport"):
+                raise ValueError("Worker pools require guarded streaming")
             if "guarded_inputs" in body and (
                 body.get("worker_transport") != GUARDED_WORKER_TRANSPORT or body.get("steering") != 1
                 or body["guarded_inputs"] != GUARDED_WORKER_INPUTS
@@ -71,6 +76,13 @@ class SwarmReceipts(JournalWriter):
                       AND kind='batch.opened' AND json_extract(body,'$.worker_transport') IS NOT NULL
                       AND json_extract(body,'$.worker_transport') != coalesce(json_extract(NEW.body,'$.worker_transport'),''))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the original guarded worker transport'); END""")
+            if kind == "batch.opened" and "pool_binding" in body:
+                db.execute("CREATE INDEX IF NOT EXISTS spend_attempts_by_owner ON spend_attempts(budget,owner)")
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_pool_binding BEFORE INSERT ON events
+                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+                      AND kind='batch.opened' AND json_extract(body,'$.pool_binding') IS NOT NULL
+                      AND json_extract(body,'$.pool_binding') IS NOT json_extract(NEW.body,'$.pool_binding'))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires its original provider pool binding'); END""")
             if kind == "batch.opened" and "peer_group" in body:
                 if body.get("steering") != 1:
                     raise ValueError("A peer group requires native steering")
@@ -168,6 +180,34 @@ def _wake_tool_protocol(body: dict[str, Any]) -> int | None:
     return mode
 
 
+def _pool_attempts(journal, budget, batch, members, routes):
+    recent = {ordinal: deque(maxlen=16) for ordinal, route in enumerate(routes, 1) if isinstance(route, CodingPool)}
+    counts = dict.fromkeys(recent, 0)
+    held = dict.fromkeys(recent, 0)
+    with journal.transaction() as db:
+        for row in db.execute(
+            """SELECT attempt, owner, state, quote, ceiling FROM spend_attempts
+               WHERE budget=? AND owner GLOB ? ORDER BY rowid""",
+            (budget, f"swarm/{batch}/generation/*/member/*"),
+        ):
+            _, _, _, generation, _, ordinal = row["owner"].split("/")
+            ordinal = int(ordinal)
+            if ordinal not in recent:
+                continue
+            quote = json.loads(row["quote"])
+            counts[ordinal] += 1
+            if row["state"] in {"reserved", "started", "unknown"}:
+                held[ordinal] += row["ceiling"]
+            recent[ordinal].append({
+                "id": row["attempt"], "generation": int(generation), "state": row["state"],
+                "instance": quote.get("configured_instance") or "unconfirmed", "model": quote["model"],
+            })
+    for ordinal, attempts in recent.items():
+        members[ordinal - 1]["pool_spending"] = {
+            "attempt_count": counts[ordinal], "held_nusd": held[ordinal], "recent": list(attempts),
+        }
+
+
 def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str, Any]:
     """Project persisted evidence. A started member can still have an unknown outcome."""
     events = list(journal.replay(workspace, "swarm", batch))
@@ -184,6 +224,9 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
     if guarded_inputs is not None and (guarded_inputs != GUARDED_WORKER_INPUTS or not transport):
         raise ValueError("Unsupported guarded worker input binding")
     routes = manifest_routes(opened)
+    pool_binding = opened.get("pool_binding")
+    if pool_binding and not transport:
+        raise ValueError("Worker pools require guarded streaming")
     packets = manifest_roles(opened)
     members = [
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
@@ -209,6 +252,8 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
         for member, route in zip(members, routes, strict=True):
             if route is not None:
                 member["requested_route"] = route.record()
+    if pool_binding:
+        _pool_attempts(journal, opened["budget_id"], batch, members, routes)
     state = "open"
     generation = 1
     controls = opened.get("member_control")
@@ -221,6 +266,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
                 or body.get("guarded_peer_effects") != guarded_peers
                 or body.get("guarded_wake_inputs") != guarded_wake
                 or body.get("peer_wake_tools") != native_wakes
+                or body.get("pool_binding") != pool_binding
             ):
                 raise ValueError("The resumed batch changed its worker protocol")
             state = "open"

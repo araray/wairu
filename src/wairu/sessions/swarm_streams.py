@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from uuid import NAMESPACE_URL, uuid5
 
-from wairu.sessions.coding_receipts import BUDGETED_CODING_RECEIPT_VERSION, CodingReceipts, UnsettledTurn
+from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.coding_receipts import (
+    BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION, CodingReceipts, UnsettledTurn,
+)
 from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, message_source
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_reads import confirm_guarded_reads, prepare_reads
-from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.swarm_routes import WorkerRoute
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
 GUARDED_WORKER_INPUTS = 1
@@ -35,7 +38,7 @@ class GuardedWorker:
     generation: int
     origin: int
     budget: str
-    route: MemberRoute
+    route: WorkerRoute
     retry_unknown: bool = False
     forked: bool = False
     steering: bool = False
@@ -78,7 +81,11 @@ class GuardedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
-        if manifest.get("budget_id") != self.budget or manifest["member_routes"][self.member - 1] != self.route.record():
+        if (
+            manifest.get("budget_id") != self.budget
+            or manifest["member_routes"][self.member - 1] != self.route.record()
+            or admission.get("pool_binding") != manifest.get("pool_binding")
+        ):
             raise ValueError("The guarded worker's budget or route differs from admission")
 
     def turn(self, iteration: int) -> GuardedWorkerTurn:
@@ -99,17 +106,24 @@ class GuardedWorkerTurn(CodingReceipts):
     def _reset_projection(self) -> None:
         super()._reset_projection()
         self._attempt_generations: dict[str, int] = {}
+        self._spend_keys: dict[str, str] = {}
         self._step_inputs: dict[int, dict] = {}
         self._peer_inputs: dict[int, dict] = {}
 
     def _apply(self, kind, body, sequence):
-        if kind == "turn.opened" and (
-            body.get("version") != BUDGETED_CODING_RECEIPT_VERSION
-            or body.get("budget_id") != self.worker.budget
-            or body.get("llmcore_session_id") != self.worker.session
-            or body.get("worker") != self._identity()
-        ):
-            raise ValueError("The guarded worker turn differs from its admitted identity")
+        route = self.worker.route
+        pool = route if isinstance(route, CodingPool) else None
+        if kind == "turn.opened":
+            version = POOLED_CODING_RECEIPT_VERSION if pool else BUDGETED_CODING_RECEIPT_VERSION
+            if (
+                body.get("version") != version or body.get("pool_name") != (pool.name if pool else None)
+                or body.get("budget_id") != self.worker.budget
+                or body.get("llmcore_session_id") != self.worker.session
+                or body.get("worker") != self._identity()
+            ):
+                raise ValueError("The guarded worker turn differs from its admitted identity")
+        if kind == "turn.pool_admitted" and (pool is None or body.get("pool") != asdict(pool)):
+            raise ValueError("The worker's provider pool differs from its roster")
         if kind == "attempt.started":
             generation = body.get("worker_generation")
             feedback = body.get("observe_results")
@@ -145,7 +159,9 @@ class GuardedWorkerTurn(CodingReceipts):
                 raise ValueError("This guarded worker has no peer authority")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
         if kind == "attempt.started":
-            self._attempt_generations[body["completion"]["key"]] = generation
+            logical = body["completion"]["key"]
+            self._attempt_generations[logical] = generation
+            self._spend_keys.update((charge, logical) for charge in self._candidate_charges(logical))
 
     def _identity(self) -> dict:
         return {
@@ -188,12 +204,18 @@ class GuardedWorkerTurn(CodingReceipts):
         return bool(exists)
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system) -> None:
+        pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         await self.add(
-            "turn.opened", "", version=BUDGETED_CODING_RECEIPT_VERSION,
+            "turn.opened", "", version=POOLED_CODING_RECEIPT_VERSION if pool else BUDGETED_CODING_RECEIPT_VERSION,
             budget_id=self.worker.budget, llmcore_session_id=self.worker.session, worker=self._identity(),
+            **({"pool_name": pool.name} if pool else {}),
             prompt=prompt, system_prompt=system_prompt, rounds=rounds,
             input_pin=input_pin, send_system=send_system,
         )
+
+    async def admit_pool(self):
+        if isinstance(self.worker.route, CodingPool) and self.pool is None:
+            await self.add("turn.pool_admitted", "", pool=asdict(self.worker.route))
 
     async def add(self, kind, key, *, before_insert=None, **body):
         if kind == "attempt.started":
@@ -278,9 +300,9 @@ class GuardedWorkerTurn(CodingReceipts):
             except ValueError as exc:
                 raise UnsettledTurn("budget_unconfirmed", "The peer call lacks a matching settled charge") from exc
 
-        return GuardedPeerInvocation(
-            self._attempt_generations[spend["attempt"]], require_spend, {**spend, "budget": self.budget_id},
-        )
+        logical = self._spend_keys[spend["attempt"]]
+        proof = {**spend, "budget": self.budget_id, **({"completion_key": logical} if self.pool else {})}
+        return GuardedPeerInvocation(self._attempt_generations[logical], require_spend, proof)
 
     def _input_checkpoint(self, step, binding):
         return {"guarded_turn": self.id, "step": step, **binding}
@@ -330,10 +352,7 @@ class GuardedWorkerTurn(CodingReceipts):
             return
         with self.journal.transaction(write=True) as db:
             self.worker.require_current(db)
-            if db.execute(
-                "SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=?",
-                (self.budget_id, attempt["completion"]["key"]),
-            ).fetchone():
+            if self._has_charge(db, attempt):
                 return
             sequences = binding["sequences"] if "sequences" in binding else [binding["sequence"]]
             db.executemany(
@@ -345,29 +364,34 @@ class GuardedWorkerTurn(CodingReceipts):
                  for sequence in sequences],
             )
 
+    def _candidate_charges(self, key):
+        return self.pool.attempt_ids(key) if self.pool else [key]
+
+    def _has_charge(self, db, attempt):
+        charges = self._candidate_charges(attempt["completion"]["key"])
+        placeholders = ",".join("?" for _ in charges)
+        return db.execute(
+            f"SELECT 1 FROM spend_attempts WHERE budget=? AND attempt IN ({placeholders}) LIMIT 1",
+            (self.budget_id, *charges),
+        ).fetchone() is not None
+
     def spend_owner(self, attempt: str) -> str:
-        return self.worker.owner(self._attempt_generations[attempt])
+        return self.worker.owner(self._attempt_generations[self._spend_keys[attempt]])
 
     async def retry_unanswered(self) -> None:
         attempt = self.provider_attempt
-        key = attempt["completion"]["key"]
         kind = "attempt.owner_retry"
         fence = None
         if not self.worker.retry_unknown:
             kind = "attempt.undispatched_retry"
 
-            def exists(db):
-                return db.execute(
-                    "SELECT 1 FROM spend_attempts WHERE budget=? AND attempt=?", (self.budget_id, key),
-                ).fetchone()
-
             def fence(db):
-                if exists(db):
+                if self._has_charge(db, attempt):
                     raise ValueError("The original worker attempt already has a spending receipt")
 
             def was_admitted():
                 with self.journal.transaction() as db:
-                    return bool(exists(db))
+                    return self._has_charge(db, attempt)
 
             if await asyncio.to_thread(was_admitted):
                 return
@@ -379,11 +403,14 @@ class GuardedWorkerTurn(CodingReceipts):
 
     def check_spend(self, ledger, spend, *, db=None) -> None:
         owner = self.spend_owner(spend["attempt"])
+        if self.pool is None and spend["model"] != self.worker.route.model:
+            raise ValueError("The settled model differs from the recorded route")
         usage = {field: spend[field] for field in ("prompt_tokens", "completion_tokens")}
+        quote = self.pool.quote(spend) if self.pool else None
         if db is None:
-            ledger.require_settled(self.budget_id, owner, spend["attempt"], spend["model"], usage)
+            ledger.require_settled(self.budget_id, owner, spend["attempt"], spend["model"], usage, quote=quote)
         else:
-            ledger.check_settled(db, self.budget_id, owner, spend["attempt"], spend["model"], usage)
+            ledger.check_settled(db, self.budget_id, owner, spend["attempt"], spend["model"], usage, quote=quote)
 
     def delivery(self, completion, spend):
         attempt = self.provider_attempt

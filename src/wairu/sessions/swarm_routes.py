@@ -1,4 +1,4 @@
-"""Exact model grants for review workers and their durable admission records."""
+"""Model grants for review workers and their durable admission records."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
+from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.journal import contract_digest
+
+SWARM_POOL_VERSION = 5
 
 class RouteEvidenceError(ValueError):
     """A completion lacks the route evidence required for its tool calls and answer."""
@@ -18,6 +22,14 @@ def split_route(grant: str) -> tuple[str, str]:
         raise ValueError("A swarm route must be a configured PROVIDER/MODEL")
     provider, model = grant.split("/", 1)
     return provider, model
+
+
+def pool_grant(grant: str) -> str | None:
+    if not isinstance(grant, str) or not grant.startswith("pool:"):
+        return None
+    if not re.fullmatch(r"pool:[\w.-]+", grant):
+        raise ValueError("Use a configured pool name after pool:")
+    return grant.removeprefix("pool:")
 
 
 @dataclass(frozen=True)
@@ -51,15 +63,34 @@ class MemberRoute:
         }
 
 
-def manifest_routes(opened: dict) -> list[MemberRoute | None]:
+WorkerRoute = MemberRoute | CodingPool
+
+
+def read_member_route(record: dict) -> WorkerRoute:
+    if isinstance(record, dict):
+        fields = set(record)
+        if fields in ({"grant", "provider"}, {"grant", "provider", "instance"}):
+            return MemberRoute(**record)
+        if fields == {"grant", "pool"} and (name := pool_grant(record["grant"])):
+            return CodingPool.from_record(name, record["pool"])
+    raise ValueError("Invalid swarm member route record")
+
+
+def pinned_route(route: WorkerRoute | None) -> bool:
+    return isinstance(route, CodingPool) or (isinstance(route, MemberRoute) and route.instance is not None)
+
+
+def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
     version = opened.get("version")
-    if type(version) is not int or version not in (1, 2, 3, 4):
+    if type(version) is not int or version not in (1, 2, 3, 4, SWARM_POOL_VERSION):
         raise ValueError("Unsupported swarm receipt version")
+    if version != SWARM_POOL_VERSION and "pool_binding" in opened:
+        raise ValueError("Swarm pool binding requires a pool-capable roster")
     if (version == 1 or (version == 4 and "continuations" not in opened)) and "member_routes" not in opened:
         return []
     records = opened.get("member_routes")
     if (
-        version not in (2, 3, 4)
+        version not in (2, 3, 4, SWARM_POOL_VERSION)
         or not isinstance(records, list)
         or not isinstance(opened.get("items"), list)
         or len(records) != len(opened["items"])
@@ -73,16 +104,19 @@ def manifest_routes(opened: dict) -> list[MemberRoute | None]:
     for pos, record in enumerate(records):
         if version >= 3 and pos >= continuing and record is None:
             routes.append(None)
-        elif isinstance(record, dict) and set(record) in (
-            {"grant", "provider"},
-            {"grant", "provider", "instance"},
-        ):
-            route = MemberRoute(**record)
-            if pos < continuing and not route.instance:
-                raise ValueError("A continuing worker requires its original configured instance")
-            routes.append(route)
         else:
-            raise ValueError("Invalid swarm member route record")
+            route = read_member_route(record)
+            if isinstance(route, CodingPool) and version != SWARM_POOL_VERSION:
+                raise ValueError("Worker pools require a pool-capable roster")
+            if pos < continuing and not pinned_route(route):
+                raise ValueError("A continuing worker requires its original configured route")
+            routes.append(route)
+    if version == SWARM_POOL_VERSION and (
+        "fork" in opened or not any(isinstance(route, CodingPool) for route in routes)
+        or not all(pinned_route(route) for route in routes)
+        or opened.get("pool_binding") != contract_digest({"member_routes": records})
+    ):
+        raise ValueError("Invalid swarm pool binding")
     if "fork" in opened:
         history = opened["fork"]
         first = routes[0]
@@ -100,10 +134,11 @@ def manifest_routes(opened: dict) -> list[MemberRoute | None]:
 class RoutedWorkerSlots:
     """Prefer the least represented waiting route whenever a worker slot opens."""
 
-    def __init__(self, routes: list[MemberRoute | None], limit: int):
+    def __init__(self, routes: list[WorkerRoute | None], limit: int):
         self.limit = limit
         self.pending = {
-            i: (r.instance or r.provider, r.model) if r else None for i, r in enumerate(routes, 1)
+            i: r.grant if isinstance(r, CodingPool) else (r.instance or r.provider, r.model) if r else None
+            for i, r in enumerate(routes, 1)
         }
         self.active = Counter()
         self.changed = asyncio.Condition()

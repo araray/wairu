@@ -1448,7 +1448,7 @@ class ToolDispatcher:
         if worker_turn and (
             not self.coding_loop or self._request_schedule is None or not self._spend_guard
             or self._spend_guard.owner != worker_turn.worker.owner(worker_turn.worker.generation)
-            or self._member_route != worker_turn.worker.route
+            or (self._coding_pool or self._member_route) != worker_turn.worker.route
             or getattr(self._llmcore, "supports_saved_stream_tool_results", False) is not True
         ):
             raise UnsettledTurn("contract_changed", "The worker requires its admitted scheduled native stream")
@@ -1565,12 +1565,14 @@ class ToolDispatcher:
                 history = await saved_history(self._llmcore, self._session_id, allow_empty=True)
                 if history != receipts.opened["history"]:
                     raise UnsettledTurn("history_changed", "The saved llmcore history changed before dispatch")
-            active_provider = self._llmcore.get_provider(
-                worker_turn.worker.route.instance if worker_turn else provider or self._provider,
-            )
+            active_provider = None
+            if not (worker_turn and self._coding_pool):
+                active_provider = self._llmcore.get_provider(
+                    self._member_route.instance if worker_turn else provider or self._provider,
+                )
             runtime = {
-                "provider": active_provider.get_name(),
-                "model": model or self._model or active_provider.default_model,
+                "provider": active_provider.get_name() if active_provider else None,
+                "model": model or self._model or (active_provider.default_model if active_provider else None),
                 "native_feedback": self._tool_role_supported(),
                 "system": system_prompt,
                 "continuation": self._continuation,
@@ -2135,14 +2137,14 @@ class ToolDispatcher:
 
     async def _require_coding_settlement(self, spend, receipts):
         try:
-            if self._coding_pool:
+            if isinstance(receipts, GuardedWorkerTurn):
+                await asyncio.to_thread(receipts.check_spend, self._spend_guard.ledger, spend)
+            elif self._coding_pool:
                 quote = self._coding_pool.quote(spend)
                 counters = {field: spend[field] for field in ("attempt", "model", "prompt_tokens", "completion_tokens")}
                 await self._spend_guard.require_settled(**counters, quote=quote)
             elif spend["model"] != self._member_route.model:
                 raise ValueError("The settled model differs from the recorded route")
-            elif isinstance(receipts, GuardedWorkerTurn):
-                await asyncio.to_thread(receipts.check_spend, self._spend_guard.ledger, spend)
             else:
                 await self._spend_guard.require_settled(**spend)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -2180,9 +2182,11 @@ class ToolDispatcher:
         for saved in receipts.steps.values():
             spend = saved["spend"]
             await self._require_coding_settlement(spend, receipts)
+            instance = spend["instance"] if receipts.pool else route.instance
+            adapter = spend["provider"] if receipts.pool else route.provider
             self._record_usage(ChatUsage(
-                provider=route.instance, configured_instance=route.instance, model=route.model,
-                reported_model=route.model, prompt_tokens=spend["prompt_tokens"],
+                provider=instance, configured_instance=instance, model=spend["model"],
+                adapter_provider=adapter, reported_model=spend["model"], prompt_tokens=spend["prompt_tokens"],
                 completion_tokens=spend["completion_tokens"],
             ))
 
@@ -3492,6 +3496,8 @@ class ToolDispatcher:
             key: value for key in ("provider", "model", "reported_model", "configured_instance")
             if isinstance(value := getattr(usage, key, None), str) and value
         }
+        if self._coding_pool and isinstance(adapter := getattr(usage, "adapter_provider", None), str) and adapter:
+            self.last_service["adapter_provider"] = adapter
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
         if self._recorder is not None and trace_usage:

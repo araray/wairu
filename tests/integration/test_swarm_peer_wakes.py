@@ -93,6 +93,7 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
     [(False, "live-sender"), (False, "budget-retry"), (False, "dispatch-kill"),
      (True, "live-sender"), (True, "budget-retry"), (True, "dispatch-kill"), (True, "saved-reply-cut"),
      (True, "reserved-cut"), (True, "settled-cut"), (True, "sender-effect-loss"),
+     (True, "pooled-sender-effect"),
      (True, "buffered-sender"), (True, "buffered-target")],
 )
 async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(pinned_routes, monkeypatch, mode, guarded):
@@ -105,10 +106,20 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     reserved = mode == "reserved-cut"
     retry_paid = mode in {"dispatch-kill", "settled-cut"}
     killed = retry_paid or saved_reply or reserved
-    sender_lost = mode == "sender-effect-loss"
+    pooled = mode == "pooled-sender-effect"
+    sender_lost = mode in {"sender-effect-loss", "pooled-sender-effect"}
     config, calls = pinned_routes
     if guarded and not getattr(LLMCore, "supports_saved_stream_tool_results", False):
         pytest.skip("requires saved guarded tool-result observations")
+    if pooled:
+        if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+            pytest.skip("requires saved guarded pools")
+        with config.open("a") as settings:
+            settings.write(
+                '\n[routing.pools.sender]\ntargets=["deepseek:deepseek-fixture"]\n'
+                '[routing.pools.recipient]\ntargets=["kimi:kimi-fixture"]\n'
+            )
+    sender_route, target_route = ("pool:sender", "pool:recipient") if pooled else (DEEP, KIMI)
     guarded_sender = guarded and mode != "buffered-sender"
     guarded_target = guarded and mode != "buffered-target"
     calls.stream_workers = guarded
@@ -171,8 +182,8 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     try:
         if guarded_target:
             creator.dispatcher.coding_loop = True
-        creator.set_enabled(True, peer_group=group, budget_id=target_budget, routes=[KIMI], guarded_streams=guarded_target)
-        parked = await creator.run("creator", "Check {{item}}", ["parked target", "creator sibling"], model=KIMI)
+        creator.set_enabled(True, peer_group=group, budget_id=target_budget, routes=[target_route], guarded_streams=guarded_target)
+        parked = await creator.run("creator", "Check {{item}}", ["parked target", "creator sibling"], model=target_route)
         assert parked["ok"], parked
     finally:
         await creator.stop_peer_wakes()
@@ -188,7 +199,8 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     sender_client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     sender = await make_guarded_swarm(config, sender_client, journal, sender_budget, parent, "kimi")
     sender.dispatcher.coding_loop = True
-    sender.set_enabled(True, peer_group=group, budget_id=sender_budget, routes=[DEEP, KIMI], guarded_streams=guarded_sender)
+    sender.set_enabled(True, peer_group=group, budget_id=sender_budget,
+                       routes=[sender_route, target_route], guarded_streams=guarded_sender)
     if killed or sender_lost:
         # Leave the same durable native receipt for a separate enrolled coordinator.
         sender.start_peer_wakes = lambda: None
@@ -206,7 +218,7 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
         monkeypatch.setattr(PeerMessenger, "send", lose_tool_result)
     continued = None
     try:
-        first = await sender.run("source", "Check {{item}}", ["sender", "source sibling"], model=DEEP)
+        first = await sender.run("source", "Check {{item}}", ["sender", "source sibling"], model=sender_route)
         assert first["ok"], first
         source = first["members"][0]["agent_id"]
         cli(["swarm", "link-peers", group, source, worker, "--parent", parent])
@@ -228,20 +240,40 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
             coordinator = await make_guarded_swarm(config, sender_client, journal, target_budget, parent, "kimi")
             coordinator.dispatcher.coding_loop = True
             coordinator.set_enabled(
-                True, peer_group=group, budget_id=target_budget, routes=[DEEP, KIMI], guarded_streams=True,
+                True, peer_group=group, budget_id=target_budget, routes=[sender_route, target_route], guarded_streams=True,
             )
             with journal.transaction() as db:
                 [proof] = db.execute("SELECT spend FROM swarm_guarded_peer_wakes").fetchone()
-            charge = json.loads(proof)["attempt"]
-            with journal.transaction(write=True) as db:
-                db.execute("UPDATE spend_attempts SET state='unknown' WHERE budget=? AND attempt=?", (sender_budget, charge))
-            try:
-                refused = await coordinator.accept_wake(pending["id"])
-                assert not refused["ok"] and "settlement" in refused["error"]
-                assert refused["wake"]["destination"] is None
-            finally:
+            proof = json.loads(proof)
+            charge = proof["attempt"]
+            if pooled:
+                from llmcore.sessions.completion import pooled_spend_attempt
+
+                assert charge == pooled_spend_attempt(proof["completion_key"], "sender", "deepseek", "deepseek-fixture")
+                assert proof["instance"] == "deepseek"
+            attempt = next(attempt for attempt in ledger.status(sender_budget, attempts=True)["attempts"]
+                           if attempt["id"] == charge)
+
+            def change_sender_charge(damaged):
                 with journal.transaction(write=True) as db:
-                    db.execute("UPDATE spend_attempts SET state='settled' WHERE budget=? AND attempt=?", (sender_budget, charge))
+                    if pooled:
+                        revision = "changed-price" if damaged else attempt["quote"]["price_revision"]
+                        db.execute(
+                            "UPDATE spend_attempts SET quote=json_set(quote,'$.price_revision',?) WHERE budget=? AND attempt=?",
+                            (revision, sender_budget, charge),
+                        )
+                    else:
+                        db.execute("UPDATE spend_attempts SET state=? WHERE budget=? AND attempt=?",
+                                   ("unknown" if damaged else "settled", sender_budget, charge))
+
+            change_sender_charge(True)
+            try:
+                wire_count = len(calls)
+                refused = await coordinator.accept_wake(pending["id"])
+                assert not refused["ok"] and ("pool tariff" if pooled else "settlement") in refused["error"]
+                assert refused["wake"]["destination"] is None and len(calls) == wire_count
+            finally:
+                change_sender_charge(False)
             try:
                 activated = await coordinator.accept_wake(pending["id"])
                 assert activated["ok"] and activated["wake"]["delivery"] == "delivered", activated
@@ -346,7 +378,11 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
                 {"generation": 3 if guarded and not reserved else 2, "state": "delivered"},
             ]
         [outgoing] = read_swarm(journal, workspace, result["batch_id"])["members"][0]["sent_messages"]
-        wake_messages = read_swarm(journal, workspace, destination)["members"][0]["messages"]
+        woken = read_swarm(journal, workspace, destination)["members"][0]
+        if pooled:
+            assert woken["requested_route"]["grant"] == target_route
+            assert woken["pool_spending"]["recent"][0]["instance"] == "kimi"
+        wake_messages = woken["messages"]
         assert outgoing["wake_id"] == wake_messages[1]["wake_id"] == saved["id"]
         assert outgoing["sequence"] == wake_messages[1]["sequence"] == saved["message_sequence"]
         assert outgoing["state"] == "delivered" and outgoing["wake_origin"] == worker

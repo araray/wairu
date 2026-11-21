@@ -40,8 +40,9 @@ from pathlib import Path
 from typing import Any, ClassVar, Optional
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.spending import BudgetGuard
-from wairu.sessions.swarm_routes import MemberRoute, split_route
+from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_route
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.subagents import (
     MemberObserver,
@@ -332,9 +333,13 @@ class SubagentsPlugin(WairuPlugin):
             on_activity=self._on_child_activity,
         )
 
-    def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> MemberRoute:
+    def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:
         from llmcore.exceptions import ConfigError
 
+        if name := pool_grant(grant):
+            if not guarded_stream or output_limit is None or not self.supports_guarded_worker_pools():
+                raise ValueError("A swarm pool requires a budget and llmcore guarded pool streaming")
+            return CodingPool.preview(self._llmcore, name, output_limit)
         instance, model = split_route(grant)
         preview = getattr(self._llmcore, "preview_chat_target", None)
         if not callable(preview):
@@ -398,6 +403,12 @@ class SubagentsPlugin(WairuPlugin):
             and getattr(client, "supports_saved_guarded_streams", False) is True
         )
 
+    def supports_guarded_worker_pools(self) -> bool:
+        return (
+            self.supports_guarded_workers()
+            and getattr(self._llmcore, "supports_guarded_chat_pools", False) is True
+        )
+
     def review_scope(self) -> tuple[list, dict[str, Any]]:
         """Capture the concrete readers, roots and budgets for this admission."""
         from wairu.plugins.builtin.files import FilesPlugin
@@ -445,7 +456,7 @@ class SubagentsPlugin(WairuPlugin):
         history: dict[str, Any] | None = None,
         spend_guards: list[BudgetGuard] | None = None,
         request_schedules: list[MemberSchedule] | None = None,
-        member_routes: list[MemberRoute | None] | None = None,
+        member_routes: list[WorkerRoute | None] | None = None,
         member_histories: list[dict | None] | None = None,
         member_systems: list[str | None] | None = None,
         inboxes: list | None = None,
@@ -456,7 +467,8 @@ class SubagentsPlugin(WairuPlugin):
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
             self._runner_from_scope(
-                scoped, self._max_iterations, prefix, guard, schedule, route,
+                scoped, self._max_iterations, prefix, guard, schedule,
+                route if isinstance(route, MemberRoute) else None,
                 review=True, inbox=inbox, system_prompt=system, guarded_worker=worker,
             )
             for _, guard, schedule, route, prefix, inbox, system, worker in zip(

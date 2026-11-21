@@ -127,8 +127,13 @@ def freeze_roles(packets, base, scoped):
 
 
 def manifest_roles(opened):
+    from wairu.sessions.swarm_routes import SWARM_POOL_VERSION
+
     fields = {"member_roles", "role_bindings", "default_system", "reader_catalog"}
-    if opened.get("version") != 4:
+    version = opened.get("version")
+    if version == SWARM_POOL_VERSION and not fields.intersection(opened):
+        return []
+    if version not in (4, SWARM_POOL_VERSION):
         if fields.intersection(opened):
             raise ValueError("Worker roles require receipt version 4")
         return []

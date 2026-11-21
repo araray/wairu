@@ -1,4 +1,4 @@
-"""Reviewed pool membership and charge identity for recorded lite turns."""
+"""Reviewed pool membership and charge identity for recorded native turns."""
 
 from __future__ import annotations
 
@@ -14,6 +14,13 @@ class CodingPool:
     name: str
     offers: list[dict]
     policy: str
+
+    @property
+    def grant(self) -> str:
+        return f"pool:{self.name}"
+
+    def record(self) -> dict:
+        return {"grant": self.grant, "pool": asdict(self)}
 
     @classmethod
     def preview(cls, client, name, output_limit):

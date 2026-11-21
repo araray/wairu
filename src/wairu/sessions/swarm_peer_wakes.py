@@ -394,7 +394,9 @@ def _guarded_wake_spend(db, sequence):
 
 
 def _check_pending_sender(db, journal, wake, actor, budget, now):
+    from wairu.sessions.coding_pool import CodingPool
     from wairu.sessions.swarm_inbox import _stopped
+    from wairu.sessions.swarm_routes import read_member_route
 
     workspace, parent = wake["workspace"], wake["parent"]
     _check_grant(db, workspace, parent, actor, now)
@@ -414,8 +416,15 @@ def _check_pending_sender(db, journal, wake, actor, budget, now):
             raise ValueError("The guarded wake sender has no matching spending proof")
         owner = f"swarm/{batch}/generation/{generation}/member/{member}"
         usage = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
+        route = read_member_route(source_manifest["member_routes"][member - 1])
+        quote = None
+        if isinstance(route, CodingPool):
+            if not isinstance(key := spend.get("completion_key"), str):
+                raise ValueError("The guarded wake sender has no pooled completion key")
+            route.require_spend(spend, key)
+            quote = route.quote(spend)
         BudgetLedger(journal, workspace).check_settled(
-            db, spend["budget"], owner, spend["attempt"], spend["model"], usage,
+            db, spend["budget"], owner, spend["attempt"], spend["model"], usage, quote=quote,
         )
         return
     if admission["generation"] != generation:

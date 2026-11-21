@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
@@ -45,7 +46,9 @@ from wairu.sessions.swarm_roles import (
     role_packet,
     worker_info,
 )
-from wairu.sessions.swarm_routes import MemberRoute, split_route
+from wairu.sessions.swarm_routes import (
+    SWARM_POOL_VERSION, MemberRoute, WorkerRoute, pinned_route, pool_grant, read_member_route, split_route,
+)
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
     GUARDED_PEER_EFFECTS,
@@ -208,7 +211,12 @@ class LocalSwarm:
         if enabled and budget_id is not None:
             BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
         for grant in routes or []:
-            split_route(grant)
+            if pool_grant(grant):
+                supports_pools = getattr(self.plugin, "supports_guarded_worker_pools", None)
+                if not guarded_streams or not callable(supports_pools) or supports_pools() is not True:
+                    raise ValueError("A swarm pool requires a budget and llmcore guarded pool streaming")
+            else:
+                split_route(grant)
         if enabled and (allow_peers or peer_group) and not self._can_steer():
             raise ValueError("Peer messaging requires native steering support")
         if enabled and accept_worker_wakes and not self._can_steer():
@@ -460,7 +468,7 @@ class LocalSwarm:
 
     def _resolve_routes(
         self, choices: list, budget_id: str | None, *, inherited: bool = False, guarded_stream: bool = False,
-    ) -> list[MemberRoute]:
+    ) -> list[WorkerRoute]:
         for grant in choices:
             if not isinstance(grant, str) or (not inherited and grant not in self.route_grants):
                 raise ValueError(f"Swarm route is not granted: {grant!r}")
@@ -476,8 +484,8 @@ class LocalSwarm:
         return [resolved[grant] for grant in choices]
 
     def _check_source_route(
-        self, route: MemberRoute, authority: str, budget_id: str | None, *, guarded_stream: bool = False,
-    ) -> MemberRoute:
+        self, route: WorkerRoute, authority: str, budget_id: str | None, *, guarded_stream: bool = False,
+    ) -> WorkerRoute:
         if authority == "parent" and not self.allow_fork:
             raise ValueError(
                 "Enable /swarm on --fork to continue a worker with inherited parent history"
@@ -485,7 +493,10 @@ class LocalSwarm:
         (resolved,) = self._resolve_routes(
             [route.grant], budget_id, inherited=authority != "grant", guarded_stream=guarded_stream,
         )
-        if resolved.provider != route.provider or (
+        if isinstance(route, CodingPool):
+            if route != resolved:
+                raise ValueError("The guarded worker pool membership, tariffs or routing policy changed")
+        elif not isinstance(resolved, MemberRoute) or resolved.provider != route.provider or (
             route.instance and resolved.instance != route.instance
         ):
             raise ValueError(
@@ -515,7 +526,7 @@ class LocalSwarm:
                     raise ValueError("Continue this worker under its original spending budget")
                 if roster.get("worker_transport") and not self.guarded_streams:
                     raise ValueError("Enable --guarded-stream to continue a guarded worker")
-                if opened["body"].get("version") == 4 and opened["body"]["reader_catalog"] != reader_catalog(scoped):
+                if "reader_catalog" in opened["body"] and opened["body"]["reader_catalog"] != reader_catalog(scoped):
                     raise ValueError("Source worker reader schemas differ from the admitted catalog")
                 batches[batch] = roster, continuation_records(opened["body"]), manifest_roles(opened["body"])
             roster, ancestry, archived = batches[batch]
@@ -534,21 +545,19 @@ class LocalSwarm:
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
                 raise ValueError("Source worker has no confirmed configured serving instance")
             requested = member.get("requested_route")
-            route = MemberRoute(
-                requested["grant"]
-                if requested
-                else f"{service['configured_instance']}/{service['model']}",
-                service.get("adapter_provider", service["provider"]),
-                service["configured_instance"],
+            observed = MemberRoute(
+                f"{service['configured_instance']}/{service['model']}",
+                service.get("adapter_provider", service["provider"]), service["configured_instance"],
             )
-            if requested and (
-                requested["provider"] != route.provider
-                or route.model != service["model"]
-                or (requested.get("instance") and requested["instance"] != route.instance)
+            route = read_member_route(requested) if requested else observed
+            if isinstance(route, CodingPool):
+                route.quote({"provider": observed.provider, "instance": observed.instance, "model": observed.model})
+            elif (route.provider, route.model, route.instance or observed.instance) != (
+                observed.provider, observed.model, observed.instance,
             ):
-                raise ValueError(
-                    "Source worker's observed service differs from its requested route"
-                )
+                raise ValueError("Source worker's observed service differs from its requested route")
+            elif route.instance is None:
+                route = MemberRoute(route.grant, route.provider, observed.instance)
             if ordinal <= len(ancestry):
                 authority = ancestry[ordinal - 1]["authority"]
             else:
@@ -653,7 +662,7 @@ class LocalSwarm:
         guarded = self.guarded_streams
         if guarded and items and not fork and not choices:
             if len(self.route_grants) != 1:
-                return {"ok": False, "error": "Choose an exact granted route for every fresh guarded worker"}
+                return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
             choices = [self.route_grants[0]] * len(items)
         self._running = True
         try:
@@ -716,8 +725,9 @@ class LocalSwarm:
                             check_readers(packet, scoped, ordinal)
                     role_manifest = freeze_roles(packets, base, scoped)
                 schedule = self._can_schedule()
-                if guarded and (not routes or any(route is None or route.instance is None for route in routes)):
-                    raise ValueError("Guarded workers require exact configured routes for every member")
+                if guarded and (not routes or not all(pinned_route(route) for route in routes)):
+                    raise ValueError("Guarded workers require a configured route or pool for every member")
+                pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None
                 if fork:
                     try:
@@ -746,20 +756,22 @@ class LocalSwarm:
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
                     wake=bool(_wake_request), native_wakes=bool(wake_tools),
                 ) if steering else None
+                route_records = [route.record() if route else None for route in routes]
                 await receipt.record(
                     "open",
                     "batch.opened",
                     {
-                        "version": 4 if role_manifest else 3 if sources else 2 if routes else 1,
+                        "version": SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1,
                         **role_manifest,
                         **(
                             {"continuations": sources, "member_prompts": prompts} if sources else {}
                         ),
                         **(
-                            {"member_routes": [r.record() if r else None for r in routes]}
+                            {"member_routes": route_records}
                             if routes
                             else {}
                         ),
+                        **({"pool_binding": contract_digest({"member_routes": route_records})} if pooled else {}),
                         "generation_deadline": deadline,
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
@@ -912,7 +924,7 @@ class LocalSwarm:
                         route = (
                             await asyncio.to_thread(
                                 self._check_source_route,
-                                MemberRoute(**requested),
+                                read_member_route(requested),
                                 authority,
                                 budget_id,
                                 guarded_stream=guarded,
@@ -972,6 +984,7 @@ class LocalSwarm:
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),
+                        **({"pool_binding": manifest["pool_binding"]} if "pool_binding" in manifest else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },
                     **({"retry_request": retry_request} if retry_request else {}),
@@ -1156,9 +1169,10 @@ class LocalSwarm:
             inbox = WorkerInbox(self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                                 receipt.generation, check)
             if wake:
-                if route is None or route.instance is None:
+                if not pinned_route(route):
                     raise ValueError("Wake requires its confirmed configured route")
-                inbox.initial_route = route
+                if isinstance(route, MemberRoute):
+                    inbox.initial_route = route
             if peers or group:
                 inbox.peers = PeerMessenger(
                     inbox, peers, lambda: active() and self.allow_peers, group=group,
@@ -1212,7 +1226,7 @@ class LocalSwarm:
         prior_continuations: list[int] | None = None,
         has_unknown: bool = False,
         remaining_members: list[int] | None = None,
-        routes: list[MemberRoute | None] | None = None,
+        routes: list[WorkerRoute | None] | None = None,
         sources: list[dict | None] | None = None,
         packets: list[dict | None] | None = None,
         default_system: str | None = None,
@@ -1258,14 +1272,6 @@ class LocalSwarm:
             return {i for i, member in enumerate(ordinals, 1) if member in stopped}
 
         try:
-            schedules = None
-            if schedule:
-                scheduler = RouteScheduler(self.journal, receipt.workspace)
-                await asyncio.to_thread(scheduler.start_generation, receipt.id, receipt.generation)
-                schedules = [
-                    scheduler.bind(receipt.id, receipt.generation, ordinal, deadline)
-                    for ordinal in ordinals
-                ]
             guards = None
             if budget_id:
                 ledger = BudgetLedger(self.journal, receipt.workspace)
@@ -1293,6 +1299,17 @@ class LocalSwarm:
                 )
                 for ordinal, route, prefix in zip(ordinals, routes or (), histories or [history] * len(items), strict=True)
             ] if stream_origins else None
+            schedules = None
+            if schedule:
+                scheduler = RouteScheduler(self.journal, receipt.workspace)
+                await asyncio.to_thread(scheduler.start_generation, receipt.id, receipt.generation)
+                schedules = [
+                    scheduler.bind(
+                        receipt.id, receipt.generation, ordinal, deadline,
+                        check_admission=guarded_workers[index].require_current if guarded_workers else None,
+                    )
+                    for index, ordinal in enumerate(ordinals)
+                ]
             systems = []
             for pos, packet in enumerate(packets or []):
                 if packet:

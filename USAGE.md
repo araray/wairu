@@ -986,6 +986,28 @@ If the original request was admitted and its reply is missing, use
 `--retry-unknown` only to authorize another send at the original input. An
 earlier hold or charge remains in the ledger.
 
+#### Give a reviewer a provider pool
+
+Preview the configured pool with `wairu budget quote BUDGET_ID pool:review`.
+Grant it alongside an exact route if the parent should be able to mix them.
+
+```text
+/swarm on --budget BUDGET_ID --guarded-stream --route pool:review --route deepseek/deepseek-chat
+/swarm status
+```
+
+The parent can select `pool:review` for one worker and an exact route for
+another in the same batch. The pooled worker keeps its assignment, saved
+conversation, Grimoire role, and budget across fallback and recovery. Each
+provider attempt reserves at its own tariff. A rejected attempt may keep a
+hold even when another provider settles the response.
+
+Repeat the same pool grant, budget, and guarded transport when reopening the
+parent to resume a pooled worker. The saved offers must match the current
+config. `wairu swarm status BATCH_ID` and `wairu swarm attach BATCH_ID` show
+recent serving routes, generation, charge states, and outstanding holds.
+`wairu budget show BUDGET_ID --attempts` includes the complete charge history.
+
 While a new guarded batch runs, enter `/swarm steer 2 Review the changed range.`
 in the parent AVUI session or send the instruction from another terminal.
 

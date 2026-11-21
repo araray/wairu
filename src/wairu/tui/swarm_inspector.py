@@ -68,6 +68,13 @@ def _summary(record: dict) -> str:
             lines.append(f"Configured instance {instance}")
         if reported := service.get("reported_model"):
             lines.append(f"Provider reported {reported}")
+    if spending := record.get("pool_spending"):
+        recent = spending["recent"][-5:]
+        lines.append(f"Pool attempts {spending['attempt_count']} · held {format_usd(spending['held_nusd'])}")
+        for attempt in recent:
+            lines.append(f"Generation {attempt['generation']} · {attempt['instance']}/{attempt['model']} · {attempt['state']}")
+        if omitted := spending["attempt_count"] - len(recent):
+            lines.append(f"Earlier attempts {omitted} · see budget history")
     for msg in record.get("sent_messages", []):
         target = msg.get("worker_id") or f"member {msg['member']}"
         if wake := msg.get("wake_id"):

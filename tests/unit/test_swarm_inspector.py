@@ -84,6 +84,27 @@ def test_full_batch_keeps_selected_worker_across_generation_change_and_history_r
     assert not inspector.can_cancel(model.node("batch/110"), None)
 
 
+def test_pooled_worker_displays_the_serving_attempts_and_held_amount(tmp_path):
+    inspector = SwarmInspector(SessionJournal(tmp_path), "workspace", "batch", backend=HeadlessBackend())
+    inspector.show({
+        "description": "Review", "state": "completed", "generation": 3, "through_seq": 8,
+        "members": [{
+            "id": "batch/1", "ordinal": 1, "item": "fixture.py", "state": "completed", "generation": 3,
+            "requested_route": {"grant": "pool:review"},
+            "pool_spending": {"attempt_count": 4, "held_nusd": 500, "recent": [
+                {"generation": 1, "instance": "deepseek-primary", "model": "deepseek-chat", "state": "unknown"},
+                {"generation": 3, "instance": "kimi", "model": "moonshot-v1-8k", "state": "settled"},
+            ]},
+        }],
+    })
+    detail = inspector.graph.model.node("batch/1").detail
+    assert "Requested pool:review" in detail
+    assert "Pool attempts 4 · held $0.0000005" in detail
+    assert "Generation 1 · deepseek-primary/deepseek-chat · unknown" in detail
+    assert "Generation 3 · kimi/moonshot-v1-8k · settled" in detail
+    assert "Earlier attempts 2 · see budget history" in detail
+
+
 async def test_retry_composer_pins_exact_cursor_and_requires_explicit_unknown_authority(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)

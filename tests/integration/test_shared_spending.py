@@ -2762,6 +2762,93 @@ async def test_guarded_worker_stop_and_throttle_preserve_sibling_budget_receipts
         await client.close()
 
 
+async def test_guarded_pool_stop_fences_queued_fallback_and_preserves_exact_sibling(pinned_routes, monkeypatch):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires guarded pool streaming")
+    config, calls = pinned_routes
+    calls.stream_workers = True
+    with config.open("a") as settings:
+        settings.write(
+            '\n[routing.pools.review]\nstrategy="priority"\ntargets=["deepseek:deepseek-fixture","kimi:kimi-fixture"]\n'
+            '[routing.pools.unpriced]\ntargets=["deepseek:unpriced"]\n'
+        )
+    card = LLMCore.get_model_card
+    monkeypatch.setattr(LLMCore, "get_model_card",
+                        lambda core, provider, model: None if model == "unpriced" else card(core, provider, model))
+    sibling_entered, release_sibling = asyncio.Event(), asyncio.Event()
+    fallback_queued = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    poll_slot = RouteScheduler.poll
+
+    def notify_when_queued(schedule, token, owner, provider, model):
+        delay = poll_slot(schedule, token, owner, provider, model)
+        if provider == "kimi" and delay:
+            loop.call_soon_threadsafe(fallback_queued.set)
+        return delay
+
+    monkeypatch.setattr(RouteScheduler, "poll", notify_when_queued)
+
+    async def respond(wire, default):
+        assert wire["messages"][-1]["content"].endswith("exact sibling")
+        sibling_entered.set()
+        await release_sibling.wait()
+        return default
+
+    def throttle(wire):
+        if wire["model"] == "deepseek-fixture" and wire["messages"][-1]["content"].endswith("pooled"):
+            return 429, "rate_limit", {"Retry-After": "1"}
+        return None
+
+    calls.scripted_reply = respond
+    calls.http_failure = throttle
+    budget = create("0.001")
+    journal, workspace = default_journal(), str(config.parent)
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, "mixed", "deepseek", 2)
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=True, routes=[DEEP, "pool:review", "pool:unpriced"])
+        items = ["exact sibling", "pooled"]
+        for grant, error in (("pool:unknown", "not granted"), ("pool:unpriced", "tariff")):
+            refused = await swarm.run("Inspect", "Review {{item}}", items, member_models=[DEEP, grant])
+            assert not refused["ok"] and error in refused["error"]
+        assert not calls and journal.streams(workspace, "swarm") == []
+        assert cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+
+        RouteScheduler(journal, workspace).start_generation("preflight", 1)
+        with journal.transaction(write=True) as db:
+            db.execute(
+                """INSERT INTO swarm_routes(workspace,provider,model,capacity,blocked_until) VALUES(?,?,?,?,?)""",
+                (workspace, "kimi", "kimi-fixture", 1, time.time() + 30),
+            )
+        async with asyncio.TaskGroup() as tasks:
+            review = tasks.create_task(swarm.run("Inspect", "Review {{item}}", items,
+                                                member_models=[DEEP, "pool:review"]))
+            async with asyncio.timeout(10):
+                await sibling_entered.wait()
+                await fallback_queued.wait()
+                [batch] = journal.streams(workspace, "swarm")
+                assert any(route["provider"] == "kimi" and route["queued_members"] == [2]
+                           for route in read_swarm(journal, workspace, batch["id"])["routes"])
+                cli(["swarm", "stop", batch["id"], "--member", "2", "--generation", "1"])
+                release_sibling.set()
+        exact, pooled = review.result()["members"]
+        assert exact["ok"] and pooled["cancelled"]
+        balance = cli(["budget", "show", budget, "--attempts"])
+        assert {row["owner"].rsplit("/", 1)[-1]: row["state"] for row in balance["attempts"]} == {
+            "1": "settled", "2": "unknown",
+        }
+        assert len(calls) == 2 and balance["held"] > 0
+        status = read_swarm(journal, workspace, batch["id"])
+        assert all(route["active"] == route["queued"] == 0 for route in status["routes"])
+        assert status["members"][1]["pool_spending"]["attempt_count"] == 1
+    finally:
+        await client.close()
+
+
 @pytest.mark.parametrize("coding_loop", [False, True], ids=["single-round", "coding"])
 def test_native_worker_reads_become_private_council_votes_and_selective_refresh(pinned_routes, coding_loop):
     import hashlib
