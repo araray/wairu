@@ -508,10 +508,19 @@ With `wairu run --engine lite --record-turns`, an approved `agent_swarm` call
 also reserves a batch ID in the coding turn. `wairu turn show TURN_ID` displays
 it as `swarm_batch`. `wairu run --resume-turn TURN_ID` restores a pending
 approval or returns the batch’s sealed result to the model. If it reports
-`swarm_pending`, inspect the batch and explicitly resume the unfinished members
-from the original session. Then reopen the coding turn to deliver the full report,
-including the previously settled workers. The restored swarm grant applies only
-to the recorded turn. Run `/swarm on` again before starting a new batch.
+`swarm_pending`, use `wairu swarm status BATCH_ID` from a second terminal in
+the same working directory. Copy the generation and the unfinished member
+numbers. In the reopened AVUI, enter the following with your inspected values.
+
+```text
+/swarm recover BATCH_ID --generation 1 --member 2 --member 3 --retry-unknown
+```
+
+Use `--retry-unknown` only to authorize retrying started work whose provider
+outcome could not be confirmed. Omit `--member` to select all eligible work.
+Once the batch seals, the same AVUI delivers the full report, including the
+settled findings, to the original parent turn. Its restored swarm grant expires
+when the turn exits. Run `/swarm on` before starting a new batch.
 
 To retry the original assignment in its parent session and working directory, enter `/swarm on`
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued

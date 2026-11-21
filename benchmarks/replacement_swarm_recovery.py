@@ -213,25 +213,21 @@ def run_wairu(command, env, root, workspace, script, timeout):
         raise ValueError("The interrupted roster changed after Wairu died")
     audit_file(root, "at-kill-roster.json", original)
     script.retry("owner", ids)
-    with tty("suspended", "--resume-turn", turn) as peer:
+    with tty("recovered", "--resume-turn", turn) as peer:
         peer.terminal(b"swarm_pending")
-    script.reopened()
-    with tty("operator", "--session", "owner") as peer:
-        enable(peer)
-        commands = f"/swarm resume {batch} --generation 1 --member 2 --member 3 --retry-unknown\r"
-        peer.send(commands.encode())
-        peer.terminal(ITEMS[PENDING[-1]].encode())
+        script.reopened()
+        command_line = f"/swarm recover {batch} --generation 1 --member 2 --member 3 --retry-unknown\r"
+        peer.send(command_line.encode())
+        peer.terminal(FINAL.encode())
     resumed = status("status", batch)
     rows = resumed["members"]
     if (resumed["generation"] != 2 or len(status("list")) != 1 or rows[0] != members[0]
         or {row["item"]: row["agent_id"] for row in rows} != ids):
         raise ValueError("Wairu did not preserve the original batch and settled sibling")
     audit_file(root, "recovered-roster.json", resumed)
-    with tty("recovered", "--resume-turn", turn) as peer:
-        peer.terminal(FINAL.encode())
     if not turns("show", turn)["closed"]:
         raise ValueError("Wairu did not settle the original parent turn")
-    return {"turn": turn, "batch": batch, "worker_ids": ids, "parent_reused": True}
+    return {"turn": turn, "batch": batch, "worker_ids": ids, "parent_reused": True, "same_terminal": True}
 
 
 def kimi_completed_review(turns, finding_text):
