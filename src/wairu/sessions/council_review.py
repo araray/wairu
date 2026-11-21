@@ -63,8 +63,13 @@ def _operation(intent: dict, operation: str | None) -> dict:
 LIVE_VERSION = 10
 SCHEDULED_STREAM_VERSION = 12
 SCHEDULED_STREAM_TRANSPORT = "guarded-text-stream-v2"
-_STREAM_TRANSPORTS = {11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT}
-OWNER_VERSIONS = frozenset(range(3, SCHEDULED_STREAM_VERSION + 1))
+POOLED_STREAM_VERSION = 13
+POOLED_STREAM_TRANSPORT = "guarded-pool-stream-v1"
+_STREAM_TRANSPORTS = {
+    11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
+    POOLED_STREAM_VERSION: POOLED_STREAM_TRANSPORT,
+}
+OWNER_VERSIONS = frozenset(range(3, POOLED_STREAM_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -121,6 +126,7 @@ def pause_decision(action, pause_seq, operation=None, question=None, reason=None
 class CouncilReview:
     council_id: str
     events: list[dict]
+    writer: JournalWriter | None = None
 
     def __post_init__(self):
         if (
@@ -146,6 +152,19 @@ class CouncilReview:
                 raise ValueError("Recorded council has an invalid guarded stream roster")
         elif "transport" in self.opened:
             raise ValueError("Recorded council uses an unsupported transport contract")
+        if self.pooled:
+            from wairu.sessions.council import Seat
+
+            opened = self.opened
+            pins = opened["pinned_seats"] + ([opened["pinned_facilitator"]] if opened["pinned_facilitator"] else [])
+            rows = opened["roster_preview"]["seats"]
+            seats = [Seat.from_record(pin) for pin in pins]
+            if (
+                not any(seat.pool for seat in seats) or type(opened.get("pause_between_rounds")) is not bool
+                or len(rows) != len(pins)
+                or any({key: row.get(key) for key in pin} != pin for pin, row in zip(pins, rows, strict=True))
+            ):
+                raise ValueError("Recorded council pool differs from its reviewed roster")
         if version in {7, 8, 9}:
             opening_packet = packet_at(self.events, self.events[0]["seq"])
             if version == 9 and not opening_packet.get("search_hits"):
@@ -170,7 +189,7 @@ class CouncilReview:
     @classmethod
     def read(cls, writer: JournalWriter) -> CouncilReview:
         events = list(writer.journal.replay(writer.workspace, writer.category, writer.id))
-        return cls(writer.id, events)
+        return cls(writer.id, events, writer)
 
     @property
     def opened(self) -> dict:
@@ -187,6 +206,14 @@ class CouncilReview:
     @property
     def stream_transport(self) -> str | None:
         return _STREAM_TRANSPORTS.get(self.opened["version"])
+
+    @property
+    def pooled(self) -> bool:
+        return self.opened["version"] == POOLED_STREAM_VERSION
+
+    @property
+    def automatic(self) -> bool:
+        return self.pooled and not self.opened["pause_between_rounds"]
 
     @property
     def pause(self) -> dict | None:
@@ -223,11 +250,14 @@ class CouncilReview:
                 (e["body"] for e in self.pending_events() if e["kind"] == "owner.decided"),
                 None,
             )
-            if decision is None:
+            if decision is None and not self.automatic:
                 return None
             return {
                 "round": seal["body"]["round"] + 1,
-                "brief_revision": decision["brief_revision"] + int(decision["action"] == "redirect"),
+                "brief_revision": (
+                    decision["brief_revision"] + int(decision["action"] == "redirect")
+                    if decision else seal["body"]["decision"]["brief_revision"]
+                ),
                 "seal_seq": seal["seq"],
                 "resume_seq": resume,
             }
@@ -292,6 +322,7 @@ class CouncilReview:
                 "interrupted_round": {
                     **boundary, "unconfirmed": pending, "through_seq": writer.tail,
                     **self.paused_slots(),
+                    **({"charges": self._pending_charges()} if self.pooled else {}),
                 },
             }
         retry = request.get("retry_unknown_at")
@@ -366,7 +397,7 @@ class CouncilReview:
         last = self.events[-1]
         if last["kind"] == "council.closed":
             return last["body"]
-        if last["kind"] == "round.sealed" and last["body"]["round"] < self.opened["round_limit"]:
+        if last["kind"] == "round.sealed" and last["body"]["round"] < self.opened["round_limit"] and not self.automatic:
             return self.report(self.seals, awaiting=True)
         pause = self.pause
         active = self.active_boundary()
@@ -389,10 +420,25 @@ class CouncilReview:
             report["active"] = active
         if transport := self.stream_transport:
             report.update(transport=transport, budget_id=self.opened["budget_id"])
+        if self.pooled and self.writer:
+            report["pending_round_charges"] = self._pending_charges()
         if pause:
             report["pause"] = self.pause_receipt(pause)
             report.update(self.paused_slots())
         return report
+
+    def _pending_charges(self) -> list[dict]:
+        from wairu.sessions.spending import BudgetLedger
+
+        owners = {
+            event["body"]["budget_owner"] for event in self.pending_events()
+            if event["kind"] in {"seat.started", "facilitator.started"} and "budget_owner" in event["body"]
+        }
+        if not owners or self.writer is None:
+            return []
+        ledger = BudgetLedger(self.writer.journal, self.writer.workspace)
+        attempts = ledger.status(self.opened["budget_id"], attempts=True)["attempts"]
+        return [row for row in attempts if row["owner"] in owners]
 
     def command_event(self, operation: str) -> dict | None:
         for event in self.events:
@@ -414,6 +460,8 @@ class CouncilReview:
         """Return the original result on replay, or validate the boundary for further execution."""
         self.require_owner(parent)
         if intent is None:
+            if self.automatic or (self.pooled and self.seals and self.seals[-1]["body"]["round"] == self.opened["round_limit"]):
+                return None
             return self.report(self.seals[:1], awaiting=True) if self.seals else None
         accepted = self.command_event(intent["operation"])
         if accepted:
@@ -468,6 +516,13 @@ class CouncilReview:
             or not self.opened["pinned_facilitator"]
             or any(e["kind"] == "facilitator.returned" for e in events)
         )
+
+    def needs_no_provider(self) -> bool:
+        if not self.ready_to_seal():
+            return False
+        if not self.automatic:
+            return True
+        return (len(self.seals) + 1) == self.opened["round_limit"]
 
     def unconfirmed(self) -> list[dict]:
         pending = {}

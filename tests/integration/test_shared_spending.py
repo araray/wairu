@@ -1781,6 +1781,96 @@ def test_guarded_council_binds_transport_and_rejects_a_complete_ballot_without_u
     assert receipts[returned["budget_owner"]]["state"] == "settled"
 
 
+def test_pooled_council_counts_serving_models_and_keeps_dissent(pinned_routes):
+    from llmcore.api import LLMCore
+
+    from wairu.cli.commands.council import format_memo
+
+    if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires llmcore guarded pools")
+    config, calls = pinned_routes
+    with config.open("a") as settings:
+        settings.write(
+            '\n[routing.pools.left]\ntargets=["deepseek:left-fixture","kimi:kimi-fixture"]\n'
+            '[routing.pools.right]\ntargets=["deepseek:right-fixture","kimi:kimi-fixture"]\n'
+            '[routing.pools.moderator]\ntargets=["deepseek:moderator-fixture","kimi:kimi-fixture"]\n'
+            '[wairu.council.presets.fallback]\nrevision=1\nmax_rounds=3\nfacilitator="pool:moderator"\n'
+            'seats=["left=pool:left","right=pool:right","skeptic=deepseek/deepseek-fixture"]\n'
+        )
+    calls.stream_workers = True
+
+    def throttle(payload):
+        model = payload["model"]
+        brief = json.loads(payload["messages"][-1]["content"])
+        if model in {"left-fixture", "right-fixture"} or (
+            model == "moderator-fixture" and brief.get("source_round") == 2
+        ):
+            return 429, "rate_limit", {"Retry-After": "10"}
+        return None
+
+    async def respond(payload, message):
+        assert payload["stream"] and payload["stream_options"] == {"include_usage": True}
+        brief = json.loads(payload["messages"][-1]["content"])
+        if "source_round" in brief:
+            assert len(brief["previous_round"]) == 3
+            return {**message, "content": '{"challenges":[]}'}
+        if payload["model"] == "deepseek-fixture":
+            ballot = json.loads(message["content"])
+            return {**message, "content": json.dumps({**ballot, "choice": "B", "rationale": "Independent dissent."})}
+        return message
+
+    calls.http_failure, calls.scripted_reply = throttle, respond
+    budget = create("0.001")
+    root = ["--config", str(config), "council"]
+    args = [
+        *root, "run", "--question", "Choose a design.", "--option", "A", "--option", "B",
+        "--preset", "fallback", "--budget", budget, "--guarded-stream",
+    ]
+    preview = cli([*args, "--preview-roster"])["roster_preview"]
+    assert preview["overlapping_voters"] == [{"adapter": "kimi", "model": "kimi-fixture", "seats": ["left", "right"]}]
+    assert preview["all_candidates_total_nusd"] > preview["one_attempt_total_nusd"]
+    assert preview["seats"][0]["candidates"][1]["instance"] == "kimi"
+    original = config.read_text()
+    try:
+        config.write_text(original.replace('"deepseek:left-fixture","kimi:kimi-fixture"',
+                                           '"kimi:kimi-fixture","deepseek:left-fixture"'))
+        refused = CliRunner().invoke(app, [*args, "--expect-roster", preview["sha256"]])
+        assert refused.exit_code == 2 and "Preview the roster again" in refused.output
+    finally:
+        config.write_text(original)
+    assert not calls and not cli(["council", "list"])
+    trace = config.parent / "pooled-council.jsonl"
+    report = cli([*args, "--expect-roster", preview["sha256"], "--trace-file", str(trace)])
+    assert report["transport"] == "guarded-pool-stream-v1" and report["recommendation"] is None
+    assert report["votes"] == {"A": 2, "B": 1}
+    assert report["support"]["A"]["diversity_shortfall"]
+    rounds = report["rounds"]
+    assert len(rounds) == 3
+    assert [r["facilitation"]["configured_instance"] for r in rounds[1:]] == ["deepseek", "kimi"]
+    balance = cli(["budget", "show", budget, "--attempts"])
+    receipts = {row["id"]: row for row in balance["attempts"]}
+    observed = cli(["trace", "show", str(trace)])["provider_attempts"]
+    observed_by_charge = {event["reservation_id"]: event for event in observed if event.get("reservation_id")}
+    for number, ballot_round in enumerate(rounds, 1):
+        first, second, dissent = ballot_round["seats"]
+        assert first["resolved"] == second["resolved"] == "kimi:kimi-fixture"
+        assert dissent["ballot"]["rationale"] == "Independent dissent."
+        for row in (first, second):
+            charge = receipts[row["pool_spend"]["attempt"]]
+            assert charge["owner"] == row["budget_owner"] and charge["state"] == "settled"
+            assert charge["quote"]["price_revision"] == row["pool_spend"]["price_revision"]
+            event = observed_by_charge[charge["id"]]
+            assert event["round"] == number and event["configured_instance"] == "kimi"
+            assert event["requested_pool"] == row["seat"]
+    assert "Independent dissent." not in trace.read_text()
+    assert balance["held"] > 0 and sum(row["state"] == "settled" for row in balance["attempts"]) == 11
+    count = len(calls)
+    assert cli(["council", "show", report["council_id"]]) == report
+    assert cli([*root, "resume", report["council_id"]]) == report
+    assert len(calls) == count
+    assert "insufficient distinct model identities" in format_memo(report)
+
+
 async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_routes, monkeypatch):
     from llmcore.api import LLMCore
 
@@ -1885,7 +1975,8 @@ def test_council_stream_429_defers_the_same_route_and_keeps_the_paid_hold(pinned
     assert [row["state"] for row in states] == ["throttled", "expired"]
 
 
-async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_routes, monkeypatch):
+@pytest.mark.parametrize("pooled", [False, True], ids=["exact", "fallback"])
+async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_routes, monkeypatch, pooled):
     from llmcore.api import LLMCore
 
     from wairu.cli.commands.council import consult_options, pause_options, resume_options
@@ -1898,6 +1989,40 @@ async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_rou
         pytest.skip("requires llmcore scheduled guarded streams")
     monkeypatch.setattr(swarm_scheduling, "MAX_ROUTE_CALLS", 1)
     config, calls = pinned_routes
+    cite = []
+    if pooled:
+        if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+            pytest.skip("requires guarded pools")
+        import subprocess
+
+        pytest.importorskip("semantiscan.indexing.passages")
+        secret = "Original private review passage"
+        source = config.parent / "private.txt"
+        source.write_text(secret + "\n")
+        for command in (["init", "-q"], ["add", source.name], ["-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@invalid", "commit", "-qm", "pin source"]):
+            await asyncio.to_thread(subprocess.run, ["git", *command], cwd=config.parent, check=True, capture_output=True)
+        cite = ["one=private.txt:1-1"]
+
+        async def respond(payload, default):
+            brief = json.loads(payload["messages"][-1]["content"])
+            ballot = json.loads(default["content"])
+            if payload["model"] == "kimi-fixture":
+                [entry] = brief["source_passages"]
+                assert entry["text"] == secret + "\n"
+                ballot["rationale"] = secret
+                ballot["citations"] = [{"field": "rationale", "entry_id": entry["entry_id"], "quote": secret}]
+            else:
+                assert not brief["source_passages"] and secret not in json.dumps(brief)
+            return {**default, "content": json.dumps(ballot)}
+
+        with config.open("a") as settings:
+            settings.write('\n[routing.pools.review]\ntargets=["deepseek:first-fixture","kimi:kimi-fixture"]\n')
+        calls.scripted_reply = respond
+        calls.http_failure = (
+            lambda payload: (429, "rate_limit", {"Retry-After": "30"}) if payload["model"] == "first-fixture" else None
+        )
+    one = "pool:review" if pooled else KIMI
     journal, workspace = default_journal(), str(config.parent)
     budget = create("0.0001")
     ledger = BudgetLedger(journal, workspace)
@@ -1912,10 +2037,11 @@ async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_rou
             holder = scheduler.bind(held_route.id, 1, 1, time.time() + 12)
             async with holder.slot("kimi", "kimi-fixture"), asyncio.TaskGroup() as tasks:
                 pending = tasks.create_task(consult_options(
-                    question_file=None, question="Inspect routes?", seat=[f"one={KIMI}", f"two={DEEP}"],
+                    question_file=None, question="Inspect routes?", seat=[f"one={one}", f"two={DEEP}"],
                     option=["A", "B"], seat_seconds=15, rounds=2, record=False, facilitator=None,
                     budget=budget, swarm=None, member=[], session=session, guarded_stream=True,
                     review_between_rounds=True,
+                    cite=cite,
                 ))
                 async with asyncio.timeout(8):
                     while True:
@@ -1935,14 +2061,23 @@ async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_rou
                 assert paused["status"] == "paused" and not paused["unconfirmed"]
                 [late] = paused["late"]
                 assert (late["seat"], late["status"]) == ("one", "schedule_denied")
-                assert [body["model"] for _, body in calls] == ["deepseek-fixture"]
-                assert ledger.status(budget)["held"] == 0
+                assert sorted(body["model"] for _, body in calls) == (
+                    ["deepseek-fixture", "first-fixture"] if pooled else ["deepseek-fixture"]
+                )
+                assert bool(ledger.status(budget)["held"]) is pooled
+                if pooled:
+                    source.write_text("Changed after pause\n")
         recovered = await resume_options(
             council_id=council_id, retry_unknown_at=None, trace_file=None, pause_seq=pause["pause_seq"],
             session=session,
         )
         assert recovered["status"] == "awaiting_owner" and recovered["votes"] == {"A": 2, "B": 0}
-        assert [body["model"] for _, body in calls] == ["deepseek-fixture", "kimi-fixture"]
+        assert [body["model"] for _, body in calls if body["model"] != "first-fixture"] == ["deepseek-fixture", "kimi-fixture"]
+        if pooled:
+            assert recovered["seats"][0]["attempt"] == 2 and recovered["seats"][0]["configured_instance"] == "kimi"
+            assert sum(body["model"] == "first-fixture" for _, body in calls) == 1
+            assert recovered["seats"][0]["source_citations"]
+            assert not recovered["seats"][1]["source_delivery"]["entries"]
         with journal.transaction() as db:
             occupied = db.execute(
                 "SELECT state FROM swarm_slots WHERE batch=? AND provider='kimi' ORDER BY seq", (council_id,),
@@ -3251,7 +3386,8 @@ def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatc
     assert record["recommendation"] == "A" and record["roster_preview"]["sha256"] == preview["sha256"]
 
 
-async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft(pinned_routes):
+@pytest.mark.parametrize("pooled", [False, True], ids=["exact", "pool"])
+async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft(pinned_routes, pooled):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.core import Size
@@ -3260,6 +3396,13 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
     from wairu.tui.avui_app import WairuAvui
 
     config, calls = pinned_routes
+    if pooled:
+        from llmcore.api import LLMCore
+
+        if not getattr(LLMCore, "supports_guarded_chat_pools", False):
+            pytest.skip("requires guarded pools")
+        with config.open("a") as settings:
+            settings.write('\n[routing.pools.review]\ntargets=["kimi:kimi-fixture","deepseek:deepseek-fixture"]\n')
     budget = create("0.0002")
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     session = SimpleNamespace(config_path=config, _llmcore=client, llmcore_session_id="chooser",
@@ -3305,8 +3448,11 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         await choose("Build a custom roster")
         for provider, name in [("kimi", "reader"), ("deepseek", "critic")]:
             await choose("Add voting seat")
-            await choose(provider)
-            await choose(provider + "-fixture")
+            if pooled and provider == "kimi":
+                await choose("Pool · review")
+            else:
+                await choose(provider)
+                await choose(provider + "-fixture")
             await fill(name)
         await choose("Use this roster")
         await choose("Question · enter question")
@@ -3324,6 +3470,8 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         await until(lambda: "Start recorded vote" in backend.plain_text())
         backend.resize(Size(100, 30))
         await until(lambda: "$0.000016434" in backend.plain_text())
+        if pooled:
+            await until(lambda: "Shared candidate deepseek/deepseek-fixture" in backend.plain_text())
         assert calls == [] and cli(["council", "list"]) == []
         await choose("Edit run command in chat")
         await until(lambda: host.picker is None)
@@ -3332,6 +3480,8 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         assert args[args.index("--question") + 1] == question
         assert args[args.index("--budget") + 1] == budget
         assert len(args[args.index("--expect-roster") + 1]) == 64
+        if pooled:
+            assert "reader=pool:review" in args and "--guarded-stream" in args
         assert host.composer.tree.focused_widget is host.composer and not calls
         assert host.composer.submit()
         await until(lambda: any("Recommendation" in b.content for b in host.model.blocks))
@@ -3340,7 +3490,12 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         assert memo["question"] == question and memo["options"] == ["A", "B"]
         preview = memo["roster_preview"]
         assert preview["budget_id"] == budget and preview["one_attempt_total_nusd"] == 16434
-        assert [s["instance"] for s in preview["seats"]] == ["kimi", "deepseek"]
+        if pooled:
+            assert preview["seats"][0]["pool_name"] == "review"
+            assert [row["instance"] for row in preview["seats"][0]["candidates"]] == ["kimi", "deepseek"]
+            assert memo["seats"][0]["pool_spend"] and memo["seats"][0]["configured_instance"] == "kimi"
+        else:
+            assert [s["instance"] for s in preview["seats"]] == ["kimi", "deepseek"]
         assert len(calls) == 2 and memo["budget"]["held"] == 0
     finally:
         host.app.stop(reason="test complete")

@@ -148,12 +148,16 @@ class CouncilPicker:
 
     def use_preset(self, name):
         self.selected = resolve_preset(self.section, name)
+        if any(s.pool_name for s in self.selected.seats) or (
+            self.selected.facilitator and self.selected.facilitator.pool_name
+        ):
+            self.guarded_stream = True
         self.brief()
 
     def custom(self):
         self.selected = None
         choices = [
-            (f"{s.name} · {s.provider}/{s.model}", partial(self.edit_seat, i))
+            (f"{s.name} · {s.route_spec}", partial(self.edit_seat, i))
             for i, s in enumerate(self.seats)
         ]
         choices.append(("Add voting seat", partial(self.instances, False)))
@@ -234,6 +238,13 @@ class CouncilPicker:
             (name, partial(self.models, name, moderator, index))
             for name in sorted(self.llm.get_available_providers())
         ]
+        if getattr(self.llm, "supports_guarded_chat_pools", False) is True:
+            choices.extend(
+                (f"Pool · {name}", partial(
+                    self.assign_route, f"pool:{name}", moderator, index, partial(self.instances, moderator, index),
+                ))
+                for name in sorted(self.llm.routing.pools())
+            )
         if moderator and self.moderator:
 
             def remove():
@@ -276,8 +287,11 @@ class CouncilPicker:
         self.menu(f"Choose a model on {instance}", [*choices, ("Back", back)])
 
     def assign(self, instance, moderator, index, model):
+        self.assign_route(f"{instance}/{model}", moderator, index, partial(self.models, instance, moderator, index))
+
+    def assign_route(self, spec, moderator, index, back):
         def save(name):
-            seat = Seat.from_spec(f"{name}={instance}/{model}")
+            seat = Seat.from_spec(f"{name}={spec}")
             if any(s.name == name and i != index for i, s in enumerate(self.seats)):
                 raise ValueError("Choose a unique voting seat name")
             if index is None:
@@ -287,19 +301,23 @@ class CouncilPicker:
                 if previous != name and previous in self.roles:
                     self.roles[name] = self.roles.pop(previous)
                 self.seats[index] = seat
+            if seat.pool_name:
+                self.guarded_stream = True
             self.custom()
 
-        candidate = Seat.from_spec(f"facilitator={instance}/{model}")
+        candidate = Seat.from_spec(f"facilitator={spec}")
         if moderator:
             self.moderator = candidate
+            if candidate.pool_name:
+                self.guarded_stream = True
             self.custom()
         else:
             name = self.seats[index].name if index is not None else ""
             self.field(
-                f"Name the seat for {instance}/{model}",
+                f"Name the seat for {spec}",
                 name,
                 save,
-                partial(self.models, instance, moderator, index),
+                back,
             )
 
     def brief(self):
@@ -406,13 +424,13 @@ class CouncilPicker:
                 args.extend(("--preset", f"{preset.name}@{preset.snapshot()['sha256']}"))
             else:
                 seats, moderator, rounds = self.seats, self.moderator, self.rounds
-                specs = [f"{s.name}={s.provider}/{s.model}" for s in seats]
+                specs = [f"{s.name}={s.route_spec}" for s in seats]
                 parse_seats(specs)
                 for spec in specs:
                     args.extend(("--seat", spec))
                 args.extend(("--max-rounds", str(rounds)))
                 if moderator:
-                    args.extend(("--facilitator", f"{moderator.provider}/{moderator.model}"))
+                    args.extend(("--facilitator", moderator.route_spec))
             selectors = self.selected.roles if self.selected else self.roles
             if not self.selected:
                 for name, role_id in selectors.items():
@@ -437,11 +455,18 @@ class CouncilPicker:
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
             if self.selected:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
+            possible = "possible " if "all_candidates_total_nusd" in report else ""
             lines.append(
                 f"{report['voting_seats']} voting seats · {report['distinct_voting_routes']} configured routes"
-                f" · {report['distinct_adapter_models']} adapter/model identities"
+                f" · {report['distinct_adapter_models']} {possible}adapter/model identities"
             )
             for row in report["seats"]:
+                if row.get("pool_name"):
+                    lines.append(f"{row['name']} ({row['role']}) · pool:{row['pool_name']}")
+                    for candidate in row["candidates"]:
+                        price = format_usd(candidate["attempt_ceiling_nusd"])
+                        lines.append(f"  {candidate['instance']}/{candidate['model']} · {price}/attempt")
+                    continue
                 tariff = row["attempt_ceiling_nusd"]
                 price = "unknown" if tariff is None else format_usd(tariff)
                 lines.append(
@@ -456,6 +481,10 @@ class CouncilPicker:
                     + ("unknown" if ceiling is None else format_usd(ceiling)),
                 ]
             )
+            if (total := report.get("all_candidates_total_nusd")) is not None:
+                lines.append(f"Full-context price with all fallbacks · {format_usd(total)}")
+            for overlap in report.get("overlapping_voters", []):
+                lines.append(f"Shared candidate {overlap['adapter']}/{overlap['model']} · {', '.join(overlap['seats'])}")
             lines.append(
                 f"Shared budget {self.budget} · {format_usd(report['available_nusd'])} available"
                 if self.budget

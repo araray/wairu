@@ -1303,6 +1303,32 @@ An explicit `council resume COUNCIL_ID --retry-unknown-at CURSOR` may commit a
 second charge for a ballot whose earlier result was lost. It retains both
 attempts and uses the admitted transport. [Review a council between rounds](#review-a-council-between-rounds)
 
+#### Give a council seat or facilitator a provider pool
+
+Choose a configured pool with `--seat NAME=pool:NAME`. Use
+`--facilitator pool:NAME` for a nonvoting pool in a council with at least two
+rounds. Presets accept the same route syntax. In AVUI, select **Pool** in the
+route picker, then choose a workspace budget.
+
+```sh
+wairu council run --question "Which migration should we ship?" \
+  --option expand --option cutover --seat reader=pool:review \
+  --seat skeptic=deepseek/deepseek-chat --budget BUDGET_ID --guarded-stream --preview-roster
+```
+
+The preview lists the candidate prices and models shared by multiple seats.
+Pass the inspected digest to `--expect-roster` on the run. Recommendation
+diversity uses the models that actually replied. Two seats can both vote for
+an option after falling back to one model, and that majority can still leave
+the recommendation unresolved.
+
+Pooled councils are recorded, including single-round councils. After an
+interruption, `council show COUNCIL_ID` reports charges for the pending
+round. `council resume COUNCIL_ID` can seal a round whose ballots are already
+committed. A lost ballot requires explicit retry authorization at the
+reported cursor. Each retry keeps the reviewed pool and uses a new budget
+owner.
+
 ### Give council voters different roles
 
 Use `wairu council roles` to list eligible roles from your effective Grimoire

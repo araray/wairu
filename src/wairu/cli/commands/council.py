@@ -96,9 +96,11 @@ def recorded_councils() -> list[dict]:
 
 
 def recorded_memo(council_id: str) -> dict:
-    events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    events = list(journal.replay(workspace, "council", council_id))
     if events and events[0]["body"].get("version") in OWNER_VERSIONS:
-        return CouncilReview(council_id, events).inspect()
+        writer = JournalWriter(journal, workspace, events[0]["body"]["owner_parent"], "council", council_id)
+        return CouncilReview(council_id, events, writer).inspect()
     if events and events[-1]["kind"] == "council.closed":
         return events[-1]["body"]
     return {"council_id": council_id, "status": "incomplete", "events": events}
@@ -240,6 +242,9 @@ async def consult_options(
                 raise ValueError("--facilitator requires --max-rounds 2 or 3")
             moderator = Seat.from_spec("facilitator=" + facilitator)
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
+    pooled = any(s.pool_name for s in seats) or bool(moderator and moderator.pool_name)
+    if pooled and not (budget and guarded_stream):
+        raise ValueError("Council pools require --budget and --guarded-stream")
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
     if source_ref is not None and not (cite or cite_read):
@@ -253,8 +258,10 @@ async def consult_options(
         if session is not None:
             client = session._llmcore
         else:
-            client = await _create_llmcore(config, seats[0].provider, seats[0].model,
-                                           runtime.grimoire if runtime else None)
+            startup = runtime.llmcore_options() if runtime else {}
+            client = await _create_llmcore(
+                config, seats[0].provider, seats[0].model, startup.pop("grimoire_instance", None), **startup,
+            )
         try:
             result = await preview_roster(
                 client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors,
@@ -273,7 +280,7 @@ async def consult_options(
     )
     parent = (
         review_owner(session)
-        if review_between_rounds
+        if review_between_rounds or pooled
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     writer = (
@@ -324,13 +331,14 @@ async def _drive(session, config, grimoire, seats, writer, trace_file, *, trace_
     continuing = previous is not None
     refresh = round_options.get("source_refresh")
     active = refresh["review_seats"] if refresh else [s.name for s in seats]
-    if continuing and (previous.ready_to_seal() or not active):
+    if continuing and (previous.needs_no_provider() or not active):
         runtime = llm = None
     elif session is None:
         runtime = None if continuing else build_grimoire_runtime(grimoire or {})
         first = next(seat for seat in seats if seat.name in active)
+        startup = runtime.llmcore_options() if runtime else {}
         llm = await _create_llmcore(
-            config, first.provider, first.model, runtime.grimoire if runtime else None
+            config, first.provider, first.model, startup.pop("grimoire_instance", None), **startup,
         )
     else:
         llm = session._llmcore
@@ -482,14 +490,13 @@ async def _continue_council(
     if control is None and intent is None:
         if initial.events[-1]["kind"] == "council.closed":
             return initial.inspect()
-        if initial.seals:
+        if initial.seals and not initial.automatic:
             last = initial.seals[-1]
             if last == initial.events[-1] and last["body"]["round"] < initial.opened["round_limit"]:
                 return initial.report(initial.seals, awaiting=True)
-            accepted = next(
-                e["body"] for e in reversed(initial.events) if e["kind"] == "owner.decided"
-            )
-            intent = {k: v for k, v in accepted.items() if k != "applied_sources"}
+            accepted = next((e["body"] for e in reversed(initial.events) if e["kind"] == "owner.decided"), None)
+            if accepted:
+                intent = {k: v for k, v in accepted.items() if k != "applied_sources"}
     if control is None:
         if replay := initial.admit(intent, parent):
             return replay
@@ -557,9 +564,9 @@ async def _continue_council(
                             "A selected source is unverifiable. Resolve it or withdraw its grant."
                         )
                 source_packet = refresh["packet"]
-            seats = [Seat(**entry) for entry in opened["pinned_seats"]]
+            seats = [Seat.from_record(entry) for entry in opened["pinned_seats"]]
             facilitator = (
-                Seat(**opened["pinned_facilitator"]) if opened["pinned_facilitator"] else None
+                Seat.from_record(opened["pinned_facilitator"]) if opened["pinned_facilitator"] else None
             )
             return await _drive(
                 session,
@@ -572,7 +579,7 @@ async def _continue_council(
                 question=redirect["body"]["request"]["question"] if redirect
                 else intent.get("question", last["decision"]["question"])
                 if intent
-                else opened["question"],
+                else last["decision"]["question"] if last else opened["question"],
                 options=opened["options"],
                 seat_seconds=opened["seat_seconds"],
                 rounds=opened["round_limit"],
@@ -872,7 +879,7 @@ def run(
     ),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
     facilitator: str | None = typer.Option(
-        None, "--facilitator", help="Nonvoting PROVIDER/MODEL for questions between sealed rounds."
+        None, "--facilitator", help="Nonvoting PROVIDER/MODEL or pool:NAME for later rounds."
     ),
     preset: str | None = typer.Option(
         None, "--preset", help="Configured roster NAME or NAME@SHA256."
@@ -880,7 +887,7 @@ def run(
     preview_only: bool = typer.Option(False, "--preview-roster", help="Show exact seats and local card prices before voting."),
     expected_roster: str | None = typer.Option(None, "--expect-roster", help="Require the inspected roster digest."),
     seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
-    seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL for each seat."),
+    seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL or NAME=pool:NAME for each seat."),
     option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
     seat_seconds: int = typer.Option(
         120, "--seat-timeout", min=1, help="Seconds per seat per round."
@@ -981,6 +988,9 @@ def format_memo(report: dict) -> str:
                     lines.extend((f"Revised question · {request['question']}", f"Reason · {request['reason']}"))
         for (_, number, _), label in pending.items():
             lines.append(f"Round {number} · {label} · outcome unconfirmed")
+        for charge in report.get("pending_round_charges", []):
+            route = charge["quote"]
+            lines.append(f"{charge['owner']} · {route.get('configured_instance') or route['provider']}/{route['model']} · {charge['state']}")
         if report.get("through_seq"):
             lines.append(f"Journal cursor · {report['through_seq']}")
         if decision := report.get("owner_decision"):
@@ -1027,6 +1037,8 @@ def format_memo(report: dict) -> str:
             lines.append(f"  Redirect · {decision['reason']}")
         if agenda := result.get("facilitation"):
             lines.append(f"Facilitator {agenda['requested']} · {agenda['status']}")
+            if "pool_spend" in agenda:
+                lines.append(f"  Served by {agenda['configured_instance']} · {agenda['resolved']}")
             for c in agenda["challenges"]:
                 lines.append(f"  {c['source']} → {c['target']} · {c['question']}")
                 lines.append(f"  Source ({c['field']}) · {c['source_text']}")
@@ -1034,6 +1046,8 @@ def format_memo(report: dict) -> str:
             ballot = row.get("ballot")
             vote = ballot["choice"] if ballot and ballot["choice"] is not None else row["status"]
             lines.append(f"{row['seat']} ({row['requested']}) · {vote}")
+            if "pool_spend" in row:
+                lines.append(f"  Served by {row['configured_instance']} · {row['resolved']}")
             if row.get("role_id"):
                 role = report["voter_roles"][row["seat"]]
                 lines.append(f"  Role · {role['name']} {role['version']} · {role['layer']} · {role['id']}")
@@ -1068,6 +1082,9 @@ def format_memo(report: dict) -> str:
                         f"  Verify · {ballot['verification']}",
                     )
                 )
+        for option, support in result.get("support", {}).items():
+            if support.get("diversity_shortfall"):
+                lines.append(f"{option} has a seat majority with insufficient distinct model identities.")
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")
     if identifier := report.get("council_id"):
         lines.append(f"Council ID · {identifier}")

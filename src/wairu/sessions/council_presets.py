@@ -29,9 +29,9 @@ class CouncilPreset:
             "name": self.name,
             "revision": self.revision,
             **({"roles": self.roles} if self.role_assignments else {}),
-            "seats": [f"{s.name}={s.provider}/{s.model}" for s in self.seats],
+            "seats": [f"{s.name}={s.route_spec}" for s in self.seats],
             "max_rounds": self.rounds,
-            "facilitator": f"{self.facilitator.provider}/{self.facilitator.model}"
+            "facilitator": self.facilitator.route_spec
             if self.facilitator
             else None,
         }
@@ -78,7 +78,7 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
     if type(revision) is not int or revision < 1:
         raise ValueError("A council preset needs a positive integer revision")
     if not isinstance(specs, list) or not all(isinstance(s, str) for s in specs):
-        raise ValueError("Preset seats must be an ordered array of NAME=PROVIDER/MODEL strings")
+        raise ValueError("Preset seats must be ordered NAME=PROVIDER/MODEL or NAME=pool:NAME strings")
     if type(rounds) is not int or not 1 <= rounds <= 3:
         raise ValueError("A council preset runs one to three rounds")
     seats = tuple(parse_seats(specs))

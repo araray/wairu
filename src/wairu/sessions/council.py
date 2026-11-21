@@ -8,6 +8,7 @@ import time
 import inspect
 import json
 import re
+import sqlite3
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
@@ -15,8 +16,10 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.council_review import (
-    LIVE_VERSION, SCHEDULED_STREAM_TRANSPORT, SCHEDULED_STREAM_VERSION, CouncilReview,
+    LIVE_VERSION, POOLED_STREAM_TRANSPORT, POOLED_STREAM_VERSION, SCHEDULED_STREAM_TRANSPORT,
+    SCHEDULED_STREAM_VERSION, CouncilReview,
 )
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_search import check_search_grants
@@ -25,6 +28,7 @@ from wairu.sessions.council_sources import (
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
+from wairu.sessions.swarm_routes import pool_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
 
@@ -32,18 +36,48 @@ from wairu.sessions.trace import TraceRecorder
 @dataclass(frozen=True)
 class Seat:
     name: str
-    provider: str
-    model: str
+    provider: str | None
+    model: str | None
     instance: str | None = None
     adapter: str | None = None
+    pool_name: str | None = None
+    pool: CodingPool | None = None
 
     @property
     def target(self) -> str:
-        return f"{self.provider}:{self.model}"
+        return f"pool:{self.pool_name}" if self.pool_name else f"{self.provider}:{self.model}"
+
+    @property
+    def route_spec(self) -> str:
+        return self.target if self.pool_name else f"{self.provider}/{self.model}"
+
+    def record(self) -> dict:
+        record = asdict(self)
+        if not self.pool_name:
+            record.pop("pool_name")
+            record.pop("pool")
+        return record
+
+    @classmethod
+    def from_record(cls, record: dict) -> Seat:
+        if "pool_name" not in record and "pool" not in record:
+            return cls(**record)
+        seat = cls.from_spec(f"{record['name']}=pool:{record.get('pool_name') or ''}")
+        seat = replace(seat, pool=CodingPool.from_record(seat.pool_name, record.get("pool")))
+        if seat.record() != record:
+            raise ValueError("Invalid recorded council pool")
+        return seat
 
     def pin(self, llm, output_limit: int | None, *, guarded_stream: bool = False) -> Seat:
         from llmcore.exceptions import ConfigError
 
+        if self.pool_name:
+            if (
+                not guarded_stream or output_limit is None
+                or getattr(llm, "supports_guarded_chat_pools", False) is not True
+            ):
+                raise ValueError("Council pools require --budget, --guarded-stream and llmcore guarded pool support")
+            return replace(self, pool=CodingPool.preview(llm, self.pool_name, output_limit))
         preview = getattr(llm, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Configured council presets require llmcore target preview")
@@ -60,9 +94,12 @@ class Seat:
 
     @classmethod
     def from_spec(cls, spec: str) -> Seat:
+        name, _, route = spec.partition("=")
+        if re.fullmatch(r"[\w.-]+", name) and (pool := pool_grant(route)):
+            return cls(name, None, None, pool_name=pool)
         match = re.fullmatch(r"([\w.-]+)=([\w.-]+)/([^?#\s]+)", spec)
         if not match:
-            raise ValueError("Use NAME=PROVIDER/MODEL for each council seat.")
+            raise ValueError("Use NAME=PROVIDER/MODEL or NAME=pool:NAME for each council seat.")
         return cls(*match.groups())
 
 
@@ -75,6 +112,10 @@ def parse_seats(specs: list[str]) -> list[Seat]:
 
 class CouncilRosterChanged(ValueError):
     """Admission failed before dispatch because the inspected roster is no longer available."""
+
+
+class CouncilChargeChanged(ValueError):
+    """A winning pool charge could not be verified at publication."""
 
 
 TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
@@ -94,8 +135,28 @@ def council_roster(
     if moderator:
         participants.append((moderator, rounds - 1, "facilitator"))
     rows = []
+    pooled = any(seat.pool for seat, _, _ in participants)
+    voting_candidates = {}
+    voting_routes = set()
     get_card = getattr(llm, "get_model_card", None)
     for seat, count, role in participants:
+        if seat.pool:
+            quotes = [SpendQuote(**offer["quote"]) for offer in seat.pool.offers]
+            rows.append({
+                **seat.record(), "role": role, "calls": count,
+                "attempt_ceiling_nusd": max(quote.ceiling_nusd for quote in quotes),
+                "all_candidates_ceiling_nusd": sum(quote.ceiling_nusd for quote in quotes),
+                "candidates": [
+                    {**offer, "attempt_ceiling_nusd": quote.ceiling_nusd}
+                    for offer, quote in zip(seat.pool.offers, quotes, strict=True)
+                ],
+            })
+            if role == "voter":
+                for offer in seat.pool.offers:
+                    key = (offer["provider"], offer["model"])
+                    voting_candidates.setdefault(key, []).append(seat.name)
+                    voting_routes.add((offer["instance"], offer["model"]))
+            continue
         if hasattr(llm, "get_chat_model_card"):
             card = llm.get_chat_model_card(llm.get_provider(seat.instance), seat.model)
         else:
@@ -107,30 +168,43 @@ def council_roster(
         except SpendError:
             quote = None
         rows.append({
-            **asdict(seat),
+            **seat.record(),
             "role": role,
             "calls": count,
             "attempt_ceiling_nusd": quote.ceiling_nusd if quote else None,
             "tariff_sha256": quote.price_revision if quote else None,
             "tariff_provider": quote.provider if quote else None,
         })
+        if role == "voter":
+            voting_candidates.setdefault((seat.adapter, seat.model), []).append(seat.name)
+            voting_routes.add((seat.instance, seat.model))
     projection = {
         "schema": "wairu.council.roster.v1",
-        **({"transport": SCHEDULED_STREAM_TRANSPORT} if guarded_stream else {}),
+        **({"transport": POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT}
+           if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
         "seats": rows,
         "rounds": rounds,
         "budget_id": budget_id,
         "output_token_limit": output_limit or 1200,
         "voting_seats": len(pinned),
-        "distinct_voting_routes": len({(s.instance, s.model) for s in pinned}),
-        "distinct_adapter_models": len({(s.adapter, s.model) for s in pinned}),
+        "distinct_voting_routes": len(voting_routes),
+        "distinct_adapter_models": len(voting_candidates),
         "max_model_calls": sum(row["calls"] for row in rows),
         "one_attempt_total_nusd": (
             sum(row["calls"] * row["attempt_ceiling_nusd"] for row in rows)
             if all(row["attempt_ceiling_nusd"] is not None for row in rows) else None
         ),
     }
+    if pooled:
+        projection["overlapping_voters"] = [
+            {"adapter": adapter, "model": model, "seats": list(dict.fromkeys(names))}
+            for (adapter, model), names in voting_candidates.items() if len(set(names)) > 1
+        ]
+        projection["all_candidates_total_nusd"] = (
+            sum(row["calls"] * row.get("all_candidates_ceiling_nusd", row["attempt_ceiling_nusd"]) for row in rows)
+            if projection["one_attempt_total_nusd"] is not None else None
+        )
     return pinned, moderator, {**projection, "sha256": contract_digest(projection)}
 
 
@@ -178,6 +252,11 @@ async def _ask(
     record = {"requested": seat.target, "resolved": None, "usage": None}
     if guarded_stream:
         record["budget_owner"] = guard.owner
+    if seat.pool:
+        try:
+            seat.pool.require_current(llm, min(1200, guard.output_limit))
+        except ValueError as exc:
+            return {**record, "status": "pool_changed", "error": str(exc)}
     try:
         chat = llm.chat_with_usage
         observation = trace.provider_options(chat, **(trace_scope or {})) if trace else {}
@@ -185,7 +264,8 @@ async def _ask(
             chat(
                 brief,
                 system_message=system,
-                target=f"{seat.target}#{seat.instance}" if seat.instance else seat.target,
+                **({"pool": seat.pool.name} if seat.pool else
+                   {"target": f"{seat.target}#{seat.instance}" if seat.instance else seat.target}),
                 save_session=False,
                 enable_rag=False,
                 tools=None,
@@ -223,13 +303,29 @@ async def _ask(
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
     }
-    # Keep the contribution even when its identity or ballot cannot qualify.
-    record["response"] = text
     if record["resolved"] is None:
-        return {**record, "status": "identity_unknown"}
+        return {**record, "status": "identity_unknown", **({} if seat.pool else {"response": text})}
     instance = getattr(usage, "configured_instance", None)
     if isinstance(instance, str) and instance:
         record["configured_instance"] = instance
+    if seat.pool:
+        try:
+            charge = getattr(usage, "spend_attempt_id", None)
+            if usage.pool != seat.pool.name or not isinstance(charge, str) or not charge or reported != model:
+                raise ValueError("The pooled reply lacks a matching serving charge")
+            quote = seat.pool.quote({"provider": provider, "instance": instance, "model": model})
+            await guard.require_settled(
+                attempt=charge, model=model, prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens, quote=quote,
+            )
+        except (AttributeError, ValueError, OSError, sqlite3.Error) as exc:
+            return {**record, "status": "budget_unconfirmed", "error": str(exc)}
+        record.update(
+            response=text, status="returned",
+            pool_spend={"attempt": charge, "price_revision": quote["price_revision"]},
+        )
+        return record
+    record["response"] = text
     if seat.instance:
         matches = (provider, model, instance) == (seat.adapter, seat.model, seat.instance)
     else:
@@ -353,13 +449,22 @@ async def deliberate(
     role_selectors: dict[str, str] | None = None,
     guarded_stream: bool = False,
 ) -> dict:
-    if review_between_rounds and (writer is None or rounds < 2):
+    if review_between_rounds and (writer is None or (not previous and rounds < 2)):
         raise ValueError("Owner review requires recording and at least two rounds")
     if facilitator and rounds < 2:
         raise ValueError("A facilitator needs at least two council rounds")
-    transport = previous.stream_transport if previous else (SCHEDULED_STREAM_TRANSPORT if guarded_stream else None)
+    pooled = any(seat.pool_name for seat in seats) or bool(facilitator and facilitator.pool_name)
+    if pooled and not (previous or (guarded_stream and budget_id and writer)):
+        raise ValueError("Council pools require --budget, --guarded-stream and a journal")
+    owner_review = review_between_rounds or pooled
+    pause_between_rounds = (
+        previous.opened["pause_between_rounds"] if previous and previous.pooled else review_between_rounds
+    )
+    transport = previous.stream_transport if previous else (
+        POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT if guarded_stream else None
+    )
     guarded_stream = transport is not None
-    scheduled = transport == SCHEDULED_STREAM_TRANSPORT
+    scheduled = transport in {SCHEDULED_STREAM_TRANSPORT, POOLED_STREAM_TRANSPORT}
     if previous:
         system = previous.opened["voter_system"]
         facilitator_system = previous.opened.get("facilitator_system")
@@ -384,7 +489,7 @@ async def deliberate(
     sort_brief_keys = (
         previous.opened.get("brief_encoding") == "sorted-json-v1"
         if previous
-        else review_between_rounds
+        else owner_review
     )
     material = {"question": question, "options": options}
     if evidence is not None:
@@ -397,7 +502,7 @@ async def deliberate(
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
-    replay_only = previous is not None and previous.ready_to_seal()
+    replay_only = previous is not None and previous.needs_no_provider()
     preview = previous.opened.get("roster_preview") if previous else None
     review_seats = (
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
@@ -425,7 +530,7 @@ async def deliberate(
                 preview["ballot_instructions"] = system
             if expected_roster is not None and preview["sha256"] != expected_roster:
                 raise CouncilRosterChanged("Preview the roster again. A route, role, price or transport changed.")
-        elif preset or review_between_rounds or roles:
+        elif preset or owner_review or roles:
             pinned = [
                 seat.pin(llm, output_limit, guarded_stream=guarded_stream) if seat.name in review_seats else seat
                 for seat in seats
@@ -487,6 +592,11 @@ async def deliberate(
                 "brief_revision": decision["brief_revision"],
             }
     if previous:
+        if previous.automatic and previous.seals and intent is None:
+            seal = previous.seals[-1]["body"]
+            first_round, revision = seal["round"] + 1, seal["decision"]["brief_revision"]
+            material["previous_round"] = ballot_projection(seal["decision"]["seats"])
+            material["previous_round_context"] = {"question": seal["decision"]["question"], "brief_revision": revision}
         if active := previous.active_boundary():
             first_round, revision = active["round"], active["brief_revision"]
         if trace and previous.events[-1]["kind"] == "owner.pause_resolved":
@@ -509,20 +619,36 @@ async def deliberate(
                 returned[row["seat"]] = row
             elif event["kind"] == "facilitator.returned":
                 prior_agenda = event["body"]
-    if review_between_rounds:
+    if owner_review:
         material["brief_revision"] = revision
         if previous and (redirect := previous.live_redirect):
             material["redirect_reason"] = redirect["body"]["request"]["reason"]
         elif intent and intent["action"] == "redirect":
             material["redirect_reason"] = intent["reason"]
     ordinals = {seat.name: pos for pos, seat in enumerate(seats, 1)}
-    live = review_between_rounds and (previous is None or previous.live)
+    voting_pools = {seat.name: seat.pool for seat in seats if seat.pool}
+    live = owner_review and (previous is None or previous.live)
     pause_seq = None
     publication = asyncio.Lock()
 
+    def check_pool_charge(db, record, pool):
+        proof = record["pool_spend"]
+        provider, _, model = record["resolved"].partition(":")
+        quote = pool.quote({"provider": provider, "instance": record["configured_instance"], "model": model})
+        if proof["price_revision"] != quote["price_revision"] or record["reported_model"] != model:
+            raise CouncilChargeChanged("The recorded council charge differs from the serving pool offer")
+        try:
+            ledger.check_settled(
+                db, budget_id, record["budget_owner"], proof["attempt"], model,
+                {key: record["usage"][key] for key in ("prompt_tokens", "completion_tokens")},
+                quote=quote,
+            )
+        except ValueError as exc:
+            raise CouncilChargeChanged(str(exc)) from exc
+
     async def publish(command: str, kind: str, body: dict) -> bool:
         nonlocal pause_seq
-        if review_between_rounds and kind != "owner.decided":
+        if owner_review and kind != "owner.decided":
             body = {**body, "brief_revision": revision}
             role = kind.partition(".")[0]
             if role in {"seat", "facilitator"} and kind != "seat.carried":
@@ -532,6 +658,21 @@ async def deliberate(
                 if attempt > 1:
                     command += f":attempt-{attempt}"
         if writer:
+            before_insert = None
+            if pooled and kind in {"seat.returned", "facilitator.returned"}:
+                record = body.get("record", body)
+                pool = voting_pools.get(record.get("seat")) if kind == "seat.returned" else facilitator.pool
+                if pool and "pool_spend" in record:
+                    before_insert = partial(check_pool_charge, record=record, pool=pool)
+            if pooled and kind == "round.sealed":
+                def check_seal(db):
+                    for record in body["decision"]["seats"]:
+                        if "pool_spend" in record:
+                            check_pool_charge(db, record, voting_pools[record["seat"]])
+                    agenda = body["decision"].get("facilitation")
+                    if agenda and "pool_spend" in agenda:
+                        check_pool_charge(db, agenda, facilitator.pool)
+                before_insert = check_seal
             if live and kind not in {"council.opened", "council.closed"}:
                 async with publication:
                     while True:
@@ -544,7 +685,9 @@ async def deliberate(
                             stored = {**body, "late_at": pause_seq}
                         tail = writer.tail
                         try:
-                            await writer.record(command, kind, stored)
+                            await writer.record(
+                                command, kind, stored, **({"before_insert": before_insert} if before_insert else {}),
+                            )
                         except JournalConflict:
                             snapshot = await asyncio.to_thread(CouncilReview.read, writer)
                             if snapshot.events[-1]["seq"] <= tail or not snapshot.pause:
@@ -573,7 +716,7 @@ async def deliberate(
             usage = record.get("usage") or {}
             trace.council_event(
                 kind,
-                revision=revision if review_between_rounds else None,
+                revision=revision if owner_review else None,
                 attempt=body.get("attempt"),
                 number=first_round
                 if kind == "owner.decided"
@@ -605,8 +748,8 @@ async def deliberate(
             "open",
             "council.opened",
             {
-                "version": (SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION)
-                if review_between_rounds
+                "version": (POOLED_STREAM_VERSION if pooled else SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION)
+                if owner_review
                 else (2 if facilitator or preset or trace or guarded_stream else 1),
                 **({"transport": transport} if transport else {}),
                 **(
@@ -617,10 +760,11 @@ async def deliberate(
                         "seat_seconds": seat_seconds,
                         "voter_system": system,
                         "facilitator_system": facilitator_system,
-                        "pinned_seats": [asdict(s) for s in seats],
-                        "pinned_facilitator": asdict(facilitator) if facilitator else None,
+                        "pinned_seats": [s.record() for s in seats],
+                        "pinned_facilitator": facilitator.record() if facilitator else None,
+                        **({"pause_between_rounds": pause_between_rounds} if pooled else {}),
                     }
-                    if review_between_rounds
+                    if owner_review
                     else {}
                 ),
                 **({"preset": preset} if preset else {}),
@@ -647,7 +791,7 @@ async def deliberate(
         )
     history = []
     limit = asyncio.Semaphore(3)
-    owner_prefix = f"revision/{revision}/" if review_between_rounds else ""
+    owner_prefix = f"revision/{revision}/" if owner_review else ""
     scheduler = None
     if scheduled and not replay_only and review_seats:
         scheduler = RouteScheduler(writer.journal, writer.workspace)
@@ -696,7 +840,7 @@ async def deliberate(
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             brief_digest = hashlib.sha256(brief.encode()).hexdigest()
             if trace or (
-                writer and (facilitator or preset or review_between_rounds or source_packet or guarded_stream)
+                writer and (facilitator or preset or owner_review or source_packet or guarded_stream)
             ):
                 accepted = await publish(
                     f"start:{number}:{seat.name}",
@@ -742,7 +886,7 @@ async def deliberate(
                     for key in ("worker_reads", "search_hits"):
                         if origins := source_packet.get(key, {}).get(seat.name):
                             record["source_delivery"][key] = origins
-            if review_between_rounds:
+            if owner_review:
                 record["attempt"] = attempt
             if writer or trace:
                 await publish(
@@ -808,7 +952,7 @@ async def deliberate(
                     agenda["challenges"] = _challenges(
                         agenda["response"], material["previous_round"], number - 1
                     )
-            if review_between_rounds:
+            if owner_review:
                 agenda["attempt"] = moderator_attempt
             if prior_agenda is None and (writer or trace):
                 await publish(f"facilitator-{number}", "facilitator.returned", agenda)
@@ -818,8 +962,11 @@ async def deliberate(
                     ensure_ascii=False,
                     sort_keys=sort_brief_keys,
                 )
-        async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
+        except* CouncilChargeChanged as charges:
+            raise charges.exceptions[0] from None
         if pause_seq is not None:
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
         records = [task.result() for task in tasks]
@@ -853,7 +1000,7 @@ async def deliberate(
                 decision["source_index"] = index
             decision["source_commit"] = source_packet["commit"]
             decision["source_packet_sha256"] = source_packet["sha256"]
-        if review_between_rounds:
+        if owner_review:
             decision["brief_revision"] = revision
             if intent:
                 decision["owner_decision"] = intent
@@ -868,12 +1015,19 @@ async def deliberate(
             )
             if not accepted:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
-        if review_between_rounds:
+        if owner_review:
             recorded = await asyncio.to_thread(CouncilReview.read, writer)
-            memo = recorded.report(recorded.seals, awaiting=number < rounds)
             if number == rounds:
+                memo = recorded.report(recorded.seals, awaiting=False)
                 await publish("memo", "council.closed", memo)
-            return memo
+                return memo
+            if pause_between_rounds:
+                return recorded.report(recorded.seals, awaiting=True)
+            material["previous_round_context"] = {"question": question, "brief_revision": revision}
+            returned.clear()
+            carried.clear()
+            attempts.clear()
+            prior_agenda = None
         history.append(decision)
         material["previous_round"] = ballot_projection(records)
     report = dict(history[-1])
@@ -908,6 +1062,7 @@ def summarize_round(
     votes = Counter(r["ballot"]["choice"] for r in records if r["status"] == "voted")
     recommendation = None
     support = {}
+    pooled = any(seat.pool_name for seat in seats)
     for option in options:
         agreeing = [
             r for r in records if r["status"] == "voted" and r["ballot"]["choice"] == option
@@ -925,7 +1080,11 @@ def summarize_round(
             "distinct_model_identities": len(model_ids),
             "route_only_seats": [r["seat"] for r in agreeing if not r.get("reported_model")],
         }
-        if votes[option] > len(seats) // 2 and len(resolved) >= 2 and len(model_ids) >= 2:
+        majority = votes[option] > len(seats) // 2
+        diverse = len(resolved) >= 2 and len(model_ids) >= 2
+        if pooled and majority and not diverse:
+            support[option]["diversity_shortfall"] = True
+        if majority and diverse:
             recommendation = option
     return {
         "schema": "wairu.council.round.v1",
