@@ -259,7 +259,10 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         assert "verified café" in json.dumps(freeze_sources([], ["reader"], commit, [grant]), ensure_ascii=False)
         assert len(calls) == (5 if cut == "before-save" else 4)
         if cut == "before-save":
-            assert calls[-2] == calls[-1]
+            original, retried = [
+                request for request in calls if any(message["role"] == "tool" for message in request["messages"])
+            ]
+            assert original == retried
     finally:
         server.shutdown()
         server.server_close()
