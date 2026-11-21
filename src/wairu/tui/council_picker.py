@@ -207,7 +207,10 @@ class CouncilPicker:
 
     def models(self, instance, moderator, index):
         provider = self.llm.get_provider(instance)
-        cards = self.llm.list_model_cards(provider_name=provider.get_name())
+        if hasattr(self.llm, "list_chat_model_cards"):
+            cards = self.llm.list_chat_model_cards(provider)
+        else:
+            cards = self.llm.list_model_cards(provider_name=provider.get_name())
         eligible = {c.model_id for c in cards if c.model_type in TEXT_COUNCIL_TYPES}
         excluded = {c.model_id for c in cards} - eligible
         default = provider.default_model

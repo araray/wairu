@@ -2221,7 +2221,8 @@ async def test_operator_stops_blocked_reader_while_native_sibling_finishes(pinne
     assert sizes == [line_reader._BLOCK_BYTES]
 
 
-def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatch(pinned_routes, monkeypatch):
+@pytest.mark.parametrize("owner_review", [False, True])
+def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatch(pinned_routes, monkeypatch, owner_review):
     from llmcore.api import LLMCore
 
     config, calls = pinned_routes
@@ -2230,6 +2231,8 @@ def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatc
             "--option", "A", "--option", "B", "--seat", f"reviewer={KIMI}",
             "--seat", f"verifier={DEEP}", "--max-rounds", "2", "--facilitator", DEEP,
             "--budget", budget, "--record"]
+    if owner_review:
+        args.append("--review-between-rounds")
     preview = cli([*args, "--preview-roster"])["roster_preview"]
     assert [row["instance"] for row in preview["seats"]] == ["kimi", "deepseek", "deepseek"]
     assert [row["calls"] for row in preview["seats"]] == [2, 2, 1]
@@ -2248,6 +2251,11 @@ def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatc
     assert cli(["council", "list"]) == [] and not calls
     monkeypatch.setattr(LLMCore, "get_model_card", old_card)
     report = cli([*args, "--expect-roster", preview["sha256"]])
+    if owner_review:
+        assert report["status"] == "awaiting_owner" and len(calls) == 2
+        assert report["roster_preview"]["sha256"] == preview["sha256"]
+        report = cli(["--config", str(config), "council", "review", report["council_id"], "pass",
+                      "--seal", str(report["boundary"]["seal_seq"]), "--revision", "1"])
     assert len(calls) == 5
     record = cli(["council", "show", report["council_id"]])
     assert record["recommendation"] == "A" and record["roster_preview"]["sha256"] == preview["sha256"]

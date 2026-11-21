@@ -83,11 +83,14 @@ def council_roster(
     rows = []
     get_card = getattr(llm, "get_model_card", None)
     for seat, count, role in participants:
-        card = get_card(seat.adapter, seat.model) if get_card else None
+        if hasattr(llm, "get_chat_model_card"):
+            card = llm.get_chat_model_card(llm.get_provider(seat.instance), seat.model)
+        else:
+            card = get_card(seat.adapter, seat.model) if get_card else None
         if card and card.model_type not in TEXT_COUNCIL_TYPES:
             raise ValueError(f"{seat.target} has a {card.model_type} card and cannot join a text council")
         try:
-            quote = SpendQuote.from_card(seat.adapter, seat.model, card, output_limit or 1200)
+            quote = SpendQuote.from_card(card.provider if card else seat.adapter, seat.model, card, output_limit or 1200)
         except SpendError:
             quote = None
         rows.append({
@@ -96,6 +99,7 @@ def council_roster(
             "calls": count,
             "attempt_ceiling_nusd": quote.ceiling_nusd if quote else None,
             "tariff_sha256": quote.price_revision if quote else None,
+            "tariff_provider": quote.provider if quote else None,
         })
     projection = {
         "schema": "wairu.council.roster.v1",
@@ -173,7 +177,8 @@ async def _ask(
             return {**record, "status": status, "error": str(exc)}
         return {**record, "status": "failed", "error_type": type(exc).__name__}
 
-    provider, model = usage.provider, usage.model
+    provider = getattr(usage, "adapter_provider", None) or usage.provider
+    model = usage.model
     record["resolved"] = f"{provider}:{model}" if provider and model else None
     reported = getattr(usage, "reported_model", None)
     if isinstance(reported, str) and reported.strip():
