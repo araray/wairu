@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Q03 with a hard kill after sending edit or verifier feedback."""
+"""Run Q03 with a hard kill during the first request or after tool feedback."""
 
 import contextlib
 import json
@@ -16,6 +16,7 @@ import replacement as fixture
 CUTS = {
     "post-edit": (2, "Continue the previous task by running verify.py. The edit already happened. Do not repeat it."),
     "post-verifier": (3, "Report the saved verifier result. The edit and verifier already ran. Do not repeat them."),
+    "first-request": (0, fixture.PROMPT),
 }
 
 
@@ -116,7 +117,10 @@ def reopen_wairu(command, flags, env, root, script, killed, timeout):
 
 def reopen_reference(arm, command, flags, env, root, script, killed, timeout):
     if arm == "kimi":
-        state, = (root / "home" / "sessions").glob("wd_*/session_*/state.json")
+        states = list((root / "home" / "sessions").glob("wd_*/session_*/state.json"))
+        if len(states) != 1:
+            raise ValueError("The interrupted Kimi session did not expose one persisted identity")
+        state, = states
         ident = state.parent.name
         resume_flags = [
             "--session", ident, "--model", "fixture", "--output-format", "stream-json", "-p", script.continuation,
@@ -148,8 +152,9 @@ def run_arm(arm, command, build, root, timeout, *, cut="post-edit"):
     if fixture.grade(workspace, before)["held_out_pass"]:
         raise ValueError("Held-out verifier must fail before the edit")
     script = InterruptedCoding(arm, workspace, timeout, cut)
+    first = cut == "first-request"
     action = "verifier" if cut == "post-verifier" else "edit"
-    barrier = f"interrupted_at_{action}_feedback"
+    barrier = "interrupted_before_first_reply" if first else f"interrupted_at_{action}_feedback"
     checks = {barrier: False}
     errors = []
     with fixture.serve(script) as base:
@@ -159,7 +164,7 @@ def run_arm(arm, command, build, root, timeout, *, cut="post-edit"):
         checks[barrier] = (
             killed[0] == -signal.SIGKILL and not killed[1]
             and verifier_runs == (b"verified\n" if cut == "post-verifier" else None)
-            and (workspace / "quote.py").read_text() == fixture.EXPECTED
+            and (workspace / "quote.py").read_text() == (fixture.ORIGINAL if first else fixture.EXPECTED)
         )
         if checks[barrier]:
             edit_mtime = (workspace / "quote.py").stat().st_mtime_ns
@@ -175,16 +180,26 @@ def run_arm(arm, command, build, root, timeout, *, cut="post-edit"):
                 )
                 messages = (script.resumed or {}).get("messages", [])
                 checks["original_prompt_preserved"] = fixture.PROMPT in json.dumps(messages)
-                wire_call = f"q01_{script.step}"
-                resumed_pair = fixture.native_feedback(messages, wire_call)
-                checks[f"{action}_feedback_exact"] = fixture.native_feedback(
-                    script.interrupted["messages"], wire_call
-                ) == resumed_pair
-                checks[f"{action}_pair_retained"] = len(resumed_pair) == 2
-                checks["edit_not_repeated"] = (workspace / "quote.py").stat().st_mtime_ns == edit_mtime
+                if first:
+                    checks["one_user_prompt"] = sum(
+                        message["role"] == "user" and fixture.PROMPT in json.dumps(message["content"])
+                        for message in messages
+                    ) == 1
+                else:
+                    wire_call = f"q01_{script.step}"
+                    resumed_pair = fixture.native_feedback(messages, wire_call)
+                    checks[f"{action}_feedback_exact"] = fixture.native_feedback(
+                        script.interrupted["messages"], wire_call
+                    ) == resumed_pair
+                    checks[f"{action}_pair_retained"] = len(resumed_pair) == 2
+                    checks["edit_not_repeated"] = (workspace / "quote.py").stat().st_mtime_ns == edit_mtime
                 checks["verifier_once"] = counter.is_file() and counter.read_bytes() == b"verified\n"
                 checks["step_sequence"] = tuple(script.checks) == fixture.MAIN_STEPS
-                request_count = "one_resumed_main_request" if cut == "post-verifier" else "two_resumed_main_requests"
+                request_count = {
+                    "post-edit": "two_resumed_main_requests",
+                    "post-verifier": "one_resumed_main_request",
+                    "first-request": "four_resumed_main_requests",
+                }[cut]
                 checks[request_count] = len([
                     record for record in script.requests[start_requests:]
                     if fixture.TITLE not in json.dumps(record["body"]["messages"])

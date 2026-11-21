@@ -281,7 +281,8 @@ def serve(script):
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
-            self.wfile.write(encoded)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(encoded)
 
         def do_GET(self):
             if self.path.endswith("/models"):
