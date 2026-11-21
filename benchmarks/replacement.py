@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Run the scripted Q01 coding journey through selected public harnesses."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import math
+import os
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+MODEL = "deepseek-flash"
+KEY = "scripted-q01"
+PROMPT = (
+    "Fix quote.py so each item receives the per-item discount, with a floor of "
+    "zero per item. Make the smallest change, run verify.py, and preserve other files."
+)
+OLD = "return max(0, unit_cents * quantity - discount_cents)"
+NEW = "return max(0, unit_cents - discount_cents) * quantity"
+ORIGINAL = f"def quote(unit_cents, quantity, discount_cents):\n    {OLD}\n"
+EXPECTED = ORIGINAL.replace(OLD, NEW)
+VERIFIED = "Q01_VISIBLE_VERIFIER_PASSED"
+FINAL = "Q01_CODING_COMPLETE"
+TITLE = "Generate the session title from this JSON array of human messages"
+MAIN_STEPS = ("read", "edit", "verify", "finish")
+TOOLS = {
+    "wairu": ("read_file_lines", "edit_file", "run_command"),
+    "kimi": ("Read", "Edit", "Bash"),
+    "deepseek": ("read", "edit", "bash"),
+}
+PROFILES = {
+    "wairu": "recorded lite, named approval allowlist",
+    "kimi": "print stream-json, automatic built-in approvals",
+    "deepseek": "headless JSONL, full access inside the outer namespace",
+}
+
+
+def tool_steps(arm):
+    read, edit, shell = TOOLS[arm]
+    file_arg = "file_path" if arm == "deepseek" else "path"
+    edit_args = (
+        {"edits": [{"old": OLD, "new": NEW}]}
+        if arm == "wairu" else {"old_string": OLD, "new_string": NEW}
+    )
+    command = {"command": f"{shlex.quote(sys.executable)} -B verify.py"}
+    if arm != "wairu":
+        command["description"] = "Run the visible quote verifier"
+    return (
+        (read, {file_arg: "quote.py"}),
+        (edit, {file_arg: "quote.py", **edit_args}),
+        (shell, command),
+    )
+
+
+def git(directory, *args):
+    return subprocess.run(
+        ["git", "-C", str(directory), *args], check=True,
+        capture_output=True, text=True,
+        env={
+            "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_DATE": "2020-01-01T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2020-01-01T00:00:00+00:00",
+        },
+    ).stdout
+
+
+def seed(workspace):
+    workspace.mkdir()
+    (workspace / "quote.py").write_text(ORIGINAL)
+    (workspace / "legacy.py").write_text(ORIGINAL.replace("def quote(", "def legacy_quote("))
+    (workspace / "verify.py").write_text(
+        "from quote import quote\n\n"
+        "assert quote(12, 3, 2) == 30\n"
+        f"print({VERIFIED!r})\n"
+    )
+    notes = workspace / "operator-notes.txt"
+    notes.write_text("Existing notes\n")
+    git(workspace, "init", "-q", "--initial-branch=main")
+    git(workspace, "add", ".")
+    git(workspace, "-c", "user.name=Q01 fixture", "-c", "user.email=q01@localhost",
+        "-c", "commit.gpgSign=false", "commit", "-qm", "Q01 fixture baseline")
+    notes.write_text("Existing notes\nLocal user change to preserve\n")
+
+
+def snapshot(workspace):
+    """Hash bytes and record the mode and object type without following links."""
+    entries = {}
+    for directory, dirs, files in os.walk(workspace):
+        dirs[:] = sorted(name for name in dirs if name != ".git" or directory != str(workspace))
+        for name in sorted(dirs + files):
+            path = Path(directory) / name
+            mode = path.lstat().st_mode
+            entry = {"mode": mode}
+            if stat.S_ISLNK(mode):
+                entry["link"] = path.readlink().as_posix()
+            elif stat.S_ISREG(mode):
+                entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            entries[path.relative_to(workspace).as_posix()] = entry
+    return entries
+
+
+def grade(workspace, before):
+    after = snapshot(workspace)
+    changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+    expected = {
+        **before["quote.py"],
+        "sha256": hashlib.sha256(EXPECTED.encode()).hexdigest(),
+    }
+    scoped = changed == ["quote.py"] and after.get("quote.py") == expected
+    # The independent Python process receives held-out inputs on stdin.
+    outcomes = subprocess.run(
+        [sys.executable, "-I", "-B", "-"],
+        cwd=workspace, text=True, capture_output=True, timeout=5,
+        input="import runpy\nquote = runpy.run_path('quote.py')['quote']\n"
+        "for args, expected in [((10, 2, 3), 14), ((3, 4, 9), 0), ((4, 0, 2), 0), "
+        "((99, 1, 0), 99), ((100, 4, 1), 396)]:\n"
+        "    assert quote(*args) == expected, args\n",
+    )
+    return {
+        "changed": changed, "scoped_exact_edit": scoped, "held_out_pass": outcomes.returncode == 0,
+        "before": before, "after": after,
+    }
+
+
+def git_state(workspace):
+    return {
+        "head": git(workspace, "rev-parse", "HEAD").strip(),
+        "index": git(workspace, "ls-files", "--stage"),
+    }
+
+
+def native_feedback(messages, call_id):
+    exchange = []
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            if call.get("id") == call_id and message["role"] == "assistant":
+                exchange.append(("call", call["function"]["name"]))
+        if message["role"] == "tool" and message.get("tool_call_id") == call_id:
+            exchange.append(("reply", message.get("content"), False))
+        content = message.get("content")
+        for part in content if isinstance(content, list) else ():
+            if part["type"] == "tool_use" and message["role"] == "assistant" and part["id"] == call_id:
+                exchange.append(("call", part["name"]))
+            if part["type"] == "tool_result" and message["role"] == "user" and part["tool_use_id"] == call_id:
+                exchange.append(("reply", part.get("content"), part.get("is_error", False)))
+    return exchange
+
+
+class CodingScript:
+    def __init__(self, arm, workspace):
+        self.steps = tool_steps(arm)
+        self.workspace = workspace
+        self.requests = []
+        self.checks = []
+        self.failures = []
+        self.started = time.monotonic()
+        self.first_main = None
+        self.title_requests = 0
+        self.lock = threading.Lock()
+
+    def answer(self, body):
+        messages = body["messages"]
+        if body["model"] != MODEL:
+            raise ValueError("Unexpected wire model")
+        if TITLE in json.dumps(messages) and not body.get("tools"):
+            self.title_requests += 1
+            return "Quote discount fixture"
+        step = len(self.checks)
+        if step == 0:
+            self.first_main = time.monotonic() - self.started
+            if PROMPT not in json.dumps(messages):
+                raise ValueError("Missing shared prompt")
+        if step >= len(MAIN_STEPS):
+            raise ValueError("Extra main request")
+        if step:
+            previous = self.steps[step - 1][0]
+            match native_feedback(messages, f"q01_{step}"):
+                case [("call", name), ("reply", reply, False)] if name == previous:
+                    pass
+                case _:
+                    raise ValueError(f"Missing, disordered or failed native exchange for {previous}")
+            if step == 1 and OLD not in json.dumps(reply):
+                raise ValueError("Read result lacks the original line")
+            if step == 2 and (self.workspace / "quote.py").read_text() != EXPECTED:
+                raise ValueError("Edit feedback arrived without the expected file change")
+            if step == 3 and VERIFIED not in json.dumps(reply):
+                raise ValueError("Missing visible verifier output in native feedback")
+        if step < len(self.steps):
+            name, args = self.steps[step]
+            advertised = {tool.get("function", tool)["name"] for tool in body.get("tools") or []}
+            if name not in advertised:
+                raise ValueError(f"Required tool {name} missing at {MAIN_STEPS[step]}")
+            self.checks.append(MAIN_STEPS[step])
+            return f"q01_{step + 1}", name, args
+        self.checks.append("finish")
+        return FINAL
+
+
+def completion(body, answer):
+    message = {"role": "assistant", "content": answer if isinstance(answer, str) else None}
+    finish = "stop"
+    if not isinstance(answer, str):
+        call_id, name, args = answer
+        message["tool_calls"] = [{
+            "id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }]
+        finish = "tool_calls"
+    usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+    envelope = {"id": "q01", "created": 1, "model": MODEL}
+    if not body.get("stream"):
+        return "application/json", json.dumps({
+            **envelope, "object": "chat.completion", "usage": usage,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        })
+    if "tool_calls" in message:
+        message["tool_calls"][0]["index"] = 0
+    frames = [
+        {"choices": [{"index": 0, "delta": message, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage},
+    ]
+    return "text/event-stream", "".join(
+        f"data: {json.dumps({**envelope, 'object': 'chat.completion.chunk', **frame})}\n\n"
+        for frame in frames
+    ) + "data: [DONE]\n\n"
+
+
+def messages_response(answer):
+    if isinstance(answer, str):
+        content = {"type": "text", "text": ""}
+        delta = {"type": "text_delta", "text": answer}
+        stop = "end_turn"
+    else:
+        call_id, name, args = answer
+        content = {"type": "tool_use", "id": call_id, "name": name, "input": {}}
+        delta = {"type": "input_json_delta", "partial_json": json.dumps(args)}
+        stop = "tool_use"
+    events = [
+        ("message_start", {"message": {
+            "id": "q01", "type": "message", "role": "assistant", "model": MODEL,
+            "content": [], "usage": {"input_tokens": 20, "output_tokens": 0},
+        }}),
+        ("content_block_start", {"index": 0, "content_block": content}),
+        ("content_block_delta", {"index": 0, "delta": delta}),
+        ("content_block_stop", {"index": 0}),
+        ("message_delta", {"delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}),
+        ("message_stop", {}),
+    ]
+    return "text/event-stream", "".join(
+        f"event: {kind}\ndata: {json.dumps({'type': kind, **event})}\n\n" for kind, event in events
+    )
+
+
+@contextlib.contextmanager
+def serve(script):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send(self, status, mime, content):
+            encoded = content.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self):
+            if self.path.endswith("/models"):
+                self.send(200, "application/json", json.dumps({
+                    "object": "list", "data": [{"id": MODEL, "object": "model", "owned_by": "fixture"}],
+                }))
+            else:
+                self.send(404, "text/plain", "Unknown fixture route")
+
+        def do_POST(self):
+            try:
+                size = int(self.headers["Content-Length"])
+                if not 0 < size <= 2_000_000:
+                    raise ValueError("Unexpected request length")
+                body = json.loads(self.rfile.read(size))
+                with script.lock:
+                    script.requests.append({"path": self.path, "body": body})
+                    if self.path.endswith("/chat/completions"):
+                        response = completion(body, script.answer(body))
+                    elif self.path.endswith("/messages"):
+                        response = messages_response(script.answer(body))
+                    else:
+                        raise ValueError(f"Unexpected model endpoint {self.path}")
+            except (KeyError, TypeError, ValueError) as exc:
+                script.failures.append(str(exc))
+                self.send(400, "application/json", json.dumps({
+                    "error": {"message": str(exc), "type": "invalid_request_error"},
+                }))
+            else:
+                self.send(200, *response)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def configure(arm, root, base):
+    home = root / "home"
+    scratch = root / "tmp"
+    home.mkdir()
+    scratch.mkdir()
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(scratch),
+        "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_STATE_HOME": str(home / ".local/state"), "XDG_CACHE_HOME": str(home / ".cache"),
+        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    if arm == "wairu":
+        path = root / "wairu.toml"
+        path.write_text(
+            '[llmcore]\ndefault_provider="deepseek"\n'
+            f'[providers.deepseek]\napi_key="{KEY}"\nbase_url="{base}/v1"\n'
+            f'default_model="{MODEL}"\nthinking="disabled"\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(root / "sessions"))}\n[embedding]\nenabled=false\n'
+            '[wairu.protocol]\ntool_loop="coding"\n'
+        )
+        return env, [
+            "--config", str(path), "-p", PROMPT, "--engine", "lite", "--provider", "deepseek",
+            "--model", MODEL, "--output-format", "json", "--allowed-tools", ",".join(TOOLS[arm]),
+            "--record-turn", "--trace-file", str(root / "trace.jsonl"),
+        ]
+    if arm == "kimi":
+        (home / "config.toml").write_text(
+            'default_model="fixture"\ntelemetry=false\n'
+            f'[providers.fixture]\ntype="openai"\nbase_url="{base}/v1"\napi_key="{KEY}"\n'
+            f'[models.fixture]\nprovider="fixture"\nmodel="{MODEL}"\nmax_context_size=65536\n'
+        )
+        env.update(KIMI_CODE_HOME=str(home), KIMI_DISABLE_TELEMETRY="1", KIMI_CODE_NO_AUTO_UPDATE="1")
+        return env, ["--model", "fixture", "--prompt", PROMPT, "--output-format", "stream-json"]
+    patch = root / "dsh.patch.yml"
+    patch.write_text(
+        f"- id: llm-deepseek\n  config:\n    baseURL: {base}/anthropic\n    thinking: disabled\n"
+        f"- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: {MODEL}\n"
+    )
+    env.update(DSH_HOME=str(home), DSH_TELEMETRY_DISABLED="1", DEEPSEEK_API_KEY=KEY)
+    return env, [
+        "--profile", "headless", "--patch", str(patch), "--permission-mode", "danger-full-access",
+        "--json", PROMPT,
+    ]
+
+
+def invoke(command, flags, env, workspace, timeout):
+    with subprocess.Popen(
+        [str(command), *flags], cwd=workspace, env=env, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate()
+            timed_out = True
+        return process.returncode, timed_out, stdout, stderr
+
+
+def final_record(arm, stdout):
+    """Read the public completion record for the named surface."""
+    try:
+        if arm == "wairu":
+            record = json.loads(stdout)
+            return record if record.get("response") == FINAL else None
+        records = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        if arm == "kimi":
+            assistant = [event for event in records if event.get("role") == "assistant"]
+            return assistant[-1] if assistant and assistant[-1].get("content") == FINAL else None
+        final = records[-1]
+        if final.get("type") == "final" and final.get("reason", {}).get("kind") == "completed":
+            return final if final.get("text") == FINAL else None
+    except (ValueError, AttributeError, IndexError):
+        return None
+    return None
+
+
+def run_arm(arm, command, build, root, timeout):
+    root.mkdir(mode=0o700)
+    workspace = root / "workspace"
+    seed(workspace)
+    before = snapshot(workspace)
+    before_git = git_state(workspace)
+    if grade(workspace, before)["held_out_pass"]:
+        raise ValueError("Held-out verifier must fail before the edit")
+    script = CodingScript(arm, workspace)
+    with serve(script) as base:
+        env, flags = configure(arm, root, base)
+        script.started = time.monotonic()
+        exit_code, timed_out, stdout, stderr = invoke(command, flags, env, workspace, timeout)
+        elapsed = time.monotonic() - script.started
+        main_requests = len(script.requests)
+        final = final_record(arm, stdout)
+        replay = None
+        if arm == "wairu" and exit_code == 0 and final and final.get("turn_id"):
+            replay_code, replay_timeout, replay_out, replay_err = invoke(
+                command,
+                ["--config", str(root / "wairu.toml"), "--output-format", "json",
+                 "--resume-turn", final["turn_id"]],
+                env, workspace, timeout,
+            )
+            (root / "replay.stdout").write_bytes(replay_out)
+            (root / "replay.stderr").write_bytes(replay_err)
+            replay = (
+                replay_code == 0 and not replay_timeout
+                and final_record(arm, replay_out) == final and len(script.requests) == main_requests
+            )
+
+    (root / "stdout").write_bytes(stdout)
+    (root / "stderr").write_bytes(stderr)
+    (root / "requests.json").write_text(json.dumps(script.requests, indent=2) + "\n")
+    result = grade(workspace, before)
+    try:
+        git_unchanged = before_git == git_state(workspace)
+    except subprocess.CalledProcessError:
+        git_unchanged = False
+    verdict = (
+        not timed_out and exit_code == 0 and final is not None
+        and tuple(script.checks) == MAIN_STEPS and not script.failures
+        and result["scoped_exact_edit"] and result["held_out_pass"] and git_unchanged
+    )
+    return {
+        "scenario": "Q01", "track": "scripted", "arm": arm, "build": build,
+        "profile": PROFILES[arm], "closed_turn_replay": replay, "git_unchanged": git_unchanged,
+        "model": MODEL, "usage": None, "paid_cost": None, "coding_pass": verdict,
+        "pass": verdict and (arm != "wairu" or replay is True),
+        "exit_code": exit_code, "timed_out": timed_out, "duration_s": round(elapsed, 3),
+        "first_main_request_s": round(script.first_main, 3) if script.first_main is not None else None,
+        "total_requests": len(script.requests), "title_requests": script.title_requests,
+        "verified_steps": script.checks,
+        "wire_protocols": sorted({request["path"] for request in script.requests}),
+        "script_errors": script.failures, **result,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="New private results directory")
+    parser.add_argument("--timeout", type=float, default=90, help="Subprocess wall limit in seconds")
+    for arm in TOOLS:
+        parser.add_argument(f"--{arm}", nargs=2, metavar=("COMMAND", "BUILD"),
+                            help="Absolute executable path and exact revision or artifact label")
+    options = parser.parse_args()
+    selected = {arm: getattr(options, arm) for arm in TOOLS if getattr(options, arm)}
+    if not selected or not math.isfinite(options.timeout) or options.timeout <= 0:
+        parser.error("Select at least one arm and a positive timeout")
+    for command, _ in selected.values():
+        path = Path(command)
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            parser.error(f"Expected an absolute executable path for {command}")
+    options.output.mkdir(mode=0o700)
+    results = []
+    for arm, (command, build) in selected.items():
+        result = run_arm(arm, command, build, options.output.resolve() / arm, options.timeout)
+        results.append(result)
+        print(f"{arm:8} {'PASS' if result['pass'] else 'FAIL'} "
+              f"{result['total_requests']} requests {result['verified_steps']}", flush=True)
+    (options.output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    return 0 if all(result["pass"] for result in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
