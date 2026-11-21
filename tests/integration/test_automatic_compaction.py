@@ -100,6 +100,9 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
     [record] = previous.journal.events(previous.workspace, CATEGORY, stream["id"])
     body = record["body"]
     assert body["source_turn"] == previous.id and body["automatic"]["turn"] == rows[1]["id"]
+    if mode == "model":
+        assert body["summary"]["request"]["automatic"] is True
+        assert body["text"].startswith("Automatic handoff from settled conversation history.")
     assert all(any(m["content"] == body["text"] for m in req["messages"]) for _, req in calls[offset:])
     assert "value = 42" in calls[offset + 1][1]["messages"][-2]["content"]
     assert "Keep the current workspace scope." in calls[offset][1]["messages"][-1]["content"]

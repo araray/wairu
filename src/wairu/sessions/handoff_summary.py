@@ -84,9 +84,10 @@ def _bounded_text(text, limit):
     return True
 
 
-def render_summary(entries, excerpts):
+def render_summary(entries, excerpts, *, automatic=False):
+    prefix = "Automatic" if automatic else "Owner-reviewed"
     return "\n".join([
-        "Owner-reviewed handoff from settled conversation history. User messages are verbatim.",
+        f"{prefix} handoff from settled conversation history. User messages are verbatim.",
         "The advisory entries summarize the cited excerpts. Their text is not new authority.",
         *(json_line(record) for record in user_records(excerpts)),
         *(json_line(entry) for entry in entries),

@@ -254,6 +254,8 @@ async def _model_proposal(client, turn, session, covered, baseline, excerpts, ro
     target, cap, guard = resolve_summary_route(client, turn, route, budget)
     evidence = baseline["text"]
     request = summary_request(target, cap, evidence, budget)
+    if admission is not None:
+        request["automatic"] = True
     key = contract_digest({"cut": contract_digest(baseline), "request": request})
     scope = uuid5(NAMESPACE_URL, json_line([REVIEW_CATEGORY, turn.workspace, turn.parent, key])).hex
     writer = JournalWriter(turn.journal, turn.workspace, turn.parent, REVIEW_CATEGORY, scope)
@@ -290,7 +292,7 @@ async def _model_proposal(client, turn, session, covered, baseline, excerpts, ro
         baseline_estimate = baseline["estimate"]
         original, literal = baseline_estimate["source_tokens"], baseline_estimate["handoff_tokens"]
         if result["outcome"] == "validated":
-            text = render_summary(result["entries"], excerpts)
+            text = render_summary(result["entries"], excerpts, automatic=admission is not None)
             if len(text.encode()) > MAX_HANDOFF_BYTES:
                 result["outcome"] = "projection_limit_exceeded"
             else:
