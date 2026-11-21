@@ -462,7 +462,7 @@ class CouncilPicker:
                 else "No shared spending limit"
             )
             if self.guarded_stream:
-                lines.append("Transport · guarded text stream")
+                lines.append("Transport · guarded text stream · shared route queue")
             if rounds > 1 and self.pause_rounds:
                 lines.append("Return to owner after each nonfinal round")
             for name, role in report.get("voter_roles", {}).items():

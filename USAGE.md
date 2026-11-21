@@ -1111,10 +1111,13 @@ at each enrolled send. Its displayed available balance can change after preview.
 Add `--guarded-stream` to a council with an existing `--budget ID`. Use it on
 both the preview and the run when passing `--expect-roster`. Every voter and
 facilitator needs a configured Kimi or DeepSeek Chat Completions route with a
-usable USD tariff and a build of llmcore that supports metered guarded streams.
+usable USD tariff and a build of llmcore that supports scheduled guarded streams.
 
 The council collects each streamed reply privately and evaluates the ballot
-after the provider usage report settles. A lost or missing report leaves the
+after the provider usage report settles. Streams share the workspace route queue
+with swarm requests. Waiting for a route uses the seat's timeout. A pause can
+stop a queued seat before it sends, while a request that already has a slot can
+finish under its original reservation. A lost or missing report leaves the
 attempt held and the contribution out of the vote. Every streamed run is
 recorded. In an owner-reviewed run, use `council show ID` to find an interrupted
 round's journal cursor and `wairu budget show ID --attempts` to inspect its spend.

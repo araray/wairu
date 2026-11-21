@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 import inspect
 import json
 import re
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.sessions.council_review import (
-    GUARDED_STREAM_TRANSPORT, GUARDED_STREAM_VERSION, LIVE_VERSION, CouncilReview,
+    LIVE_VERSION, SCHEDULED_STREAM_TRANSPORT, SCHEDULED_STREAM_VERSION, CouncilReview,
 )
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_search import check_search_grants
@@ -24,6 +25,7 @@ from wairu.sessions.council_sources import (
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
+from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
 
 
@@ -114,7 +116,7 @@ def council_roster(
         })
     projection = {
         "schema": "wairu.council.roster.v1",
-        **({"transport": GUARDED_STREAM_TRANSPORT} if guarded_stream else {}),
+        **({"transport": SCHEDULED_STREAM_TRANSPORT} if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
         "seats": rows,
         "rounds": rounds,
@@ -171,6 +173,7 @@ async def _ask(
     trace: TraceRecorder | None = None,
     trace_scope: dict | None = None,
     guarded_stream: bool = False,
+    schedule: MemberSchedule | None = None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     if guarded_stream:
@@ -189,6 +192,7 @@ async def _ask(
                 max_tokens=1200,
                 **({"spend_guard": guard} if guard else {}),
                 **({"stream": True} if guarded_stream else {}),
+                **({"request_schedule": schedule} if schedule else {}),
                 **observation,
             ),
             timeout=seat_seconds,
@@ -200,6 +204,12 @@ async def _ask(
     except Exception as exc:
         if guard and (status := guard.failure_status(exc)):
             return {**record, "status": status, "error": str(exc)}
+        if schedule is not None:
+            from llmcore.routing.scheduling import RequestScheduleError
+
+            if isinstance(exc, RequestScheduleError):
+                status = "schedule_release_failed" if exc.during_release else "schedule_denied"
+                return {**record, "status": status}
         return {**record, "status": "failed", "error_type": type(exc).__name__}
 
     provider = getattr(usage, "adapter_provider", None) or usage.provider
@@ -283,7 +293,7 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
 
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
-    sort_brief_keys, trace=None, revision=1, attempt=1, guarded_stream=False,
+    sort_brief_keys, trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None,
 ) -> dict:
     prior = material["previous_round"]
     brief = json.dumps(
@@ -302,7 +312,8 @@ async def _facilitate(
     if not await publish(f"facilitator-start-{number}", "facilitator.started", receipt):
         return None
     reply = await _ask(
-        llm, facilitator, brief, system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
+        llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
+        guarded_stream=guarded_stream, schedule=schedule,
         trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
     )
     receipt.update(reply)
@@ -346,8 +357,10 @@ async def deliberate(
         raise ValueError("Owner review requires recording and at least two rounds")
     if facilitator and rounds < 2:
         raise ValueError("A facilitator needs at least two council rounds")
+    transport = previous.stream_transport if previous else (SCHEDULED_STREAM_TRANSPORT if guarded_stream else None)
+    guarded_stream = transport is not None
+    scheduled = transport == SCHEDULED_STREAM_TRANSPORT
     if previous:
-        guarded_stream = previous.guarded_stream
         system = previous.opened["voter_system"]
         facilitator_system = previous.opened.get("facilitator_system")
         roles = previous.opened.get("voter_roles", {})
@@ -364,6 +377,8 @@ async def deliberate(
         )
     if guarded_stream and not budget_id:
         raise ValueError("Guarded council streaming requires a shared budget")
+    if scheduled and writer is None:
+        raise ValueError("Scheduled council streaming requires a coordination journal")
     # SQLite canonicalizes journal keys. Bind the wire encoding so a restored challenge
     # or swarm packet produces the same bytes as its first delivery.
     sort_brief_keys = (
@@ -395,7 +410,7 @@ async def deliberate(
         ):
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
-            require_guarded_chat(llm, stream=guarded_stream)
+            require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
         if expected_roster is not None or (guarded_stream and previous is None):
             try:
                 seats, facilitator, preview = council_roster(
@@ -590,10 +605,10 @@ async def deliberate(
             "open",
             "council.opened",
             {
-                "version": (GUARDED_STREAM_VERSION if guarded_stream else LIVE_VERSION)
+                "version": (SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION)
                 if review_between_rounds
                 else (2 if facilitator or preset or trace or guarded_stream else 1),
-                **({"transport": GUARDED_STREAM_TRANSPORT} if guarded_stream else {}),
+                **({"transport": transport} if transport else {}),
                 **(
                     {
                         "owner_parent": writer.parent,
@@ -633,6 +648,30 @@ async def deliberate(
     history = []
     limit = asyncio.Semaphore(3)
     owner_prefix = f"revision/{revision}/" if review_between_rounds else ""
+    scheduler = None
+    if scheduled and not replay_only and review_seats:
+        scheduler = RouteScheduler(writer.journal, writer.workspace)
+        generation = writer.tail + 1
+        # The caller holds the invocation's journal lease. This is also
+        # the liveness proof that protects its tickets from route reaping.
+        await asyncio.to_thread(scheduler.start_generation, writer.id, generation)
+
+    def check_council_admission(db) -> None:
+        fence = db.execute(
+            """SELECT kind FROM events WHERE stream=?
+            AND kind IN ('owner.paused', 'owner.pause_resolved') ORDER BY seq DESC LIMIT 1""",
+            (writer.id,),
+        ).fetchone()
+        if fence is not None and fence["kind"] == "owner.paused":
+            raise SchedulePaused("Council paused before route admission")
+
+    def schedule_for(ordinal: int) -> MemberSchedule | None:
+        if scheduler is not None:
+            return scheduler.bind(
+                writer.id, generation, ordinal, time.time() + seat_seconds,
+                check_admission=check_council_admission if live else None,
+            )
+        return None
 
     async def guard_for(owner: str) -> BudgetGuard | None:
         if budget_id:
@@ -677,6 +716,7 @@ async def deliberate(
             seat_system = system + "\n\n" + role["instructions"] if role else system
             reply = await _ask(
                 llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
+                schedule=schedule_for(ordinals[seat.name]),
                 trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                              "attempt": attempt, "seat": ordinals[seat.name]},
             )
@@ -756,6 +796,7 @@ async def deliberate(
                 revision=revision,
                 attempt=moderator_attempt,
                 guarded_stream=guarded_stream,
+                schedule=schedule_for(len(seats) + 1),
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
@@ -841,7 +882,7 @@ async def deliberate(
     if preview is not None:
         report["roster_preview"] = preview
     if guarded_stream:
-        report["transport"] = GUARDED_STREAM_TRANSPORT
+        report["transport"] = transport
     if preset is not None:
         report["preset"] = preset
     if len(history) > 1:

@@ -36,7 +36,7 @@ def format_usd(nanodollars: int) -> str:
     return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
 
 
-def require_guarded_chat(client: Any, *, stream: bool = False) -> None:
+def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
     for method in ("chat", "chat_with_usage"):
         call = getattr(client, method, None)
         if not callable(call) or "spend_guard" not in inspect.signature(call).parameters:
@@ -48,6 +48,8 @@ def require_guarded_chat(client: Any, *, stream: bool = False) -> None:
             or "stream" not in inspect.signature(client.chat_with_usage).parameters
         ):
             raise ValueError("This llmcore build lacks metered guarded text streams")
+    if scheduled and getattr(client, "supports_scheduled_guarded_streams", False) is not True:
+        raise ValueError("This llmcore build lacks scheduled guarded text streams")
 
 
 class BudgetLedger:

@@ -1,6 +1,5 @@
 """Drive the installed council picker and the native Kimi and DeepSeek clients over loopback."""
 
-import inspect
 import json
 import os
 import subprocess
@@ -158,8 +157,8 @@ def council_http(tmp_path):
 def require_metered_streams():
     from llmcore.api import LLMCore
 
-    if "stream" not in inspect.signature(LLMCore.chat_with_usage).parameters:
-        pytest.skip("requires llmcore metered guarded streams")
+    if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore scheduled guarded streams")
 
 
 @pytest.mark.parametrize(("with_role", "guarded_stream"), [(False, False), (True, False), (False, True)])
@@ -239,7 +238,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     assert memo["votes"] == {"A": 1, "B": 1} and memo["recommendation"] is None
     assert memo["roster_preview"]["one_attempt_total_nusd"] > 0
     if guarded_stream:
-        assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v1"
+        assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v2"
     assert [(s["configured_instance"], s["resolved"]) for s in memo["seats"]] == [
         ("aa-kimi", "kimi:moonshot-v1-8k"),
         ("ab-deep", "deepseek:deepseek-chat"),
@@ -263,6 +262,8 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
 
 @pytest.mark.parametrize("cut", ["provider-prefix", "settled-before-ballot"])
 def test_killed_guarded_voter_requires_owner_retry_and_preserves_ledger(tmp_path, council_http, cut):
+    from wairu.sessions.journal import SessionJournal
+
     require_metered_streams()
     exe, env, cli, calls = council_http.exe, council_http.env, council_http.cli, council_http.calls
     budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
@@ -317,8 +318,8 @@ main()
         [identity] = cli("council", "list")
         show = ["council", "show", identity["id"]]
         council = cli(*show)
-        assert council["transport"] == "guarded-text-stream-v1"
-        assert council["events"][0]["body"]["version"] == 11
+        assert council["transport"] == "guarded-text-stream-v2"
+        assert council["events"][0]["body"]["version"] == 12
         assert any(slot["seat"] == "reader" for slot in council["unconfirmed"])
         assert not any(
             event["kind"] == "seat.returned" and event["body"]["record"]["seat"] == "reader"
@@ -355,3 +356,13 @@ main()
     assert retained == original
     [new] = [row for row in reopened["attempts"] if row["owner"] == original["owner"] + "/attempt/2"]
     assert new["state"] == "settled"
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    with journal.transaction() as db:
+        tickets = db.execute(
+            "SELECT generation,state FROM swarm_slots WHERE batch=? AND provider='aa-kimi' ORDER BY seq",
+            (identity["id"],),
+        ).fetchall()
+    assert [row["state"] for row in tickets] == [
+        "abandoned" if cut == "provider-prefix" else "completed", "completed",
+    ]
+    assert tickets[0]["generation"] < tickets[1]["generation"]

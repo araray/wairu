@@ -164,7 +164,7 @@ async def preview_roster(
     if guarded_stream and not budget:
         raise ValueError("Guarded council streaming requires --budget")
     if budget:
-        require_guarded_chat(llm, stream=guarded_stream)
+        require_guarded_chat(llm, stream=guarded_stream, scheduled=guarded_stream)
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
@@ -281,7 +281,7 @@ async def consult_options(
         if record or review_between_rounds or source_packet or guarded_stream
         else None
     )
-    with writer.claim() if review_between_rounds else nullcontext():
+    with writer.claim() if review_between_rounds or guarded_stream else nullcontext():
         return await _drive(
             session,
             config,
@@ -892,7 +892,7 @@ def run(
     ),
     guarded_stream: bool = typer.Option(
         False, "--guarded-stream",
-        help="Use verified text streams on supported budgeted seats and save the council.",
+        help="Use scheduled, verified text streams on supported budgeted seats and save the council.",
     ),
     rounds: int | None = typer.Option(
         None,

@@ -1,4 +1,4 @@
-"""Workspace-scoped FIFO admission and adaptive concurrency for swarm model calls."""
+"""Workspace-scoped FIFO admission and adaptive concurrency for model calls."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from sqlite3 import Connection
 from typing import Callable
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
@@ -22,6 +23,10 @@ POLL_SECONDS = 0.15
 
 class ScheduleDeadline(ValueError):
     """A provider attempt cannot start within this generation's wall deadline."""
+
+
+class SchedulePaused(ValueError):
+    """The coordinator paused while this request was waiting for a route."""
 
 
 class RouteScheduler:
@@ -54,8 +59,11 @@ class RouteScheduler:
                 (self.clock(), self.workspace, batch, generation),
             )
 
-    def bind(self, batch: str, generation: int, member: int, deadline: float) -> MemberSchedule:
-        return MemberSchedule(self, batch, generation, member, deadline)
+    def bind(
+        self, batch: str, generation: int, member: int, deadline: float, *,
+        check_admission: Callable[[Connection], None] | None = None,
+    ) -> MemberSchedule:
+        return MemberSchedule(self, batch, generation, member, deadline, check_admission=check_admission)
 
     def _reap_dead(self, db, batches, now):
         """Probe the same OS-released lease as resume, never infer death from elapsed time."""
@@ -77,7 +85,10 @@ class RouteScheduler:
         with self.journal.transaction(write=True) as db:
             now = self.clock()
             if now >= owner.deadline:
-                raise ScheduleDeadline("Swarm generation reached its scheduling deadline")
+                raise ScheduleDeadline("Request reached its scheduling deadline")
+            if owner.check_admission is not None:
+                # Check the workflow fence in the same transaction as the grant.
+                owner.check_admission(db)
             db.execute(
                 """INSERT INTO swarm_routes(workspace,provider,model,capacity)
                 VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
@@ -100,7 +111,8 @@ class RouteScheduler:
                 if route["blocked_until"] >= owner.deadline:
                     # Commit the queued record so the caller can record its expiry.
                     return None
-                return route["blocked_until"] - now
+                delay = route["blocked_until"] - now
+                return min(delay, POLL_SECONDS) if owner.check_admission is not None else delay
             others = db.execute(
                 """SELECT batch,state FROM swarm_slots
                 WHERE workspace=? AND provider=? AND model=? AND
@@ -223,6 +235,7 @@ class MemberSchedule:
     generation: int
     member: int
     deadline: float
+    check_admission: Callable[[Connection], None] | None = None
 
     _throttled_error: Exception | None = None
 
@@ -249,16 +262,17 @@ class MemberSchedule:
         except StopBeforeDispatch:
             state = "cancelled"
             raise asyncio.CancelledError(MEMBER_STOP) from None
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit, SchedulePaused):
             state = "cancelled"
             raise
         except ScheduleDeadline:
             state = "expired"
             raise
         except Exception as exc:
-            if classify(exc) == ErrorClass.RATE_LIMIT:
+            provider_error = getattr(exc, "provider_error", None) or exc
+            if classify(provider_error) == ErrorClass.RATE_LIMIT:
                 self._throttled_error = exc
-                state, hint = "throttled", retry_after_hint(exc)
+                state, hint = "throttled", retry_after_hint(provider_error)
             raise
         finally:
             await _write(self.scheduler.finish, token, state, hint)

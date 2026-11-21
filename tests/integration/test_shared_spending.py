@@ -41,6 +41,7 @@ def routes(tmp_path, monkeypatch, request):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     class Calls(list):
         pause_on = None
+        hold_ballot = None
         scripted_reply = None
         http_failure = None
 
@@ -59,9 +60,10 @@ def routes(tmp_path, monkeypatch, request):
         if budgeted:
             assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 25
         if calls.http_failure and (failure := calls.http_failure(payload)):
-            status, code = failure
+            status, code, *headers = failure
             return response_types[type(request)](
-                status, json={"error": {"code": code, "message": "maximum context length"}},
+                status, headers=headers[0] if headers else None,
+                json={"error": {"code": code, "message": code if status == 429 else "maximum context length"}},
             )
         text = payload["messages"][-1]["content"]
         if calls.pause_on and text.endswith(calls.pause_on[0]):
@@ -165,6 +167,23 @@ def routes(tmp_path, monkeypatch, request):
             frames.append({**header, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
             if usage is not None:
                 frames.append({**header, "choices": [], "usage": usage})
+            if calls.hold_ballot and model == calls.hold_ballot[0]:
+                _, entered, closed = calls.hold_ballot
+                prefix = f"data: {json.dumps(frames[0])}\n\n".encode()
+                byte_stream = byte_stream_types[type(request)]
+
+                class BallotPrefix(byte_stream):
+                    async def __aiter__(self):
+                        yield prefix
+                        entered.set()
+                        await asyncio.Future()
+
+                    async def aclose(self):
+                        closed.set()
+
+                return response_types[type(request)](
+                    200, stream=BallotPrefix(), headers={"Content-Type": "text/event-stream"},
+                )
             return response_types[type(request)](
                 200, content="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in frames) + "data: [DONE]\n\n",
                 headers={"Content-Type": "text/event-stream"},
@@ -1302,8 +1321,8 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
     from wairu.sessions.journal import contract_digest
     from llmcore.api import LLMCore
 
-    if guarded_stream and "stream" not in inspect.signature(LLMCore.chat_with_usage).parameters:
-        pytest.skip("requires llmcore metered guarded streams")
+    if guarded_stream and not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore scheduled guarded streams")
 
     config, calls = pinned_routes
     challenge = dict(source="reviewer", target="reader", field="strongest_objection",
@@ -1330,7 +1349,7 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
     assert len(calls) == 5
     assert all(p["stream"] is guarded_stream for _, p in calls)
     if guarded_stream:
-        assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v1"
+        assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v2"
     briefs = [p["messages"][-1]["content"] for _, p in calls]
     assert briefs[0] == briefs[1] and "previous_round" not in json.loads(briefs[0])
     moderator = json.loads(briefs[2])
@@ -1370,8 +1389,8 @@ def test_guarded_council_binds_transport_and_rejects_a_complete_ballot_without_u
     from llmcore.api import LLMCore
     from llmcore.providers.kimi_provider import KimiProvider
 
-    if "stream" not in inspect.signature(LLMCore.chat_with_usage).parameters:
-        pytest.skip("requires llmcore metered guarded streams")
+    if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore scheduled guarded streams")
     config, calls = pinned_routes
     budget = create("0.0002")
     args = [
@@ -1400,6 +1419,178 @@ def test_guarded_council_binds_transport_and_rejects_a_complete_ballot_without_u
     receipts = {row["owner"]: row for row in cli(["budget", "show", budget, "--attempts"])["attempts"]}
     assert receipts[failed["budget_owner"]]["state"] == "unknown"
     assert receipts[returned["budget_owner"]]["state"] == "settled"
+
+
+async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_routes, monkeypatch):
+    from llmcore.api import LLMCore
+
+    from wairu.cli.commands.council import consult_options
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions import swarm_scheduling
+    from wairu.sessions.spending import BudgetLedger
+
+    if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore scheduled guarded streams")
+    monkeypatch.setattr(swarm_scheduling, "MAX_ROUTE_CALLS", 1)
+    config, calls = pinned_routes
+    journal = default_journal()
+    ledger = BudgetLedger(journal, str(config.parent))
+    budget = create("0.0001")
+    entered, closed = asyncio.Event(), asyncio.Event()
+    calls.hold_ballot = ("kimi-fixture", entered, closed)
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+    session = SimpleNamespace(_llmcore=client, llmcore_session_id="coordinator",
+                              _require_grimoire_runtime=bundled_runtime)
+    swarm = await make_guarded_swarm(config, client, journal, budget, "worker-parent", "kimi")
+    vote = asyncio.create_task(consult_options(
+        question_file=None, question="Hold a streamed vote", seat=[f"one={KIMI}", f"two={DEEP}"],
+        option=["A", "B"], seat_seconds=15, rounds=1, record=False, facilitator=None,
+        budget=budget, swarm=None, member=[], session=session, guarded_stream=True,
+    ))
+    worker = None
+    try:
+        await asyncio.wait_for(entered.wait(), 8)
+        async with asyncio.timeout(8):
+            while len(calls) != 2 or ledger.status(budget)["settled"] == 0:
+                await asyncio.sleep(.02)
+        worker = asyncio.create_task(swarm.run("review", "Check {{item}}", ["one", "two"]))
+        async with asyncio.timeout(8):
+            while True:
+                with journal.transaction() as db:
+                    routes = db.execute(
+                        "SELECT state FROM swarm_slots WHERE provider='kimi' ORDER BY seq"
+                    ).fetchall()
+                if [row["state"] for row in routes] == ["active", "queued"]:
+                    break
+                await asyncio.sleep(.02)
+        assert len(calls) == 2 and not closed.is_set()
+        assert ledger.status(budget)["held"] == 8217
+        vote.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await vote
+        assert closed.is_set()
+        assert (await asyncio.wait_for(worker, 12))["ok"]
+    finally:
+        vote.cancel()
+        if worker is not None:
+            worker.cancel()
+        await asyncio.gather(vote, *([worker] if worker is not None else []), return_exceptions=True)
+        await client.close()
+    assert len(calls) == 4 and [p["stream"] for _, p in calls] == [True, True, False, False]
+    final = ledger.status(budget, attempts=True)
+    assert final["held"] == 8217 and final["settled"] == 33
+    assert sorted(row["state"] for row in final["attempts"]) == ["settled"] * 3 + ["unknown"]
+    with journal.transaction() as db:
+        states = db.execute("SELECT state FROM swarm_slots WHERE provider='kimi' ORDER BY seq").fetchall()
+    assert [row["state"] for row in states] == ["cancelled", "completed", "completed"]
+
+
+def test_council_stream_429_defers_the_same_route_and_keeps_the_paid_hold(pinned_routes):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore scheduled guarded streams")
+    config, calls = pinned_routes
+    budget = create("0.0001")
+    args = [
+        "--config", str(config), "council", "run", "--option", "A", "--option", "B",
+        "--seat", f"reader={KIMI}", "--seat", f"verifier={DEEP}", "--budget", budget,
+        "--guarded-stream", "--seat-timeout", "4",
+    ]
+
+    def throttle(payload):
+        if payload["model"] == "deepseek-fixture" and "Throttle?" in payload["messages"][-1]["content"]:
+            return 429, "too many requests", {"Retry-After": "75"}
+        return None
+
+    calls.http_failure = throttle
+    trace = config.parent / "guarded-rate.jsonl"
+    started = time.time()
+    first = cli([*args, "--question", "Throttle?", "--trace-file", str(trace)])
+    assert [row["status"] for row in first["seats"]] == ["voted", "budget_unconfirmed"]
+    assert len(calls) == 2
+    [attempt] = [row for row in cli(["trace", "show", str(trace)])["provider_attempts"]
+                 if row["configured_instance"] == "deepseek"]
+    assert attempt["outcome"] == "unconfirmed" and attempt["status_code"] == 429
+    with default_journal().transaction() as db:
+        route = db.execute("SELECT capacity,blocked_until FROM swarm_routes WHERE provider='deepseek'").fetchone()
+        assert route["capacity"] == 1 and route["blocked_until"] >= started + 75
+    assert cli([*args, "--question", "Can it send now?"])["seats"][1]["status"] == "schedule_denied"
+    assert len(calls) == 3 and calls[-1][1]["model"] == "kimi-fixture"
+    status = cli(["budget", "show", budget, "--attempts"])
+    assert (status["held"], status["settled"]) == (8217, 22)
+    assert [row["state"] for row in status["attempts"]].count("unknown") == 1
+    with default_journal().transaction() as db:
+        states = db.execute("SELECT state FROM swarm_slots WHERE provider='deepseek' ORDER BY seq").fetchall()
+    assert [row["state"] for row in states] == ["throttled", "expired"]
+
+
+async def test_live_pause_fences_a_queued_council_stream_before_spend(pinned_routes, monkeypatch):
+    from llmcore.api import LLMCore
+
+    from wairu.cli.commands.council import consult_options, pause_options, resume_options
+    from wairu.integrations.grimoire_runtime import bundled_runtime
+    from wairu.sessions import swarm_scheduling
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.spending import BudgetLedger
+
+    if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore scheduled guarded streams")
+    monkeypatch.setattr(swarm_scheduling, "MAX_ROUTE_CALLS", 1)
+    config, calls = pinned_routes
+    journal, workspace = default_journal(), str(config.parent)
+    budget = create("0.0001")
+    ledger = BudgetLedger(journal, workspace)
+    held_route = JournalWriter(journal, workspace, "other-workflow", "swarm")
+    scheduler = swarm_scheduling.RouteScheduler(journal, workspace)
+    client = await _create_llmcore(config, "kimi", "kimi-fixture")
+    session = SimpleNamespace(_llmcore=client, llmcore_session_id="review-owner",
+                              _require_grimoire_runtime=bundled_runtime)
+    try:
+        with held_route.claim():
+            scheduler.start_generation(held_route.id, 1)
+            holder = scheduler.bind(held_route.id, 1, 1, time.time() + 12)
+            async with holder.slot("kimi", "kimi-fixture"), asyncio.TaskGroup() as tasks:
+                pending = tasks.create_task(consult_options(
+                    question_file=None, question="Inspect routes?", seat=[f"one={KIMI}", f"two={DEEP}"],
+                    option=["A", "B"], seat_seconds=15, rounds=2, record=False, facilitator=None,
+                    budget=budget, swarm=None, member=[], session=session, guarded_stream=True,
+                    review_between_rounds=True,
+                ))
+                async with asyncio.timeout(8):
+                    while True:
+                        with journal.transaction() as db:
+                            queued = db.execute(
+                                "SELECT batch FROM swarm_slots WHERE provider='kimi' AND state='queued'"
+                            ).fetchone()
+                        if queued:
+                            council_id = queued["batch"]
+                            if any(event["kind"] == "seat.returned" and event["body"]["record"]["seat"] == "two"
+                                   for event in journal.replay(workspace, "council", council_id)):
+                                break
+                        await asyncio.sleep(.02)
+                pause = await pause_options(council_id=council_id, number=1, revision=1, seal=0, session=session)
+                async with asyncio.timeout(3):
+                    paused = await pending
+                assert paused["status"] == "paused" and not paused["unconfirmed"]
+                [late] = paused["late"]
+                assert (late["seat"], late["status"]) == ("one", "schedule_denied")
+                assert [body["model"] for _, body in calls] == ["deepseek-fixture"]
+                assert ledger.status(budget)["held"] == 0
+        recovered = await resume_options(
+            council_id=council_id, retry_unknown_at=None, trace_file=None, pause_seq=pause["pause_seq"],
+            session=session,
+        )
+        assert recovered["status"] == "awaiting_owner" and recovered["votes"] == {"A": 2, "B": 0}
+        assert [body["model"] for _, body in calls] == ["deepseek-fixture", "kimi-fixture"]
+        with journal.transaction() as db:
+            occupied = db.execute(
+                "SELECT state FROM swarm_slots WHERE batch=? AND provider='kimi' ORDER BY seq", (council_id,),
+            ).fetchall()
+        assert [row["state"] for row in occupied] == ["cancelled", "completed"]
+        assert ledger.status(budget)["settled"] == 22
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize(
