@@ -13,16 +13,30 @@ from wairu.sessions.coding_receipts import UnsettledTurn, _pending_interactive
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
-def require_reactive_context(client):
+def require_reactive_context(client, *, targeted=False):
     try:
         from llmcore.context import ContextRecovery
 
-        if all("context_recovery" in inspect.signature(getattr(client, name)).parameters
-               for name in ("chat", "chat_with_usage")):
+        if (
+            all("context_recovery" in inspect.signature(getattr(client, name)).parameters
+                for name in ("chat", "chat_with_usage"))
+            and (not targeted or (hasattr(ContextRecovery, "target")
+                                  and callable(getattr(client, "preview_context_retry_target", None))))
+        ):
             return ContextRecovery
     except (ImportError, AttributeError, TypeError, ValueError):
         pass
     raise UnsettledTurn("context_recovery_unavailable", "Reactive compaction requires llmcore native context recovery")
+
+
+def pin_retry_target(client, target):
+    from llmcore.exceptions import LLMCoreError
+
+    require_reactive_context(client, targeted=True)
+    try:
+        return client.preview_context_retry_target(target).spec()
+    except (ValueError, LLMCoreError) as exc:
+        raise UnsettledTurn("context_recovery_unavailable", "The configured context retry route is unavailable") from exc
 
 
 def request_fingerprint(request, runtime, options):
@@ -84,7 +98,8 @@ async def _candidate(client, receipts, rejection, active):
 async def recovery_options(client, receipts, step, request, options):
     from llmcore.context import ChatInputRejection
 
-    policy = require_reactive_context(client)
+    authorized = receipts.opened.get("context_retry_target")
+    policy = require_reactive_context(client, targeted=bool(authorized))
     rejected = receipts.last_context_rejection
     retry = receipts.context_retry
     proof = None
@@ -94,28 +109,33 @@ async def recovery_options(client, receipts, step, request, options):
         if request != rejected["request"]:
             await stop_context_retry(receipts, step, "The coding request changed after the context rejection")
         if not retry:
-            try:
-                handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
-            except ValueError as exc:
-                await stop_context_retry(receipts, step, str(exc))
+            if authorized:
+                projection = {"target": authorized}
+            else:
+                try:
+                    handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
+                except ValueError as exc:
+                    await stop_context_retry(receipts, step, str(exc))
+                projection = {"handoff": handoff}
             await receipts.add(
                 "context.retry.prepared", str(step), step=step, rejection_sequence=rejected["sequence"],
-                handoff=handoff,
+                **projection,
             )
             retry = receipts.context_retry
         proof = ChatInputRejection(**rejected["rejection"])
-    if retry:
-        if retry["handoff"]["storage"] != storage_binding(client):
+    if retry and (handoff := retry.get("handoff")):
+        if handoff["storage"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
-        options = {**options, "history_handoff": _handoff(retry["handoff"])}
-    return {**options, "context_recovery": policy(retry_after=proof)}
+        options = {**options, "history_handoff": _handoff(handoff)}
+    target = retry.get("target") if retry else None
+    return {**options, "context_recovery": policy(retry_after=proof, **({"target": target} if target else {}))}
 
 
 async def publish_recovered_handoff(client, receipts):
     from llmcore.context.history_handoff import resolve_history_handoff
 
     retry = receipts.context_retry
-    if retry["step"] not in receipts.steps:
+    if "handoff" not in retry or retry["step"] not in receipts.steps:
         return
     body = retry["handoff"]
     source = body["source_session"]

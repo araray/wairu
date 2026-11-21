@@ -666,10 +666,14 @@ class REPLSession:
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
             compaction = compaction_policy(self._wairu_config_section("compaction"))
+            context_options = {}
             if compaction and compaction.get("reactive"):
-                from wairu.sessions.reactive_compaction import require_reactive_context
+                from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
 
-                require_reactive_context(self._llmcore)
+                if route := compaction.get("retry_target"):
+                    context_options["context_retry_target"] = pin_retry_target(self._llmcore, route)
+                else:
+                    require_reactive_context(self._llmcore)
             instruction_options = {}
             if self._scoped_recorded_instructions():
                 from wairu.workspace_instructions import capture_workspace_instructions
@@ -688,6 +692,7 @@ class REPLSession:
                 options=options, binding=self._recorded_binding(),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"compaction": compaction} if compaction else {}),
+                **context_options,
                 **instruction_options,
             )
             self._recorded_notice(f"Recorded coding turn {receipts.id}")

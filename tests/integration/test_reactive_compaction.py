@@ -18,16 +18,23 @@ routes = sdk_routes
 
 def prepare_reactive(
     routes, monkeypatch, *, reject_twice=False, code="context_length_exceeded",
-    provider="kimi", prepared_window=32000,
+    provider="kimi", prepared_window=32000, retry_target=None, retry_window=65536,
 ):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
 
     if "context_recovery" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore native context recovery")
-    result = prepare(routes, monkeypatch, 'auto="literal"\nthreshold=0.99\nreactive=true')
+    settings = 'auto="literal"\nthreshold=0.99\nreactive=true'
+    if retry_target:
+        if not hasattr(LLMCore, "preview_context_retry_target"):
+            pytest.skip("requires llmcore authorized retry routing")
+        settings += f"\nretry_target={json.dumps(retry_target)}"
+    result = prepare(routes, monkeypatch, settings)
     profile, _, calls, source, transcript, captures = result
-    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=prepared_window))
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(
+        side_effect=lambda adapter, model: retry_window if retry_target and model == "deepseek-fixture" else prepared_window,
+    ))
     original = LLMCore.get_model_card
 
     def cards(self, provider, model):
@@ -55,6 +62,71 @@ def _tool_projection(request):
     assert [m["role"] for m in messages[-3:]] == ["assistant", "tool", "user"]
     assert "value = 42" in messages[-2]["content"]
     return messages[-3:]
+
+
+def _assert_native_exchange_preserved(before, after):
+    assert before[0]["tool_calls"] == after[0]["tool_calls"]
+    assert before[1]["tool_call_id"] == after[1]["tool_call_id"]
+    assert before[1]["content"] == after[1]["content"]
+    assert before[2]["content"] == after[2]["content"]
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_authorized_larger_retry_preserves_history_and_pins_followup_steps(routes, monkeypatch):
+    target = "deepseek:deepseek-fixture"
+    _, start, calls, source, _, captures = prepare_reactive(routes, monkeypatch, retry_target=target)
+
+    async def reply(payload, message):
+        if (
+            payload["model"] == "deepseek-fixture"
+            and payload["messages"][-2].get("tool_call_id") == "read"
+        ):
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "read-again", "type": "function",
+                "function": {"name": "read_file_lines", "arguments": json.dumps({"path": "example.py"})},
+            }]}
+        return message
+
+    calls.scripted_reply = reply
+    assert "Checked." in run(start)
+    sent = [body for _, body in calls]
+    assert [body["model"] for body in sent] == [
+        "kimi-fixture", "kimi-fixture", "deepseek-fixture", "deepseek-fixture", "kimi-fixture",
+    ]
+    _assert_native_exchange_preserved(_tool_projection(sent[1]), _tool_projection(sent[2]))
+    assert any("larger log payload" in (msg["content"] or "") for msg in sent[2]["messages"])
+    assert sent[3]["messages"][-2]["tool_call_id"] == "read-again"
+    following, recovered = [_command(["turn", "show", row["id"]]) for row in _command(["turn", "list"])[:2]]
+    assert recovered["context_retry_target"] == target + "#deepseek" == recovered["context_retry"]["target"]
+    assert recovered["closed"] and len(recovered["calls"]) == 2
+    assert "context_retry" not in following and source.journal.streams(source.workspace, CATEGORY) == []
+    trace = next(report for path in captures.glob("*.jsonl") if (
+        report := _command(["trace", "show", str(path)])
+    )["turn_id"] == recovered["turn_id"])
+    assert trace["context_retry_bindings"] == [
+        {"attempt": attempt, "journal_seq": recovered["context_retry"]["sequence"]} for attempt in (3, 4)
+    ]
+    assert [attempt["context"]["estimated_budget"]["max_tokens_for_model"]
+            for attempt in trace["provider_attempts"]] == [32000, 32000, 65536, 65536]
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_same_window_retry_never_reaches_the_authorized_route(routes, monkeypatch):
+    _, start, calls, source, _, _ = prepare_reactive(
+        routes, monkeypatch, retry_target="deepseek:deepseek-fixture", retry_window=32000,
+    )
+    assert "context_recovery_stopped" in run(start)
+    status = _command(["turn", "show", _command(["turn", "list"])[0]["id"]])
+    assert len(calls) == 2 and status["context_retry_stop"]["not_sent"]
+    assert "no larger usable context window" in status["context_retry_stop"]["reason"]
+    assert status["unsettled_model_step"] is None and source.journal.streams(source.workspace, CATEGORY) == []
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_unconfigured_retry_route_fails_before_opening_a_turn(routes, monkeypatch):
+    _, start, calls, source, _, _ = prepare_reactive(routes, monkeypatch, retry_target="missing:never-configured")
+    assert "configured context retry route is unavailable" in run(start)
+    assert calls == [] and [row["id"] for row in _command(["turn", "list"])] == [source.id]
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
@@ -122,13 +194,14 @@ def test_second_overflow_stops_and_untyped_error_keeps_uncertainty(routes, monke
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize("retry_target", [None, "deepseek:deepseek-fixture"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
-def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch):
+def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch, retry_target):
     from wairu.repl import session
     from wairu.sessions import reactive_compaction
     from wairu.sessions.journal import JournalWriter
 
-    profile, start, calls, _, _, _ = prepare_reactive(routes, monkeypatch)
+    profile, start, calls, _, _, _ = prepare_reactive(routes, monkeypatch, retry_target=retry_target)
     context = multiprocessing.get_context("fork")
     reached = context.Event()
     record = JournalWriter.record
@@ -149,7 +222,7 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
         turn = _command(["turn", "list"])[0]["id"]
         receipts = _command(["turn", "show", turn, "--events"])
         assert receipts[-1]["kind"] == "context.retry.prepared"
-        prepared = receipts[-1]["body"]["handoff"]["text"]
+        prepared = receipts[-1]["body"]
     finally:
         if host.is_alive():
             host.kill()
@@ -170,7 +243,12 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
     monkeypatch.setattr(reactive_compaction, "_candidate", AsyncMock(side_effect=AssertionError("Repeated compaction")))
     assert "Checked." in run([*profile, "--resume-turn", turn])
     [(_, wire)] = calls
-    assert prepared in [m["content"] for m in wire["messages"]]
-    assert _tool_projection(wire) == json.loads(rejected_wire.read_text())
+    before, after = json.loads(rejected_wire.read_text()), _tool_projection(wire)
+    if retry_target:
+        assert prepared["target"] == retry_target + "#deepseek" and wire["model"] == "deepseek-fixture"
+        _assert_native_exchange_preserved(before, after)
+    else:
+        assert prepared["handoff"]["text"] in [m["content"] for m in wire["messages"]]
+        assert before == after
     status = _command(["turn", "show", turn])
     assert status["closed"] and len(status["calls"]) == 1

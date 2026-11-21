@@ -261,6 +261,14 @@ preserves the active tool exchange and uses the rejected route. The provider
 adapter sends the retry only when the prepared native input is smaller.
 `turn show` lists the rejection, the saved comparison, and any stop reason.
 
+To authorize a larger recovery route, also set `retry_target` to an exact
+configured native Chat Completions target, such as
+`"deepseek:deepseek-chat#deepseek-long"`. This uses the single retry on that route
+and retains the prior history projection. llmcore checks for a strictly larger
+usable window and protects the current query, tool feedback, and media before the
+send. The remaining steps of that turn stay on the authorized route. The next
+turn follows its own routing settings.
+
 #### Recover a headless coding turn
 
 Use `--record-turn` to enable the lite coding loop and save the prompt, attachments,

@@ -1866,7 +1866,7 @@ class ToolDispatcher:
                 recovery_options, request_fingerprint, require_reactive_context, stop_context_retry,
             )
 
-            require_reactive_context(self._llmcore)
+            require_reactive_context(self._llmcore, targeted="context_retry_target" in receipts.opened)
             from llmcore.context import ContextRequestRejected, ContextRetryRefused
 
         while True:
@@ -1914,7 +1914,7 @@ class ToolDispatcher:
                     **({} if feedback else {"context_source": source}),
                 )
                 if reactive and retry and retry["step"] == step:
-                    await stop_context_retry(receipts, step, "The smaller history retry still exceeded mandatory input")
+                    await stop_context_retry(receipts, step, "The context retry still exceeded mandatory input")
                 if not feedback:
                     state = "context_instructions_overflow" if source == "request_guidance" else "context_handoff_overflow"
                     raise UnsettledTurn(state, str(exc)) from exc

@@ -28,8 +28,11 @@ _MEDIA_RESERVE = 16_384
 def compaction_policy(settings):
     mode = settings.get("auto")
     reactive = settings.get("reactive", False)
+    retry_target = settings.get("retry_target")
     if type(reactive) is not bool:
         raise ValueError("wairu.compaction.reactive must be a boolean")
+    if retry_target is not None and (not reactive or not isinstance(retry_target, str) or not retry_target.strip()):
+        raise ValueError("wairu.compaction.retry_target needs reactive compaction and an exact configured target")
     if mode is None or mode is False:
         if reactive:
             raise ValueError("Reactive history compaction requires an automatic compaction mode")
@@ -45,6 +48,8 @@ def compaction_policy(settings):
     policy = {"auto": mode, "threshold": float(threshold), "keep_recent": keep}
     if reactive:
         policy["reactive"] = True
+    if retry_target is not None:
+        policy["retry_target"] = retry_target
     if mode == "model":
         target, budget = settings.get("summary_route"), settings.get("summary_budget")
         if not isinstance(target, str) or not target.strip():
