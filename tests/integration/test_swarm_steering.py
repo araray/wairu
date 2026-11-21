@@ -86,6 +86,109 @@ def coordinating_process(root, started, release, seen, pressure):
     asyncio.run(run())
 
 
+async def test_operator_steers_stable_worker_after_transfer_and_reopens_original_receipt(tmp_path, monkeypatch):
+    require_steering()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    (tmp_path / "notes.txt").write_text("current evidence\n")
+    journal, workspace = default_journal(), str(tmp_path)
+
+    async def cli(*args, error=None):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm",
+            *args, stdout=-1, stderr=-1,
+        )
+        try:
+            out, err = await asyncio.wait_for(process.communicate(), 20)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        if error:
+            assert process.returncode == 2 and error in err.decode(), err.decode()
+            return None
+        assert process.returncode == 0, err.decode()
+        return json.loads(out)
+
+    original_client, original = await open_swarm(tmp_path)
+    original.journal = journal
+    try:
+        first = await original.run("first", "Review {{item}}", ["alpha", "beta"])
+        assert first["ok"], first
+        worker = first["members"][1]["agent_id"]
+        assert worker.endswith("/2")
+    finally:
+        await original_client.close()
+    previous = await cli("address", worker, "--parent", "parent")
+    assert previous["target"] == worker and not previous["accepts_messages"]
+
+    started, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def generate(*, context, **kwargs):
+        wire = [m.model_dump(mode="json", include={"role", "content", "tool_calls", "tool_call_id"})
+                for m in context]
+        seen.append(wire)
+        if wire[-1]["content"].endswith("Review the current seam"):
+            started.set()
+            await release.wait()
+            return {"content": "", "model": "review", "message": {"content": "", "tool_calls": [{
+                "id": "read-current", "type": "function",
+                "function": {"name": "read_file_lines", "arguments": json.dumps({
+                    "path": str(tmp_path / "notes.txt"), "offset": 1, "limit": 1,
+                })},
+            }]}}
+        return {"content": "Reviewed. GOAL_COMPLETE", "model": "review"}
+
+    client, successor = await open_swarm(tmp_path, generate_override=generate)
+    successor.journal = journal
+    run = asyncio.create_task(successor.run(
+        "next batch", "Review {{item}}", ["gamma"],
+        resume_agent_ids={worker: "Review the current seam"},
+    ))
+    tell = ("steer-worker", worker, "Use the new reading", "--parent", "parent", "--message-id", "check")
+    try:
+        await asyncio.wait_for(started.wait(), 12)
+        address = await cli("address", worker, "--parent", "parent")
+        assert address["worker_id"] == worker and address["target"].endswith("/1")
+        assert address["generation"] == 1 and address["accepts_messages"]
+        await cli("address", address["target"], "--parent", "parent", error="original stable worker ID")
+        await cli(*tell, "--target", previous["target"], "--generation", "1", error="Stale worker address")
+        await cli("address", worker, "--parent", "other", error="Unknown worker")
+        args = (*tell, "--target", address["target"], "--generation", "1")
+        receipt = await cli(*args)
+        assert receipt == await cli(*args)
+        queued = await cli("worker-message", worker, "check", "--parent", "parent")
+        assert queued["state"] == "queued" and queued["target"] == address["target"]
+        release.set()
+        assert (await asyncio.wait_for(run, 18))["ok"]
+        addressed = [wire for wire in seen if wire[-1]["content"].endswith("Use the new reading")]
+        [messages] = addressed
+        assistant, reply, instruction = messages[-3:]
+        assert assistant["tool_calls"][0]["id"] == reply["tool_call_id"] == "read-current"
+        assert "current evidence" in reply["content"] and instruction["role"] == "user"
+        assert all(not any((m["content"] or "").endswith("Use the new reading") for m in wire) for wire in seen
+                   if wire[-1]["content"] == "Task: Review gamma")
+        final = await successor.run("third batch", resume_agent_ids={worker: "Summarize outcomes"})
+        assert final["ok"], final
+        new_address = await cli("address", worker, "--parent", "parent")
+        assert new_address["target"] != address["target"]
+        assert receipt == await cli(*args)
+        found = await cli("worker-message", worker, "check", "--parent", "parent")
+        assert found["state"] == "delivered" and found["target"] == address["target"]
+        roster = read_swarm(journal, workspace, address["batch_id"])
+        [message] = roster["members"][0]["messages"]
+        assert message["client_message_id"] == "check" and message["worker_id"] == worker
+        assert "Use the new reading" not in json.dumps(message)
+    finally:
+        release.set()
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+        await client.close()
+
+
 @pytest.mark.parametrize("cut", ["before_send", "after_send", "pruned_history"])
 async def test_cli_steering_across_coordinator_death(tmp_path, monkeypatch, cut):
     require_steering()

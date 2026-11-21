@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -54,6 +55,60 @@ def successors(journal: SessionJournal, batch: str, workspace: str) -> dict[int,
                 (batch, workspace),
             )
         }
+
+
+def stable_worker_head(db, workspace: str, parent: str, worker: str) -> str:
+    """Follow verified continuation claims from an original worker in this root."""
+    batch, ordinal = member_ref(worker)
+    origin = db.execute(
+        """SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+           WHERE s.id=? AND s.category='swarm' AND s.workspace=? AND s.parent=?
+           AND e.kind='batch.opened'""",
+        (batch, workspace, parent),
+    ).fetchone()
+    if origin is None:
+        raise ValueError("Unknown worker in this parent session and workspace")
+    opened = json.loads(origin["body"])
+    if ordinal > len(opened["items"]):
+        raise ValueError("Unknown worker in this swarm")
+    if ordinal <= len(continuation_records(opened)):
+        raise ValueError("Use the original stable worker ID from the roster")
+    if not _has_links(db):
+        return worker
+
+    head = batch, ordinal
+    seen = {head}
+    rows = db.execute(
+        """SELECT c.source,c.member,c.destination,c.position,s.workspace,s.parent,s.category,e.body
+           FROM swarm_continuations c LEFT JOIN streams s ON s.id=c.destination
+           LEFT JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='batch.opened'
+           WHERE c.agent=? ORDER BY c.rowid""",
+        (worker,),
+    )
+    for row in rows:
+        successor = row["destination"], row["position"]
+        if (
+            (row["source"], row["member"]) != head
+            or successor in seen
+            or (row["workspace"], row["parent"], row["category"]) != (workspace, parent, "swarm")
+            or row["body"] is None
+        ):
+            raise ValueError("Invalid worker continuation chain")
+        sources = continuation_records(json.loads(row["body"]))
+        position = row["position"]
+        if (
+            not 1 <= position <= len(sources)
+            or sources[position - 1]["agent_id"] != worker
+            or sources[position - 1]["source_id"] != f"{head[0]}/{head[1]}"
+        ):
+            raise ValueError("Invalid worker continuation claim")
+        seen.add(successor)
+        head = successor
+    if db.execute(
+        "SELECT 1 FROM swarm_continuations WHERE source=? AND member=?", head,
+    ).fetchone():
+        raise ValueError("Invalid worker continuation identity")
+    return f"{head[0]}/{head[1]}"
 
 
 def claim_sources(db, destination: str, workspace: str, parent: str, sources: list[dict]) -> None:

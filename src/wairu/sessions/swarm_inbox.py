@@ -41,7 +41,7 @@ def enable_inbox(db: sqlite3.Connection) -> None:
         BEGIN SELECT RAISE(ABORT,'This batch requires worker steering support'); END""")
 
 
-def _scope(db, workspace, parent, batch):
+def _scope(db, workspace, parent, batch, *, require_steering=True):
     row = db.execute(
         """SELECT e.kind,e.body FROM events e JOIN streams s ON s.id=e.stream
         WHERE s.workspace=? AND s.parent=? AND s.category='swarm' AND s.id=?
@@ -51,7 +51,7 @@ def _scope(db, workspace, parent, batch):
     if not row:
         raise ValueError("Unknown swarm for this parent session and workspace")
     admission = json.loads(row["body"])
-    if admission.get("steering") != 1:
+    if require_steering and admission.get("steering") != 1:
         raise ValueError("This swarm generation does not support steering")
     return admission
 
@@ -92,6 +92,27 @@ def validate_message_text(text):
         raise ValueError("A steering message must contain 1 to 16384 UTF-8 bytes")
 
 
+def validate_message_id(message_id):
+    if not isinstance(message_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", message_id):
+        raise ValueError("Invalid message ID")
+
+
+def _store_operator_message(db, batch, member, generation, message_id, text, admission):
+    prior = db.execute(
+        "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (batch, message_id)
+    ).fetchone()
+    if prior:
+        if (prior["member"], prior["origin"], prior["text"]) != (member, generation, text):
+            raise ValueError("Message ID already used for a different submission")
+        return prior["seq"]
+    _active(db, batch, member, generation, admission)
+    return db.execute(
+        """INSERT INTO swarm_messages(batch,member,origin,message_id,text)
+           VALUES(?,?,?,?,?)""",
+        (batch, member, generation, message_id, text),
+    ).lastrowid
+
+
 def submit_message(
     journal: SessionJournal,
     workspace: str,
@@ -103,26 +124,12 @@ def submit_message(
     text: str,
 ) -> dict:
     validate_message_text(text)
-    if not isinstance(message_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", message_id):
-        raise ValueError("Invalid message ID")
+    validate_message_id(message_id)
     if type(member) is not int or type(generation) is not int or min(member, generation) < 1:
         raise ValueError("Member and generation must be positive integers")
     with journal.transaction(write=True) as db:
         admission = _scope(db, workspace, parent, batch)
-        prior = db.execute(
-            "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (batch, message_id)
-        ).fetchone()
-        if prior:
-            if (prior["member"], prior["origin"], prior["text"]) != (member, generation, text):
-                raise ValueError("Message ID already used for a different submission")
-            seq = prior["seq"]
-        else:
-            _active(db, batch, member, generation, admission)
-            seq = db.execute(
-                """INSERT INTO swarm_messages(batch,member,origin,message_id,text)
-                VALUES(?,?,?,?,?)""",
-                (batch, member, generation, message_id, text),
-            ).lastrowid
+        seq = _store_operator_message(db, batch, member, generation, message_id, text, admission)
     return {
         "batch_id": batch,
         "member": member,
@@ -162,6 +169,12 @@ def message_source(row):
     return {}
 
 
+def has_addressed_messages(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_addressed_messages'"
+    ).fetchone() is not None
+
+
 def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dict[int, list[dict]]:
     """Public projection omits input text and the provider-context checkpoint."""
     with journal.transaction() as db:
@@ -169,10 +182,14 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
             r["name"] == "peer_sender" for r in db.execute("PRAGMA table_info(swarm_messages)")
         )
         sender = "m.peer_sender" if has_sender else "NULL"
+        addressed = has_addressed_messages(db)
+        address_fields = "a.worker,a.client_id" if addressed else "NULL AS worker,NULL AS client_id"
+        address_join = "LEFT JOIN swarm_addressed_messages a ON a.message=m.seq" if addressed else ""
         rows = db.execute(
             f"""SELECT {sender} AS peer_sender,m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
-            json_extract(d.checkpoint,'$.budget_denied') AS budget_denied FROM swarm_messages m
+            {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied FROM swarm_messages m
             JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
+            {address_join}
             WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
             (batch, workspace),
         )
@@ -185,6 +202,9 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                         "sequence": row["seq"],
                         "message_id": row["message_id"],
                         "generation": row["origin"],
+                        **({"worker_id": row["worker"], "target": f"{batch}/{row['member']}",
+                            "client_message_id": row["client_id"]}
+                           if row["worker"] else {}),
                         **message_source(row),
                         "attempts": [],
                         "state": "queued",

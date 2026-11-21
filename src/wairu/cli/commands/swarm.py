@@ -8,6 +8,11 @@ from pathlib import Path
 import typer
 
 from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_addresses import (
+    inspect_worker_address,
+    read_worker_message,
+    submit_worker_message,
+)
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peers import revoke_peers
@@ -130,6 +135,48 @@ def steer(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
+
+
+@app.command("address")
+def worker_address(worker: str, parent: str = typer.Option(...)) -> None:
+    """Find the current batch position and generation of an original worker ID."""
+    try:
+        address = inspect_worker_address(default_journal(), str(Path.cwd().resolve()), parent, worker)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(address, ensure_ascii=False))
+
+
+@app.command("steer-worker")
+def steer_worker(
+    worker: str,
+    text: str,
+    parent: str = typer.Option(...),
+    target: str = typer.Option(..., help="Observed batch/member from swarm address."),
+    generation: int = typer.Option(..., min=1),
+    message_id: str | None = typer.Option(None, help="Reuse this client ID to read the same receipt."),
+) -> None:
+    """Queue an instruction at the observed address of a stable worker."""
+    try:
+        receipt = submit_worker_message(
+            default_journal(), str(Path.cwd().resolve()), parent, worker, target, generation,
+            uuid.uuid4().hex if message_id is None else message_id, text,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
+
+
+@app.command("worker-message")
+def worker_message(worker: str, message_id: str, parent: str = typer.Option(...)) -> None:
+    """Read a stable worker's instruction and delivery history across transfers."""
+    try:
+        receipt = read_worker_message(
+            default_journal(), str(Path.cwd().resolve()), parent, worker, message_id,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
 
 
 @app.command("revoke-peers")

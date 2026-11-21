@@ -1,0 +1,116 @@
+"""Stable operator addresses share the worker's durable admission boundary."""
+
+import asyncio
+import time
+from threading import Event
+
+import pytest
+
+from wairu.sessions.journal import JournalConflict, SessionJournal
+from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
+from wairu.sessions.swarm_inbox import read_message
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+
+
+async def open_batch(journal, workspace="project", parent="owner"):
+    batch = SwarmReceipts(journal, workspace, parent)
+    await batch.record("open", "batch.opened", {
+        "version": 1, "items": ["first", "second"], "session_id": parent, "description": "review",
+        "steering": 1, "member_control": 1, "generation_deadline": time.time() + 300,
+    })
+    return batch
+
+
+def continuation(source, worker):
+    return {
+        "version": 3, "items": ["first"], "session_id": source.parent, "description": "continue",
+        "steering": 1, "member_control": 1, "generation_deadline": time.time() + 300,
+        "member_prompts": ["follow up"],
+        "member_routes": [{"grant": "fixture/review", "provider": "fixture", "instance": "fixture"}],
+        "continuations": [{
+            "agent_id": worker, "source_id": f"{source.id}/1", "generation": 1,
+            "through_seq": source.tail, "authority": "session",
+            "history": {"session_id": worker, "messages": 2, "digest": "0" * 64},
+        }],
+    }
+
+
+async def test_message_identity_is_scoped_to_worker_and_repeated_submissions_commit_once(tmp_path):
+    journal = SessionJournal(tmp_path)
+    batch = await open_batch(journal)
+    unrelated = await open_batch(journal, workspace="other")
+    first, second = (f"{batch.id}/{ordinal}" for ordinal in (1, 2))
+    with pytest.raises(ValueError, match="Unknown worker"):
+        inspect_worker_address(journal, batch.workspace, batch.parent, f"{unrelated.id}/1")
+
+    async def queue(worker, text):
+        return await asyncio.to_thread(
+            submit_worker_message, journal, batch.workspace, batch.parent,
+            worker, worker, 1, "common-id", text,
+        )
+
+    left, duplicate, right = await asyncio.gather(
+        queue(first, "one"), queue(first, "one"), queue(second, "two"),
+    )
+    assert left == duplicate and left["sequence"] != right["sequence"]
+    with pytest.raises(JournalConflict, match="different addressed submission"):
+        await queue(first, "changed")
+    roster = read_swarm(journal, batch.workspace, batch.id)
+    for member, text in zip(roster["members"], ("one", "two"), strict=True):
+        [message] = member["messages"]
+        assert message["client_message_id"] == "common-id"
+        assert message["worker_id"] == member["agent_id"]
+        # The batch-position reader still accepts its own published message ID.
+        stored = read_message(journal, batch.workspace, batch.parent, batch.id, message["message_id"])
+        assert stored["text"] == text
+
+
+async def test_transfer_wins_journal_race_and_invalid_lineage_never_admits_a_message(tmp_path, monkeypatch):
+    from wairu.sessions import swarm_receipts
+
+    journal = SessionJournal(tmp_path)
+    origin = await open_batch(journal)
+    worker = f"{origin.id}/1"
+    expected = inspect_worker_address(journal, origin.workspace, origin.parent, worker)
+    assert expected["accepts_messages"]
+
+    # Hold the actual continuation transaction while the sender tries to
+    # enter the same ordered write boundary from its earlier preview.
+    claimed, release, sending = Event(), Event(), Event()
+    claim = swarm_receipts.claim_sources
+
+    def hold_claim(*args, **kwargs):
+        claim(*args, **kwargs)
+        claimed.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(swarm_receipts, "claim_sources", hold_claim)
+    successor = SwarmReceipts(journal, origin.workspace, origin.parent)
+    transfer = asyncio.create_task(successor.record("open", "batch.opened", continuation(origin, worker)))
+
+    def queue():
+        sending.set()
+        return submit_worker_message(
+            journal, origin.workspace, origin.parent, worker, expected["target"],
+            expected["generation"], "old-preview", "must not migrate",
+        )
+
+    try:
+        assert await asyncio.to_thread(claimed.wait, 5)
+        request = asyncio.create_task(asyncio.to_thread(queue))
+        assert await asyncio.to_thread(sending.wait, 5)
+    finally:
+        release.set()
+    await transfer
+    with pytest.raises(JournalConflict, match="Stale worker address"):
+        await request
+    target = f"{successor.id}/1"
+    assert inspect_worker_address(journal, origin.workspace, origin.parent, worker)["target"] == target
+    # A corrupted predecessor must not silently make this agent address routable.
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE swarm_continuations SET member=2 WHERE agent=?", (worker,))
+    with pytest.raises(ValueError, match="Invalid worker continuation chain"):
+        submit_worker_message(journal, origin.workspace, origin.parent, worker, target, 1,
+                              "bad-chain", "must not be delivered")
+    with journal.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM swarm_messages").fetchone()[0] == 0
