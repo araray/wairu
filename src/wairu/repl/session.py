@@ -648,17 +648,28 @@ class REPLSession:
     def _recorded_binding(self) -> str:
         return contract_digest({
             "config": self._config,
-            "project_context": self._project_context_block,
+            "project_context": "" if self._scoped_recorded_instructions() else self._project_context_block,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
             "persona": self._active_persona.name if self._active_persona else None,
         })
+
+    def _scoped_recorded_instructions(self) -> bool:
+        project = self._wairu_config_section("project")
+        return self._record_coding_turns and project.get("enabled", True) and project.get("scoped_instructions") is True
 
     async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options):
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+            instruction_options = {}
+            if self._scoped_recorded_instructions():
+                from wairu.workspace_instructions import capture_workspace_instructions
+
+                instruction_options["workspace_instructions"] = await asyncio.to_thread(
+                    capture_workspace_instructions, Path.cwd(),
+                )
             history = await saved_history(
                 self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
             )
@@ -669,6 +680,7 @@ class REPLSession:
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding=self._recorded_binding(),
                 archive_history_digest=history.pop("archive_digest"), history=history,
+                **instruction_options,
             )
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
             recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
@@ -717,6 +729,12 @@ class REPLSession:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
         if self._recorded_binding() != opened["binding"]:
             raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
+        if instructions := opened.get("workspace_instructions"):
+            from wairu.workspace_instructions import instruction_scope
+
+            root, chain = await asyncio.to_thread(instruction_scope, Path.cwd())
+            if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
+                raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
         receipts.check_pending()
         with dispatcher.capture(recorder) if recorder else nullcontext():
             turn = await dispatcher.run_turn(
@@ -1940,7 +1958,9 @@ class REPLSession:
                 wairu_section = self._config.get("wairu", {})
                 if isinstance(wairu_section, dict):
                     section = wairu_section.get("project", {})
-            return build_project_context_block(config=section)
+            return build_project_context_block(
+                config=section, **({"include_context_file": False} if self._scoped_recorded_instructions() else {}),
+            )
         except Exception as e:
             logger.debug(f"Project context skipped: {e}")
             return ""

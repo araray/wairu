@@ -1416,6 +1416,16 @@ class ToolDispatcher:
             if self._context_window is not None or worker_inbox is not None:
                 raise UnsettledTurn("handoff_unavailable", "The recorded handoff requires native session preparation")
             handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
+        guidance = None
+        if receipts and (instructions := receipts.opened.get("workspace_instructions")):
+            with_usage = getattr(self._llmcore, "chat_with_usage", None)
+            if (
+                self._context_window is not None
+                or not _accepts_kwarg(self._llmcore.chat, "request_guidance")
+                or (with_usage is not None and not _accepts_kwarg(with_usage, "request_guidance"))
+            ):
+                raise UnsettledTurn("instructions_unavailable", "Recorded instructions require compatible llmcore preparation")
+            guidance = instructions["text"]
 
         # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.
         # A BLOCK stops the turn here with a typed, user-visible result and
@@ -1604,6 +1614,7 @@ class ToolDispatcher:
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
                         **({"single_attempt": True} if steered else {}),
                         **({"history_handoff": handoff} if handoff is not None else {}),
+                        **({"request_guidance": guidance} if guidance is not None else {}),
                     }
                     if receipts:
                         response = await self._chat_recorded(
@@ -1811,13 +1822,15 @@ class ToolDispatcher:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
                 feedback = isinstance(exc, RequiredFeedbackOverflow)
+                source = "request_guidance" if getattr(exc, "source", None) == "request_guidance" else "history_handoff"
                 await receipts.add(
                     "attempt.not_sent", attempt, step=step,
                     required_input_tokens=exc.required_input, available_input_tokens=exc.available_input,
-                    **({} if feedback else {"context_source": "history_handoff"}),
+                    **({} if feedback else {"context_source": source}),
                 )
                 if not feedback:
-                    raise UnsettledTurn("context_handoff_overflow", str(exc)) from exc
+                    state = "context_instructions_overflow" if source == "request_guidance" else "context_handoff_overflow"
+                    raise UnsettledTurn(state, str(exc)) from exc
                 if projection:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
@@ -2574,6 +2587,7 @@ class ToolDispatcher:
         single_attempt: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: Any = None,
+        request_guidance: str | None = None,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -2618,9 +2632,10 @@ class ToolDispatcher:
                 extra_messages=extra_messages,
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+                **({"request_guidance": request_guidance} if request_guidance is not None else {}),
             )
 
-        if single_attempt or required_tool_result_ids or history_handoff is not None:
+        if single_attempt or required_tool_result_ids or history_handoff is not None or request_guidance is not None:
             response = await _do_chat()
         else:
             response = await retry_call(
@@ -2644,6 +2659,7 @@ class ToolDispatcher:
         extra_messages: Optional[list[Any]] = None,
         required_tool_result_ids: tuple[str, ...] = (),
         history_handoff: Any = None,
+        request_guidance: str | None = None,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -2696,6 +2712,8 @@ class ToolDispatcher:
             kwargs["required_tool_result_ids"] = required_tool_result_ids
         if history_handoff is not None:
             kwargs["history_handoff"] = history_handoff
+        if request_guidance is not None:
+            kwargs["request_guidance"] = request_guidance
         if (tools or extra_messages) and self._retains_tool_requests():
             kwargs["retain_tool_requests"] = True
 
@@ -2738,6 +2756,7 @@ class ToolDispatcher:
         if (
             self._on_token is not None and kwargs["tools"] is None and not self._stream_unsupported
             and not kwargs.get("required_tool_result_ids") and "history_handoff" not in kwargs
+            and "request_guidance" not in kwargs
         ):
             chat = self._llmcore.chat
             try:
@@ -2769,11 +2788,14 @@ class ToolDispatcher:
         (older llmcore, simple test doubles) permanently fall back to plain
         ``chat()`` with best-effort usage from the introspection cache.
         """
+        required_context = kwargs.get("required_tool_result_ids") or (
+            "history_handoff" in kwargs or "request_guidance" in kwargs
+        )
         if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
             try:
                 result = await self._metered_chat(kwargs)
             except TypeError as e:
-                if kwargs.get("required_tool_result_ids") or "history_handoff" in kwargs:
+                if required_context:
                     raise
                 # Signature mismatch — mirror the stream= fallback pattern.
                 logger.debug("chat_with_usage unsupported by llmcore backend: %s", e)
@@ -2783,7 +2805,7 @@ class ToolDispatcher:
                     text, usage = result
                     self._record_usage(usage)
                     return text
-                if kwargs.get("required_tool_result_ids") or "history_handoff" in kwargs:
+                if required_context:
                     raise ValueError("Required context returned no completion receipt")
                 # Not the (text, usage) contract — e.g. a bare AsyncMock
                 # double auto-creating the attribute.  Treat the backend as

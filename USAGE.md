@@ -135,6 +135,28 @@ command. If the archive itself is interrupted, repeat the same command with the
 same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
 the original command with its cursor.
 
+#### Load nested workspace instructions
+
+Enable scoped guidance for recorded lite turns in your Wairu config.
+
+```toml
+[wairu.project]
+scoped_instructions = true
+```
+
+Launch Wairu from the task directory with `wairu run --engine lite --record-turns`.
+It reads `AGENTS.md` followed by `WAIRU.md` in each directory from the nearest
+checkout root to that directory. Outside Git it uses the launch directory.
+The chain prefers specific files within its byte budget and marks clipped
+sources. A turn keeps its original instruction bytes when you resume it.
+The next admitted turn reads the current files.
+
+`wairu turn show "$turn"` lists the source paths, captured byte counts and
+digests. `--events` includes the exact private guidance. These rules apply
+under the current tool grants and approval policy. To start with the scoped
+chain alone when switching from the startup project loader, use a fresh
+parent session.
+
 #### Capture a recorded interactive turn
 
 Give the lite REPL or AVUI an existing directory for private captures. Wairu

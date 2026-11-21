@@ -21,6 +21,7 @@ _LABELS = (*_ROUTE, "reported_model")
 _COUNTS = ("messages", "tools", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "chunks")
 _PREFLIGHT = ("required_input_tokens", "available_input_tokens")
 _PREFLIGHT_SOURCE = "required_context_source"
+_PREFLIGHT_SOURCE_V2 = "required_context_source_v2"
 _NAMES = {
     "provider_request": "request_id", "provider_attempt": "attempt_id",
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
@@ -42,6 +43,11 @@ def _identity(value):
 def provider_fields(observation):
     """Project an explicit allowlist even if the producer adds other fields."""
     fields = {key: getattr(observation, name, None) for key, name in _NAMES.items()}
+    if fields[_PREFLIGHT_SOURCE] == "request_guidance":
+        fields[_PREFLIGHT_SOURCE_V2] = fields.pop(_PREFLIGHT_SOURCE)
+        validated = validate_provider_fields(fields)
+        validated[_PREFLIGHT_SOURCE_V2] = validated.pop(_PREFLIGHT_SOURCE)
+        return validated
     return validate_provider_fields(fields)
 
 
@@ -105,9 +111,15 @@ def validate_provider_fields(row):
     ):
         raise ValueError("Invalid required feedback preflight")
     source = row.get(_PREFLIGHT_SOURCE)
-    if source is not None and (source != "history_handoff" or required is None):
+    extended = row.get(_PREFLIGHT_SOURCE_V2)
+    if (source is not None and (source != "history_handoff" or required is None)) or (
+        extended is not None and (extended != "request_guidance" or source is not None or required is None)
+    ):
         raise ValueError("Invalid required context source")
-    return {key: row[key] for key in _NAMES if row.get(key) is not None}
+    validated = {key: row[key] for key in _NAMES if row.get(key) is not None}
+    if extended is not None:
+        validated[_PREFLIGHT_SOURCE] = extended
+    return validated
 
 
 class ProviderProjection:

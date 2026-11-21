@@ -286,6 +286,10 @@ enabled = true
 # Name of the project context file. `wairu init` generates one when missing.
 context_file = "WAIRU.md"
 
+# For recorded lite turns, use a bounded AGENTS.md and WAIRU.md chain from
+# the checkout root to the launch directory. The admitted bytes survive resume.
+scoped_instructions = false
+
 # Maximum number of characters injected from the context file; longer files
 # are truncated with a marker. Set to 0 to disable the cap.
 max_chars = 8000

@@ -25,6 +25,8 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory,
 CODING_RECEIPT_VERSION = 2
 INTERACTIVE_RECEIPT_VERSION = 3
 HANDOFF_RECEIPT_VERSION = 4
+INSTRUCTION_RECEIPT_VERSION = 5
+_INTERACTIVE_VERSIONS = (INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, INSTRUCTION_RECEIPT_VERSION)
 OUTPUT_READER_VERSION = 1
 OUTPUT_READER_TOOL = "read_tool_output"
 
@@ -188,11 +190,13 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
-            if version not in (1, CODING_RECEIPT_VERSION, INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION):
+            if version not in (1, CODING_RECEIPT_VERSION, *_INTERACTIVE_VERSIONS):
                 raise ValueError("Unsupported coding turn receipt version")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
-            if version == HANDOFF_RECEIPT_VERSION:
+            if version == HANDOFF_RECEIPT_VERSION or (
+                version == INSTRUCTION_RECEIPT_VERSION and "history_handoff" in body
+            ):
                 pin = body.get("history_handoff")
                 if (
                     not isinstance(pin, dict) or set(pin) != {"sequence", "proposal"}
@@ -203,6 +207,18 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("An admitted handoff requires a valid journal pointer")
             elif "history_handoff" in body:
                 raise ValueError("Unsupported coding handoff receipt version")
+            if version == INSTRUCTION_RECEIPT_VERSION:
+                if "workspace_instructions" not in body:
+                    raise ValueError("Missing recorded workspace instruction scope")
+                snapshot = body["workspace_instructions"]
+                if snapshot is not None and (
+                    not isinstance(snapshot, dict) or snapshot.get("version") != 1
+                    or not all(isinstance(snapshot.get(key), str) and snapshot[key] for key in ("root", "scope", "text"))
+                    or not isinstance(snapshot.get("sources"), list)
+                ):
+                    raise ValueError("Invalid recorded workspace instructions")
+            elif "workspace_instructions" in body:
+                raise ValueError("Unsupported workspace instruction receipt version")
             self.opened = body
         elif kind == "attempt.started":
             self.inflight = body["step"]
@@ -210,10 +226,14 @@ class CodingReceipts(JournalWriter):
             step = body.get("step")
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
             source = body.get("context_source")
+            valid_source = (
+                source is None or (source == "history_handoff" and self.opened.get("history_handoff"))
+                or (source == "request_guidance" and self.opened.get("workspace_instructions"))
+            )
             if (
                 type(step) is not int or self.inflight != step
                 or type(required) is not int or type(available) is not int or not 0 <= available < required
-                or (source is not None and (source != "history_handoff" or not self.opened.get("history_handoff")))
+                or not valid_source
             ):
                 raise ValueError("Invalid coding attempt preflight receipt")
             self.rejections[step] = self.rejections.get(step, 0) + 1
@@ -322,6 +342,10 @@ class CodingReceipts(JournalWriter):
                 return None
 
         pin = await asyncio.to_thread(read_pin)
+        if "workspace_instructions" in body:
+            version = INSTRUCTION_RECEIPT_VERSION
+        else:
+            version = HANDOFF_RECEIPT_VERSION if pin else INTERACTIVE_RECEIPT_VERSION
 
         def require_idle(db):
             if pending := _pending_interactive(db, self.workspace, self.parent):
@@ -333,14 +357,14 @@ class CodingReceipts(JournalWriter):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
 
         await self.add(
-            "turn.opened", "", version=HANDOFF_RECEIPT_VERSION if pin else INTERACTIVE_RECEIPT_VERSION,
+            "turn.opened", "", version=version,
             parent_session=self.parent, output_reader=OUTPUT_READER_VERSION, before_insert=require_idle,
             **({"history_handoff": pin} if pin else {}), **body,
         )
 
     @property
     def interactive(self) -> bool:
-        return self.opened.get("version") in (INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION)
+        return self.opened.get("version") in _INTERACTIVE_VERSIONS
 
     @property
     def step_scoped(self) -> bool:
@@ -478,6 +502,7 @@ class CodingReceipts(JournalWriter):
                     item["step"] = step["step"]
                 calls.append(item)
         outputs = [public_output_record(record) for record in self.output_records()]
+        instructions = self.opened.get("workspace_instructions")
         return {
             "turn_id": self.id,
             "through_seq": self.tail,
@@ -488,6 +513,8 @@ class CodingReceipts(JournalWriter):
             "last_recovery_block": self.blocked,
             **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
             **({"history_handoff": self.opened["history_handoff"]} if "history_handoff" in self.opened else {}),
+            **({"workspace_instructions": {key: instructions[key] for key in ("scope", "sources")}}
+               if instructions else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **({

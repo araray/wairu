@@ -436,6 +436,8 @@ def write_wairu_md(root: Path, name: str = DEFAULT_CONTEXT_FILE) -> Optional[Pat
 def build_project_context_block(
     cwd: Optional[Path] = None,
     config: ProjectContextConfig | dict[str, Any] | None = None,
+    *,
+    include_context_file: bool = True,
 ) -> str:
     """Assemble the delimited project-context section for a system prompt.
 
@@ -460,7 +462,7 @@ def build_project_context_block(
 
     parts: list[str] = []
     try:
-        found = find_context_file(base, config.context_file)
+        found = find_context_file(base, config.context_file) if include_context_file else None
         if found is not None:
             text = load_context_text(found, config.max_chars)
             if text:

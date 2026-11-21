@@ -492,13 +492,29 @@ def test_interactive_trace_keeps_an_unconfirmed_dispatch_across_restart(workspac
 
 @pytest.mark.parametrize("artifact_available", [True, False])
 def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatch, artifact_available):
-    from llmcore.api import LLMCore
+    from inspect import signature
 
-    from wairu.sessions.coding_handoff import supports_handoff
+    from llmcore.api import LLMCore
+    from llmcore.models import ChatSession, Message
+
     from wairu.sessions.trace import inspect_trace
 
-    if not supports_handoff(LLMCore):
-        pytest.skip("requires llmcore verified handoffs")
+    if "request_guidance" not in signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore mandatory request guidance")
+    outer = workspace
+    repo = outer / "checkout"
+    workspace = repo / "packages" / "client"
+    workspace.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (outer / "AGENTS.md").write_text("Outside the checkout boundary.")
+    (repo / "AGENTS.md").write_text("Root rule: retain verified results.")
+    (workspace.parent / "AGENTS.md").write_text("Package rule: retain the verifier log.")
+    (workspace / "AGENTS.md").write_bytes(b"Client rule: check the exact bytes.\r\n")
+    refinement = workspace / "WAIRU.md"
+    refinement.write_text("Client refinement: keep the original byte encoding.")
+    cfg = (outer / "fixture.toml").read_text()
+    cfg = cfg.replace(json.dumps(str(outer / "sessions")), json.dumps(str(workspace / "sessions")))
+    (workspace / "fixture.toml").write_text(cfg + "\n[wairu.project]\nscoped_instructions=true\n")
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     (workspace / "handoff-artifact").touch()
@@ -510,8 +526,24 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
         'sys.stdout.buffer.write(b"x " * 15000 + b"\\xffMID" + b"x " * 15000 + b"tail\\n")\n'
     )
     source = conversation()
+    source.messages[-2:-2] = [
+        message
+        for index in range(40)
+        for message in (
+            Message(id=f"mixed-question-{index}", role="user", content=f"Review {index}."),
+            Message(id=f"mixed-reply-{index}", role="assistant", content=f"Verified {index}."),
+        )
+    ]
+    source.messages.insert(-2, Message(
+        id="mixed-image", role="user", content="Retain the diagram.",
+        metadata={"inline_images": [{"url": "https://fixture.invalid/inspection.png"}]},
+    ))
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for index, message in enumerate(source.messages):
+        message.timestamp = timestamp + timedelta(seconds=index)
     (workspace / "sessions").mkdir()
-    (workspace / "sessions/owner.json").write_text(source.model_dump_json())
+    store = workspace / "sessions/owner.json"
+    store.write_text(source.model_dump_json())
     closed = _closed_turn(workspace, source.messages)
     args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
     preview = json.loads(_complete(workspace, args))
@@ -534,22 +566,45 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     status = _command(["turn", "show", turn_id])
     assert status["last_context_preflight"]["compacted_feedback"]
     assert status["unsettled_model_step"] is None and status["history_handoff"]["proposal"] == preview["proposal"]
+    instructions = status["workspace_instructions"]
+    assert instructions["scope"] == "packages/client"
+    assert [entry["path"] for entry in instructions["sources"]] == [
+        "AGENTS.md", "packages/AGENTS.md", "packages/client/AGENTS.md", "packages/client/WAIRU.md",
+    ]
     replay = CodingReceipts(closed.journal, closed.workspace, turn_id, parent=closed.parent)
     replay.load()
     replay.load()
     assert replay.rejections == {1: 1} and len(replay.compact_feedback) == 1
+    admitted = replay.opened["workspace_instructions"]["text"]
+    persisted = ChatSession.model_validate_json(store.read_text())
+    assert persisted.messages[-1].tool_calls[0]["id"] == "shell"
+    refinement.write_text("A newer client rule for the next prompt.")
+    overflow = workspace / "reject-compact"
+    overflow.touch()
+    assert "context_feedback_overflow" in _complete(workspace, [*profile, "--resume-turn", turn_id])
+    assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 1
+    overflow.unlink()
     [locator] = replay.status()["tool_output"]
     expected = "Verified the retained bytes."
     if not artifact_available:
         (workspace / "missing-artifact").touch()
         (replay.output_directory / f"{locator['artifact_id']}.bin").unlink()
         expected = "The retained range is unavailable."
+    previous_captures = set(captures.glob("*.jsonl"))
     assert expected in _complete(workspace, [*profile, "--resume-turn", turn_id])
     assert (workspace / "checks").read_text() == "verifier ran\n"
     assert (workspace / "handlers").read_text().splitlines() == ["run_command", "read_tool_output"]
-    assert len((workspace / "normalized.jsonl").read_text().splitlines()) == 3
+    wire = [json.loads(line) for line in (workspace / "normalized.jsonl").read_text().splitlines()]
+    assert len(wire) == 3
+    for messages in wire:
+        assert messages[-1]["role"] == "user" and messages[-1]["content"].startswith(admitted + "\n\n")
+        assert "A newer client rule" not in messages[-1]["content"]
+        assert "Outside the checkout" not in messages[-1]["content"]
+        assert any(row["content"] == preview["text"] for row in messages)
+        image = next(row for row in messages if row["id"] == "mixed-image")
+        assert image["metadata"] == source.messages[-3].metadata
 
-    [second] = set(captures.glob("*.jsonl")) - {first}
+    [second] = set(captures.glob("*.jsonl")) - previous_captures
     reopened = inspect_trace(second, include_context=True)
     assert reopened["turn_id"] == turn_id and reopened["closed"]
     assert reopened["counts"]["feedback.compacted"] == 1
@@ -565,6 +620,9 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     _command(["trace", "export", str(second), "--output", str(portable)])
     assert locator["artifact_id"] not in second.read_text()
     assert locator["artifact_id"] not in portable.read_text()
+    persisted = ChatSession.model_validate_json(store.read_text())
+    assert persisted.messages[:len(source.messages)] == source.messages
+    assert all("Client refinement:" not in message.content for message in persisted.messages)
 
 
 if __name__ == "__main__":
