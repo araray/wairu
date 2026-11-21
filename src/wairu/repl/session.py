@@ -2348,7 +2348,7 @@ class REPLSession:
             self._llmcore = await LLMCore.create(
                 config_file_path=str(self.config_path) if self.config_path else None,
                 config_overrides=config_overrides if config_overrides else None,
-                grimoire_instance=self._grimoire_runtime.grimoire,
+                **self._grimoire_runtime.llmcore_options(),
             )
 
             logger.info("LLMCore initialized with configuration")

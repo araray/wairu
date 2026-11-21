@@ -29,6 +29,7 @@ unchanged (broken environment, not a config issue).
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from collections.abc import Callable, Mapping
@@ -163,6 +164,16 @@ class GrimoireRuntime:
         """Name of the configured user overlay layer (``None`` = bundled only)."""
         return self._user_layer
 
+    def llmcore_options(self) -> dict[str, Any]:
+        """Carry the host's review-role dependency check into llmcore startup."""
+        options = {"grimoire_instance": self.grimoire}
+        if self.user_layer is not None:
+            from llmcore.api import LLMCore
+
+            if "defer_grimoire_rune_requirement" in inspect.signature(LLMCore.create).parameters:
+                options["defer_grimoire_rune_requirement"] = self.defers_rune_requirement
+        return options
+
     def resolve_spell_id(self, spell_id: str) -> str:
         """Apply the ``[wairu.grimoire] prompt_map`` override for ``spell_id``."""
         return self._prompt_map.get(spell_id, spell_id)
@@ -270,23 +281,25 @@ class GrimoireRuntime:
             for diagnostic in getattr(result, "diagnostics", [])
             if str(getattr(diagnostic, "severity", "")).lower().endswith("error")
         ]
-        # Plugin runes are registered after startup. A review role's required
-        # runes resolve against the actual worker tool scope at batch admission.
-        from wairu.sessions.swarm_roles import REVIEW
-
-        def host_requirement(diagnostic):
-            if getattr(diagnostic, "field", None) != "requires_runes":
-                return False
-            role = self._grimoire.get_spell(diagnostic.artifact_id).attributes.get("grimoire_role")
-            return isinstance(role, dict) and role.get("schema") == "grimoire.role.v1" and role.get("output") == REVIEW
-
-        errors = [error for error in errors if not host_requirement(error)]
+        errors = [error for error in errors if not self.defers_rune_requirement(layer_name, error)]
         if errors:
             raise ConfigurationError(
                 f"Grimoire layer {layer_name!r} has {len(errors)} validation "
                 f"error(s); first: {errors[0]}",
                 config_key="wairu.grimoire.user_repo_path",
             )
+
+    def defers_rune_requirement(self, layer_name: str, diagnostic) -> bool:
+        """Resolve review dependencies against the scoped worker tools at admission."""
+        from wairu.sessions.swarm_roles import REVIEW
+
+        if layer_name != self.user_layer or getattr(diagnostic, "field", None) != "requires_runes":
+            return False
+        spell = diagnostic.artifact_id
+        if self._layer_hint(spell) != layer_name:
+            return False
+        role = self._grimoire.get_spell(spell).attributes.get("grimoire_role")
+        return isinstance(role, dict) and role.get("schema") == "grimoire.role.v1" and role.get("output") == REVIEW
 
     def add_reload_hook(self, hook: Callable[["GrimoireRuntime"], None]) -> None:
         """Register a callback replayed after every :meth:`reload`.

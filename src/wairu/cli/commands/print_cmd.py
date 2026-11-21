@@ -35,6 +35,7 @@ import json
 import logging
 import sys
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
@@ -411,7 +412,7 @@ async def _run_headless(
 
     try:
         llmcore = await _create_llmcore(
-            config, provider, model, grimoire_instance=runtime.grimoire
+            config, provider, model, **runtime.llmcore_options()
         )
     except Exception as e:
         print(f"Error: llmcore/provider unavailable: {e}", file=sys.stderr)
@@ -772,6 +773,7 @@ async def _create_llmcore(
     provider: Optional[str],
     model: Optional[str],
     grimoire_instance: Any = None,
+    defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -793,6 +795,8 @@ async def _create_llmcore(
         config_file_path=str(config) if config else None,
         config_overrides=config_overrides or None,
         grimoire_instance=grimoire_instance,
+        **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
+           if defer_grimoire_rune_requirement is not None else {}),
     )
 
 
