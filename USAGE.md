@@ -292,6 +292,23 @@ or a model request without a response receipt stops recovery with a nonzero exit
 Inspect `last_recovery_block` with `turn show`. Resuming a closed turn prints the
 saved answer, including the original token and tool summaries.
 
+After a model request carrying settled native tool feedback loses its response,
+`turn show` reports `provider_retry_eligible` when the request can be reconstructed.
+Once the original process exits, inspect `through_seq` and explicitly authorize a
+resend. The provider may have billed the unanswered attempt. The authorization
+commits locally and makes no model request.
+
+```bash
+wairu turn show TURN_ID
+wairu turn retry-provider TURN_ID --at THROUGH_SEQ
+wairu --resume-turn TURN_ID --allowed-tools patch_file,run_command --output-format json
+```
+
+For a recorded REPL or AVUI turn, use `wairu run --resume-turn TURN_ID` after
+authorizing. Recovery reuses the settled tool results and verifies the recorded
+history, tool catalog, input and provider configuration before sending. If the
+resend also loses its response, inspect the new cursor before deciding again.
+
 With a compatible llmcore, the current native assistant request and its tool
 results must fit together on the serving route. If a recorded turn reports
 `context_feedback_overflow`, that model step stopped before dispatch.

@@ -62,6 +62,7 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
     local_edit,
     reconcile_edit,
+    request_fingerprint,
     saved_history,
 )
 from wairu.sessions.context_window import (
@@ -1783,9 +1784,9 @@ class ToolDispatcher:
                 ] or None
             else:
                 llmcore_tools = None
-            if receipts and receipts.reactive_context:
+            if receipts and receipts.step_scoped:
                 # The journal sorts object keys. Render the same arguments and
-                # results before and after reopening a provider-rejected step.
+                # results before and after reopening a recorded step.
                 tool_calls = json.loads(json.dumps(tool_calls, sort_keys=True))
                 round_results = json.loads(json.dumps(round_results, sort_keys=True))
             feedback_messages = self._build_tool_feedback_messages(
@@ -1863,7 +1864,7 @@ class ToolDispatcher:
         reactive = receipts.reactive_context
         if reactive:
             from wairu.sessions.reactive_compaction import (
-                recovery_options, request_fingerprint, require_reactive_context, stop_context_retry,
+                recovery_options, require_reactive_context, stop_context_retry,
             )
 
             require_reactive_context(self._llmcore, targeted="context_retry_target" in receipts.opened)
@@ -1891,18 +1892,27 @@ class ToolDispatcher:
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
+            owner_retry = receipts.pending_provider_retry
+            replay_pin = self._provider_replay_pin(receipts, step, request_text, runtime_digest, prepared_options)
+            if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
+                raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
             await receipts.add(
                 "attempt.started", attempt, step=step,
                 **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
                 **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
                 **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
+                **({"replay_pin": replay_pin} if replay_pin else {}),
+                **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
             )
             try:
                 with (
                     self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence, retry_sequence)
                     if self._recorder and (receipts.tracks_file_instructions or pressure_sequence) else nullcontext()
                 ):
-                    return await self._chat(request_text, system_prompt, **prepared_options)
+                    return await self._chat(
+                        request_text, system_prompt,
+                        **{**prepared_options, **({"single_attempt": True} if owner_retry else {})},
+                    )
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
@@ -1930,6 +1940,26 @@ class ToolDispatcher:
                 if reactive and isinstance(exc, ContextRetryRefused):
                     await stop_context_retry(receipts, step, exc.detail, not_sent=True)
                 raise
+
+    def _provider_replay_pin(self, receipts, step, request, runtime, options):
+        previous = receipts.steps.get(step - 1)
+        config = getattr(self._llmcore, "config", None)
+        if (
+            not receipts.step_scoped or not previous or not previous.get("history")
+            or not options.get("required_tool_result_ids") or self._context_window is not None
+            or self._spend_guard is not None or not callable(getattr(config, "get", None))
+        ):
+            return None
+        return contract_digest({
+            "input": request_fingerprint(request, runtime, options),
+            "history": previous["history"],
+            "tools": [tool.model_dump(mode="json") for tool in options.get("tools") or ()],
+            "route": [options.get("provider"), options.get("model")],
+            "config": {key: config.get(key, {}) for key in
+                       ("providers", "routing", "context_management", "llmcore")},
+            "handoff": receipts.active_handoff,
+            "context_retry": (receipts.context_retry or {}).get("sequence"),
+        })
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],

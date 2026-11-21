@@ -198,6 +198,57 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 
 
+@pytest.mark.parametrize("disposition", ["resume", "archive"])
+def test_operator_retries_answer_after_second_client_approved_the_settled_edit(workspace, monkeypatch, disposition):
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    command = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    process, marker, output = _start(workspace, command, crash="provider-feedback", initial=True)
+    try:
+        turn = _eventually(process, output, lambda: _pending(workspace))
+        [pending] = turn.status()["pending_approvals"]
+        _command([
+            "turn", "decide", turn.id, pending["request_id"], "allow",
+            "--session", "owner", "--at", str(pending["sequence"]),
+        ])
+        _eventually(process, output, marker.is_set)
+        turn.load()
+        assert turn.status()["provider_retry_eligible"]
+        authorize = ["turn", "retry-provider", turn.id, "--at", str(turn.tail)]
+        _command(authorize, error="Another coordinator owns this stream")
+    finally:
+        _stop(process, output)
+
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert not (workspace / "checks").exists()
+    _command([*authorize[:-1], "1"], error="Turn changed")
+    receipt = _command(authorize)
+    assert _command(authorize) == receipt
+    current = _command(["turn", "show", turn.id])
+    assert current["provider_retry"] == {**receipt, "pending": True}
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+    if disposition == "archive":
+        archived = _command([
+            "--config", "fixture.toml", "turn", "archive", turn.id,
+            "--session", "owner", "--at", str(current["through_seq"]),
+        ])
+        assert archived["unconfirmed"] == {"model_step": 2, "effects": [], "session_hook": False}
+        assert not _command(["turn", "show", turn.id])["provider_retry"]["pending"]
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+        assert not (workspace / "checks").exists()
+        return
+
+    resume = ["run", "--no-tui", "--resume-turn", turn.id]
+    assert "Verified the edit." in _complete(workspace, resume)
+    status = _command(["turn", "show", turn.id])
+    assert status["closed"] and status["provider_retry"] == {**receipt, "pending": False}
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
 def test_interactive_pending_preview_survives_death_and_rejects_changed_file(workspace, monkeypatch):
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))

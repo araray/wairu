@@ -71,8 +71,11 @@ def _legacy_prefix_matches(prefix, expected):
 
 
 def _unconfirmed(turn):
+    model_step = turn.inflight
+    if pending := turn.pending_provider_retry:
+        model_step = pending["step"]
     return {
-        "model_step": turn.inflight,
+        "model_step": model_step,
         "effects": [
             {"step": effect["step"], "call_id": effect["call_id"], "digest": contract_digest(effect)}
             for key, effect in turn.effects.items() if key not in turn.results

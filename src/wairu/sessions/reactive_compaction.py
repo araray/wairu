@@ -39,14 +39,6 @@ def pin_retry_target(client, target):
         raise UnsettledTurn("context_recovery_unavailable", "The configured context retry route is unavailable") from exc
 
 
-def request_fingerprint(request, runtime, options):
-    return contract_digest({
-        "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
-        "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
-                   for m in options.get("extra_messages") or ()],
-    })
-
-
 async def stop_context_retry(receipts, step, reason, *, not_sent=False):
     await receipts.add("context.retry.stopped", str(step), step=step, reason=reason, not_sent=not_sent)
     raise UnsettledTurn("context_recovery_stopped", reason)

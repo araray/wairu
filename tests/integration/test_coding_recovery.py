@@ -185,6 +185,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             elif names[-1] == "patch_file":
                 assert "post_image_observed" in last.content or '"replaced": 1' in last.content
                 assert names == ["read_file_lines", "patch_file"]
+                if crash == "provider-feedback":
+                    reached.set()
+                    await asyncio.Event().wait()
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
             elif names[-1] == "run_command":
                 assert names == ["read_file_lines", "patch_file", "run_command"]

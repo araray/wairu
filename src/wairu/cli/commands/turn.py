@@ -91,6 +91,20 @@ def decide(
     typer.echo(json.dumps(result, ensure_ascii=True))
 
 
+@app.command("retry-provider")
+def retry_provider(
+    turn_id: str,
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn show."),
+) -> None:
+    """Authorize one resend of an unanswered model request after settled tools."""
+    try:
+        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
+        result = turn.authorize_provider_retry(at)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result))
+
+
 @app.command("archive")
 def archive(
     ctx: typer.Context,

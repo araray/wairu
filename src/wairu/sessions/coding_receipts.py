@@ -87,6 +87,14 @@ def history_receipt(messages, *, exclude_tokens=False) -> dict:
     }
 
 
+def request_fingerprint(request, runtime, options):
+    return contract_digest({
+        "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
+        "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
+                   for m in options.get("extra_messages") or ()],
+    })
+
+
 def _pending_interactive(db, workspace, parent):
     row = db.execute(
         """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
@@ -194,6 +202,9 @@ class CodingReceipts(JournalWriter):
         self.blocked: dict[str, str] | None = None
         self.effects: dict[str, dict[str, Any]] = {}
         self.inflight: int | None = None
+        self.provider_attempt: dict[str, Any] | None = None
+        self.provider_retries: dict[int, dict[str, Any]] = {}
+        self.pending_provider_retry: dict[str, Any] | None = None
         self.rejections: dict[int, int] = {}
         self.compact_feedback: dict[int, dict[str, str]] = {}
         self.compact_sequences: dict[int, int] = {}
@@ -265,6 +276,14 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported workspace instruction receipt version")
             self.opened = body
         elif kind == "attempt.started":
+            retry = self.pending_provider_retry
+            if retry and (
+                body["step"] != retry["step"] or body.get("replay_pin") != retry["replay_pin"]
+                or body.get("owner_retry_sequence") != retry["sequence"]
+            ):
+                raise ValueError("The model step did not bind the authorized retry")
+            if not retry and "owner_retry_sequence" in body:
+                raise ValueError("Missing provider retry authorization")
             if self.opened.get("compaction") and (
                 not self.context_pressure or body.get("pressure_sequence") != self.context_pressure["sequence"]
             ):
@@ -277,6 +296,21 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("The model step did not bind the recorded context retry")
             self.inflight = body["step"]
+            self.provider_attempt = {**body, "sequence": sequence}
+            self.pending_provider_retry = None
+        elif kind == "attempt.owner_retry":
+            attempt = self.provider_attempt or {}
+            if (
+                not self.provider_retry_eligible or body["step"] != self.inflight
+                or body["attempt_sequence"] != attempt["sequence"]
+                or body["replay_pin"] != attempt["replay_pin"]
+                or body["observed_sequence"] != sequence - 1
+            ):
+                raise ValueError("Invalid provider retry authorization")
+            retry = {**body, "sequence": sequence}
+            self.provider_retries[body["observed_sequence"]] = retry
+            self.pending_provider_retry = retry
+            self.inflight = None
         elif kind == "attempt.context_rejected" and self.reactive_context:
             step = body.get("step")
             if type(step) is not int or step != self.inflight or not isinstance(body.get("rejection"), dict):
@@ -418,6 +452,7 @@ class CodingReceipts(JournalWriter):
             self.closed = body
         elif kind == "archive.requested" and self.interactive:
             self.archive_request = body
+            self.pending_provider_retry = None
         elif kind == "turn.archived" and self.interactive:
             self.archived = body
         elif kind in {"session_hook.started", "session_hook.settled"}:
@@ -626,9 +661,46 @@ class CodingReceipts(JournalWriter):
         if self.session_hook == "session_hook.started":
             raise UnsettledTurn("outcome_unknown", "Session hook started without a result receipt")
 
+    @property
+    def provider_retry_eligible(self) -> bool:
+        if (
+            self.inflight is None or self.closed or self.archive_request or self.archived
+            or self.context_retry_stop or not (self.provider_attempt or {}).get("replay_pin")
+        ):
+            return False
+        previous = self.steps.get(self.inflight - 1)
+        return bool(previous and previous["calls"] and all(
+            self.call_key(previous["step"], call["id"]) in self.results for call in previous["calls"]
+        ))
+
+    def authorize_provider_retry(self, observed_sequence: int) -> dict[str, Any]:
+        """Retire an unanswered attempt under the coordinator lease."""
+        with self.claim():
+            self.load()
+            self.parent = self.opened.get("parent_session", "")
+            if observed_sequence not in self.provider_retries:
+                if self.tail != observed_sequence:
+                    raise JournalConflict("Turn changed. Inspect its current through_seq.")
+                if not self.provider_retry_eligible:
+                    raise ValueError("No unanswered model step with replayable settled tool feedback")
+                attempt = self.provider_attempt
+                assert attempt is not None
+                asyncio.run(self.add(
+                    "attempt.owner_retry", str(observed_sequence), step=self.inflight,
+                    attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
+                    observed_sequence=observed_sequence,
+                ))
+            return _public_provider_retry(self.provider_retries[observed_sequence])
+
     def attempt_key(self, step: int) -> str:
         generation = self.rejections.get(step, 0) + self.context_rejections.get(step, 0)
-        return f"{step}/{generation}" if generation else str(step)
+        key = f"{step}/{generation}" if generation else str(step)
+        retry = self.last_provider_retry
+        return f"{key}/owner/{retry['sequence']}" if retry and retry["step"] == step else key
+
+    @property
+    def last_provider_retry(self) -> dict[str, Any] | None:
+        return next(reversed(self.provider_retries.values()), None)
 
     @property
     def output_directory(self) -> Path:
@@ -681,6 +753,12 @@ class CodingReceipts(JournalWriter):
             "closed": self.closed is not None,
             "model_steps_settled": len(self.steps),
             "unsettled_model_step": self.inflight,
+            **({"provider_retry_eligible": self.provider_retry_eligible}
+               if self.inflight is not None else {}),
+            **({"provider_retry": {
+                **_public_provider_retry(self.last_provider_retry),
+                "pending": self.pending_provider_retry is not None,
+            }} if self.last_provider_retry else {}),
             "session_hook": self.session_hook,
             "last_recovery_block": self.blocked,
             **({"last_context_preflight": self.last_preflight} if self.last_preflight else {}),
@@ -713,6 +791,10 @@ class CodingReceipts(JournalWriter):
                 ] if not self.archive_request else [],
             } if self.interactive else {}),
         }
+
+
+def _public_provider_retry(retry: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in retry.items() if key != "replay_pin"}
 
 
 def public_output_record(record: dict[str, Any]) -> dict[str, Any]:
