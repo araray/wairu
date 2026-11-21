@@ -28,11 +28,15 @@ async def _history(client, session_id):
 
 
 async def _prefix(client, opening):
+    source = await _history(client, opening["llmcore_session_id"])
+    return verified_prefix(source.messages if source else [], opening)
+
+
+def verified_prefix(messages, opening):
     from llmcore.context.messages import sanitize_tool_message_pairs
 
-    source = await _history(client, opening["llmcore_session_id"])
     expected = opening["history"]
-    prefix = source.messages[:expected["count"]] if source else []
+    prefix = messages[:expected["count"]]
     archive_digest = opening.get("archive_history_digest")
     if archive_digest is not None:
         verified = history_receipt(prefix, exclude_tokens=True) == {

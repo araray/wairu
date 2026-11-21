@@ -8,11 +8,12 @@ from pathlib import Path
 
 import typer
 
+from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT, review_handoff
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, WorkspaceOutputQuota
 
-app = typer.Typer(help="Inspect, approve and archive recorded coding turns.")
+app = typer.Typer(help="Inspect, approve, archive and compact recorded coding turns.")
 
 
 @app.command("list")
@@ -106,3 +107,22 @@ def archive(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("handoff")
+def handoff(
+    ctx: typer.Context,
+    turn_id: str,
+    session: str = typer.Option(..., "--session", help="Parent session from the recorded turn."),
+    keep_recent: int = typer.Option(
+        DEFAULT_KEEP_RECENT, "--keep-recent", min=1, help="Minimum number of recent messages outside the handoff.",
+    ),
+    commit: str | None = typer.Option(None, "--commit", help="Commit the exact reviewed proposal ID."),
+) -> None:
+    """Preview a private conversation handoff, or commit the exact reviewed extract."""
+    try:
+        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id, parent=session)
+        result = asyncio.run(review_handoff(turn, keep_recent, commit, (ctx.obj or {}).get("config_path")))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=True))
