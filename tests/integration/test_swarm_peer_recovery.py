@@ -23,9 +23,13 @@ async def host(root, seen=None):
             for m in context
         ]
         last = messages[-1]["content"]
+        reader = next((t for t in tools or [] if t.name == "read_file_lines"), None)
         with (root / "peer-wire.jsonl").open("a") as stream:
             stream.write(
-                json.dumps({"messages": messages, "tools": [t.name for t in tools or []]}) + "\n"
+                json.dumps({
+                    "messages": messages, "tools": [t.name for t in tools or []],
+                    "reader_parameters": reader.parameters if reader else None,
+                }) + "\n"
             )
         name = None
         if last.endswith("Review receiver"):
@@ -67,6 +71,9 @@ async def host(root, seen=None):
 
 def coordinator(root, seen):
     os.chdir(root)
+    if (root / "historic-reader").exists():
+        from tests.integration.test_coding_recovery import install_pre_column_reader
+        install_pre_column_reader()
 
     async def run():
         client, swarm = await host(root, seen)
@@ -79,7 +86,8 @@ def coordinator(root, seen):
     asyncio.run(run())
 
 
-async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_path, monkeypatch):
+@pytest.mark.parametrize("historic_reader", [False, True])
+async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_path, monkeypatch, historic_reader):
     from llmcore.api import LLMCore
 
     if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:
@@ -88,6 +96,8 @@ async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     (tmp_path / "notes.txt").write_text("evidence before death")
+    if historic_reader:
+        (tmp_path / "historic-reader").touch()
     ctx = multiprocessing.get_context("spawn")
     seen = ctx.Event()
     child = ctx.Process(target=coordinator, args=(tmp_path, seen))
@@ -143,6 +153,9 @@ async def test_active_peer_observation_restores_its_native_group_and_sender(tmp_
             s for s in sends if "Observation from a peer reviewer" in s["messages"][-1]["content"]
         ]
         assert len(steered) == 2 and steered[0] == steered[1]
+        properties = steered[1]["reader_parameters"]["properties"]
+        assert ("column_offset" in properties) is not historic_reader
+        assert ("expected_revision" in properties) is not historic_reader
         roles = steered[1]["messages"][-3:]
         assert [m["role"] for m in roles] == ["assistant", "tool", "user"]
         assert "evidence before death" in roles[1]["content"]

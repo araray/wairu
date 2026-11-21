@@ -297,6 +297,44 @@ def convert_tools_to_llmcore(
     return llmcore_tools
 
 
+def _catalog_before_column_reads(definitions: list[Any]) -> list[Any]:
+    """Reconstruct the previous built-in reader for an exact checkpoint comparison."""
+    from dataclasses import replace
+
+    from wairu.plugins.builtin.files import FilesPlugin
+
+    catalog = []
+    for td in definitions:
+        if (
+            td.name == "read_file_lines"
+            and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.read_file_lines
+            and td.description == FilesPlugin.read_file_lines._tool_definition.description
+            and isinstance(td.parameters, dict)
+            and td.parameters.get("column_offset") == {"type": "integer", "default": 0}
+            and td.parameters.get("expected_revision") == {"type": "string", "default": ""}
+        ):
+            td = replace(
+                td,
+                description=(
+                    "Read a text file with optional line offset and limit. Returns lines numbered "
+                    "from 1. Use offset/limit to paginate large files instead of reading the whole file at once."
+                ),
+                parameters={
+                    k: v for k, v in td.parameters.items()
+                    if k not in {"column_offset", "expected_revision"}
+                },
+            )
+        catalog.append(td)
+    return catalog
+
+
+def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
+    return sorted(
+        [(td.name, td.parameters, str(td.risk_level), td.requires_approval) for td in definitions],
+        key=lambda item: item[0],
+    )
+
+
 def _parameters_to_json_schema(parameters: Any) -> dict[str, Any]:
     """Normalize Wairu tool parameters into an object JSON Schema."""
     if not isinstance(parameters, dict):
@@ -1316,8 +1354,15 @@ class ToolDispatcher:
             # Recovery may regrant a peer capability revoked before the saved request.
             # Re-advertise only the original schemas, in their original order.
             current = {t.name: t for t in llmcore_tools or []}
-            saved_names = [t["name"] for t in worker_inbox.checkpoint["tools"]]
+            saved = worker_inbox.checkpoint["tools"]
+            saved_names = [t["name"] for t in saved]
             llmcore_tools = [current[name] for name in saved_names if name in current] or None
+            if saved != [tool.model_dump(mode="json") for tool in llmcore_tools or []]:
+                eligible = {td.name: td for td in advertised if td.name in current}
+                ordered = [eligible[name] for name in saved_names if name in eligible]
+                prior = convert_tools_to_llmcore(_catalog_before_column_reads(ordered))
+                if saved == [tool.model_dump(mode="json") for tool in prior]:
+                    llmcore_tools = prior or None
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
         tools_executed: list[dict[str, Any]] = []
@@ -1338,13 +1383,7 @@ class ToolDispatcher:
                 "continuation": self._continuation,
                 "round_limit": max_tool_rounds,
                 "exclusive": sorted(exclusive),
-                "tools": sorted(
-                    [
-                        (td.name, td.parameters, str(td.risk_level), td.requires_approval)
-                        for td in advertised
-                    ],
-                    key=lambda t: t[0],
-                ),
+                "tools": _runtime_tool_contract(advertised),
             }
             legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
@@ -1354,9 +1393,27 @@ class ToolDispatcher:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
                 if cached["runtime"] not in (runtime_digest, legacy_digest):
-                    raise UnsettledTurn(
-                        "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
+                    from wairu.plugins.registry import format_tool_for_prompt
+
+                    prior = _catalog_before_column_reads(advertised)
+                    for active, older in zip(advertised, prior, strict=True):
+                        if older is not active:
+                            system_prompt = system_prompt.replace(
+                                format_tool_for_prompt(active), format_tool_for_prompt(older)
+                            )
+                    runtime["system"] = system_prompt
+                    runtime["tools"] = _runtime_tool_contract(prior)
+                    prior_digest = contract_digest(runtime)
+                    old_feedback_digest = contract_digest(
+                        {k: v for k, v in runtime.items() if k != "retain_tool_requests"}
                     )
+                    if cached["runtime"] not in (prior_digest, old_feedback_digest):
+                        raise UnsettledTurn(
+                            "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
+                        )
+                    runtime_digest = prior_digest
+                    if llmcore_tools:
+                        llmcore_tools = convert_tools_to_llmcore(prior)
                 if cached["calls"]:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")

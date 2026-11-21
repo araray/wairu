@@ -485,6 +485,16 @@ def inject_research_memory_into_plugins(
     return injected
 
 
+def format_tool_for_prompt(tool: ToolDefinition) -> str:
+    """Render one tool's signature and policy as a line in the system prompt."""
+    params = ", ".join(
+        f"{k}: {v.get('type', 'string') if isinstance(v, dict) else 'string'}"
+        for k, v in tool.parameters.items()
+    )
+    risk = f" [risk: {tool.risk_level}]" if tool.risk_level != "low" else ""
+    return f"  - {tool.name}({params}){risk}: {tool.description}"
+
+
 def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
     """Render an ``--- Available Tools ---`` block for a system prompt.
 
@@ -498,14 +508,7 @@ def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
     """
     if not tools:
         return ""
-    tool_lines: list[str] = []
-    for t in tools:
-        params = ", ".join(
-            f"{k}: {v.get('type', 'string') if isinstance(v, dict) else 'string'}"
-            for k, v in t.parameters.items()
-        )
-        risk = f" [risk: {t.risk_level}]" if t.risk_level != "low" else ""
-        tool_lines.append(f"  - {t.name}({params}){risk}: {t.description}")
+    tool_lines = [format_tool_for_prompt(tool) for tool in tools]
     return (
         "--- Available Tools ---\n"
         + "\n".join(tool_lines)

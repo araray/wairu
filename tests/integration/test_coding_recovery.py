@@ -18,6 +18,25 @@ from wairu.sessions.journal import SessionJournal
 PROMPT = "Read the file, update the value, and run the verifier."
 
 
+def install_pre_column_reader():
+    """Start a fixture host with the provider-visible reader shipped at cdb9f01."""
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.journal import contract_digest
+    from wairu.sessions.tool_dispatch import _catalog_before_column_reads, convert_tools_to_llmcore
+
+    get_tools = FilesPlugin.get_tools
+
+    def tools(self):
+        original = _catalog_before_column_reads(get_tools(self))
+        (reader,) = convert_tools_to_llmcore([td for td in original if td.name == "read_file_lines"])
+        assert contract_digest(reader.model_dump(mode="json")) == (
+            "b41258886b553d68d68a1f0d1a1afe15217f5016ec7e22fee538365fc02e0633"
+        )
+        return original
+
+    FilesPlugin.get_tools = tools
+
+
 def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
@@ -30,6 +49,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
 
         print_cmd.CODING_RECEIPT_VERSION = 1
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
+    if crash and (workspace / "historic-reader").exists():
+        install_pre_column_reader()
 
     os.chdir(workspace)
     os.environ["HOME"] = str(workspace)
@@ -52,6 +73,9 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
 
     async def respond(*, context, tools, **kwargs):
         append_line("requests", "request")
+        if (workspace / "historic-reader").exists() and tools:
+            reader = next(t for t in tools if t.name == "read_file_lines")
+            assert set(reader.parameters["properties"]) == {"path", "offset", "limit"}
         assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
         feedback = [m for m in context if m.role == "tool"]
         if not feedback:
@@ -241,6 +265,18 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     turn.load()
     assert turn.results[turn.call_key(1, "patch_file")]["result"]["result"]["recovery"] == "post_image_observed"
     assert turn.closed == payload
+
+
+def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace):
+    (workspace / "historic-reader").touch()
+    turn = interrupted(workspace, "patch_file")
+    args = ["--resume-turn", turn.id]
+    code, denied, _ = run_host(workspace, [*args, "--permission-mode", "deny-all"])
+    assert (code, denied["state"]) == (1, "contract_changed")
+    code, result, _ = run_host(workspace, args)
+    assert code == 0 and result["response"] == "Verified the edit.", result
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
 def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(workspace):
