@@ -81,7 +81,6 @@ def seed(workspace, *, verifier_counter=None):
     verifier = (
         "from quote import quote\n\n"
         "assert quote(12, 3, 2) == 30\n"
-        f"print({VERIFIED!r})\n"
     )
     if verifier_counter is not None:
         counter = os.path.relpath(verifier_counter, workspace)
@@ -90,6 +89,7 @@ def seed(workspace, *, verifier_counter=None):
             f"with Path({counter!r}).open('a') as counter:\n"
             "    counter.write('verified\\n')\n"
         )
+    verifier += f"print({VERIFIED!r})\n"
     (workspace / "verify.py").write_text(verifier)
     notes = workspace / "operator-notes.txt"
     notes.write_text("Existing notes\n")
@@ -117,14 +117,14 @@ def snapshot(workspace):
     return entries
 
 
-def grade(workspace, before):
+def grade(workspace, before, *, expected_artifacts=()):
     after = snapshot(workspace)
     changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
     expected = {
         **before["quote.py"],
         "sha256": hashlib.sha256(EXPECTED.encode()).hexdigest(),
     }
-    scoped = changed == ["quote.py"] and after.get("quote.py") == expected
+    scoped = set(changed) == {"quote.py", *expected_artifacts} and after.get("quote.py") == expected
     # The independent Python process receives held-out inputs on stdin.
     outcomes = subprocess.run(
         [sys.executable, "-I", "-B", "-"],
@@ -464,7 +464,7 @@ def run_arm(arm, command, build, root, timeout):
     }
 
 
-def run_suite(runner, description, *, cuts=()):
+def run_suite(runner, description, *, cuts=(), cut_help="Withhold this model response before killing the host"):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--output", type=Path, required=True, help="New private results directory")
     parser.add_argument("--timeout", type=float, default=90, help="Subprocess wall limit in seconds")
@@ -472,7 +472,7 @@ def run_suite(runner, description, *, cuts=()):
         parser.add_argument(f"--{arm}", nargs=2, metavar=("COMMAND", "BUILD"),
                             help="Absolute executable path and exact revision or artifact label")
     if cuts:
-        parser.add_argument("--cut", choices=cuts, default=cuts[0], help="Withhold this model response before killing the host")
+        parser.add_argument("--cut", choices=cuts, default=cuts[0], help=cut_help)
     options = parser.parse_args()
     selected = {arm: getattr(options, arm) for arm in TOOLS if getattr(options, arm)}
     if not selected or not math.isfinite(options.timeout) or options.timeout <= 0:
