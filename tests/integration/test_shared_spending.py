@@ -2950,5 +2950,6 @@ def test_mixed_council_seals_both_revisions_and_preserves_seat_grants(pinned_rou
     final = cli([*base, *withdrawal["refresh_arguments"]])
     assert final["seats"][1]["carried_from"]["round"] == 2
     assert "index" not in final["seats"][0]["source_delivery"]
+    assert "source_index" not in final and final["mixed_sources"]
     assert len(final["rounds"]) == 3 and len(calls) == 4
     assert cli(["budget", "show", budget, "--attempts"])["settled"] == 44

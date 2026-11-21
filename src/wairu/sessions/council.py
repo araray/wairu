@@ -16,7 +16,7 @@ from typing import Any
 from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_sources import (
-    MIXED_SCHEMA, bind_citations, granted_references, passage_type, scoped_material,
+    MIXED_SCHEMA, bind_citations, granted_references, passage_type, scoped_material, source_origin,
 )
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
@@ -693,9 +693,14 @@ async def deliberate(
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
         if source_packet:
-            if source_packet["schema"] == MIXED_SCHEMA:
+            mixed = source_packet["schema"] == MIXED_SCHEMA
+            if mixed:
                 decision["mixed_sources"] = True
-            if index := source_packet.get("index"):
+            index = source_packet.get("index")
+            if index and (
+                not mixed
+                or any(source_origin(row) == "index" for row in source_packet["entries"].values())
+            ):
                 decision["source_index"] = index
             decision["source_commit"] = source_packet["commit"]
             decision["source_packet_sha256"] = source_packet["sha256"]
