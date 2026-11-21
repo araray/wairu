@@ -6,7 +6,11 @@ import os
 
 import pytest
 
-from wairu.workspace_instructions import capture_workspace_instructions
+from wairu.workspace_instructions import (
+    assemble_workspace_guidance,
+    capture_file_instructions,
+    capture_workspace_instructions,
+)
 
 
 def test_only_the_current_checkout_chain_is_captured(tmp_path):
@@ -98,3 +102,32 @@ def test_descriptor_walk_rejects_a_swapped_parent_directory(tmp_path, monkeypatc
     monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {swapped_open})
     with pytest.raises(ValueError, match="Could not open the workspace instruction directory chain"):
         capture_workspace_instructions(task)
+
+
+def test_file_discovery_stays_in_the_checkout_and_inside_current_file_grants(tmp_path):
+    root = tmp_path / "checkout"
+    launch = root / "launch"
+    owner = root / "modules"
+    allowed = owner / "editor"
+    nested_checkout = root / "module"
+    unrelated = tmp_path / "other"
+    for directory in (launch, allowed, nested_checkout, unrelated):
+        directory.mkdir(parents=True)
+    (root / ".git").mkdir()
+    (nested_checkout / ".git").mkdir()
+    (root / "AGENTS.md").write_text("Read root policy.")
+    (owner / "AGENTS.md").write_text("Scope above the current file grant.")
+    for directory in (allowed, nested_checkout, unrelated):
+        (directory / "sample.py").write_text("value = 1")
+        (directory / "WAIRU.md").write_text(directory.name)
+    baseline = capture_workspace_instructions(launch)
+    assert not capture_file_instructions(str(allowed / "sample.py"), [str(launch)], [baseline])
+    assert not capture_file_instructions(str(nested_checkout / "sample.py"), [str(root)], [baseline])
+    assert not capture_file_instructions(str(unrelated / "sample.py"), [str(unrelated)], [baseline])
+    added = capture_file_instructions(str(allowed / "sample.py"), [str(allowed)], [baseline])
+    assert added["scanned"] == ["modules/editor"]
+    assert [source["path"] for source in added["sources"]] == ["modules/editor/WAIRU.md"]
+    assert not capture_file_instructions(str(allowed / "sample.py"), [str(allowed)], [baseline, added])
+    rendered = assemble_workspace_guidance([baseline, added])
+    assert "Read root policy." in rendered and "Scope above the current file grant." not in rendered
+    assert rendered.count("Current turn request follows.") == 1

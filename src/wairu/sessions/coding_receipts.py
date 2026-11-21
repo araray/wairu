@@ -26,7 +26,9 @@ CODING_RECEIPT_VERSION = 2
 INTERACTIVE_RECEIPT_VERSION = 3
 HANDOFF_RECEIPT_VERSION = 4
 INSTRUCTION_RECEIPT_VERSION = 5
-_INTERACTIVE_VERSIONS = (INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, INSTRUCTION_RECEIPT_VERSION)
+FILE_INSTRUCTION_RECEIPT_VERSION = 6
+_INSTRUCTION_VERSIONS = (INSTRUCTION_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION)
+_INTERACTIVE_VERSIONS = (INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, *_INSTRUCTION_VERSIONS)
 OUTPUT_READER_VERSION = 1
 OUTPUT_READER_TOOL = "read_tool_output"
 
@@ -184,6 +186,9 @@ class CodingReceipts(JournalWriter):
         self.closed: dict[str, Any] | None = None
         self.archive_request: dict[str, Any] | None = None
         self.archived: dict[str, Any] | None = None
+        self.file_instruction_targets: dict[str, dict[str, Any]] = {}
+        self.instruction_activations: dict[str, dict[str, Any]] = {}
+        self.instruction_sequence: int | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
@@ -195,7 +200,7 @@ class CodingReceipts(JournalWriter):
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
             if version == HANDOFF_RECEIPT_VERSION or (
-                version == INSTRUCTION_RECEIPT_VERSION and "history_handoff" in body
+                version in _INSTRUCTION_VERSIONS and "history_handoff" in body
             ):
                 pin = body.get("history_handoff")
                 if (
@@ -207,20 +212,27 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("An admitted handoff requires a valid journal pointer")
             elif "history_handoff" in body:
                 raise ValueError("Unsupported coding handoff receipt version")
-            if version == INSTRUCTION_RECEIPT_VERSION:
+            if version in _INSTRUCTION_VERSIONS:
                 if "workspace_instructions" not in body:
                     raise ValueError("Missing recorded workspace instruction scope")
                 snapshot = body["workspace_instructions"]
                 if snapshot is not None and (
                     not isinstance(snapshot, dict) or snapshot.get("version") != 1
-                    or not all(isinstance(snapshot.get(key), str) and snapshot[key] for key in ("root", "scope", "text"))
+                    or not all(isinstance(snapshot.get(key), str) and snapshot[key] for key in ("root", "scope"))
+                    or not isinstance(snapshot.get("text"), str)
                     or not isinstance(snapshot.get("sources"), list)
                 ):
                     raise ValueError("Invalid recorded workspace instructions")
+                if version == FILE_INSTRUCTION_RECEIPT_VERSION:
+                    if snapshot is None or not isinstance(snapshot.get("scanned"), list):
+                        raise ValueError("Missing workspace directory scope")
+                    self.instruction_sequence = sequence
             elif "workspace_instructions" in body:
                 raise ValueError("Unsupported workspace instruction receipt version")
             self.opened = body
         elif kind == "attempt.started":
+            if self.tracks_file_instructions and body.get("instruction_sequence") != self.instruction_sequence:
+                raise ValueError("The model step did not bind the admitted instruction scope")
             self.inflight = body["step"]
         elif kind == "attempt.not_sent":
             step = body.get("step")
@@ -277,7 +289,33 @@ class CodingReceipts(JournalWriter):
         elif kind == "effect.started":
             self.effects[self.call_key(body.get("step"), body["call_id"])] = body
         elif kind == "tool.result":
-            self.results[self.call_key(body.get("step"), body["result"]["call_id"])] = body
+            result = body["result"]
+            key = self.call_key(body.get("step"), result["call_id"])
+            if target := body.get("file_instruction_target"):
+                if (
+                    not self.tracks_file_instructions or not isinstance(target, str)
+                    or not body.get("executed") or not result.get("success")
+                    or result["result"].get("path") != target or key in self.file_instruction_targets
+                ):
+                    raise ValueError("Invalid workspace instruction target")
+                self.file_instruction_targets[key] = {
+                    "path": target, "step": body["step"], "call_id": result["call_id"],
+                    "tool": result["tool_name"], "sequence": sequence,
+                }
+            self.results[key] = body
+        elif kind == "instructions.activated" and self.tracks_file_instructions:
+            key = self.call_key(body["step"], body["call_id"])
+            target = self.file_instruction_targets.get(key)
+            capture = body["capture"]
+            if (
+                not target or target["sequence"] != body["result_sequence"] or key in self.instruction_activations
+                or self.inflight is not None or capture["root"] != self.opened["workspace_instructions"]["root"]
+                or capture["version"] != 1 or not capture["scanned"]
+                or not isinstance(capture["text"], str) or not isinstance(capture["sources"], list)
+            ):
+                raise ValueError("Invalid workspace instruction activation")
+            self.instruction_activations[key] = {**body, "sequence": sequence}
+            self.instruction_sequence = sequence
         elif kind == "turn.closed":
             self.closed = body
         elif kind == "archive.requested" and self.interactive:
@@ -343,7 +381,7 @@ class CodingReceipts(JournalWriter):
 
         pin = await asyncio.to_thread(read_pin)
         if "workspace_instructions" in body:
-            version = INSTRUCTION_RECEIPT_VERSION
+            version = FILE_INSTRUCTION_RECEIPT_VERSION
         else:
             version = HANDOFF_RECEIPT_VERSION if pin else INTERACTIVE_RECEIPT_VERSION
 
@@ -369,6 +407,17 @@ class CodingReceipts(JournalWriter):
     @property
     def step_scoped(self) -> bool:
         return self.opened.get("version") == CODING_RECEIPT_VERSION or self.interactive
+
+    @property
+    def tracks_file_instructions(self) -> bool:
+        return self.opened.get("version") == FILE_INSTRUCTION_RECEIPT_VERSION
+
+    @property
+    def instruction_captures(self) -> list[dict[str, Any]]:
+        return [
+            self.opened["workspace_instructions"],
+            *(event["capture"] for event in self.instruction_activations.values()),
+        ]
 
     def call_key(self, step: int | None, call_id: str) -> str:
         if not self.step_scoped:
@@ -503,6 +552,13 @@ class CodingReceipts(JournalWriter):
                 calls.append(item)
         outputs = [public_output_record(record) for record in self.output_records()]
         instructions = self.opened.get("workspace_instructions")
+        scoped = [
+            {
+                "scope": event["capture"]["scope"], "sources": event["capture"]["sources"],
+                "step": event["step"], "call_id": event["call_id"], "sequence": event["sequence"],
+            }
+            for event in self.instruction_activations.values()
+        ]
         return {
             "turn_id": self.id,
             "through_seq": self.tail,
@@ -515,6 +571,8 @@ class CodingReceipts(JournalWriter):
             **({"history_handoff": self.opened["history_handoff"]} if "history_handoff" in self.opened else {}),
             **({"workspace_instructions": {key: instructions[key] for key in ("scope", "sources")}}
                if instructions else {}),
+            **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}
+               if self.tracks_file_instructions else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **({

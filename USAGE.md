@@ -151,8 +151,15 @@ The chain prefers specific files within its byte budget and marks clipped
 sources. A turn keeps its original instruction bytes when you resume it.
 The next admitted turn reads the current files.
 
+Successful built-in line reads and file edits can activate more specific rules
+for the following model request. Wairu uses the resolved result path and the
+active file grant. Discovery stays inside the launch checkout. Each directory
+keeps the revision first captured during that turn, and a restart reuses already
+journaled captures.
+
 `wairu turn show "$turn"` lists the source paths, captured byte counts and
-digests. `--events` includes the exact private guidance. These rules apply
+digests, including the file operation that activated each new scope.
+`--events` includes the exact private guidance. These rules apply
 under the current tool grants and approval policy. To start with the scoped
 chain alone when switching from the startup project loader, use a fresh
 parent session.

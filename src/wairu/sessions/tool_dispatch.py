@@ -42,7 +42,7 @@ import json
 import logging
 import uuid
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -397,6 +397,13 @@ def _is_builtin_file_reader(tool) -> bool:
     return (
         type(getattr(handler, "__self__", None)) is FilesPlugin
         and getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
+    )
+
+
+def _instruction_file_tool(definition, source) -> bool:
+    return (
+        source is None and getattr(definition, "execution_target", None) != "remote"
+        and (_is_builtin_file_reader(definition) or local_edit(definition))
     )
 
 
@@ -1425,7 +1432,7 @@ class ToolDispatcher:
                 or (with_usage is not None and not _accepts_kwarg(with_usage, "request_guidance"))
             ):
                 raise UnsettledTurn("instructions_unavailable", "Recorded instructions require compatible llmcore preparation")
-            guidance = instructions["text"]
+            guidance = instructions["text"] or None
 
         # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.
         # A BLOCK stops the turn here with a typed, user-visible result and
@@ -1583,6 +1590,8 @@ class ToolDispatcher:
                 llmcore_tools = [tool for tool in llmcore_tools if tool.name not in withdrawn] or None
             cached = receipts.steps.get(_round) if receipts else None
             if cached is None:
+                if receipts and receipts.tracks_file_instructions:
+                    guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
                 steered = None
                 if worker_inbox:
                     try:
@@ -1793,6 +1802,37 @@ class ToolDispatcher:
             pending_approvals=pending_approvals,
         )
 
+    async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:
+        from wairu.workspace_instructions import assemble_workspace_guidance, capture_file_instructions
+
+        captures = receipts.instruction_captures
+        previous = receipts.steps.get(step - 1, {})
+        for call in previous.get("calls", ()):
+            key = receipts.call_key(step - 1, call["id"])
+            target = receipts.file_instruction_targets.get(key)
+            if not target or key in receipts.instruction_activations:
+                continue
+            definition, source = self._resolve_tool(target["tool"], tool_entries)
+            if not _instruction_file_tool(definition, source) or not self._is_tool_allowed(target["tool"]):
+                continue
+            roots = definition.handler.__self__.allowed_dirs
+            try:
+                captured = await asyncio.to_thread(capture_file_instructions, target["path"], roots, captures)
+                if captured is not None:
+                    assemble_workspace_guidance([*captures, captured])
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise UnsettledTurn(
+                    "instruction_scope_unavailable", "Could not capture instructions for a settled file operation. " + str(exc),
+                ) from exc
+            if captured is None:
+                continue
+            await receipts.add(
+                "instructions.activated", key, step=target["step"], call_id=target["call_id"],
+                result_sequence=target["sequence"], capture=captured,
+            )
+            captures.append(captured)
+        return assemble_workspace_guidance(captures)
+
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool,
@@ -1815,9 +1855,16 @@ class ToolDispatcher:
             elif refusal is not None:
                 raise UnsettledTurn("context_feedback_overflow", str(refusal)) from refusal
             attempt = receipts.attempt_key(step)
-            await receipts.add("attempt.started", attempt, step=step)
+            await receipts.add(
+                "attempt.started", attempt, step=step,
+                **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
+            )
             try:
-                return await self._chat(request_text, system_prompt, **options)
+                with (
+                    self._recorder.bind_instruction_sequence(receipts.instruction_sequence)
+                    if self._recorder and receipts.tracks_file_instructions else nullcontext()
+                ):
+                    return await self._chat(request_text, system_prompt, **options)
             except RequiredContextOverflow as exc:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
@@ -1938,6 +1985,13 @@ class ToolDispatcher:
                 receipts=receipts,
                 step=step,
             )
+        instruction_target = {}
+        if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
+            definition, source = self._resolve_tool(call["name"], tool_entries)
+            if _instruction_file_tool(definition, source):
+                payload = result["result"]
+                if isinstance(payload, dict) and isinstance(path := payload.get("path"), str):
+                    instruction_target = {"file_instruction_target": path}
         await receipts.add_call(
             "tool.result",
             step,
@@ -1945,6 +1999,7 @@ class ToolDispatcher:
             result=result,
             executed=bool(executed),
             pending=pending[0] if pending else None,
+            **instruction_target,
         )
         if self._recorder and result.get("recovery") == "post_image_observed":
             self._recorder.receipt("effect.reconciled", receipts.tail)
