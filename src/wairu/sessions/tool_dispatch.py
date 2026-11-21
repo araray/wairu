@@ -40,6 +40,7 @@ import asyncio
 import inspect
 import json
 import logging
+import sqlite3
 import uuid
 from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
@@ -1421,6 +1422,14 @@ class ToolDispatcher:
         Returns:
             A :class:`ToolTurnResult`.
         """
+        if receipts and receipts.budget_id and (
+            self._spend_guard is None or self._spend_guard.budget != receipts.budget_id
+            or self._member_route is None or attachments
+            or self._context_window is not None or not self._tool_role_supported()
+            or not self._retains_tool_requests()
+            or getattr(self._llmcore, "supports_saved_guarded_streams", False) is not True
+        ):
+            raise UnsettledTurn("contract_changed", "Budgeted coding requires an exact native saved-stream route")
         handoff = None
         if receipts and (receipts.active_handoff or receipts.opened.get("compaction")):
             from wairu.sessions.coding_handoff import attached_handoff
@@ -1536,6 +1545,9 @@ class ToolDispatcher:
             legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
+            if receipts.budget_id:
+                runtime["budgeted_route"] = self._member_route.record()
+                legacy_digest = contract_digest(runtime)
             runtime_digest = contract_digest(runtime)
             if receipts.steps:
                 start = max(receipts.steps)
@@ -1566,6 +1578,8 @@ class ToolDispatcher:
                 if cached["calls"] and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
+                if receipts.budget_id:
+                    await self._require_coding_settlement(cached["spend"])
                 self._system_message_sent = True
                 for earlier in range(start):
                     for call in receipts.steps[earlier]["calls"]:
@@ -1743,6 +1757,22 @@ class ToolDispatcher:
                     history = await self._confirmed_completion_history(reply)
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
+                if receipts.budget_id:
+                    attempt = receipts.provider_attempt["completion"]["key"]
+                    if (
+                        reply is None or reply.spend_attempt_id != attempt
+                        or (reply.usage.adapter_provider, reply.usage.configured_instance,
+                            reply.usage.reported_model) != (
+                            self._member_route.provider, self._member_route.instance, self._member_route.model,
+                        )
+                    ):
+                        raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
+                    spend = {
+                        "attempt": attempt, "model": reply.usage.reported_model,
+                        "prompt_tokens": reply.usage.prompt_tokens, "completion_tokens": reply.usage.completion_tokens,
+                    }
+                    await self._require_coding_settlement(spend)
+                    binding["spend"] = spend
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif tool_calls and reply is None:
@@ -1932,12 +1962,14 @@ class ToolDispatcher:
             owner_retry = receipts.pending_provider_retry
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             completion = await self._bind_saved_completion(receipts, step, initial, prepared_options, runtime_digest)
+            if receipts.budget_id and completion is None:
+                raise UnsettledTurn("contract_changed", "Budgeted coding requires a saved session input pin")
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             if retired and (
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
             ):
                 raise UnsettledTurn("history_changed", "The pinned session input for the authorized resend changed")
-            if retired and any(completion.get(mode) != retired.get(mode) for mode in ("stream", "tool_stream")):
+            if retired and any(completion.get(mode) != retired.get(mode) for mode in ("stream", "tool_stream", "spend")):
                 raise UnsettledTurn("provider_retry_changed", "Resume with the streaming mode originally used for this request")
             if initial is not None or completion is not None:
                 from llmcore.sessions import SessionInputPin
@@ -2010,8 +2042,17 @@ class ToolDispatcher:
         config = getattr(self._llmcore, "config", None)
         return (
             receipts.step_scoped and self._context_window is None
-            and self._spend_guard is None and callable(getattr(config, "get", None))
+            and (self._spend_guard is None or self._spend_guard.budget == receipts.budget_id)
+            and callable(getattr(config, "get", None))
         )
+
+    async def _require_coding_settlement(self, spend):
+        try:
+            if spend["model"] != self._member_route.model:
+                raise ValueError("The settled model differs from the recorded route")
+            await self._spend_guard.require_settled(**spend)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise UnsettledTurn("budget_unconfirmed", "The model step has no matching within-budget settlement") from exc
 
     async def _lookup_saved_completion(self, receipts):
         attempt = receipts.recoverable_provider_attempt
@@ -2039,6 +2080,10 @@ class ToolDispatcher:
             saved = await lookup(pin, binding["key"])
             if saved is not None and bool(getattr(saved, "stream_finish_reason", None)) != bool(binding.get("stream")):
                 raise UnsettledTurn("history_changed", "The saved model reply belongs to a different request mode")
+            if saved is not None and getattr(saved, "spend_attempt_id", None) != (
+                binding["key"] if binding.get("spend") else None
+            ):
+                raise UnsettledTurn("budget_unconfirmed", "The saved model reply belongs to a different spending attempt")
         except SessionInputChanged as exc:
             raise UnsettledTurn("history_changed", "The saved session differs from the input and the recorded attempt") from exc
         except UnsettledTurn:
@@ -2060,7 +2105,7 @@ class ToolDispatcher:
         return history_receipt(session.messages)["digest"]
 
     async def _bind_saved_completion(self, receipts, step, initial, options, runtime):
-        tool_stream = self._can_stream_recorded_tools(options)
+        tool_stream = bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
         streams = tool_stream or self._can_stream_chat(options)
         if (
             not self._can_pin_provider_input(receipts) or not self._supports_chat_field("completion_key")
@@ -2094,6 +2139,7 @@ class ToolDispatcher:
             "key": uuid.uuid4().hex, "session": pin, "store": store, "runtime": runtime,
             **({"stream": True} if streams else {}),
             **({"tool_stream": True} if tool_stream else {}),
+            **({"spend": True} if receipts.budget_id else {}),
         }
 
     def _can_stream_recorded_tools(self, options: dict[str, Any]) -> bool:
@@ -3115,6 +3161,7 @@ class ToolDispatcher:
                 kwargs["request_schedule"] = self._request_schedule
             if self._spend_guard is not None:
                 kwargs["spend_guard"] = self._spend_guard
+        if (route or self._request_schedule is not None or self._spend_guard is not None) and not recorded_tool_stream:
             result = await self._metered_chat(kwargs)
             if not isinstance(result, tuple) or len(result) != 2:
                 if route:
@@ -3149,6 +3196,8 @@ class ToolDispatcher:
                             text = await self._consume_stream(response)
                     except Exception as exc:
                         if keyed:
+                            if self._spend_guard and (status := self._spend_guard.failure_status(exc)):
+                                raise UnsettledTurn(status, str(exc)) from exc
                             raise UnsettledTurn(
                                 "provider_outcome_unknown", "The recorded model stream did not finish",
                             ) from exc

@@ -42,12 +42,15 @@ from typing import Any, Optional
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_receipts import (
+    BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
     OUTPUT_READER_VERSION,
     CodingReceipts,
     UnsettledTurn,
 )
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
@@ -86,6 +89,7 @@ def print_command(
     record_turn: bool = False,
     resume_turn: str | None = None,
     trace_context: bool = False,
+    budget: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -132,6 +136,9 @@ def print_command(
 
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
+        return EXIT_FATAL
+    if budget is not None and (not record_turn or image):
+        print("Error: --budget requires a new recorded text-only coding turn", file=sys.stderr)
         return EXIT_FATAL
     resolved_prompt = _resolve_prompt(prompt) if resume_turn is None else ""
     if resume_turn is None and not resolved_prompt.strip():
@@ -297,11 +304,15 @@ def print_command(
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]
                 else:
+                    version = BUDGETED_CODING_RECEIPT_VERSION if budget is not None else CODING_RECEIPT_VERSION
+                    if budget is not None:
+                        BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     asyncio.run(
                         receipts.add(
                             "turn.opened",
                             "",
-                            version=CODING_RECEIPT_VERSION,
+                            version=version,
+                            **({"budget_id": budget} if budget is not None else {}),
                             **({"output_reader": OUTPUT_READER_VERSION} if CODING_RECEIPT_VERSION > 1 else {}),
                             prompt=resolved_prompt,
                             attachments=attachments,
@@ -399,6 +410,23 @@ async def _run_headless(
     # (hook failures are logged inside the runner, never fatal).
     registry: Optional[Any] = None
     try:
+        enrollment = {}
+        if receipts and receipts.budget_id:
+            if getattr(llmcore, "supports_saved_guarded_streams", False) is not True:
+                raise UnsettledTurn("contract_changed", "This llmcore build lacks saved guarded streams")
+            require_guarded_chat(llmcore, stream=True)
+            ledger = BudgetLedger(receipts.journal, receipts.workspace)
+            guard = await asyncio.to_thread(ledger.bind, receipts.budget_id, f"coding/{receipts.id}")
+            active = llmcore.get_provider(provider)
+            instance = provider or active.get_name()
+            selected = llmcore.preview_chat_target(
+                f"{instance}:{model or active.default_model}#{instance}",
+                guarded_output_tokens=guard.output_limit, guarded_stream=True,
+            )
+            enrollment = {
+                "spend_guard": guard,
+                "member_route": MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance),
+            }
         if hooks is not None and (receipts is None or receipts.session_hook is None):
             if receipts:
                 await receipts.add("session_hook.started", "")
@@ -468,6 +496,7 @@ async def _run_headless(
             # lite headless path too (hidden from the model AND blocked at
             # dispatch), matching the darwin handler's persona gate.
             tool_allow=persona_tool_allow,
+            **enrollment,
         )
 
         try:
@@ -500,6 +529,8 @@ async def _run_headless(
             }
             if receipts:
                 payload["turn_id"] = receipts.id
+                if receipts.budget_id:
+                    payload["budget_id"] = receipts.budget_id
                 await receipts.add("turn.closed", "", **payload)
             _emit_headless(payload, output_format)
         else:

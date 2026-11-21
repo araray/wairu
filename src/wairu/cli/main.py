@@ -301,6 +301,9 @@ def main_callback(
     record_turn: bool = typer.Option(
         False, "--record-turn", help="Run a recoverable lite coding turn and print its ID on stderr."
     ),
+    budget: str | None = typer.Option(
+        None, "--budget", help="Workspace spending limit for a new recorded headless coding turn.",
+    ),
     resume_turn: Optional[str] = typer.Option(
         None, "--resume-turn", help="Continue a recorded coding turn by ID in the same workspace."
     ),
@@ -377,6 +380,8 @@ def main_callback(
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
+    if budget is not None and (not record_turn or resume_turn is not None):
+        raise typer.BadParameter("--budget requires a new --record-turn.")
     if resume_turn is not None and print_prompt is not None:
         raise typer.BadParameter("--resume-turn takes its prompt from the journal.")
     if trace_file and print_prompt is None and resume_turn is None:
@@ -395,6 +400,7 @@ def main_callback(
                 prompt=print_prompt or "",
                 **({"record_turn": True} if record_turn else {}),
                 **({"resume_turn": resume_turn} if resume_turn is not None else {}),
+                **({"budget": budget} if budget is not None else {}),
                 config=config,
                 provider=provider,
                 model=model,

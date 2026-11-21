@@ -345,6 +345,24 @@ resend also loses its response, inspect the new cursor before deciding again.
 An older reply or a session change without matching completion evidence stops
 with `history_changed` and leaves the session intact.
 
+**Budget a recorded headless turn.** Add `--budget BUDGET_ID` to a new
+`--record-turn` invocation. Choose a priced Kimi or DeepSeek Chat Completions
+route with native tool feedback. Every model round uses a guarded stream and
+the normal approval policy still applies. The budget covers the recorded
+model rounds. Any separate model-using tools have their own enrollment.
+
+```sh
+wairu --record-turn --budget BUDGET_ID --provider deepseek --model deepseek-chat \
+  --allowed-tools patch_file,run_command -p 'Fix the failing test and verify'
+```
+
+Resume with the original provider, model and approval settings. The journal
+supplies the budget. `wairu turn show TURN_ID` lists pending and settled model
+attempt IDs. Match them against `wairu budget show BUDGET_ID --attempts`. A
+saved reply with no matching within-budget receipt cannot release tools. A
+provider charge can settle before the assistant is saved. Retrying that lost
+reply at the journal cursor can create a second charge.
+
 With a compatible llmcore, the current native assistant request and its tool
 results must fit together on the serving route. If a recorded turn reports
 `context_feedback_overflow`, that model step stopped before dispatch.

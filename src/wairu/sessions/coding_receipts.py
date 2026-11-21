@@ -30,6 +30,7 @@ FILE_INSTRUCTION_RECEIPT_VERSION = 6
 COMPACTION_RECEIPT_VERSION = 7
 REACTIVE_CONTEXT_RECEIPT_VERSION = 8
 ROUTED_CONTEXT_RECEIPT_VERSION = 9
+BUDGETED_CODING_RECEIPT_VERSION = 10
 _REACTIVE_VERSIONS = (REACTIVE_CONTEXT_RECEIPT_VERSION, ROUTED_CONTEXT_RECEIPT_VERSION)
 _COMPACTION_VERSIONS = (COMPACTION_RECEIPT_VERSION, *_REACTIVE_VERSIONS)
 _INSTRUCTION_VERSIONS = (INSTRUCTION_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION)
@@ -47,6 +48,10 @@ def _valid_handoff_pin(pin):
         and isinstance(pin["proposal"], str) and len(pin["proposal"]) == 64
         and all(char in "0123456789abcdef" for char in pin["proposal"])
     )
+
+
+def _valid_identifier(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
 
 
 class UnsettledTurn(ValueError):
@@ -231,8 +236,13 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
-            if version not in (1, CODING_RECEIPT_VERSION, *_INTERACTIVE_VERSIONS):
+            if version not in (1, CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION, *_INTERACTIVE_VERSIONS):
                 raise ValueError("Unsupported coding turn receipt version")
+            if version == BUDGETED_CODING_RECEIPT_VERSION:
+                if not _valid_identifier(body.get("budget_id")):
+                    raise ValueError("Missing recorded workspace budget")
+            elif "budget_id" in body:
+                raise ValueError("Unsupported coding turn budget receipt version")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
             if version in _COMPACTION_VERSIONS:
@@ -305,18 +315,25 @@ class CodingReceipts(JournalWriter):
                 completion = body["completion"]
                 if (
                     not self.step_scoped or body["step"] != len(self.steps) or not isinstance(completion, dict)
-                    or set(completion) - {"stream", "tool_stream"} != {"key", "session", "store", "runtime"}
+                    or set(completion) - {"stream", "tool_stream", "spend"} != {"key", "session", "store", "runtime"}
                     or ("stream" in completion and completion["stream"] is not True)
                     or ("tool_stream" in completion and (
                         completion["tool_stream"] is not True or completion.get("stream") is not True
                     ))
                     or not all(isinstance(completion[k], str) and completion[k] for k in ("key", "store", "runtime"))
                     or not isinstance(completion["session"], dict)
+                    or ("spend" in completion) != bool(self.budget_id)
+                    or (self.budget_id and (
+                        completion.get("spend") is not True or completion.get("tool_stream") is not True
+                        or not _valid_identifier(completion["key"])
+                    ))
                     or (body["step"] == 0 and (
                         not initial or any(completion[k] != initial[k] for k in ("session", "store"))
                     ))
                 ):
                     raise ValueError("Invalid saved completion binding")
+            elif self.budget_id:
+                raise ValueError("Budgeted coding requires a pinned stream completion")
             if self.opened.get("compaction") and (
                 not self.context_pressure or body.get("pressure_sequence") != self.context_pressure["sequence"]
             ):
@@ -456,6 +473,19 @@ class CodingReceipts(JournalWriter):
             model_attempt = self.provider_attempt or {}
             completion = model_attempt.get("completion", {})
             finish = body.get("stream_finish_reason")
+            spending = body.get("spend")
+            if self.budget_id:
+                if (
+                    completion.get("spend") is not True or not isinstance(spending, dict)
+                    or set(spending) != {"attempt", "model", "prompt_tokens", "completion_tokens"}
+                    or spending["attempt"] != completion["key"]
+                    or not isinstance(spending["model"], str) or not spending["model"]
+                    or any(type(spending[k]) is not int or spending[k] < 0
+                           for k in ("prompt_tokens", "completion_tokens"))
+                ):
+                    raise ValueError("Invalid budgeted completion settlement")
+            elif "spend" in body:
+                raise ValueError("Unexpected coding completion settlement")
             if completion.get("tool_stream") and (
                 model_attempt["step"] != body["step"] or finish not in ("stop", "length", "tool_calls")
                 or (body["calls"] and finish != "tool_calls")
@@ -638,7 +668,11 @@ class CodingReceipts(JournalWriter):
 
     @property
     def step_scoped(self) -> bool:
-        return self.opened.get("version") == CODING_RECEIPT_VERSION or self.interactive
+        return self.opened.get("version") in (CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION) or self.interactive
+
+    @property
+    def budget_id(self) -> str | None:
+        return self.opened.get("budget_id")
 
     @property
     def tracks_file_instructions(self) -> bool:
@@ -866,6 +900,11 @@ class CodingReceipts(JournalWriter):
             "closed": self.closed is not None,
             "model_steps_settled": len(self.steps),
             "unsettled_model_step": self.inflight,
+            **({
+                "budget_id": self.budget_id,
+                "settled_spend_attempts": [item["spend"]["attempt"] for item in self.steps.values()],
+                "pending_spend_attempt": self.provider_attempt["completion"]["key"] if self.inflight is not None else None,
+            } if self.budget_id else {}),
             **({"reconciled_model_steps": list(self.reconciled_attempts.values())} if self.reconciled_attempts else {}),
             **({"provider_retry_eligible": self.provider_retry_eligible}
                if self.inflight is not None else {}),

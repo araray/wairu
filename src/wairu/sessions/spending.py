@@ -223,6 +223,23 @@ class BudgetLedger:
             )
 
 
+    def require_settled(self, budget, owner, attempt, model, usage):
+        """Verify a saved reply against its scoped, within-quote ledger receipt."""
+        if any(type(count) is not int or count < 0 for count in usage.values()):
+            raise ValueError("Invalid saved provider usage")
+        with self.journal.transaction() as db:
+            self._budget(db, budget)
+            row = db.execute(
+                "SELECT state, receipt FROM spend_attempts WHERE budget=? AND attempt=? AND owner=?",
+                (budget, attempt, owner),
+            ).fetchone()
+            if (
+                not row or row["state"] != "settled"
+                or json.loads(row["receipt"] or "null") != {"model": model, "usage": usage}
+            ):
+                raise ValueError("The saved provider reply has no matching within-budget settlement")
+
+
 class BudgetGuard:
     def __init__(self, ledger, budget, owner, output_limit, *, attempt_limit=None):
         self.ledger = ledger
@@ -254,3 +271,9 @@ class BudgetGuard:
 
     async def finish(self, attempt, *, usage, model):
         await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model)
+
+    async def require_settled(self, *, attempt, model, prompt_tokens, completion_tokens):
+        await asyncio.to_thread(
+            self.ledger.require_settled, self.budget, self.owner, attempt, model,
+            {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+        )

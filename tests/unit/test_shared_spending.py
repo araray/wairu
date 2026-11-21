@@ -85,9 +85,16 @@ def test_receipt_idempotence_scope_and_overrun(tmp_path):
     s.finish(b, "seat", "2", None, None)
     assert s.status(b)["held"] == 35
     counts = {"prompt_tokens": 2, "completion_tokens": 1}
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "seat", "2", "example", counts)
     for _ in range(2):
         s.finish(b, "seat", "2", counts, "example")
     assert s.status(b)["available"] == 93
+    s.require_settled(b, "seat", "2", "example", counts)
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "other-seat", "2", "example", counts)
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "seat", "2", "example", {**counts, "prompt_tokens": 1})
     with pytest.raises(ValueError, match="Conflicting"):
         s.finish(b, "seat", "2", {**counts, "prompt_tokens": 1}, "example")
     with pytest.raises(ValueError, match="Unknown budget"):
@@ -95,6 +102,8 @@ def test_receipt_idempotence_scope_and_overrun(tmp_path):
     s.reserve(b, "seat", "3", Quote(), dispatch=True)
     s.finish(b, "seat", "3", {**counts, "completion_tokens": 6}, "example")
     assert s.status(b, attempts=True)["attempts"][-1]["state"] == "overrun"
+    with pytest.raises(ValueError, match="matching within-budget settlement"):
+        s.require_settled(b, "seat", "3", "example", {**counts, "completion_tokens": 6})
     assert s.status(b)["available"] == 0
     with pytest.raises(ValueError, match="insufficient"):
         s.reserve(b, "seat", "4", Quote(), dispatch=True)
