@@ -863,6 +863,34 @@ class LocalSwarm:
         finally:
             self._running = False
 
+    async def reconcile_recorded_parent(self, effect, *, generation=None):
+        """Seal settled or owner-stopped members without opening a worker generation."""
+        receipt = SwarmReceipts(self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, effect["batch"])
+        try:
+            with receipt.claim():
+                admitted, sealed = await asyncio.to_thread(
+                    recorded_swarm_result, self.journal, receipt.workspace, receipt.parent, effect,
+                )
+                if not admitted or sealed is not None:
+                    return sealed
+                roster = await asyncio.to_thread(
+                    read_swarm, self.journal, receipt.workspace, receipt.id, reconcile_stops=True,
+                )
+                if generation is not None and roster["generation"] != generation:
+                    return None
+                result = self._parent_report(roster, {"description": roster["description"], "batch_id": receipt.id,
+                                                     "generation": roster["generation"]})
+                if result is None:
+                    return None
+                if budget := roster.get("budget_id"):
+                    ledger = BudgetLedger(self.journal, receipt.workspace)
+                    result["budget"] = await asyncio.to_thread(ledger.status, budget)
+                receipt.tail, receipt.generation = roster["through_seq"], roster["generation"]
+                await receipt.seal_recovered_parent(effect, result)
+                return result
+        except CoordinatorBusy:
+            return None
+
     async def resume(
         self,
         batch: str,
@@ -1447,7 +1475,10 @@ class LocalSwarm:
                 if receipt.generation == 1:
                     parent_result = result
                 else:
-                    parent_result = await self._recovered_parent_result(receipt, result)
+                    roster = await asyncio.to_thread(
+                        read_swarm, self.journal, receipt.workspace, receipt.id, reconcile_stops=True,
+                    )
+                    parent_result = self._parent_report(roster, result)
             return result
         except TimeoutError:
             state = "timed_out"
@@ -1471,14 +1502,24 @@ class LocalSwarm:
                 self._active_peers = False
                 self._active_batch = None
 
-    async def _recovered_parent_result(self, receipt, result):
-        roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
-        if any(member["state"] not in {"completed", "failed", "cancelled"}
+    @staticmethod
+    def _parent_report(roster, result):
+        if any(member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
                or (member.get("result") or {}).get("recovery_state") for member in roster["members"]):
             return None
         fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation")
         members = []
         for member in roster["members"]:
-            data = member.get("result") or {"ok": False, "cancelled": True, "summary": "Cancelled before dispatch."}
+            data = member.get("result")
+            if member["state"] == "stop_unconfirmed":
+                data = {
+                    "ok": False, "state": "stop_unconfirmed",
+                    "summary": "Stopped by operator. The outcome of the earlier worker attempt is unconfirmed.",
+                }
+            elif data is None:
+                data = {"ok": False, "cancelled": True, "summary": "Cancelled before dispatch."}
             members.append({**data, **{key: member[key] for key in fields if key in member}})
-        return {**result, "members": members, "count": len(members), "ok": all(member["ok"] for member in members)}
+        parent = {**result, "members": members, "count": len(members), "ok": all(member["ok"] for member in members)}
+        for key in ("remaining_members", "unresolved_attempts"):
+            parent.pop(key, None)
+        return parent

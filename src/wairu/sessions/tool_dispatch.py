@@ -2545,6 +2545,11 @@ class ToolDispatcher:
                 raise UnsettledTurn("outcome_unknown", "Could not verify the recorded swarm batch") from exc
 
         admitted, sealed = await observe()
+        if admitted and sealed is None and (retry is None or (not retry.get("members") and not retry.get("restart"))):
+            try:
+                sealed = await source.reconcile_recorded_parent(effect, generation=(retry or {}).get("generation"))
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise UnsettledTurn("outcome_unknown", "Could not settle the recorded swarm roster") from exc
         if admitted and sealed is None and retry is not None:
             outcome = await source.resume(batch, **retry)
             admitted, sealed = await observe()

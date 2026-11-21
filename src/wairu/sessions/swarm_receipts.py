@@ -172,6 +172,18 @@ class SwarmReceipts(JournalWriter):
                 {"ordinal": ordinal, "result": result.to_dict()},
             )
 
+    async def seal_recovered_parent(self, effect, result) -> None:
+        # A previous coordinator can have closed the generation without a parent result.
+        await super().record(
+            f"{self.generation}:parent-seal", "batch.closed",
+            {
+                "generation": self.generation,
+                "state": "completed" if result["ok"] else "partial",
+                "coding_result": result,
+            },
+            before_insert=partial(require_parent_effect, receipt=self, effect=effect),
+        )
+
 
 def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
     if "worker_checkpoint" not in body:
@@ -242,7 +254,9 @@ def _pool_attempts(journal, budget, batch, members, routes):
         }
 
 
-def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str, Any]:
+def read_swarm(
+    journal: SessionJournal, workspace: str, batch: str, *, reconcile_stops: bool = False,
+) -> dict[str, Any]:
     """Project persisted evidence. A started member can still have an unknown outcome."""
     events = list(journal.replay(workspace, "swarm", batch))
     if not events or events[0]["kind"] != "batch.opened":
@@ -353,7 +367,7 @@ def read_swarm(journal: SessionJournal, workspace: str, batch: str) -> dict[str,
             if when is not None:
                 member["stop_requested_at"] = when
                 if member["state"] in {"queued", "started"}:
-                    if member.get("generation", 1) == generation and state == "open":
+                    if not reconcile_stops and member.get("generation", 1) == generation and state == "open":
                         member["state"] = "stop_requested"
                     elif member["state"] == "started":
                         member["state"] = "stop_unconfirmed"
