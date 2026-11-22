@@ -20,8 +20,13 @@ from avui.widgets import (
     AgentGraphNode,
     AgentTaskActionService,
     AgentTaskState,
+    Dialog,
     Label,
     Stack,
+    TextBuffer,
+    TextBufferConfig,
+    TextView,
+    TextWrap,
 )
 
 from wairu.host.client import HostConnectionError
@@ -29,6 +34,7 @@ from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_addresses import worker_message_args
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, format_batch_wakes
 from wairu.tui.swarm_connection import SwarmConnection
 
 _STATES = {
@@ -45,6 +51,7 @@ _COMMAND_IDS = {
     "swarm.steer.member": "message_id",
     "swarm.wake": "message_id",
 }
+_WAKE_HISTORY = "swarm.wake.history"
 
 
 class SwarmInspector(AgentTaskActionService):
@@ -59,9 +66,22 @@ class SwarmInspector(AgentTaskActionService):
         self.pending: dict[str, asyncio.Task] = {}
         self.last_roster: dict | None = None
         self.read_error = self.connection is not None
+        self.wake_history_enabled = False
         self._unconfirmed: dict[str, str] = {}
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
         self.status = Label("")
+        self.wake_dialog = Dialog(WidgetConfig("wake-history"))
+        self.wake_dialog.set_auto_open(False)
+        self.wake_dialog.set_dismiss_policy("dismiss")
+        self.wake_dialog.set_close_callback(self._close_wake_page)
+        self.wake_view = TextView(
+            WidgetConfig("wake-receipts", focusable=True),
+            TextBuffer(TextBufferConfig(max_lines=256, max_line_bytes=4096)),
+        )
+        self.wake_view.set_wrap(TextWrap.CHAR)
+        self.wake_view.set_selectable(True)
+        self.wake_dialog.set_body_widget(self.wake_view)
+        self.wake_page_actions: dict[int, int | None] = {}
         supports_actions = "agent_task_action_service" in inspect.signature(Application).parameters
         self.app = Application(
             id="wairu-swarm",
@@ -70,13 +90,13 @@ class SwarmInspector(AgentTaskActionService):
             **({"agent_task_action_service": self} if supports_actions else {}),
         )
         help_text = (
-            "↑↓ Select · Enter Details · c Stop selected member · r Retry · Ctrl+Q Close"
+            "↑↓ Select · Enter Details · c Stop selected member · r Retry · l Wakes · Ctrl+Q"
             if supports_actions
             else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
         )
-        self.root = Stack(self.graph, self.status, Label(help_text))
+        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog)
         self.composer = None
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1)])
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0)])
         self.app.set_root(self.root)
 
     def _show_composer(self):
@@ -92,7 +112,9 @@ class SwarmInspector(AgentTaskActionService):
             hint += " · /revoke-peers GENERATION"
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(1), Length.cells(3)])
+        self.root.set_tracks([
+            Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0), Length.cells(1), Length.cells(3),
+        ])
 
     def _reject(self, done, message):
         self.status.set_text(message)
@@ -218,7 +240,10 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            raise HostConnectionError("Shared host disconnected · action outcome unconfirmed") from exc
+            message = "Shared host disconnected" if method == _WAKE_HISTORY else (
+                "Shared host disconnected · action outcome unconfirmed"
+            )
+            raise HostConnectionError(message) from exc
         if key:
             self._unconfirmed.pop(key, None)
         return receipt
@@ -261,7 +286,11 @@ class SwarmInspector(AgentTaskActionService):
         return False
 
     def can_open_log(self, node, context):
-        return False
+        return (
+            node.task_id == self.batch and self.graph.selected_node == node
+            and len(self.graph.selected_task_ids) <= 1 and self._permits(_WAKE_HISTORY)
+            and _WAKE_HISTORY not in self.pending and not self.wake_dialog.is_open
+        )
 
     def retry(self, node, context):
         if not self.can_retry(node, context):
@@ -299,7 +328,51 @@ class SwarmInspector(AgentTaskActionService):
         return CommandResult.failed("No member approval")
 
     def open_log(self, node, context):
-        return CommandResult.failed("No separate log")
+        if not self.can_open_log(node, context):
+            return CommandResult.failed("Select the batch to inspect its wake history")
+        self.graph.focus_graph()
+        self._request_wake_page(None)
+        return CommandResult.pending()
+
+    def _request_wake_page(self, before):
+        self.pending[_WAKE_HISTORY] = asyncio.create_task(self._open_wake_page(before))
+
+    async def _open_wake_page(self, before):
+        try:
+            params = {"batch_id": self.batch, **({"before": before} if before is not None else {})}
+            history = await self._action(_WAKE_HISTORY, params)
+            cursor = history.get("next_before")
+            entries = history.get("entries")
+            if (
+                history.get("schema") != WAKE_HISTORY_SCHEMA or history.get("batch_id") != self.batch
+                or not isinstance(entries, list) or len(entries) > PAGE_SIZE
+                or (cursor is not None and (type(cursor) is not int or cursor < 1
+                                           or (before is not None and cursor >= before)))
+            ):
+                raise ValueError("The host returned a different wake history page")
+            content = format_batch_wakes(history)
+            actions = [{"label": "Back", "role": "default"}]
+            self.wake_page_actions = {}
+            if cursor is not None:
+                self.wake_page_actions[len(actions)] = cursor
+                actions.append({"label": "Older"})
+            if before is not None:
+                self.wake_page_actions[len(actions)] = None
+                actions.append({"label": "Latest"})
+            self.wake_dialog.set_title("Wake history")
+            self.wake_dialog.set_body(content[:256])
+            self.wake_view.set_text(content)
+            self.wake_view.scroll_to_line(0)
+            self.wake_dialog.set_actions(actions)
+            self.wake_dialog.open()
+        except (TypeError, KeyError, OSError, ValueError, sqlite3.Error) as exc:
+            self.status.set_text(f"Cannot inspect wake history · {exc}")
+        finally:
+            self.pending.pop(_WAKE_HISTORY, None)
+
+    def _close_wake_page(self, result):
+        if result.reason == "action" and result.action_index in self.wake_page_actions:
+            self._request_wake_page(self.wake_page_actions[result.action_index])
 
     def _put(self, node: AgentGraphNode) -> None:
         model = self.graph.model
@@ -325,13 +398,16 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        if previous == view:
+        wake_history_enabled = self._permits(_WAKE_HISTORY)
+        if previous == view and wake_history_enabled == self.wake_history_enabled:
             return
+        self.wake_history_enabled = wake_history_enabled
         current = set()
         for item in view["nodes"]:
             current.add(item["id"])
             self._put(AgentGraphNode(
                 item["id"], item["label"], delegated_by=item["parent"],
+                log_link="wake history" if item["id"] == self.batch and wake_history_enabled else "",
                 state=_STATES.get(item["state"], AgentTaskState.FAILED), detail=item["detail"],
             ))
         if previous is None:

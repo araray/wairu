@@ -879,6 +879,25 @@ the grant. The attached AVUI graph shows usage and accepts
 with the `/swarm` prefix. Revocation blocks pending inputs. Once a wake has
 been admitted, its receipt follows the normal stop and recovery controls.
 
+### Inspect wake history from any related batch
+
+```sh
+wairu swarm wake-history "$batch" --tree
+wairu swarm attach "$batch" --socket "$socket"
+```
+
+The history shows wakes from the selected batch's senders, wakes addressed to
+its parked workers and wakes that activated the batch. An admitted wake names
+its destination and exact inbox receipt. Delivery and latest attempt have
+separate states, so a confirmed earlier generation stays visible when a later
+attempt has an unknown outcome.
+
+From the AVUI graph, select the batch and press `l`. Choose **Older** to
+continue through the same batch's history and **Latest** to refresh from the
+top. The CLI's JSON `next_before` is the exclusive cursor for `--before`.
+The read-only shared host supports the same history and keeps instructions
+and reply text in the original workspace.
+
 ### Share observations between batches
 
 Create a peer group for the same workspace and parent session as both batches.
@@ -3530,6 +3549,9 @@ the address when queuing a wake. The original owner accepts the wake with
 `/swarm activate REQUEST_ID` or an enabled `--accept-wakes` coordinator.
 `swarm.steer.status` takes the worker and message IDs.
 `swarm.wake.status` takes the worker and returned request IDs.
+`swarm.wake.history` takes `batch_id` and an optional exclusive `before`
+sequence. The response has up to 12 related receipts and a `next_before`
+cursor when more exist.
 
 ### Tool approval policy
 

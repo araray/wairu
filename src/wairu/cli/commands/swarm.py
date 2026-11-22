@@ -26,6 +26,7 @@ from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
 from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
+from wairu.sessions.swarm_wake_history import MAX_SEQUENCE, format_batch_wakes, read_batch_wakes
 
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
 
@@ -273,6 +274,25 @@ def wake_status(request: str, parent: str = typer.Option(...)) -> None:
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt, ensure_ascii=False))
+
+
+@app.command("wake-history")
+def wake_history(
+    batch_id: str,
+    before: int | None = typer.Option(None, min=1, max=MAX_SEQUENCE, help="Exclusive cursor from next_before."),
+    tree: bool = typer.Option(False, "--tree", help="Display wake and delivery receipts as text."),
+) -> None:
+    """Follow wakes sent from, addressed to or activated in this batch."""
+    try:
+        report = read_batch_wakes(default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex, before=before)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if tree:
+        typer.echo(format_batch_wakes(report))
+        if cursor := report["next_before"]:
+            typer.echo(f"Older requests · --before {cursor}")
+    else:
+        typer.echo(json.dumps(report, ensure_ascii=False))
 
 
 @app.command("revoke-peers")

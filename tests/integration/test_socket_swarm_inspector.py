@@ -1,6 +1,7 @@
 """A real AVUI terminal follows a swarm across shared-host restarts."""
 
 import asyncio
+import json
 import os
 import socket
 import sys
@@ -77,4 +78,60 @@ async def test_socket_attachment_keeps_selection_and_draft_across_generation_cha
     receipt = read_message(journal, str(workspace), "owner", batch.id, message["message_id"])
     assert receipt["text"] == "Keep the exact draft" and receipt["generation"] == 2
     assert set(member_stops(journal, str(workspace), batch.id)) == {(2, 2)}
+    assert not (observer / ".local/share/wairu/journal").exists()
+
+
+async def test_socket_swarm_opens_wake_pages_on_a_read_only_host(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_swarm_peer_wakes import authorize, branches, native
+    from wairu.host.client import attach_host
+    from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
+    from wairu.sessions.swarm_wake import request_wake
+    from wairu.sessions.swarm_wake_history import PAGE_SIZE
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    scope, _, group, source, parked = await branches(tmp_path, journal=journal, workspace=str(workspace))
+    target = f"{parked.id}/1"
+    owner = request_wake(*scope, target, target, 1, "original", "instruction kept in journal")
+    for ordinal in range(PAGE_SIZE - 1):
+        request_wake(*scope, target, target, 1, f"follow-up-{ordinal}", "more private instruction")
+    grant = authorize(scope, group, source, 1, target)
+    peer = native(source, group, 1, target, text="private peer instruction")
+    revoke_peer_wake(*scope, group, grant["id"])
+
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only"):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "swarm", "attach", parked.id, "--socket", str(endpoint)]
+            await asyncio.to_thread(
+                run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [
+                    (b"roster verified", b"l"),
+                    (f"Wake #{peer['sequence']}".encode(), b"\t\r"),
+                    (b"Latest]", b"\x1b"),
+                    (b"Stop selected member", b"\x11"),
+                ],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+            async with attach_host(endpoint, workspace=str(workspace)) as client:
+                assert "swarm.wake.history" in client.hello["capabilities"] and "swarm.wake" not in client.hello["capabilities"]
+                page = await client.call("swarm.wake.history", batch_id=parked.id)
+                assert page["entries"][0]["state"] == "blocked" and page["entries"][0]["id"] == peer["id"]
+                assert "private peer instruction" not in str(page)
+                older = await client.call("swarm.wake.history", batch_id=parked.id, before=page["next_before"])
+                assert [row["id"] for row in older["entries"]] == [owner["id"]]
+                cli = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c", "from wairu.cli.main import main; main()",
+                    "swarm", "wake-history", parked.id, "--before", str(page["next_before"]),
+                    cwd=workspace, env={**os.environ, "HOME": str(home)},
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(cli.communicate(), timeout=10)
+                assert cli.returncode == 0, stderr.decode(errors="replace")
+                assert json.loads(stdout) == older
     assert not (observer / ".local/share/wairu/journal").exists()

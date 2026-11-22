@@ -24,6 +24,7 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
+from wairu.sessions.swarm_wake_history import read_batch_wakes
 
 pinned_routes = _pinned_routes
 
@@ -446,6 +447,14 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
                 {"generation": 1, "state": "unconfirmed"},
                 {"generation": 3 if guarded and not reserved else 2, "state": "delivered"},
             ]
+        page = read_batch_wakes(journal, workspace, result["batch_id"])
+        [sent] = page["entries"]
+        assert sent["state"] == "admitted" and sent["direction"] == ["sender"]
+        assert sent["sender"] == saved["sender"] and sent["grant_id"] == saved["grant_id"]
+        assert sent["destination"] == destination and sent["message_sequence"] == saved["message_sequence"]
+        assert sent["delivery"]["latest"] == saved["attempts"][-1]
+        assert sent["delivery"]["confirmed_generation"] == saved["attempts"][-1]["generation"]
+        assert OBSERVATION not in json.dumps(page)
         [outgoing] = read_swarm(journal, workspace, result["batch_id"])["members"][0]["sent_messages"]
         woken = read_swarm(journal, workspace, destination)["members"][0]
         if pooled:

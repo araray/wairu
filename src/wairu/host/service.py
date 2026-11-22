@@ -50,6 +50,7 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
+from wairu.sessions.swarm_wake_history import read_batch_wakes
 from wairu.sessions.turn_cancellation import cancel_status, cancel_target, queue_cancel
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
@@ -62,7 +63,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
-         "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
+         "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.wake.history",
+         "swarm.view", "swarm.view.page")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
@@ -492,6 +494,11 @@ class HostService:
                 if receipt["worker_id"] != worker:
                     raise HostError("not_found", "Unknown wake for this worker")
                 return receipt
+            case "swarm.wake.history":
+                require_fields(params, ("batch_id",), ("before",))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                before = _number(params["before"], "before", 1) if "before" in params else None
+                return read_batch_wakes(self.journal, self.workspace, batch, before=before)
         raise HostError("unknown_method", "The negotiated host does not provide that method")
 
     def _scope(self, category, stream):

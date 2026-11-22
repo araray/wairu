@@ -10,7 +10,12 @@ import pytest
 from tests.unit.test_swarm_addresses import continuation
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, read_peer_group, revoke_peer_group
+from wairu.sessions.swarm_peer_groups import (
+    create_peer_group,
+    link_peer_workers,
+    read_peer_group,
+    revoke_peer_group,
+)
 from wairu.sessions.swarm_peer_wakes import (
     discover_parked_peers,
     grant_peer_wake,
@@ -19,6 +24,7 @@ from wairu.sessions.swarm_peer_wakes import (
 )
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
+from wairu.sessions.swarm_wake_history import PAGE_SIZE, read_batch_wakes
 from wairu.subagents import SubagentResult
 
 
@@ -129,6 +135,48 @@ async def test_native_wakes_share_one_atomic_owner_activation(tmp_path):
     with pytest.raises(sqlite3.IntegrityError, match="native peer recovery"):
         await destination.record("resume", "batch.resumed", resume)
     await destination.record("resume", "batch.resumed", {**resume, "wake_protocol": 1})
+
+    # The model can have confirmed the original delivery before a later generation becomes uncertain.
+    with scope[0].transaction(write=True) as db:
+        for generation, delivered in ((1, True), (2, False)):
+            db.execute("INSERT INTO swarm_deliveries VALUES (?,?,?,?)",
+                       (messages[0]["sequence"], generation, "{}", delivered))
+    for batch, direction, expected in (
+        (source, "sender", [extra, right, left]),
+        (parked, "parked", [extra, right, owner, left]),
+        (destination, "activated", [extra, right, owner, left]),
+    ):
+        rows = read_batch_wakes(scope[0], scope[1], batch.id)["entries"]
+        assert [row["id"] for row in rows] == [row["id"] for row in expected]
+        assert all(row["direction"] == [direction] and row["destination"] == destination.id for row in rows)
+        assert rows[0]["delivery"] == {"state": "queued"}
+        assert rows[-1]["state"] == "admitted" and rows[-1]["grant_id"] == left_grant["id"]
+        assert rows[-1]["delivery"] == {
+            "state": "delivered", "confirmed_generation": 1,
+            "latest": {"generation": 2, "state": "unconfirmed"},
+        }
+
+
+async def test_wake_pages_exclude_new_writes_and_foreign_batches(tmp_path):
+    journal, workspace, parent = SessionJournal(tmp_path), "project", "owner"
+    _, _, _, source, parked = await branches(tmp_path, journal=journal, workspace=workspace)
+    target = f"{parked.id}/1"
+    requests = [
+        request_wake(journal, workspace, parent, target, target, 1, f"repeat-{i}", "private follow-up request")
+        for i in range(PAGE_SIZE + 2)
+    ]
+    first = read_batch_wakes(journal, workspace, parked.id)
+    request_wake(journal, workspace, parent, target, target, 1, "new", "private new request")
+    second = read_batch_wakes(journal, workspace, parked.id, before=first["next_before"])
+    rows = first["entries"] + second["entries"]
+    assert [row["id"] for row in rows] == [row["id"] for row in reversed(requests)]
+    assert second["next_before"] is None and all(row["state"] == "queued" for row in rows)
+    assert "private follow-up" not in str(rows)
+    assert read_batch_wakes(journal, workspace, source.id)["entries"] == []
+    with pytest.raises(ValueError, match="Unknown swarm"):
+        read_batch_wakes(journal, "other-workspace", parked.id)
+    with pytest.raises(ValueError, match="cursor"):
+        read_batch_wakes(journal, workspace, parked.id, before=True)
 
 
 async def test_revoked_and_moved_senders_cannot_contribute_even_to_an_owner_wake(tmp_path):
