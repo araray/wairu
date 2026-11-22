@@ -25,6 +25,7 @@ from wairu.host.client import attach_host
 from wairu.host.protocol import HostError
 
 _SYSTEM_ROWS = {
+    "turn.cancelled": "Turn cancelled. Recorded effects remain available.",
     "archive.requested": "Turn archive requested.",
     "turn.archived": "Turn archived.",
     "recovery.blocked": "Turn recovery blocked.",
@@ -48,6 +49,9 @@ class TurnObserver:
         self.ready_position = 0
         self.unconfirmed_prompt = None
         self.submission = None
+        self.cancel_target = None
+        self.cancellation = None
+        self.unconfirmed_cancel = None
         self.live_key = None
         self.live_text = ""
         self.live_offset = 0
@@ -108,13 +112,15 @@ class TurnObserver:
 
     def _record(self, row):
         kind, position = row["kind"], row.get("position", row["seq"])
+        if kind == "recovery.blocked" and row.get("state") == "turn_cancelled":
+            kind = "turn.cancelled"
         turn_id = row.get("turn_id", self.turn_id)
         if (
             self.live_key and self.live_key[0] == turn_id
-            and kind in ("turn.closed", "archive.requested", "turn.archived", "recovery.blocked")
+            and kind in ("turn.closed", "turn.cancelled", "archive.requested", "turn.archived", "recovery.blocked")
         ):
             self._show_live()
-        if kind in ("turn.closed", "archive.requested", "turn.archived"):
+        if kind in ("turn.closed", "turn.cancelled", "archive.requested", "turn.archived"):
             self.pending = {key: request for key, request in self.pending.items()
                             if request.get("turn_id", self.turn_id) != turn_id}
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
@@ -157,10 +163,13 @@ class TurnObserver:
                     if method not in client.hello["capabilities"]:
                         self.status.set_text("Shared host does not offer the requested transcript")
                         return
-                    if self.conversation and "turn.submit" in client.hello["capabilities"]:
-                        self.help.set_text("Enter sends · /review · /allow · /deny · Ctrl+Q")
-                    else:
-                        self.help.set_text(self.approval_hint)
+                    methods = client.hello["capabilities"]
+                    hint = "Enter sends · /review · /allow · /deny · Ctrl+Q" if (
+                        self.conversation and "turn.submit" in methods
+                    ) else self.approval_hint
+                    if "turn.cancel" in methods:
+                        hint = hint.replace("Ctrl+Q", "/cancel · Ctrl+Q")
+                    self.help.set_text(hint)
                     while True:
                         async for page in self._pages(client):
                             for row in page["records"]:
@@ -176,7 +185,13 @@ class TurnObserver:
                             if changed and not self.action:
                                 scope = f"turn {state}" if state else "watching conversation"
                                 self.status.set_text(f"Shared host connected · {scope}")
-                            if "session.live" in client.hello["capabilities"] and state in (None, "open"):
+                            if "turn.cancel" in methods and state in (None, "open"):
+                                self.cancel_target = await client.cancellation_target(
+                                    self.turn_id, conversation=self.conversation,
+                                )
+                            else:
+                                self.cancel_target = None
+                            if "session.live" in methods and state in (None, "open"):
                                 self._show_live(await client.read_live_response(
                                     self.turn_id, conversation=self.conversation,
                                 ))
@@ -186,11 +201,21 @@ class TurnObserver:
                                 current = await client.turn_submission(self.turn_id, self.submission["command_id"])
                                 if current != self.submission:
                                     self._show_submission(current)
+                            if (
+                                "turn.cancel.status" in methods and self.cancellation and not self.action
+                                and self.cancellation["state"] in ("queued", "stopped")
+                            ):
+                                current = await client.turn_cancellation(
+                                    self.cancellation["turn_id"], self.cancellation["command_id"],
+                                )
+                                if current != self.cancellation:
+                                    self._show_cancellation(current)
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
                         await asyncio.sleep(0.5)
             except (OSError, HostError) as exc:
                 self.client = None
+                self.cancel_target = None
                 self.help.set_text(self.approval_hint)
                 self._show_live(disconnected=True)
                 self.status.set_text(f"Shared host unavailable · {exc}")
@@ -212,6 +237,8 @@ class TurnObserver:
             command, *rest = words
             if command == "/quit" and not rest:
                 self.app.stop(reason="operator quit")
+            elif command == "/cancel" and not rest:
+                await self._cancel_turn()
             elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
                 text = draft.split(maxsplit=1)[1] if command == "/send" else draft
                 await self._send_prompt(text)
@@ -244,8 +271,42 @@ class TurnObserver:
                 raise ValueError("Shared host is read-only")
             if method == "turn.submit":
                 raise ValueError("Prompt submission unavailable on this host")
+            if method == "turn.cancel":
+                raise ValueError("Cancellation unavailable on this host")
             raise ValueError("Review unavailable")
         return self.client
+
+    def _show_cancellation(self, receipt):
+        self.cancellation = receipt
+        self.status.set_text({
+            "queued": "Cancellation queued",
+            "stopped": "Turn stopped · archive pending",
+            "archived": "Turn cancelled and archived",
+            "superseded": "Turn settled or archived before cancellation",
+        }[receipt["state"]])
+
+    async def _cancel_turn(self):
+        client = self._connected("turn.cancel")
+        if self.unconfirmed_cancel is not None:
+            turn, command, at = self.unconfirmed_cancel
+        else:
+            target = self.cancel_target
+            if target and target["state"] == "queued":
+                raise ValueError("Cancellation is already queued for this turn")
+            if not target or target["state"] != "ready":
+                raise ValueError("No recorded turn to cancel")
+            turn, at = target["turn_id"], target["at"]
+            command = uuid4().hex
+        try:
+            receipt = await client.cancel_turn(turn, command, at=at)
+        except OSError as exc:
+            self.unconfirmed_cancel = (turn, command, at)
+            raise ValueError("Cancellation reply unavailable. Retry /cancel after reconnecting") from exc
+        except HostError:
+            self.unconfirmed_cancel = None
+            raise
+        self.unconfirmed_cancel = None
+        self._show_cancellation(receipt)
 
     def _show_submission(self, receipt):
         self.submission = receipt

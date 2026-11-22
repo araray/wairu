@@ -3032,6 +3032,16 @@ original receipt and reserved turn ID. A prompt that was queued before the
 owner exited is still available when the same session reopens. Once the owner
 admits the prompt, use its recorded turn ID for normal recovery.
 
+On a writable host, `/cancel` in either attached view requests a stop for the
+last inspected recorded turn and sequence. If the turn changes before the host
+receives the request, inspect the updated conversation and try again. If the
+reply is lost, repeat `/cancel` after reconnecting to check the original
+receipt. The owner stops the running work and archives the turn using the
+verified earlier conversation. Completed edits stay in the worktree. Any
+unconfirmed request or effect stays visible in `wairu turn show TURN_ID`.
+If the owner exits before the archive finishes, use
+`wairu run --resume-turn TURN_ID` to complete cancellation recovery.
+
 On Linux, either scope also shows a **Live response** panel when the owner
 uses a supported recorded streaming profile. For native tool rounds, enable
 `[wairu.protocol] stream_tools = true` on a supported direct route and use the
@@ -3064,6 +3074,10 @@ returns the durable submission receipt. Save the UUID, exact text and cursor
 before sending. Repeat those arguments after a lost response, or use
 `HostClient.turn_submission(anchor_turn_id, command_id)` to check current
 disposition. The status method also works on a read-only host.
+For cancellation, use `HostClient.cancellation_target(turn_id)` or pass
+`conversation=True` for the active turn under an anchor. Send its `turn_id`
+and `at` with a new UUID to `HostClient.cancel_turn(turn_id, command_id, at=at)`.
+Read the disposition with `HostClient.turn_cancellation(turn_id, command_id)`.
 
 For an interrupted recorded review, call `swarm.tree` from any batch to find
 the original root. Call `swarm.retry` with the root `batch_id`, optional

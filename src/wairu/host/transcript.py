@@ -16,7 +16,7 @@ _PREVIEW_LIMIT = 8 * 1024
 _PAGE_BUDGET = MAX_FRAME - 4096
 
 _TURN_STATES = {
-    "turn.cancelled": "cancelled", "archive.requested": "archiving", "turn.archived": "archived",
+    "turn.cancelled": "archiving", "archive.requested": "archiving", "turn.archived": "archived",
     "turn.closed": "closed",
 }
 _TEXT_COLUMN = """
@@ -68,6 +68,10 @@ def _record(row):
     elif kind == "recovery.blocked":
         if isinstance(row["blocked"], str):
             record["state"] = row["blocked"][:128]
+    elif kind == "turn.cancelled":
+        # Wire v1 clients already understand a recovery block and the
+        # archiving state. The native event remains visible in header replay.
+        record.update(kind="recovery.blocked", state="turn_cancelled")
     elif kind not in _TURN_STATES:
         return None
     if row["step"] is not None:

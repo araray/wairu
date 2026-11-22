@@ -88,6 +88,10 @@ class WairuAvui:
     def attached_prompt(self, text: str) -> None:
         self._append(TranscriptRole.USER, text)
 
+    def recorded_turn_cancelled(self) -> None:
+        self._settle_stream(TranscriptStatus.CANCELLED)
+        self.status.set_text("Turn cancelled")
+
     def system(self, markup: str) -> None:
         self._append(TranscriptRole.SYSTEM, Text.from_markup(markup).plain)
 

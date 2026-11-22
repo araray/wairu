@@ -129,6 +129,16 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return tool_stream()
 
     provider.chat_completion.side_effect = reply
+    if crash == "cancel-stamped":
+        original_add = CodingReceipts.add
+
+        async def cut_after_stop(self, kind, key, **body):
+            await original_add(self, kind, key, **body)
+            if kind == "turn.cancelled":
+                reached.set()
+                await asyncio.Event().wait()
+
+        CodingReceipts.add = cut_after_stop
     if crash in {"attached-before", "attached-admitted"}:
         from avui import Application
 
@@ -977,6 +987,168 @@ def test_avui_owner_finishes_its_local_draft_before_accepting_a_fresh_attached_p
             assert turn.closed["response"] == "Fresh attached prompt completed."
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, FRESH_ATTACHED]
     assert len(journal.streams(str(workspace), "coding")) == 3
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(workspace):
+    pytest.importorskip("avui")
+    import fcntl
+
+    from tests.unit.test_avui_app import run_terminal_case
+
+    _seed_conversation(workspace)
+    (workspace / "verify.py").write_text(
+        "import fcntl, time\n"
+        "from pathlib import Path\n"
+        "assert Path('answer.py').read_text() == 'value = 2\\n'\n"
+        "with Path('verifier.lock').open('w') as lock:\n"
+        "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "    Path('verifier.ready').touch()\n"
+        "    time.sleep(60)\n"
+        "    Path('verifier.finished').touch()\n"
+    )
+    profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
+    owner, stopped, output = _start(workspace, profile, crash="cancel-stamped", initial=True)
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    try:
+        turn = _eventually(owner, output, lambda: _pending(workspace))
+        [approval] = turn.status()["pending_approvals"]
+        with TemporaryDirectory(prefix="wairu-stop-") as directory:
+            endpoint = Path(directory) / "host.sock"
+            with local_host(workspace, workspace, endpoint) as listener:
+                async def position():
+                    async with ready_socket(listener, endpoint, workspace) as client:
+                        [record] = [
+                            row async for page in client.conversation_pages(turn.id) for row in page["records"]
+                            if row["kind"] == "approval.requested"
+                        ]
+                        assert record["seq"] == approval["sequence"]
+                        return record["position"]
+
+                approval_position = asyncio.run(position())
+
+                def stop_verifier():
+                    with (workspace / "verifier.lock").open("rb") as lock:
+                        with pytest.raises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    time.sleep(0.55)
+                    return b"/cancel\r"
+
+                def replace_after_stop():
+                    _eventually(owner, output, stopped.is_set)
+                    owner.kill()
+                    owner.join(5)
+                    assert owner.exitcode < 0
+                    interrupted = _turn(workspace)
+                    assert interrupted.cancelled and not interrupted.archive_request and not interrupted.closed
+                    with (workspace / "verifier.lock").open("rb") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assert not (workspace / "verifier.finished").exists()
+                    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+                    async def receipt():
+                        async with ready_socket(listener, endpoint, workspace) as client:
+                            return await client.turn_cancellation(turn.id, interrupted.cancelled["command_id"])
+
+                    assert asyncio.run(receipt())["state"] == "stopped"
+                    response = _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
+                    assert "Turn cancelled and archived" in response
+                    saved = _turn(workspace)
+                    assert saved.archived["unconfirmed"]["effects"][0]["call_id"] == "run_command"
+                    assert saved.archived["unconfirmed"]["model_step"] is None
+                    assert asyncio.run(receipt())["state"] == "archived"
+                    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+                    return b""
+
+                def send_next_prompt():
+                    result = _complete(workspace, profile, initial=NEXT_PROMPT)
+                    assert "Verified conversation continued." in result
+                    return b""
+
+                command = [
+                    sys.executable, "-c", "from wairu.cli.main import main; main()",
+                    "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
+                ]
+                run_terminal_case(
+                    command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                    [
+                        (b"patch_file requires approval", b"/review\r"),
+                        (b"+value = 2", f"/allow {approval_position}\r".encode()),
+                        (workspace / "verifier.ready", stop_verifier),
+                        (b"Recorded effects remain available", replace_after_stop),
+                        (b"cancelled and archived", send_next_prompt),
+                        (b"Verified conversation continued.", b"\x11"),
+                    ],
+                    cwd=workspace, dimensions=(24, 80), line_input=False,
+                )
+    finally:
+        _stop(owner, output)
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert not (workspace / "verifier.finished").exists()
+    assert not (observer / ".local/share/wairu/journal").exists()
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3 + ["after archive"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_cancel_reuses_receipt_after_lost_reply_during_live_model(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    profile = _text_only_profile(workspace)
+    (workspace / "companion-live").touch()
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    owner, flowing, output = _start(workspace, profile, initial=NEXT_PROMPT)
+    try:
+        _eventually(owner, output, flowing.is_set)
+        turn = _turn(workspace)
+        with TemporaryDirectory(prefix="wairu-stop-") as directory, ExitStack() as stack:
+            endpoint = Path(directory) / "host.sock"
+            cut = _DROP_SUBMISSION_REPLY.replace('"turn.submit"', '"turn.cancel"')
+            listener = stack.enter_context(local_host(
+                workspace, workspace, endpoint, command=(sys.executable, "-c", cut, "host"),
+            ))
+            successor = None
+
+            def replace_listener():
+                nonlocal successor
+                assert listener.wait(timeout=5) == 97
+                successor = stack.enter_context(local_host(workspace, workspace, endpoint))
+                return b""
+
+            command = [
+                sys.executable, "-c", "from wairu.cli.main import main; main()",
+                "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
+            ]
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [
+                    (b"Response in progress.", b"/cancel\r"),
+                    (b"unavailable", replace_listener),
+                    (b"watching conversation", b"\r"),
+                    (b"cancelled and archived", b"\x11"),
+                ],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+            stopped = _turn(workspace)
+            assert stopped.cancelled and stopped.archived
+            assert stopped.closed is None and stopped.archived["unconfirmed"]["model_step"] == 0
+
+            async def receipt():
+                async with ready_socket(successor, endpoint, workspace) as client:
+                    return await client.turn_cancellation(turn.id, stopped.cancelled["command_id"])
+
+            assert (awaited := asyncio.run(receipt()))["state"] == "archived"
+            assert awaited["stop_seq"] == stopped.cancelled["sequence"]
+        code, text, error = output.get(timeout=10)
+        assert code == 0 and "Turn cancelled and archived" in text, (text, error)
+    finally:
+        _stop(owner, output)
+    assert not (observer / ".local/share/wairu/journal").exists()
+    assert not (workspace / "handlers").exists()
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
 
 
 @pytest.mark.parametrize("finish", ["settle", "kill"])

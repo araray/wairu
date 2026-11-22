@@ -176,7 +176,7 @@ class HostClient:
                 or not after <= cursor <= tail or (cursor == after and cursor < tail)
                 or (through is not None and tail != through)
                 or page.get("has_more") is not (cursor < tail)
-                or (not conversation and state not in ("open", "cancelled", "archiving", "archived", "closed"))
+                or (not conversation and state not in ("open", "archiving", "archived", "closed"))
                 or not isinstance(records, list)
             ):
                 raise HostConnectionError("Invalid transcript page")

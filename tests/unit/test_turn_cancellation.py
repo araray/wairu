@@ -71,10 +71,16 @@ async def test_cancel_fences_approvals_and_drains_the_exact_worker(tmp_path):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def unexpected_dispatch():
+        pytest.fail("A replacement owner must check the queued cancellation before dispatch")
+
+    assert await run_cancellable(turn, unexpected_dispatch) == ({"command_id": target["command_id"], "at": turn.tail}, "")
     await turn.add("turn.cancelled", "", command_id=target["command_id"], at=request["at"])
     assert host.call("turn.cancel", request) == {**queued, "state": "stopped", "stop_seq": turn.tail}
     assert host.call("session.load", selected)["pending_approvals"] == []
-    assert host.call("session.transcript", selected)["turn_state"] == "cancelled"
+    page = host.call("session.transcript", selected)
+    assert page["turn_state"] == "archiving"
+    assert (page["records"][-1]["kind"], page["records"][-1]["state"]) == ("recovery.blocked", "turn_cancelled")
     with pytest.raises(UnsettledTurn, match="Complete cancellation"):
         turn.check_pending()
     await turn.add("archive.requested", "", reviewed_at=turn.tail)
