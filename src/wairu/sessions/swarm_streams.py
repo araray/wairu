@@ -84,6 +84,10 @@ class RecordedWorker:
     def owner(self, generation: int) -> str:
         return f"swarm/{self.batch}/generation/{generation}/member/{self.member}"
 
+    def stop_requested(self) -> bool:
+        with self.journal.transaction() as db:
+            return _stopped(db, self.batch, self.member, self.generation)
+
     def require_current(self, db) -> None:
         admission = _scope(db, self.workspace, self.parent, self.batch, require_steering=False)
         if (

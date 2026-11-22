@@ -2491,6 +2491,11 @@ class ToolDispatcher:
                 payload = await source.run_recorded(receipts, step, call)
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
+            except asyncio.CancelledError as exc:
+                # A nested task group can lose the outer task's cancellation marker.
+                if exc.args != (MEMBER_STOP,) and await asyncio.to_thread(receipts.worker.stop_requested):
+                    raise asyncio.CancelledError(MEMBER_STOP) from None
+                raise
             except UnsettledTurn:
                 raise
             except (OSError, ValueError, sqlite3.Error) as exc:
