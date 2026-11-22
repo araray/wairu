@@ -340,7 +340,7 @@ class Workflows:
             body={"plan": plan, **({"schedule": schedule} if schedule else {})},
         )
 
-    def show(self, run_id: str) -> dict:
+    def _events(self, run_id: str) -> list[dict]:
         if not re.fullmatch(r"[0-9a-f]{32}", run_id):
             raise ValueError("Expected a workflow run ID")
         try:
@@ -349,7 +349,25 @@ class Workflows:
             raise ValueError("Unknown workflow in this workspace") from exc
         if not events or events[0]["kind"] != "workflow.opened":
             raise ValueError("Unknown workflow protocol")
-        return {"id": run_id, **_project(events)}
+        return events
+
+    def show(self, run_id: str) -> dict:
+        return {"id": run_id, **_project(self._events(run_id))}
+
+    def artifact_receipts(self, run_id: str):
+        """Project only successfully published snapshots in committed order."""
+        events = self._events(run_id)
+        run = _project(events)
+        rows = []
+        for event in events:
+            body = event["body"]
+            if (
+                event["kind"] == "step.finished" and body.get("state") == "succeeded"
+                and (artifact := body.get("artifact")) and run["steps"][body["step"]]["state"] == "succeeded"
+                and run["steps"][body["step"]].get("artifact") == artifact
+            ):
+                rows.append((event["seq"], {"step": body["step"], **artifact}))
+        return run["through_seq"], rows
 
     def list(self, limit: int) -> list[dict]:
         try:

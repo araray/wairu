@@ -439,6 +439,11 @@ read the original bytes using the listed artifact ID.
 wairu turn output TURN_ID ARTIFACT_ID --offset 0 --limit 4096
 ```
 
+Use `wairu turn artifacts TURN_ID` to list settled captures with their
+availability. Add `--socket SOCKET` to either command to read from a
+companion host in the original workspace. Add `--tui` to the catalog command
+to open it in AVUI.
+
 The JSON page contains a half-open byte range and its `base64` data. Wairu
 verifies the stored stream against the settled receipt on each read. The
 capture caps are 64 MiB per stream and 128 MiB per turn. The receipt reports
@@ -2616,6 +2621,21 @@ toward the existing workspace output quota, and can be reclaimed by
 `wairu turn clean-output`. Use a regular source file up to 16 MiB on a
 filesystem that supports no-follow opens.
 
+From a second terminal in the same workspace, open the settled artifact
+catalog on a companion host. These commands also work with a read-only
+listener.
+
+```sh
+wairu workflow artifacts "$run" --socket "$socket" --tui
+wairu workflow output "$run" "$artifact" --socket "$socket" --offset 0 --limit 4096
+```
+
+Use Enter to open an entry or load the next byte range. AVUI displays text or
+hex and shows the retained digest. Esc closes the browser. For a JSON catalog,
+omit `--tui`. When it returns a `next_after` value, pass it as `--after` and
+reuse the original `through_seq` as `--through`. Entries stay in publication
+order for that prefix. Availability is checked each time a page opens.
+
 #### Attach a second terminal
 
 ```sh
@@ -3374,6 +3394,10 @@ review and refuses decisions. If the decision reply is lost, repeat the same
 command after reconnecting to check its receipt. The original coordinator
 executes approved work. If it exits, resume it from the original environment
 with `wairu run --resume-turn TURN_ID`. Press Ctrl+Q to close the observer.
+
+Enter `/artifacts` in the attached terminal to browse settled shell output
+for the anchor turn, or `/artifacts TURN_ID` to inspect a different recorded
+turn in the host's workspace. Esc returns to the transcript.
 
 To keep watching later recorded turns in the same conversation, add
 `--conversation`. Use any of that conversation's recorded interactive turn

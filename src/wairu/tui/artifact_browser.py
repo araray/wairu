@@ -1,0 +1,168 @@
+"""Browse bounded catalog and byte ranges from settled artifacts."""
+
+import asyncio
+import codecs
+import unicodedata
+
+from avui import Application
+from avui.layout import Length
+from avui.widget import WidgetConfig
+from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
+
+from wairu.tui.trace_browser import TraceEntryList
+
+
+def _visible(text):
+    return "".join(
+        c if c in "\n\t" or unicodedata.category(c)[0] != "C" else repr(c)[1:-1] for c in text
+    )
+
+
+def _label(record):
+    return _visible(record.get("label") or f"Step {record.get('step', '?')} · {record.get('stream', 'output')}")
+
+
+def _content(record, data, start, end):
+    media_type = record.get("media_type", "text/plain")
+    if media_type.startswith("text/") or media_type == "application/json":
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = decoder.decode(data, final=end == record["retained_bytes"])
+        end -= len(decoder.getstate()[0])
+        return _visible(text), end
+    lines = [f"{start + i:08x}  {data[i:i + 16].hex(' ')}" for i in range(0, len(data), 16)]
+    return "\n".join(lines), end
+
+
+class ArtifactBrowser(Stack):
+    def __init__(self, access, first, close):
+        self.access = access
+        self.close = close
+        self.catalog = first
+        self.catalog_starts = [first["after"]]
+        self.selected = None
+        self.offsets = []
+        self.next_offset = None
+        self.lookup = None
+        self.router = self.key_handler = None
+        self.title = Label("Retained artifacts")
+        self.selection = TraceEntryList(self.activate)
+        self.status = Label("↑↓ Select · Enter Open · Esc Close")
+        self.detail = TextView(
+            WidgetConfig("artifact-content", focusable=True, tab_index=2),
+            TextBuffer(TextBufferConfig(max_lines=8192, max_line_bytes=16 * 1024)),
+        )
+        self.detail.set_selectable(True)
+        self.detail.set_wrap(TextWrap.CHAR)
+        super().__init__(self.title, self.selection, self.status, self.detail, id="artifact-browser")
+        self._catalog_view()
+
+    def on_mount(self):
+        super().on_mount()
+        self.router = self.tree.router
+        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+
+    def on_unmount(self):
+        if self.lookup is not None:
+            self.lookup.cancel()
+        if self.key_handler is not None:
+            self.router.remove_handler(self.key_handler)
+        super().on_unmount()
+
+    def _key(self, context):
+        payload = context.event.payload
+        if isinstance(payload, dict) and payload.get("key") == "Esc":
+            self.close()
+            context.mark_handled()
+
+    def _rows(self, rows):
+        rows.append({"id": "close", "label": "Close artifacts"})
+        self.selection.model.replace_all(rows)
+        self.selection.move_cursor_edge(False)
+        self.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
+
+    def _text(self, text):
+        self.detail.set_text(text)
+        self.detail.scroll_to_line(0)
+
+    def _catalog_view(self):
+        self.selected = None
+        self.title.set_text(f"Retained artifacts · journal #{self.catalog['through_seq']}")
+        self.status.set_text("↑↓ Select · Enter Open · Esc Close")
+        rows = [
+            {"id": item["artifact_id"], "label": f"{_label(item)} · {item['state']} · {item['retained_bytes']} bytes"}
+            for item in self.catalog["artifacts"]
+        ]
+        if len(self.catalog_starts) > 1:
+            rows.append({"id": "earlier", "label": "Previous artifacts"})
+        if self.catalog["next_after"] is not None:
+            rows.append({"id": "later", "label": "Next artifacts"})
+        self._rows(rows)
+        self._text("Select an artifact to verify its retained bytes." if self.catalog["artifacts"] else
+                   "This journal prefix contains no settled artifacts.")
+
+    def activate(self, key):
+        if key == "close":
+            self.close()
+        elif self.lookup is None:
+            if key == "catalog":
+                self._catalog_view()
+            elif key == "earlier":
+                self.lookup = asyncio.create_task(self._load_catalog(self.catalog_starts[:-1]))
+            elif key == "later":
+                self.lookup = asyncio.create_task(
+                    self._load_catalog([*self.catalog_starts, self.catalog["next_after"]]),
+                )
+            elif key in ("previous-page", "next-page"):
+                offsets = self.offsets[:-1] if key == "previous-page" else [*self.offsets, self.next_offset]
+                self.lookup = asyncio.create_task(self._load_bytes(self.selected, offsets))
+            else:
+                record = next(item for item in self.catalog["artifacts"] if item["artifact_id"] == key)
+                self.lookup = asyncio.create_task(self._load_bytes(record, [0]))
+
+    async def _load_catalog(self, starts):
+        try:
+            self.catalog = await self.access.catalog(after=starts[-1], through=self.catalog["through_seq"])
+            self.catalog_starts = starts
+            self._catalog_view()
+        except (OSError, ValueError) as exc:
+            self._text(str(exc))
+        finally:
+            self.lookup = None
+
+    async def _load_bytes(self, record, offsets):
+        try:
+            self.status.set_text("Verifying retained bytes…")
+            page, data = await self.access.open(record["artifact_id"], offset=offsets[-1], expected=record["sha256"])
+            metadata = page["artifact"]
+            text, display_end = _content(metadata, data, page["start"], page["end"])
+        except (OSError, ValueError) as exc:
+            self._text(str(exc))
+        else:
+            self.selected, self.offsets = record, offsets
+            self.next_offset = None if display_end == metadata["retained_bytes"] else display_end
+            rows = []
+            if self.next_offset is not None:
+                rows.append({"id": "next-page", "label": "Next bytes"})
+            if len(offsets) > 1:
+                rows.append({"id": "previous-page", "label": "Previous bytes"})
+            rows.append({"id": "catalog", "label": "Return to artifact list"})
+            self._rows(rows)
+            self.title.set_text(f"{_label(metadata)} · verified bytes [{page['start']}, {display_end})")
+            provenance = (
+                f"\nSource {_visible(metadata['source'])}" if "source" in metadata
+                else f"\n{metadata['observed_bytes']} bytes observed" if metadata.get("gap") else ""
+            )
+            self._text(
+                f"Artifact {metadata['artifact_id']} · {metadata['retained_bytes']} retained bytes{provenance}\n"
+                f"SHA-256 {metadata['sha256']}\n\n{text or '(empty artifact)'}"
+            )
+        finally:
+            self.status.set_text("↑↓ Select · Enter Open · Tab Scroll text · Esc Close")
+            self.lookup = None
+
+
+async def browse_artifacts(access, *, after=0, through=None):
+    first = await access.catalog(after=after, through=through)
+    app = Application(id="wairu-artifacts", title="Wairu artifacts")
+    app.set_root(ArtifactBrowser(access, first, lambda: app.stop(reason="artifact preview closed")))
+    await app.run_until_stopped()

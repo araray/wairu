@@ -7,10 +7,12 @@ import multiprocessing
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 from base64 import b64decode
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock
 
 import pytest
@@ -752,6 +754,42 @@ def test_model_reads_only_settled_shell_output_with_current_turn_authority(works
     report = turn.results[turn.call_key(2, "run_command")]["result"]
     assert "truncated" not in report["result"]["stdout"]
     assert report["output_artifacts"]["stdout"]["retained_bytes"] == 12022
+    if case == "full" and hasattr(socket, "SO_PEERCRED"):
+        asyncio.run(check_companion_shell_output(workspace, turn.id, report["output_artifacts"]["stdout"]))
+
+
+async def check_companion_shell_output(workspace, turn_id, artifact):
+    from tests.integration.test_companion_socket import local_host, ready_socket
+    from tests.unit.test_avui_app import run_terminal_case
+
+    viewer = workspace / "viewer"
+    viewer.mkdir()
+    env = {**os.environ, "HOME": str(viewer), "TERM": "xterm-256color"}
+    cli = [sys.executable, "-c", "from wairu.cli.main import main; main()"]
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, workspace, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace) as host:
+                assert await host.background_question_page(turn_id) == {
+                    "questions": [], "foreground": None, "through": 0, "next_after": None,
+                }
+                index = await host.artifacts("turn", turn_id)
+                (row,) = index["artifacts"]
+                assert row["state"] == "available" and row["stream"] == "stdout"
+                assert row["artifact_id"] == artifact["artifact_id"]
+                assert {"head", "tail", "command", "base64"}.isdisjoint(row)
+                saved, data = await host.open_artifact(
+                    "turn", turn_id, row["artifact_id"], limit=16_384, expected=row["sha256"],
+                )
+                assert saved["next_offset"] is None
+                assert data == b"file checked\n" + b"x " * 3000 + b"\xffMID" + b"x " * 3000 + b"tail\n"
+                await asyncio.to_thread(
+                    run_terminal_case, [*cli, "turn", "attach", turn_id, "--socket", str(endpoint)], env,
+                    [(b"Shared host connected", b"/artifacts\r"), (b"stdout", b"\r"),
+                     (b"verified bytes", b"\x1b"), (b"Shared host connected", b"\x11")],
+                    cwd=workspace, dimensions=(24, 80), line_input=False,
+                )
+    assert not (viewer / ".local/share/wairu/journal").exists()
 
 
 @pytest.mark.parametrize("cut", [None, "attempt.not_sent", "feedback.compacted", "reject"])

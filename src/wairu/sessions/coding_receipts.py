@@ -1368,12 +1368,18 @@ class CodingReceipts(JournalWriter):
         return self.step_scoped and self.opened.get("output_reader") == OUTPUT_READER_VERSION
 
     def output_records(self) -> Iterator[dict[str, Any]]:
-        for event in self.results.values():
+        for _, record in self.output_receipts():
+            yield record
+
+    def output_receipts(self):
+        for key, event in self.results.items():
             result = event["result"]
             if not event["executed"] or result["tool_name"] != "run_command" or not result["success"]:
                 continue
             for name, record in result.get("output_artifacts", {}).items():
-                yield {**record, "stream": name, "step": event.get("step"), "call_id": result["call_id"]}
+                yield self.result_sequences[key], {
+                    **record, "stream": name, "step": event.get("step"), "call_id": result["call_id"],
+                }
 
     def read_output(self, artifact_id: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
         for record in self.output_records():

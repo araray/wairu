@@ -12,6 +12,14 @@ from typing import Annotated
 import typer
 from grimoire.exceptions import GrimoireError
 
+from wairu.cli.commands.artifact_options import (
+    ArtifactAfter,
+    ArtifactSocket,
+    ArtifactThrough,
+    ArtifactTui,
+    show_artifact_catalog,
+    socket_artifact_output,
+)
 from wairu.cli.commands.schedule_options import (
     At,
     Cron,
@@ -318,9 +326,15 @@ def attach(
 
 
 @app.command("artifacts")
-def list_artifacts(workflow: str) -> None:
+def list_artifacts(
+    workflow: str, socket_path: ArtifactSocket = None, tui: ArtifactTui = False,
+    after: ArtifactAfter = None, through: ArtifactThrough = None,
+) -> None:
     """List settled deliverables and check their retained bytes."""
-    _operate(_store().artifacts, workflow)
+    if socket_path is None and not tui and after is None and through is None:
+        _operate(_store().artifacts, workflow)
+    else:
+        show_artifact_catalog("workflow", workflow, socket_path, tui, after, through)
 
 
 @app.command("output")
@@ -331,10 +345,13 @@ def artifact_output(
     limit: Annotated[
         int, typer.Option(min=1, max=RANGE_LIMIT, help="Maximum bytes in this page.")
     ] = 4096,
+    socket_path: ArtifactSocket = None,
 ) -> None:
     """Open a verified byte range from a workflow deliverable in this workspace."""
 
     def read():
+        if socket_path is not None:
+            return socket_artifact_output("workflow", workflow, artifact, socket_path, offset, limit)
         record, payload = _store().read_artifact(workflow, artifact, offset, limit)
         return {
             **record,

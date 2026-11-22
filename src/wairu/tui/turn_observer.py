@@ -83,6 +83,7 @@ class TurnObserver:
         self.live_text = ""
         self.live_offset = 0
         self.live_visible = False
+        self.artifact_browser = None
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
         self.composer = AgentComposer(
@@ -103,9 +104,10 @@ class TurnObserver:
             self.transcript, self.live_heading, self.live_body, self.question_view, self.status, self.help, self.composer,
         )
         self._layout_live(False)
+        self.surface = Stack(self.root)
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
-        self.app.set_root(self.root)
+        self.app.set_root(self.surface)
 
     def _layout_live(self, visible):
         self.root.set_tracks([
@@ -208,6 +210,8 @@ class TurnObserver:
                         hint = hint.replace("Ctrl+Q", "/steer · Ctrl+Q")
                     if "turn.provider_retry.inspect" in methods:
                         hint = hint.replace("Ctrl+Q", "/recovery · Ctrl+Q")
+                    if "artifact.list" in methods:
+                        hint = hint.replace("Ctrl+Q", "/artifacts · Ctrl+Q")
                     self.help.set_text(hint)
                     while True:
                         async for page in self._pages(client):
@@ -315,6 +319,10 @@ class TurnObserver:
                 await self._select_background_question(rest[0])
             elif command == "/withdraw" and len(rest) == 1:
                 await self._withdraw_question(rest[0])
+            elif command == "/artifacts":
+                if len(rest) > 1:
+                    raise ValueError("Use /artifacts [TURN_ID]")
+                await self._open_artifacts(rest[0] if rest else self.turn_id)
             elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
                 text = draft.split(maxsplit=1)[1] if command == "/send" else draft
                 await self._send_prompt(text)
@@ -360,6 +368,32 @@ class TurnObserver:
                 raise ValueError("This shared host does not accept answers")
             raise ValueError("Review unavailable")
         return self.client
+
+    async def _open_artifacts(self, turn):
+        from wairu.host.artifact_access import ArtifactAccess
+        from wairu.tui.artifact_browser import ArtifactBrowser
+
+        self._connected("artifact.list")
+        access = ArtifactAccess(self.workspace, "turn", turn, socket_path=self.endpoint)
+        catalog = await access.catalog()
+        browser = ArtifactBrowser(access, catalog, self._close_artifacts)
+        tree = self.surface.tree
+        tree.mount(self.surface, browser)
+        self.surface.set_tracks([Length.cells(0), Length.fill()])
+        tree.focus_manager.request_focus(browser.selection, "open-artifacts")
+        self.root.set_visibility(Visibility.HIDDEN)
+        self.artifact_browser = browser
+
+    def _close_artifacts(self):
+        asyncio.get_running_loop().call_soon(self._return_to_turn)
+
+    def _return_to_turn(self):
+        if self.artifact_browser is not None and (tree := self.surface.tree) is not None:
+            self.root.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(self.composer, "close-artifacts")
+            tree.unmount(self.artifact_browser.identifier)
+            self.surface.set_tracks([Length.fill()])
+            self.artifact_browser = None
 
     def _show_cancellation(self, receipt):
         self.cancellation = receipt

@@ -9,6 +9,7 @@ import sqlite3
 from base64 import b64encode
 from uuid import UUID, uuid4
 
+from wairu.host.artifacts import CATALOG_LIMIT, artifact_catalog, artifact_range
 from wairu.host.protocol import MAX_SWARM_VIEW, HostError, require_fields
 from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
 from wairu.host.transcript import read_page as read_transcript_page
@@ -52,12 +53,14 @@ from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.swarm_wake_history import read_batch_wakes
+from wairu.sessions.tool_artifacts import RANGE_LIMIT, artifact_directory
 from wairu.sessions.turn_cancellation import cancel_status, cancel_target, queue_cancel
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
 from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
+         "artifact.list", "artifact.open",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
          "question.pending", "question.read",
@@ -385,8 +388,10 @@ class HostService:
                     db.execute("BEGIN")
                     parent = conversation_parent(db, self.workspace, anchor)
                     if parent is None:
-                        if field == "turn_id" and not paged:
+                        if field == "turn_id":
                             self._scope_in(db, "coding", anchor)
+                            if paged:
+                                return background_offer_page(db, self.workspace, None, anchor, None, **options)
                             return {"questions": [], "has_more": False}
                         raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
                     turn = anchor if field == "turn_id" else None
@@ -511,6 +516,8 @@ class HostService:
                 expected = _digest(params["expected"], "expected")
                 command_id = _stream_id(params["command_id"], "command_id")
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
+            case "artifact.list" | "artifact.open":
+                return self._artifact(method, params)
         raise HostError("unknown_method", "The negotiated host does not provide that method")
 
     def _scope(self, category, stream):
@@ -617,6 +624,36 @@ class HostService:
         receipt = CodingReceipts(self.journal, self.workspace, stream, parent=parent)
         receipt.load()
         return receipt
+
+    def _artifact(self, method, params):
+        listing = method == "artifact.list"
+        if listing:
+            require_fields(params, ("kind", "stream_id"), ("after", "through", "limit"))
+            after = _number(params.get("after", 0), "after", 0)
+            through = _number(params["through"], "through", 1) if "through" in params else None
+            limit = _number(params.get("limit", CATALOG_LIMIT), "limit", 1, CATALOG_LIMIT)
+        else:
+            require_fields(params, ("kind", "stream_id", "artifact_id"), ("offset", "limit", "expected"))
+            artifact = _stream_id(params["artifact_id"], "artifact_id")
+            offset = _number(params.get("offset", 0), "offset", 0)
+            limit = _number(params.get("limit", 4096), "limit", 1, RANGE_LIMIT)
+            expected = _digest(params["expected"], "expected") if "expected" in params else None
+        kind = params["kind"]
+        stream = _stream_id(params["stream_id"], "stream_id")
+        if kind == "turn":
+            turn = self._turn(stream)
+            directory, tail, records = turn.output_directory, turn.tail, list(turn.output_receipts())
+        elif kind == "workflow":
+            from wairu.sessions.workflows import Workflows
+
+            self._scope("workflow", stream)
+            tail, records = Workflows(self.journal, self.workspace).artifact_receipts(stream)
+            directory = artifact_directory(self.journal.path, stream)
+        else:
+            raise HostError("invalid_params", "Choose a workflow or recorded turn artifact")
+        if listing:
+            return artifact_catalog(kind, stream, directory, tail, records, after=after, through=through, limit=limit)
+        return artifact_range(kind, stream, directory, records, artifact, offset=offset, limit=limit, expected=expected)
 
     def _load(self, turn_id):
         turn = self._turn(turn_id)

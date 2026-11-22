@@ -3,19 +3,84 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
 from base64 import b64decode
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from wairu.host.artifacts import CATALOG_LIMIT, CATALOG_SCHEMA, RANGE_SCHEMA
 from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_SWARM_VIEW, MINOR, HostError
+
+_HANDLE = re.compile(r"[0-9a-f]{32}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class HostConnectionError(ConnectionError):
     """The connection lost framing, timed out, or stopped responding."""
+
+
+def _artifact_record(record):
+    return (
+        isinstance(record, dict) and isinstance(record.get("artifact_id"), str)
+        and _HANDLE.fullmatch(record["artifact_id"]) is not None
+        and isinstance(record.get("sha256"), str) and _SHA256.fullmatch(record["sha256"]) is not None
+        and type(record.get("retained_bytes")) is int and record["retained_bytes"] >= 0
+        and type(record.get("sequence")) is int and record["sequence"] >= 1
+        and all(isinstance(record[key], str) for key in ("label", "media_type", "source") if key in record)
+    )
+
+
+def validate_artifact_catalog(reply, kind, stream, after, through, limit):
+    tail, rows, next_after = reply.get("through_seq"), reply.get("artifacts"), reply.get("next_after")
+    if (
+        (reply.get("schema"), reply.get("kind"), reply.get("stream_id")) != (CATALOG_SCHEMA, kind, stream)
+        or type(reply.get("after")) is not int or reply["after"] != after
+        or type(tail) is not int or tail < 1 or (through is not None and tail != through)
+        or not isinstance(rows, list) or len(rows) > limit
+        or (next_after is not None and (type(next_after) is not int or len(rows) != limit or next_after != after + len(rows)))
+        or not all(_artifact_record(row) and row["sequence"] <= tail
+                   and row.get("state") in ("available", "missing", "expired", "invalid") for row in rows)
+    ):
+        raise HostConnectionError("Invalid retained artifact catalog page")
+    if len({row["artifact_id"] for row in rows}) != len(rows) or any(
+        prev["sequence"] > next_row["sequence"] for prev, next_row in pairwise(rows)
+    ):
+        raise HostConnectionError("Artifact receipts are out of order or repeated")
+    return reply
+
+
+def decode_artifact_range(reply, kind, stream, artifact_id, offset, limit, expected):
+    record = reply.get("artifact")
+    try:
+        if (
+            (reply.get("schema"), reply.get("kind"), reply.get("stream_id")) != (RANGE_SCHEMA, kind, stream)
+            or not _artifact_record(record) or record["artifact_id"] != artifact_id
+            or (expected is not None and record["sha256"] != expected)
+            or type(reply.get("start")) is not int or reply["start"] != offset
+            or type(reply.get("end")) is not int
+        ):
+            raise ValueError
+        size, end, next_offset = record["retained_bytes"], reply["end"], reply["next_offset"]
+        data = b64decode(reply["base64"], validate=True)
+        if (
+            not (0 <= offset < size or offset == size == 0)
+            or end != min(size, offset + limit)
+            or end - offset != len(data)
+            or (next_offset is not None and type(next_offset) is not int)
+            or next_offset != (end if end < size else None)
+            or hashlib.sha256(data).hexdigest() != reply["page_sha256"]
+            or (offset == 0 and end == size and reply["page_sha256"] != record["sha256"])
+        ):
+            raise ValueError
+    except (TypeError, ValueError, KeyError) as exc:
+        raise HostConnectionError("Retained artifact range or digest differs from the request") from exc
+    return reply, data
 
 
 def _submission_reply(reply, command_id, *, at=None):
@@ -131,6 +196,22 @@ class HostClient:
         ):
             raise HostConnectionError("Invalid live response snapshot")
         return reply
+
+    async def artifacts(self, kind, stream_id, *, after=0, through=None, limit=CATALOG_LIMIT):
+        stream = UUID(stream_id).hex
+        params = {"kind": kind, "stream_id": stream, "after": after, "limit": limit}
+        if through is not None:
+            params["through"] = through
+        reply = await self.call("artifact.list", **params)
+        return validate_artifact_catalog(reply, kind, stream, after, through, limit)
+
+    async def open_artifact(self, kind, stream_id, artifact_id, *, offset=0, limit=4096, expected=None):
+        stream, identifier = UUID(stream_id).hex, UUID(artifact_id).hex
+        params = {"kind": kind, "stream_id": stream, "artifact_id": identifier, "offset": offset, "limit": limit}
+        if expected is not None:
+            params["expected"] = expected
+        reply = await self.call("artifact.open", **params)
+        return decode_artifact_range(reply, kind, stream, identifier, offset, limit, expected)
 
     async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:
         """Queue text at a settled conversation cursor using a caller-owned command ID."""

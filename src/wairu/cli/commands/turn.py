@@ -9,6 +9,14 @@ from uuid import UUID
 
 import typer
 
+from wairu.cli.commands.artifact_options import (
+    ArtifactAfter,
+    ArtifactSocket,
+    ArtifactThrough,
+    ArtifactTui,
+    show_artifact_catalog,
+    socket_artifact_output,
+)
 from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT, review_handoff
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import UninitializedJournal, default_journal
@@ -71,15 +79,29 @@ def tool_output(
     artifact_id: str,
     offset: int = typer.Option(0, min=0, help="Zero-based byte offset."),
     limit: int = typer.Option(4096, min=1, max=RANGE_LIMIT, help="Maximum bytes in this page."),
+    socket_path: ArtifactSocket = None,
 ) -> None:
     """Read a verified byte range from a settled tool result in this workspace."""
     try:
+        if socket_path is not None:
+            result = socket_artifact_output("turn", turn_id, artifact_id, socket_path, offset, limit)
+            typer.echo(json.dumps(result, ensure_ascii=False))
+            return
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
         turn.load()
         record, data = turn.read_output(artifact_id, offset, limit)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps({**record, "start": offset, "end": offset + len(data), "base64": b64encode(data).decode()}))
+
+
+@app.command("artifacts")
+def turn_artifacts(
+    turn_id: str, socket_path: ArtifactSocket = None, tui: ArtifactTui = False,
+    after: ArtifactAfter = None, through: ArtifactThrough = None,
+) -> None:
+    """List verified shell artifacts linked to settled calls in this turn."""
+    show_artifact_catalog("turn", turn_id, socket_path, tui, after, through)
 
 
 @app.command("clean-output")
