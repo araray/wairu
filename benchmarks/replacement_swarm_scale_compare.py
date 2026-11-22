@@ -18,8 +18,26 @@ import replacement as fixture
 from replacement_interactive import Peer
 from replacement_swarm import exchange, open_kap
 from replacement_swarm_scale import (
-    CONTINUATION, FINAL, FRESH, MIXED_PROMPT, RETRY_AFTER, ROSTER, SEED, SEED_FINAL,
-    SEED_PROMPT, STOPPED, THROTTLED, WRITERS, expected_finding, file_for, require, run_trial, seed, source,
+    CONTINUATION,
+    FINAL,
+    FRESH,
+    MIXED_PROMPT,
+    RETRY_AFTER,
+    ROSTER,
+    SEED,
+    SEED_FINAL,
+    SEED_PROMPT,
+    STOPPED,
+    THROTTLED,
+    WRITERS,
+    expected_finding,
+    require,
+    run_trial,
+    seed,
+    source,
+    writer_content,
+    writer_path,
+    writer_replacement,
 )
 
 RECOVER = "Finish only the two interrupted assignments. Preserve the completed members and the selected stop."
@@ -50,10 +68,11 @@ def read_values(item, reply):
 
 
 class ReferenceScript:
-    def __init__(self, arm, timeout, worktrees):
+    def __init__(self, arm, timeout, worktrees, lifecycle=None):
         self.arm = arm
         self.timeout = timeout
         self.worktrees = worktrees
+        self.lifecycle = lifecycle
         self.lock = threading.Lock()
         self.requests = []
         self.failures = []
@@ -135,7 +154,8 @@ class ReferenceScript:
                 steps.append("retry-before-restart")
                 return self.wait_response(self.release_host, None)
             self.limited_retry_at = time.monotonic()
-        path = self.worktrees[item] / file_for(item) if item in WRITERS else file_for(item)
+        relative = writer_path(item, self.lifecycle)
+        path = self.worktrees[item] / relative if item in WRITERS else relative
         field = "file_path" if self.arm == "deepseek" else "path"
         read_id, edit_id = f"read-{item}", f"patch-{item}"
         if recovered and item == "right":
@@ -174,9 +194,10 @@ class ReferenceScript:
         if not fixture.native_feedback(messages, edit_id):
             require(edit in tools and "edit" not in steps, f"Missing or repeated edit for {item}")
             steps.append("edit")
-            return edit_id, edit, {field: str(path), "old_string": "actual=7", "new_string": "actual=12"}
+            return edit_id, edit, {field: str(path), "old_string": "actual=7",
+                                   "new_string": writer_replacement(item, self.lifecycle)}
         returned = exchange(messages, edit_id, edit)
-        require(path.read_text() == "expected=12\nactual=12\n", f"Missing native edit for {item}")
+        require(path.read_text() == writer_content(item, self.lifecycle), f"Missing native edit for {item}")
         if item == "right":
             self.right_feedback = returned
             self.right_waiting.set()
@@ -541,25 +562,26 @@ def run_sdk(command, env, root, workspace, script):
         return {"session": session, "stop": receipts[STOPPED], "worker_ids": script.ids}
 
 
-def run_arm(arm, command, build, root, timeout):
+def run_arm(arm, command, build, root, timeout, *, lifecycle=None, graduate=None, grade_reference=None):
     if arm == "wairu":
-        trial = run_trial(command, root, timeout)
+        trial = run_trial(command, root, timeout, lifecycle=lifecycle, graduate=graduate)
         return {"arm": arm, "build": build, "pass": trial["pass"], "total_requests": trial["wire_requests"],
                 "scores": trial["scores"], "verified_steps": ["original-parent", "persisted-429", "queued-stop"],
                 "parent_reused": True, "stop_requests": 0, "edit_feedback": "exact",
                 "retry_seconds_after_429": RETRY_AFTER + trial["route_wait"]["retry_at"] -
                 trial["route_wait"]["blocked_until"],
-                "honored_retry_after": True, "worktree_assignment": "managed", "shared_budget": True}
+                "honored_retry_after": True, "worktree_assignment": "managed", "shared_budget": True,
+                **({"worktree_lifecycle": trial["worktree_lifecycle"]} if graduate else {})}
 
     root.mkdir(mode=0o700)
     workspace = root / "workspace"
-    seed(workspace)
+    seed(workspace, lifecycle)
     before = fixture.snapshot(workspace), fixture.git_state(workspace)
     worktrees = {item: root / item for item in WRITERS}
     for item, checkout in worktrees.items():
         fixture.git(workspace, "worktree", "add", "-q", "-b", f"fixture/{item}", str(checkout), "HEAD")
 
-    script = ReferenceScript(arm, timeout, worktrees)
+    script = ReferenceScript(arm, timeout, worktrees, lifecycle)
     evidence, error = None, None
     with fixture.serve(script) as base:
         env, _ = fixture.configure(arm, root, base)
@@ -582,8 +604,8 @@ def run_arm(arm, command, build, root, timeout):
     elapsed = (script.limited_retry_at - script.rate_limit_at
                if script.limited_retry_at is not None and script.rate_limit_at is not None else None)
     fixed_once = all(script.steps[item].count("edit") == 1 and
-                     (checkout / file_for(item)).read_text() == "expected=12\nactual=12\n" and
-                     fixture.git(checkout, "diff", "--name-only").splitlines() == [file_for(item)]
+                     (checkout / writer_path(item, lifecycle)).read_text() == writer_content(item, lifecycle) and
+                     fixture.git(checkout, "diff", "--name-only").splitlines() == [writer_path(item, lifecycle)]
                      for item, checkout in worktrees.items())
     checked = {
         "settled_parent_and_original_children": evidence is not None and "recovery:reported" in script.parent_steps,
@@ -593,6 +615,7 @@ def run_arm(arm, command, build, root, timeout):
         "workspace_preserved": before == (fixture.snapshot(workspace), fixture.git_state(workspace)),
         "provider_contract": not script.failures,
     }
+    graduation = grade_reference(arm, root, workspace, script, before) if grade_reference and all(checked.values()) else {}
     return {
         "arm": arm, "build": build, "pass": all(checked.values()), "checked": checked,
         "verified_steps": script.parent_steps, "total_requests": len(script.requests),
@@ -603,6 +626,7 @@ def run_arm(arm, command, build, root, timeout):
         "worktree_assignment": "fixture-provisioned", "shared_budget": None,
         "capacity": script.sdk_capacity, "capacity_denials": sorted(script.capacity_denials),
         "pre_restart_retries": script.steps[THROTTLED].count("retry-before-restart"),
+        **({"worktree_lifecycle": graduation} if graduation else {}),
     }
 
 

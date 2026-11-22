@@ -30,6 +30,7 @@ SEED_FINAL = "SCALE_REFERENCE_READY"
 FINAL = "SCALE_SWARM_SETTLED"
 RETRY_AFTER = 36
 THROTTLED_MODEL = "deepseek-chat"
+REVIEW_TARGET = "review-target"
 
 
 def require(condition, diagnostic):
@@ -39,6 +40,18 @@ def require(condition, diagnostic):
 
 def file_for(item):
     return f"checks/{item}.txt"
+
+
+def writer_path(item, lifecycle=None):
+    return file_for("left" if lifecycle == "overlap" and item in WRITERS else item)
+
+
+def writer_replacement(item, lifecycle=None):
+    return f"actual=12\nimplementation={item}" if lifecycle == "overlap" else "actual=12"
+
+
+def writer_content(item, lifecycle=None):
+    return f"expected=12\n{writer_replacement(item, lifecycle)}\n"
 
 
 def source(item):
@@ -55,8 +68,9 @@ def expected_finding(item):
 
 
 class ScaleScript:
-    def __init__(self, timeout):
+    def __init__(self, timeout, lifecycle=None):
         self.timeout = timeout
+        self.lifecycle = lifecycle
         self.lock = threading.Lock()
         self.requests = []
         self.failures = []
@@ -119,7 +133,7 @@ class ScaleScript:
             require("read_file_lines" in tools and ("patch_file" in tools) == writer,
                     "Worker received the wrong scopes for its initial read")
             self.observe(item, "read")
-            reply = read_id, "read_file_lines", {"path": file_for(item)}
+            reply = read_id, "read_file_lines", {"path": writer_path(item, self.lifecycle)}
             if item in CASES[-2:]:
                 self.late_waiters.add(item)
                 return self.hold(self.release_late, reply)
@@ -136,11 +150,13 @@ class ScaleScript:
             require(observed == finding(item, 7, 12) and "patch_file" in tools, "Writer lost its own seeded file")
             self.observe(item, "patch")
             return patch_id, "patch_file", {
-                "path": file_for(item), "old_string": "actual=7", "new_string": "actual=12",
+                "path": writer_path(item, self.lifecycle), "old_string": "actual=7",
+                "new_string": writer_replacement(item, self.lifecycle),
             }
         patched = exchange(messages, patch_id, "patch_file")
         result = json.loads(patched)
-        require(result.get("replaced") == 1 and result["path"] == self.assignments[item]["path"] + "/" + file_for(item),
+        relative = writer_path(item, self.lifecycle)
+        require(result.get("replaced") == 1 and result["path"] == self.assignments[item]["path"] + "/" + relative,
                 "Edit did not land in the worker's assigned worktree")
         if item == "right":
             if self.right_feedback is None:
@@ -155,7 +171,7 @@ class ScaleScript:
 
     def parse_read(self, item, returned):
         page = json.loads(returned)
-        require(page["path"].endswith("/" + file_for(item)), "Read result belongs to the wrong item")
+        require(page["path"].endswith("/" + writer_path(item, self.lifecycle)), "Read result belongs to the wrong item")
         values = dict(line.split("|", 1)[1].split("=", 1) for line in page["lines"])
         return finding(item, int(values["actual"]), int(values["expected"]))
 
@@ -203,31 +219,52 @@ def await_condition(peer, description, callback):
     raise TimeoutError(f"Timed out waiting for {description}")
 
 
-def seed(workspace):
+def seed(workspace, lifecycle=None):
     workspace.mkdir()
     (workspace / "checks").mkdir()
     for item in (*SEED, *FRESH):
         (workspace / file_for(item)).write_text(source(item))
     (workspace / "owner.txt").write_text("committed\n")
+    if lifecycle:
+        (workspace / ".gitignore").write_text("checkout-note.log\n")
     fixture.git(workspace, "init", "-q", "-b", "main")
     fixture.git(workspace, "add", ".")
     fixture.git(workspace, "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
                 "-c", "commit.gpgSign=false", "commit", "-qm", "seed review cases")
+    if lifecycle:
+        fixture.git(workspace, "branch", REVIEW_TARGET)
     (workspace / "owner.txt").write_text("staged owner change\n")
     fixture.git(workspace, "add", "owner.txt")
     (workspace / "notes.txt").write_text("untracked owner change\n")
 
 
-def run_trial(command, root, timeout=95):
+def run_trial(command, root, timeout=95, *, lifecycle=None, graduate=None):
     root.mkdir(parents=True, exist_ok=True)
     workspace = root / "workspace"
-    seed(workspace)
+    seed(workspace, lifecycle)
     before = fixture.snapshot(workspace), fixture.git_state(workspace)
-    script = ScaleScript(timeout)
+    script = ScaleScript(timeout, lifecycle)
     try:
         with fixture.serve(script) as base:
+            env, _ = fixture.configure("wairu", root, base)
             try:
-                report = exercise(command, root, workspace, script, base)
+                report = exercise(command, root, workspace, script, env)
+                require(not script.failures, f"Fixture transport reported {script.failures}")
+                require((fixture.snapshot(workspace), fixture.git_state(workspace)) == before,
+                        "The original workspace or index changed")
+                for item, assignment in script.assignments.items():
+                    checkout = Path(assignment["path"])
+                    relative = writer_path(item, lifecycle)
+                    require(fixture.git(checkout, "diff", "--name-only").splitlines() == [relative],
+                            f"{item} changed a file outside its assignment")
+                    require((checkout / relative).read_text() == writer_content(item, lifecycle),
+                            f"{item} did not fix the seeded calculation")
+                    for sibling in WRITERS:
+                        decoy = file_for(sibling)
+                        if decoy != relative:
+                            require((checkout / decoy).read_text() == source(sibling), "Worktrees were not independent")
+                if graduate:
+                    report["worktree_lifecycle"] = graduate(command, env, root, workspace, script, report, before)
             finally:
                 script.release_late.set()
                 script.release_old.set()
@@ -235,24 +272,12 @@ def run_trial(command, root, timeout=95):
         (root / "requests.json").write_text(json.dumps(script.requests, indent=2))
         (root / "steps.json").write_text(json.dumps(script.steps, indent=2))
         (root / "provider-errors.json").write_text(json.dumps(script.failures, indent=2))
-    require(not script.failures, f"Fixture transport reported {script.failures}")
-    require((fixture.snapshot(workspace), fixture.git_state(workspace)) == before,
-            "The original workspace or index changed")
-    for item, assignment in script.assignments.items():
-        checkout = Path(assignment["path"])
-        changes = fixture.git(checkout, "diff", "--name-only").splitlines()
-        require(changes == [file_for(item)], f"{item} changed a file outside its assignment")
-        require((checkout / file_for(item)).read_text() == "expected=12\nactual=12\n",
-                f"{item} did not fix the seeded calculation")
-        other = next(name for name in WRITERS if name != item)
-        require((checkout / file_for(other)).read_text() == source(other), "Worktrees were not independent")
     report.update({"pass": True, "steps": script.steps, "wire_requests": len(script.requests)})
     (root / "result.json").write_text(json.dumps(report, indent=2))
     return report
 
 
-def exercise(command, root, workspace, script, base):
-    env, _ = fixture.configure("wairu", root, base)
+def exercise(command, root, workspace, script, env):
     timeout = script.timeout
     config = ["--config", str(root / "wairu.toml")]
     store = Path(env["HOME"]) / ".local/share/wairu/journal/sessions.sqlite3"
@@ -268,9 +293,11 @@ def exercise(command, root, workspace, script, base):
             return db.execute(query, parameters).fetchall()
 
     budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "2500")["budget_id"]
+    target = REVIEW_TARGET if script.lifecycle else "main"
     for item in WRITERS:
         script.assignments[item] = cli(
-            "worktree", "create", str(root / item), "--target", "main", "--owns", file_for(item),
+            "worktree", "create", str(root / item), "--target", target, "--owns", writer_path(item, script.lifecycle),
+            *(["--require-verification"] if script.lifecycle else []),
         )
     launch = [*config, "run", "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL,
               "--tui-backend", "avui"]
