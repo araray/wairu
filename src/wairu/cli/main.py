@@ -1330,7 +1330,8 @@ def init(
 
 @app.command("host")
 def host_command(
-    read_only: bool = typer.Option(False, help="Disable approvals and swarm controls."),
+    ctx: typer.Context,
+    read_only: bool = typer.Option(False, help="Disable controls that change the workspace journal."),
     socket_path: Path | None = typer.Option(None, "--socket", help="Serve an owner-private Linux Unix socket."),
 ) -> None:
     """Serve the local workspace companion protocol."""
@@ -1339,9 +1340,13 @@ def host_command(
     from wairu.sessions.journal import default_journal
 
     try:
-        service = HostService(default_journal(), str(Path.cwd().resolve()), read_only=read_only)
+        service = HostService(default_journal(), str(Path.cwd().resolve()), read_only=read_only,
+                              config_path=(ctx.obj or {}).get("config_path"))
         if socket_path is None:
-            serve_stdio(sys.stdin.buffer, sys.stdout.buffer, service)
+            sys.stdout.flush()
+            with os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as protocol:
+                os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+                serve_stdio(sys.stdin.buffer, protocol, service)
         else:
             import asyncio
 

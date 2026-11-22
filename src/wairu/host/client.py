@@ -173,6 +173,15 @@ class HostClient:
         """Authorize one resend at the reviewed cursor without starting a request."""
         return await self.call("turn.provider_retry.authorize", turn_id=turn_id, at=at)
 
+    async def inspect_archive(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any] | None:
+        """Read a bounded archive review at the native turn cursor."""
+        key = "anchor_turn_id" if conversation else "turn_id"
+        return (await self.call("turn.archive.inspect", **{key: turn_id}))["archive"]
+
+    async def archive_turn(self, turn_id: str, *, at: int) -> dict[str, Any]:
+        """Archive the reviewed turn and bind its verified pre-turn history."""
+        return (await self.call("turn.archive", turn_id=turn_id, at=at))["archive"]
+
     async def pending_question(
         self, turn_id: str, *, conversation: bool = False, form: bool = False,
     ) -> dict[str, Any] | None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -19,6 +20,7 @@ from wairu.sessions.background_questions import (
     background_status,
     withdraw_background_question,
 )
+from wairu.sessions.coding_archive import archive_turn, inspect_archive
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     decide_interactive_approval,
@@ -55,13 +57,14 @@ from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
-         "turn.steer.status", "turn.provider_retry.inspect", "interaction.read", "question.pending", "question.read",
+         "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
+         "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
-            "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize",
+            "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
 _VIEW_CHUNK = 128 * 1024
@@ -136,16 +139,17 @@ def _member_batch(value):
 class HostService:
     """Local companion access for the workspace selected by the launcher."""
 
-    def __init__(self, journal: SessionJournal, workspace: str, *, read_only: bool = False):
+    def __init__(self, journal: SessionJournal, workspace: str, *, read_only: bool = False, config_path=None):
         self.journal = journal
         self.workspace = workspace
         self.read_only = read_only
+        self.config_path = config_path
         reads = _READ + (("session.live",) if live_response_supported() else ())
         self.capabilities = reads if read_only else reads + _CONTROL
         self._view: tuple[str, bytes] | None = None
 
     def for_connection(self):
-        return HostService(self.journal, self.workspace, read_only=self.read_only)
+        return HostService(self.journal, self.workspace, read_only=self.read_only, config_path=self.config_path)
 
     def call(self, method: str, params: dict) -> dict:
         if method in _CONTROL and self.read_only:
@@ -306,6 +310,30 @@ class HostService:
                 at = _number(params["at"], "at", 1)
                 turn = self._turn(params["turn_id"])
                 return {"turn_id": turn.id, **turn.authorize_provider_retry(at)}
+            case "turn.archive.inspect":
+                require_fields(params, optional=("turn_id", "anchor_turn_id"))
+                if len(params) != 1:
+                    raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
+                if "turn_id" in params:
+                    turn_id = params["turn_id"]
+                else:
+                    parent = self._parent(_stream_id(params["anchor_turn_id"], "anchor_turn_id"))
+                    with self.journal.transaction() as db:
+                        turn_id = pending_interactive_in(db, self.workspace, parent)
+                    if turn_id is None:
+                        return {"archive": None}
+                return {"archive": inspect_archive(self._turn(turn_id))}
+            case "turn.archive":
+                require_fields(params, ("turn_id", "at"))
+                at = _number(params["at"], "at", 1)
+                turn = self._turn(params["turn_id"])
+                try:
+                    asyncio.run(archive_turn(turn, at, self.config_path))
+                except (CoordinatorBusy, JournalConflict):
+                    raise
+                except ValueError as exc:
+                    raise HostError("rejected", "Use the original Wairu profile and verify its stored pre-turn history before archiving") from exc
+                return {"archive": inspect_archive(turn)}
             case "interaction.read":
                 require_fields(params, ("turn_id", "request_id"))
                 return self._interaction(params["turn_id"], params["request_id"])

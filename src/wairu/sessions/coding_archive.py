@@ -9,6 +9,10 @@ from uuid import uuid4
 from wairu.sessions.coding_receipts import history_receipt
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_history import content_digest
+from wairu.sessions.trace_context import PUBLIC_TOOLS
+from wairu.sessions.turn_cancellation import cancellation_requested_in
+
+_EFFECT_PREVIEW = 12
 
 
 def storage_binding(client):
@@ -84,6 +88,48 @@ def _unconfirmed(turn):
     }
 
 
+def inspect_archive(turn):
+    """Project archive coordinates and a bounded preview of unconfirmed effects."""
+    if not turn.interactive or turn.closed is not None:
+        return None
+    reservation = turn.archive_request
+    unknown = reservation["unconfirmed"] if reservation else _unconfirmed(turn)
+    effects = []
+    for effect in unknown["effects"][:_EFFECT_PREVIEW]:
+        step, call_id = effect["step"], effect["call_id"]
+        name = next((call["name"] for call in turn.steps.get(step, {}).get("calls", ()) if call["id"] == call_id), None)
+        effects.append({"step": step, "sequence": turn.effect_sequences[turn.call_key(step, call_id)],
+                        "tool": name if name in PUBLIC_TOOLS else "other"})
+    return {
+        "turn_id": turn.id, "through_seq": turn.tail,
+        "reviewed_at": reservation["reviewed_at"] if reservation else turn.tail,
+        "state": "archived" if turn.archived else "reserved" if reservation else "review",
+        "message_count": reservation["message_count"] if reservation else turn.opened["history"]["count"],
+        "unconfirmed": {"model_step": unknown["model_step"], "session_hook": unknown["session_hook"],
+                        "effect_count": len(unknown["effects"]), "effects": effects},
+    }
+
+
+def describe_archive(review):
+    count = review["message_count"]
+    if review["state"] == "archived":
+        lines = [f"Turn archived. The next prompt uses {count} verified pre-turn messages. Workspace effects stay in place."]
+    elif review["state"] == "reserved":
+        lines = [f"Archive reserved with {count} verified pre-turn messages. Finish it at the original review cursor."]
+    else:
+        lines = [f"Archive review · {count} recorded pre-turn messages. Workspace effects stay in place."]
+    unknown = review["unconfirmed"]
+    if unknown["model_step"] is not None:
+        lines.append(f"Unconfirmed model step {unknown['model_step'] + 1}.")
+    if unknown["session_hook"]:
+        lines.append("Unconfirmed session hook.")
+    for effect in unknown["effects"]:
+        lines.append(f"Unconfirmed {effect['tool']} · step {effect['step'] + 1} · journal #{effect['sequence']}.")
+    if remaining := unknown["effect_count"] - len(unknown["effects"]):
+        lines.append(f"{remaining} more unconfirmed effects remain in the turn journal.")
+    return "\n".join(lines)
+
+
 async def verify_archive_binding(client, archive, *, before_binding=False):
     """Check a reserved copy before publishing it, or its prefix when attaching later."""
     from llmcore.exceptions import LLMCoreError
@@ -119,9 +165,22 @@ async def _archive(turn, cursor, client):
         raise ValueError("This llmcore build lacks recovery forks with a reserved destination")
     prefix = None
     if turn.archive_request is None:
+        # The producer records the store on supported attempts, even when the
+        # pre-turn history is empty and the prefix alone proves no store identity.
+        expected_store = (turn.initial_input or {}).get("store") or (
+            (turn.provider_attempt or {}).get("completion") or {}
+        ).get("store")
+        if expected_store is not None and store != expected_store:
+            raise ValueError("Archive this turn with its original llmcore session store")
         prefix = await _prefix(client, turn.opened)
+
+        def check_cancellation(db):
+            if not turn.cancelled and cancellation_requested_in(db, turn.workspace, turn.id):
+                raise JournalConflict("A stop is queued. Resume the turn to complete cancellation.")
+
         await turn.add(
             "archive.requested", "",
+            before_insert=check_cancellation,
             turn_id=turn.id, parent_session=turn.parent, reviewed_at=cursor,
             source_session=turn.opened["llmcore_session_id"], destination_session=str(uuid4()),
             message_count=len(prefix), prefix_digest=content_digest(prefix), storage=store,
