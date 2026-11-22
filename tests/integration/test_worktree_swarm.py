@@ -17,6 +17,7 @@ import asyncio
 import os
 import signal
 from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 original = RecordedWorkerTurn.add
@@ -32,6 +33,14 @@ async def add(self, kind, key, **body):
     await original(self, kind, key, **body)
 
 RecordedWorkerTurn.add = add
+
+record = JournalWriter.record
+async def before_memo(self, command, kind, body, **options):
+    if os.getenv("CUT_COUNCIL_MEMO") and kind == "council.closed":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    await record(self, command, kind, body, **options)
+
+JournalWriter.record = before_memo
 main()
 """
 
@@ -77,7 +86,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                 brief = json.loads(users)
                 if (packet := brief.get("review_evidence")):
                     assert packet["schema"] == "wairu.worktree.review.v1"
-                    assert brief["options"] == ["approve", "changes-requested"] and "previous_round" not in brief
+                    assert brief["options"] == ["approve", "changes-requested"]
+                    assert ("previous_round" in brief) == (guarded and len(self.council_packets) >= 2)
                     assert not names and "quoted code" in messages[0]["content"]
                     assert "+worker left.txt" in packet["diff"]
                     assert "worker right.txt" not in users and "owner staged" not in users
@@ -86,6 +96,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                     if guarded:
                         assert packet["verifications"][0]["check"] == "left-only"
                         assert len(packet["verification_round"]) == 32 and len(packet["profile_sha256"]) == 64
+                        assert len(packet["reviewer_profile_sha256"]) == 64
                     self.council_packets.append(packet)
                     choice = "changes-requested" if guarded and body["model"] == "deepseek-chat" else "approve"
                     return json.dumps({
@@ -141,7 +152,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
     with fixture.serve(script) as base_url:
         env, _ = fixture.configure("wairu", tmp_path, base_url)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
-        config = ["--config", str(tmp_path / "wairu.toml")]
+        config_file = tmp_path / "wairu.toml"
+        config = ["--config", str(config_file)]
         launch = [*config, "run", "--engine", "lite", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL]
 
@@ -163,16 +175,29 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         profile.write_text(
             f'version = 1\n[[checks]]\nname = "left-only"\nargv = {json.dumps(verifier)}\ntimeout_seconds = 10\n',
         )
-        created = [
-            cli("worktree", "create", str(path), "--target", "main", "--owns", name,
-                *(["--verifier-profile", str(profile)] if guarded and name == "left.txt" else ["--require-verification"]))
-            for path, name in zip(worktrees, items, strict=True)
-        ]
-        script.assignments = [entry["assignment"] for entry in created]
-        grant = "/swarm on " + " ".join("--worktree " + aid for aid in script.assignments)
         budget = None
         if guarded:
+            pytest.importorskip("grimoire")
             budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+            original_config = config_file.read_text()
+            config_file.write_text(original_config + (
+                '\n[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n'
+                'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n'
+                '[wairu.council.presets.release.roles]\nprimary="wairu/council/roles/verifier"\n'
+                'second="wairu/council/roles/maintainer"\n'
+            ))
+        created = [
+            cli("worktree", "create", str(path), "--target", "main", "--owns", name,
+                *(["--verifier-profile", str(profile), "--reviewer-preset", "release", "--review-budget", budget]
+                  if guarded and name == "left.txt" else ["--require-verification"]))
+            for path, name in zip(worktrees, items, strict=True)
+        ]
+        if guarded:
+            assert created[0]["version"] == 4 and not script.requests
+            config_file.write_text(original_config)
+        script.assignments = [entry["assignment"] for entry in created]
+        grant = "/swarm on " + " ".join("--worktree " + aid for aid in script.assignments)
+        if guarded:
             grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
         with Peer([str(host), *launch, "--record-turns", "--session", "owner"],
                   {**env, "CUT_WRITER_RESULT": "1"}, origin, timeout, tmp_path / "original.log") as peer:
@@ -234,19 +259,40 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                 "worktree", "verify-profile", script.assignments[0], "--base", created[0]["base"], "--head", head,
             )
             [verification] = verification_round["checks"]
-            assert cli("swarm", "status", batch_id)["members"][0]["worktree"]["verification_round"] == verification_round
+            evidence = cli("swarm", "status", batch_id)["members"][0]["worktree"]
+            assert evidence["verification_round"] == verification_round
+            assert evidence["reviewer_profile"] == {"name": "release", "sha256": created[0]["reviewer_profile"]["sha256"]}
         else:
             verification = cli(
                 "worktree", "verify", script.assignments[0], "--base", created[0]["base"], "--head", head, "--", *verifier,
             )
         assert verification["state"] == "passed"
-        council = cli(
-            "council", "run", "--worktree", script.assignments[0], "--base", created[0]["base"], "--head", head,
-            *([] if guarded else ["--verification", str(verification["seq"])]), "--seat", f"primary=deepseek/{fixture.MODEL}",
-            "--seat", "second=deepseek/deepseek-chat",
-            *(["--budget", budget, "--guarded-stream"] if guarded else []),
-        )
-        assert len(script.council_packets) == 2 and script.council_packets[0] == script.council_packets[1]
+        review_run = ("council", "run", "--worktree", script.assignments[0], "--base", created[0]["base"], "--head", head)
+        if guarded:
+            refused(*review_run, "--seat", f"primary=deepseek/{fixture.MODEL}",
+                    reason="The pinned reviewer profile supplies the roster")
+            refused("worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", head,
+                    "--reviewer", "fixture", "--decision", "approve", reason="Approval requires a closed council")
+            count = len(script.requests)
+            preview = cli(*review_run, "--preview-roster")
+            assert preview["roster_preview"]["sha256"] == created[0]["reviewer_profile"]["roster_sha256"]
+            assert len(script.requests) == count
+            code, expired, output, error = fixture.invoke(
+                host, [*config, *review_run], {**env, "CUT_COUNCIL_MEMO": "1"}, origin, timeout,
+            )
+            assert not expired and code == -signal.SIGKILL, (output + error).decode(errors="replace")
+            [saved] = cli("council", "list")
+            assert len(script.requests) == count + 4
+            council = cli(*review_run)
+            assert council["council_id"] == saved["id"]
+            assert cli(*review_run) == council and len(script.requests) == count + 4
+            assert len(council["rounds"]) == 2 and len(council["voter_roles"]) == 2
+            assert council["review_evidence"]["reviewer_profile_sha256"] == created[0]["reviewer_profile"]["sha256"]
+        else:
+            council = cli(*review_run, "--verification", str(verification["seq"]),
+                          "--seat", f"primary=deepseek/{fixture.MODEL}", "--seat", "second=deepseek/deepseek-chat")
+        assert len(script.council_packets) == (4 if guarded else 2)
+        assert all(packet == script.council_packets[0] for packet in script.council_packets)
         assert council["review_evidence"]["head"] == head
         assert council["recommendation"] == (None if guarded else "approve")
         if guarded:
@@ -254,7 +300,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             review_charges = [
                 row for row in after_review["attempts"] if row["owner"].startswith(f"council/{council['council_id']}/")
             ]
-            assert len(after_review["attempts"]) == 8 and len(review_charges) == 2
+            assert len(after_review["attempts"]) == 10 and len(review_charges) == 4
             assert {row["state"] for row in review_charges} == {"settled"} and after_review["held"] == 0
         assert cli("council", "show", council["council_id"]) == council
         assert cli("worktree", "show", script.assignments[0])["reviews"] == []
@@ -289,7 +335,19 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                 peer.terminal(f"Verifier receipts #{verification['seq']}".encode())
             peer.terminal(b"Prepared branch")
             peer.terminal(b"Council advice")
-        if not guarded:
+            if guarded:
+                peer.terminal(b"release")
+        if guarded:
+            newer = cli("worktree", "verify-profile", script.assignments[0], "--base", created[0]["base"],
+                        "--head", head, "--round-id", "a" * 32)
+            assert newer["state"] == "passed"
+            refused(
+                "worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", head,
+                "--reviewer", "fixture", "--decision", "approve", "--council", council["council_id"],
+                "--council-seat", "primary", reason="The council did not complete the pinned reviewer profile",
+            )
+            assert len(script.requests) == count + 4
+        else:
             (worktrees[0] / "left.txt").write_text("candidate after council\n")
             fixture.git(worktrees[0], "add", "left.txt")
             fixture.git(worktrees[0], "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",

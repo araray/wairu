@@ -74,6 +74,7 @@ def _summary(record: dict) -> str:
                 round_label += f" · {check['name']}{receipt}"
             lines.append(round_label)
         review = worktree.get("review")
+        policy = worktree.get("reviewer_profile")
         if review:
             lines.append(f"Review #{review['seq']} · {review['decision']}")
             shown_receipts = (
@@ -86,9 +87,12 @@ def _summary(record: dict) -> str:
                 lines.extend(("Prepared branch", branch))
             if council := review.get("council"):
                 voter = f" · {council['seat']}" if "seat" in council else ""
-                lines.append(f"Council advice {council['id']} · memo #{council['seq']}{voter}")
+                label = f"Council advice · {policy['name']} ·" if policy else "Council advice"
+                lines.append(f"{label} {council['id']} · memo #{council['seq']}{voter}")
         else:
             lines.append("Awaiting worktree review")
+            if policy:
+                lines.append(f"Reviewer profile {policy['name']} · {policy['sha256'][:8]}")
         if verification and len(checks) > 1:
             for check in checks:
                 receipt = f" · #{check['seq']}" if "seq" in check else ""

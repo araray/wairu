@@ -2076,6 +2076,34 @@ including when the council is split. The cited choice must match the
 operator's explicit decision. Preparation keeps the link to the closed
 memo and the serving model identities.
 
+#### Pin a reviewer council to an assignment
+
+Choose a configured council preset and an existing guarded workspace
+budget when you create a worktree with a pinned verifier profile.
+`--reviewer-preset` accepts the same `NAME@SHA256` selector as
+`wairu council run --preset`. Create the assignment from the directory
+that owns the budget. Wairu previews the roster without making a model
+request. The enrollment authorizes sending the verified patch to those
+configured reviewers under that budget.
+
+```sh
+wairu worktree create "$checkout" --target main --owns src \
+  --verifier-profile checks.toml --reviewer-preset release --review-budget "$budget"
+wairu worktree verify-profile "$assignment" --base "$base" --head "$head"
+wairu council run --worktree "$assignment" --base "$base" --head "$head"
+wairu worktree review "$assignment" --base "$base" --head "$head" \
+  --reviewer maintainer --decision approve --council "$council"
+```
+
+The saved preset supplies the seats, roles, rounds and optional facilitator.
+Each new council checks that the configured routes, quotes and instructions
+still match the profile. Repeating the council command reopens the same
+review for that exact patch and verifier round. When an attempt stopped
+with an unknown outcome, use `council show` and the existing
+`council resume --retry-unknown-at` option from the enrolled directory.
+A new verifier round requires its own council. An approving verdict must
+cite the current closed memo.
+
 #### Give a swarm worker a writable worktree
 
 Create a clean managed worktree for each writer and grant its ID in the lite

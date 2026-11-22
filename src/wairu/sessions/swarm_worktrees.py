@@ -17,7 +17,7 @@ from wairu.sessions.worktree_verifiers import (
     round_summary,
     verifier_runs,
 )
-from wairu.sessions.worktrees import WORKTREE_CATEGORIES
+from wairu.sessions.worktrees import REVIEWER_WORKTREE_CATEGORY, WORKTREE_CATEGORIES
 
 ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 WORKTREE_READS = frozenset({"read_file_lines"})
@@ -88,13 +88,13 @@ def worktree_progress(journal, bindings):
                    CASE WHEN e.kind=? THEN json_remove(e.body, '$.stdout', '$.stderr') ELSE e.body END AS body
             FROM events e
             JOIN streams s ON s.id=e.stream
-            WHERE s.category IN (?, ?, ?) AND e.stream IN ({placeholders}) AND (
+            WHERE s.category IN (?, ?, ?, ?) AND e.stream IN ({placeholders}) AND (
               (e.kind IN ('worktree.reviewed','worktree.prepared')
                 AND e.seq=(SELECT max(latest.seq) FROM events latest
                            WHERE latest.stream=e.stream AND latest.kind=e.kind))
-              OR (s.category=? AND e.kind IN ('worktree.reserved', ?, ?, ?)))
+              OR (s.category IN (?, ?) AND e.kind IN ('worktree.reserved', ?, ?, ?)))
             ORDER BY e.seq""", (VERIFIER_FINISHED, *WORKTREE_CATEGORIES, *scopes, PROFILED_WORKTREE_CATEGORY,
-                               ROUND_STARTED, VERIFIER_STARTED, VERIFIER_FINISHED)).fetchall()
+                               REVIEWER_WORKTREE_CATEGORY, ROUND_STARTED, VERIFIER_STARTED, VERIFIER_FINISHED)).fetchall()
     progress, published, verification_events = {}, {}, {}
     for row in rows:
         assignment = row["stream"]
@@ -111,6 +111,10 @@ def worktree_progress(journal, bindings):
         else:
             verification_events.setdefault(assignment, []).append({"kind": row["kind"], "seq": row["seq"], "body": body})
     for assignment, events in verification_events.items():
+        if policy := events[0]["body"].get("reviewer_profile"):
+            progress.setdefault(assignment, {})["reviewer_profile"] = {
+                "name": policy["preset"]["name"], "sha256": policy["sha256"],
+            }
         if rounds := profile_rounds(events):
             profile = events[0]["body"]["verification_profile"]
             progress.setdefault(assignment, {})["verification_round"] = round_summary(

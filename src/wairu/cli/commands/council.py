@@ -16,7 +16,7 @@ import typer
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
-from wairu.sessions.council_presets import preset_names, resolve_preset
+from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
 from wairu.sessions.council_review import (
     OWNER_VERSIONS, CouncilReview, owner_decision, pause_council, pause_decision,
 )
@@ -39,6 +39,9 @@ from wairu.sessions.worktree_advice import (
     WORKTREE_REVIEW_OPTIONS,
     WORKTREE_REVIEW_QUESTION,
     WORKTREE_REVIEW_SCHEMA,
+    pinned_council_id,
+    reviewer_profile,
+    reviewer_prompts_digest,
 )
 
 if TYPE_CHECKING:
@@ -162,7 +165,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 
 
 async def preview_roster(
-    llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False,
+    llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
 ):
     from wairu.sessions.council import council_roster
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -172,7 +175,7 @@ async def preview_roster(
         raise ValueError("Guarded council streaming requires --budget")
     if budget:
         require_guarded_chat(llm, stream=guarded_stream, scheduled=guarded_stream)
-        ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+        ledger = BudgetLedger(default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
     base = runtime.render_system(BASE_SPELL) if selectors else None
@@ -183,6 +186,38 @@ async def preview_roster(
     if roles:
         preview["ballot_instructions"] = base
     return {**preview, "available_nusd": available}
+
+
+async def pin_worktree_review(selector: str, budget: str, ctx: dict) -> dict:
+    """Preview the operator's preset and freeze the roster and prompt identities."""
+    from wairu.cli.commands.print_cmd import _create_llmcore
+
+    config = ctx.get("early_config", {}).get("wairu", {})
+    selected = resolve_preset(config.get("council", {}), selector)
+    runtime = build_grimoire_runtime(config.get("grimoire", {}))
+    workspace = str(Path.cwd().resolve())
+    first = selected.seats[0]
+    startup = runtime.llmcore_options()
+    llm = await _create_llmcore(ctx.get("config_path"), first.provider, first.model,
+                               startup.pop("grimoire_instance", None), **startup)
+    try:
+        preview = await preview_roster(
+            llm, selected.seats, selected.facilitator, selected.rounds, budget, runtime=runtime,
+            selectors=selected.roles, guarded_stream=True, workspace=workspace,
+        )
+        if preview["one_attempt_total_nusd"] is None:
+            raise ValueError("Pinned worktree review requires a quote for every seat")
+        prompts = _worktree_prompts(runtime, selected.facilitator)
+        return reviewer_profile(selected.snapshot(), preview["sha256"], prompts, workspace, budget)
+    finally:
+        await llm.close()
+
+
+def _worktree_prompts(runtime, facilitator) -> str:
+    return reviewer_prompts_digest(
+        runtime.render_system(BASE_SPELL),
+        runtime.render_system("wairu/council/facilitate") if facilitator else None,
+    )
 
 
 async def consult_options(
@@ -220,8 +255,8 @@ async def consult_options(
     worktree_head: str | None = None,
     verification: list[int] | None = None,
 ) -> dict:
-    if guarded_stream and not budget:
-        raise ValueError("--guarded-stream requires --budget")
+    worktrees = None
+    policy = None
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
     if worktree is not None:
@@ -229,6 +264,17 @@ async def consult_options(
             raise ValueError("Choose either worktree or swarm evidence for the council")
         if not preview_only and (worktree_base is None or worktree_head is None):
             raise ValueError("--worktree requires --base and --head")
+        from wairu.sessions.worktrees import Worktrees
+
+        worktrees = await asyncio.to_thread(Worktrees, default_journal(), Path.cwd())
+        policy = await asyncio.to_thread(worktrees.reviewer_profile, worktree)
+        if policy:
+            if any((question_file, question is not None, seat, option, preset, seat_role, rounds is not None,
+                    facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
+                    cite_search, source_ref, seat_seconds != 120)):
+                raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
+            budget, expected_roster = policy["budget"], policy["roster_sha256"]
+            guarded_stream = True
         if option and tuple(option) != WORKTREE_REVIEW_OPTIONS:
             raise ValueError("A worktree council uses the approve and changes-requested options")
         option = list(WORKTREE_REVIEW_OPTIONS)
@@ -236,6 +282,8 @@ async def consult_options(
             question = WORKTREE_REVIEW_QUESTION
     elif worktree_base is not None or worktree_head is not None or verification:
         raise ValueError("--base, --head and --verification require --worktree")
+    if guarded_stream and not budget:
+        raise ValueError("--guarded-stream requires --budget")
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -248,7 +296,10 @@ async def consult_options(
         raise ValueError("--member requires --swarm-evidence")
     selected = None
     moderator = None
-    if preset is not None:
+    if policy:
+        selected = restore_preset(policy["preset"])
+        seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
+    elif preset is not None:
         if seat_role:
             raise ValueError("--preset supplies seat roles as part of the roster")
         if seat or rounds is not None or facilitator is not None:
@@ -274,7 +325,7 @@ async def consult_options(
         from wairu.cli.commands.print_cmd import _create_llmcore
 
         runtime = None
-        if selectors:
+        if selectors or policy:
             runtime = session._require_grimoire_runtime() if session else build_grimoire_runtime(grimoire or {})
         if session is not None:
             client = session._llmcore
@@ -286,21 +337,19 @@ async def consult_options(
         try:
             result = await preview_roster(
                 client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors,
-                guarded_stream=guarded_stream,
+                guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
             )
+            if policy and (result["sha256"] != expected_roster
+                           or _worktree_prompts(runtime, moderator) != policy["prompts_sha256"]):
+                raise ValueError("The pinned worktree reviewer roster or instructions changed")
         finally:
             if session is None:
                 await client.close()
         return {"roster_preview": result, "question": brief, "options": options}
-    if worktree is not None:
-        from wairu.sessions.worktrees import Worktrees
-
-        def freeze_worktree():
-            return Worktrees(default_journal(), Path.cwd()).council_packet(
-                worktree, worktree_base, worktree_head, verification or [],
-            )
-
-        evidence = await asyncio.to_thread(freeze_worktree)
+    if worktrees is not None:
+        evidence = await asyncio.to_thread(
+            worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [],
+        )
     else:
         evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     source_packet = (
@@ -314,34 +363,34 @@ async def consult_options(
         if review_between_rounds or pooled
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
-    writer = (
-        JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-        if record or review_between_rounds or source_packet or guarded_stream or worktree is not None
-        else None
+    if policy:
+        writer = JournalWriter(default_journal(), policy["workspace"], "local-cli", "council", pinned_council_id(evidence))
+    else:
+        writer = (
+            JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
+            if record or review_between_rounds or source_packet or guarded_stream or worktree is not None
+            else None
+        )
+    options_for_run = dict(
+        question=brief, options=options, seat_seconds=seat_seconds, rounds=rounds, evidence=evidence,
+        source_packet=source_packet, budget_id=budget, facilitator=moderator,
+        preset=selected.snapshot() if selected else None, expected_roster=expected_roster, role_selectors=selectors,
+        review_between_rounds=review_between_rounds, guarded_stream=guarded_stream,
+        reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
     )
     with writer.claim() if review_between_rounds or guarded_stream or worktree is not None else nullcontext():
-        return await _drive(
-            session,
-            config,
-            grimoire,
-            seats,
-            writer,
-            trace_file,
-            trace_context=trace_context,
-            question=brief,
-            options=options,
-            seat_seconds=seat_seconds,
-            rounds=rounds,
-            evidence=evidence,
-            source_packet=source_packet,
-            budget_id=budget,
-            facilitator=moderator,
-            preset=selected.snapshot() if selected else None,
-            expected_roster=expected_roster,
-            role_selectors=selectors,
-            review_between_rounds=review_between_rounds,
-            guarded_stream=guarded_stream,
-        )
+        if not policy or not await asyncio.to_thread(_has_council, writer):
+            return await _drive(session, config, grimoire, seats, writer, trace_file,
+                                trace_context=trace_context, **options_for_run)
+    return await _continue_council(
+        writer.id, None, None, trace_file, session, config, trace_context=trace_context, pinned_writer=writer,
+    )
+
+
+def _has_council(writer) -> bool:
+    with writer.journal.transaction() as db:
+        return db.execute("SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='council'",
+                          (writer.id, writer.workspace)).fetchone() is not None
 
 
 def review_owner(session: REPLSession | None) -> str:
@@ -504,15 +553,19 @@ async def _close_council(writer, report, trace_file, *, trace_context=False):
 
 async def _continue_council(
     council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *, trace_context=False,
+    pinned_writer=None,
 ):
     if trace_context and trace_file is None:
         raise ValueError("--trace-context requires --trace-file")
-    parent = review_owner(session)
-    writer = JournalWriter(
+    parent = pinned_writer.parent if pinned_writer else review_owner(session)
+    writer = pinned_writer or JournalWriter(
         default_journal(), str(Path.cwd().resolve()), parent, "council", council_id
     )
     # Read and validate the stream before creating a lease for this identifier.
     initial = await asyncio.to_thread(CouncilReview.read, writer)
+    if initial.profiled_worktree and writer.parent != "local-cli":
+        parent = "local-cli"
+        writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
     initial.require_owner(parent)
     if control is None and initial.pause and (intent is None or initial.command_event(intent["operation"])):
         if intent is not None:
@@ -565,9 +618,24 @@ async def _continue_council(
                     report["ended_by_owner"] = intent
                 return await _close_council(writer, report, trace_file, trace_context=trace_context)
             if saved.unconfirmed() and retry_unknown_at is None:
-                raise ValueError(
-                    "A council request has an unconfirmed outcome. Inspect it and use --retry-unknown-at to authorize another attempt."
+                detail = (
+                    "A council request has an unconfirmed outcome. Inspect it and use "
+                    "--retry-unknown-at to authorize another attempt."
                 )
+                if saved.profiled_worktree:
+                    detail += f" Council ID {writer.id}."
+                raise ValueError(detail)
+            if saved.profiled_worktree:
+                from wairu.sessions.worktrees import Worktrees
+
+                def current_worktree_evidence():
+                    packet = opened["review_evidence"]
+                    return Worktrees(writer.journal, Path.cwd()).council_packet(
+                        packet["assignment"], packet["base"], packet["head"], [],
+                    )
+
+                if await asyncio.to_thread(current_worktree_evidence) != opened["review_evidence"]:
+                    raise ValueError("The pinned worktree evidence changed since this council opened")
             source_packet = packet_at(saved.events, writer.tail)
             refresh = None
             redirect = saved.live_redirect
@@ -624,6 +692,7 @@ async def _continue_council(
                 previous=saved,
                 intent=intent,
                 retry_unknown_at=retry_unknown_at,
+                expected_roster=opened["roster_preview"]["sha256"] if saved.profiled_worktree else None,
             )
     except CoordinatorBusy:
         if control:

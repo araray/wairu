@@ -18,7 +18,8 @@ from typing import Any
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.council_review import (
-    LIVE_VERSION, POOLED_STREAM_TRANSPORT, POOLED_STREAM_VERSION, SCHEDULED_STREAM_TRANSPORT,
+    LIVE_VERSION, POOLED_STREAM_TRANSPORT, POOLED_STREAM_VERSION, PROFILED_POOL_WORKTREE_VERSION,
+    PROFILED_WORKTREE_VERSION, SCHEDULED_STREAM_TRANSPORT,
     SCHEDULED_STREAM_VERSION, CouncilReview,
 )
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
@@ -31,7 +32,7 @@ from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_c
 from wairu.sessions.swarm_routes import pool_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
-from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA
+from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA, reviewer_prompts_digest
 
 
 @dataclass(frozen=True)
@@ -449,6 +450,7 @@ async def deliberate(
     expected_roster: str | None = None,
     role_selectors: dict[str, str] | None = None,
     guarded_stream: bool = False,
+    reviewer_prompts_sha256: str | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or (not previous and rounds < 2)):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -457,9 +459,11 @@ async def deliberate(
     pooled = any(seat.pool_name for seat in seats) or bool(facilitator and facilitator.pool_name)
     if pooled and not (previous or (guarded_stream and budget_id and writer)):
         raise ValueError("Council pools require --budget, --guarded-stream and a journal")
-    owner_review = review_between_rounds or pooled
+    profiled = bool(evidence and evidence.get("reviewer_profile_sha256"))
+    owner_review = review_between_rounds or pooled or profiled
     pause_between_rounds = (
-        previous.opened["pause_between_rounds"] if previous and previous.pooled else review_between_rounds
+        False if profiled else previous.opened["pause_between_rounds"] if previous and previous.pooled
+        else review_between_rounds
     )
     transport = previous.stream_transport if previous else (
         POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT if guarded_stream else None
@@ -481,6 +485,8 @@ async def deliberate(
         facilitator_system = (
             runtime.render_system("wairu/council/facilitate") if facilitator else None
         )
+        if profiled and reviewer_prompts_digest(system, facilitator_system) != reviewer_prompts_sha256:
+            raise CouncilRosterChanged("The pinned worktree review instructions changed")
     if guarded_stream and not budget_id:
         raise ValueError("Guarded council streaming requires a shared budget")
     if scheduled and writer is None:
@@ -500,7 +506,7 @@ async def deliberate(
     output_limit = None
     if budget_id:
         ledger = BudgetLedger(
-            writer.journal if writer else default_journal(), str(Path.cwd().resolve())
+            writer.journal if writer else default_journal(), writer.workspace if writer else str(Path.cwd().resolve())
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
@@ -746,13 +752,17 @@ async def deliberate(
             review_version = 8 if source_packet["schema"] == MIXED_SCHEMA else 7
         if source_packet and source_packet.get("search_hits"):
             review_version = 9
+        if profiled:
+            opening_version = PROFILED_POOL_WORKTREE_VERSION if pooled else PROFILED_WORKTREE_VERSION
+        elif owner_review:
+            opening_version = POOLED_STREAM_VERSION if pooled else SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION
+        else:
+            opening_version = 2 if facilitator or preset or trace or guarded_stream else 1
         await publish(
             "open",
             "council.opened",
             {
-                "version": (POOLED_STREAM_VERSION if pooled else SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION)
-                if owner_review
-                else (2 if facilitator or preset or trace or guarded_stream else 1),
+                "version": opening_version,
                 **({"transport": transport} if transport else {}),
                 **(
                     {

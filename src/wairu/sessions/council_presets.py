@@ -67,6 +67,18 @@ def resolve_preset(section: dict, selector: str) -> CouncilPreset:
     return preset
 
 
+def restore_preset(snapshot: dict) -> CouncilPreset:
+    """Read the complete preset contract frozen by a host admission."""
+    name = snapshot["name"]
+    fields = {key: snapshot[key] for key in ("revision", "seats", "max_rounds", "roles") if key in snapshot}
+    if snapshot["facilitator"] is not None:
+        fields["facilitator"] = snapshot["facilitator"]
+    preset = resolve_preset({"presets": {name: fields}}, f"{name}@{snapshot['sha256']}")
+    if preset.snapshot() != snapshot:
+        raise ValueError("The frozen council preset is incomplete or changed")
+    return preset
+
+
 def _read_preset(section: dict, name: str) -> CouncilPreset:
     if name not in preset_names(section):
         raise ValueError(f"Unknown council preset {name!r}")

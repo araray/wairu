@@ -1,5 +1,6 @@
 """Operator commands for managed Git worktree assignments."""
 
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -26,18 +27,31 @@ def _run(command: str, *args):
 
 @app.command()
 def create(
+    ctx: typer.Context,
     path: Path,
     target: Annotated[str, typer.Option(help="Local target branch to pin.")],
     owns: Annotated[list[str] | None, typer.Option(help="Owned repository-relative path.")] = None,
     require_verification: Annotated[bool, typer.Option(help="Require a passing verifier receipt for approval.")] = False,
     verifier_profile: Annotated[Path | None, typer.Option(help="Pin required verifier checks from this TOML file.")] = None,
+    reviewer_preset: Annotated[str | None, typer.Option(help="Pin a configured council preset to required review.")] = None,
+    review_budget: Annotated[str | None, typer.Option(help="Bind the review to this workspace spending budget.")] = None,
 ) -> None:
     """Reserve and check out a private branch in an unused directory."""
     try:
         profile = read_profile(verifier_profile) if verifier_profile is not None else None
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc), param_hint="--verifier-profile") from exc
-    _run("create", path, target, owns or [], require_verification, profile)
+    if bool(reviewer_preset) != bool(review_budget) or (reviewer_preset and profile is None):
+        raise typer.BadParameter("Pinned review requires --reviewer-preset, --review-budget and --verifier-profile")
+    policy = None
+    if reviewer_preset:
+        from wairu.cli.commands.council import pin_worktree_review
+
+        try:
+            policy = asyncio.run(pin_worktree_review(reviewer_preset, review_budget, ctx.obj or {}))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--reviewer-preset") from exc
+    _run("create", path, target, owns or [], require_verification, profile, policy)
 
 
 @app.command()

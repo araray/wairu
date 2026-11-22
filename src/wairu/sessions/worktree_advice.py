@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,23 @@ WORKTREE_REVIEW_QUESTION = (
 )
 _MAX_DIFF = 48 * 1024
 _MAX_PACKET = 64 * 1024
+
+
+def reviewer_profile(preset, roster_sha256, prompts_sha256, workspace, budget) -> dict:
+    contract = {
+        "version": 1, "preset": preset, "roster_sha256": roster_sha256,
+        "prompts_sha256": prompts_sha256, "workspace": workspace, "budget": budget,
+    }
+    return {**contract, "sha256": contract_digest(contract)}
+
+
+def pinned_council_id(evidence: dict) -> str:
+    """One council per profile and exact admitted patch/check packet."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:worktree-council:{evidence['sha256']}").hex
+
+
+def reviewer_prompts_digest(voter_system: str, facilitator_system: str | None) -> str:
+    return contract_digest({"voter": voter_system, "facilitator": facilitator_system})
 
 
 async def _diff(origin: Path, base: str, head: str) -> bytes:
@@ -65,7 +83,7 @@ def review_patch(origin: Path, base: str, head: str) -> str:
         raise ValueError("This review requires a UTF-8 textual diff") from exc
 
 
-def review_packet(assignment, base, head, diff, paths, touched, runs) -> dict:
+def review_packet(assignment, base, head, diff, paths, touched, runs, profile=None) -> dict:
     try:
         for path in touched:
             path.encode("utf-8")
@@ -87,6 +105,7 @@ def review_packet(assignment, base, head, diff, paths, touched, runs) -> dict:
         ],
         **({"verification_round": runs[0]["round"], "profile_sha256": runs[0]["profile_sha256"]}
            if runs and "round" in runs[0] else {}),
+        **({"reviewer_profile_sha256": profile["sha256"]} if profile else {}),
     }
     if len(json.dumps(evidence, ensure_ascii=True).encode()) > _MAX_PACKET:
         raise ValueError("The complete worktree review packet exceeds 64 KiB")
@@ -114,7 +133,9 @@ def _voted_with_evidence(events, selected, digest):
     return False
 
 
-def council_advice(journal: SessionJournal, council: str, seat: str | None, evidence: dict, decision: str) -> dict:
+def council_advice(
+    journal: SessionJournal, council: str, seat: str | None, evidence: dict, decision: str, profile=None,
+) -> dict:
     if not re.fullmatch(r"[0-9a-f]{32}", council):
         raise ValueError("Choose a recorded council ID")
     with journal.transaction() as db:
@@ -126,6 +147,19 @@ def council_advice(journal: SessionJournal, council: str, seat: str | None, evid
         raise ValueError("The worktree council has no closed decision memo")
     opening, closing = events[0], events[-1]
     report = closing["body"]
+    if profile and (
+        council != pinned_council_id(evidence)
+        or stream["workspace"] != profile["workspace"]
+        or opening["body"].get("roster_preview", {}).get("sha256") != profile["roster_sha256"]
+        or opening["body"].get("preset") != profile["preset"]
+        or opening["body"].get("budget_id") != profile["budget"]
+        or reviewer_prompts_digest(
+            opening["body"].get("voter_system"), opening["body"].get("facilitator_system"),
+        ) != profile["prompts_sha256"]
+        or report.get("status") == "ended"
+        or len(report.get("rounds", ())) != profile["preset"]["max_rounds"]
+    ):
+        raise ValueError("The council did not complete the pinned reviewer profile")
     if (
         opening["kind"] != "council.opened" or opening["body"].get("review_evidence") != evidence
         or report.get("review_evidence") != evidence or report.get("council_id") != council
@@ -151,6 +185,7 @@ def council_advice(journal: SessionJournal, council: str, seat: str | None, evid
         raise ValueError("Council votes lack matching worktree delivery receipts")
     return {
         "id": council, "seq": closing["seq"], "evidence_sha256": evidence["sha256"],
+        **({"reviewer_profile_sha256": profile["sha256"]} if profile else {}),
         **({"seat": seat} if seat is not None else {}),
         "voters": [
             {key: row[key] for key in ("seat", "resolved", "reported_model", "configured_instance") if key in row}

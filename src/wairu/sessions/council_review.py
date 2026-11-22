@@ -65,11 +65,15 @@ SCHEDULED_STREAM_VERSION = 12
 SCHEDULED_STREAM_TRANSPORT = "guarded-text-stream-v2"
 POOLED_STREAM_VERSION = 13
 POOLED_STREAM_TRANSPORT = "guarded-pool-stream-v1"
+PROFILED_WORKTREE_VERSION = 14
+PROFILED_POOL_WORKTREE_VERSION = 15
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
     POOLED_STREAM_VERSION: POOLED_STREAM_TRANSPORT,
+    PROFILED_WORKTREE_VERSION: SCHEDULED_STREAM_TRANSPORT,
+    PROFILED_POOL_WORKTREE_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, POOLED_STREAM_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, PROFILED_POOL_WORKTREE_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -152,6 +156,21 @@ class CouncilReview:
                 raise ValueError("Recorded council has an invalid guarded stream roster")
         elif "transport" in self.opened:
             raise ValueError("Recorded council uses an unsupported transport contract")
+        if self.profiled_worktree:
+            from wairu.sessions.worktree_advice import (
+                WORKTREE_REVIEW_OPTIONS, WORKTREE_REVIEW_QUESTION, WORKTREE_REVIEW_SCHEMA, pinned_council_id,
+            )
+
+            packet = self.opened.get("review_evidence", {})
+            if (
+                packet.get("schema") != WORKTREE_REVIEW_SCHEMA or not packet.get("reviewer_profile_sha256")
+                or packet.get("sha256") != contract_digest({key: val for key, val in packet.items() if key != "sha256"})
+                or pinned_council_id(packet) != self.council_id
+                or self.opened.get("question") != WORKTREE_REVIEW_QUESTION
+                or tuple(self.opened.get("options", ())) != WORKTREE_REVIEW_OPTIONS
+                or self.opened.get("source_packet") is not None or self.opened.get("owner_parent") != "local-cli"
+            ):
+                raise ValueError("Recorded council has an invalid pinned worktree admission")
         if self.pooled:
             from wairu.sessions.council import Seat
 
@@ -209,11 +228,15 @@ class CouncilReview:
 
     @property
     def pooled(self) -> bool:
-        return self.opened["version"] == POOLED_STREAM_VERSION
+        return self.stream_transport == POOLED_STREAM_TRANSPORT
+
+    @property
+    def profiled_worktree(self) -> bool:
+        return self.opened["version"] in {PROFILED_WORKTREE_VERSION, PROFILED_POOL_WORKTREE_VERSION}
 
     @property
     def automatic(self) -> bool:
-        return self.pooled and not self.opened["pause_between_rounds"]
+        return self.profiled_worktree or (self.pooled and not self.opened["pause_between_rounds"])
 
     @property
     def pause(self) -> dict | None:
@@ -293,6 +316,8 @@ class CouncilReview:
     async def resolve_pause(self, writer, request):
         """Consume an observed pause under the coordinator lease."""
         self.require_owner(writer.parent)
+        if self.profiled_worktree and request["action"] == "redirect":
+            raise ValueError("The pinned worktree review question and round policy are fixed")
         if event := self.resolved_pause(request):
             if event["kind"] == "council.closed":
                 return event["body"]
@@ -459,6 +484,8 @@ class CouncilReview:
     def admit(self, intent: dict | None, parent: str) -> dict | None:
         """Return the original result on replay, or validate the boundary for further execution."""
         self.require_owner(parent)
+        if self.profiled_worktree and intent is not None:
+            raise ValueError("The pinned worktree review question and round policy are fixed")
         if intent is None:
             if self.automatic or (self.pooled and self.seals and self.seals[-1]["body"]["round"] == self.opened["round_limit"]):
                 return None

@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from wairu.git_environment import repository_environment
-from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal
+from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal, contract_digest
 from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch
 from wairu.sessions.worktree_verifiers import (
     PROFILED_WORKTREE_CATEGORY,
@@ -29,7 +29,8 @@ from wairu.sessions.worktree_verifiers import (
 
 _CATEGORY = "worktree"
 VERIFIED_WORKTREE_CATEGORY = "worktree-verified"
-WORKTREE_CATEGORIES = (_CATEGORY, VERIFIED_WORKTREE_CATEGORY, PROFILED_WORKTREE_CATEGORY)
+REVIEWER_WORKTREE_CATEGORY = "worktree-profiled-review"
+WORKTREE_CATEGORIES = (_CATEGORY, VERIFIED_WORKTREE_CATEGORY, PROFILED_WORKTREE_CATEGORY, REVIEWER_WORKTREE_CATEGORY)
 _ASSIGNMENT_BRANCHES = "refs/heads/wairu/assignments/"
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
@@ -129,7 +130,7 @@ class Worktrees:
         try:
             with self.journal.transaction() as db:
                 row = db.execute(
-                    "SELECT category FROM streams WHERE id=? AND workspace=? AND category IN (?, ?, ?)",
+                    "SELECT category FROM streams WHERE id=? AND workspace=? AND category IN (?, ?, ?, ?)",
                     (assignment, self.workspace, *WORKTREE_CATEGORIES),
                 ).fetchone()
             if not row:
@@ -144,11 +145,18 @@ class Worktrees:
         if (
             manifest["version"] != version
             or bool(manifest.get("require_verification")) != (version >= 2)
-            or ("verification_profile" in manifest) != (version == 3)
+            or ("verification_profile" in manifest) != (version >= 3)
+            or ("reviewer_profile" in manifest) != (version == 4)
         ):
             raise ValueError("Unsupported worktree assignment policy")
-        if version == 3:
+        if version >= 3:
             validate_profile(manifest["verification_profile"])
+        if version == 4:
+            policy = manifest["reviewer_profile"]
+            if policy.get("version") != 1 or policy.get("sha256") != contract_digest({
+                key: value for key, value in policy.items() if key != "sha256"
+            }):
+                raise ValueError("Recorded reviewer profile digest changed")
         return events
 
     def _append(
@@ -250,10 +258,17 @@ class Worktrees:
     def create(
         self, path: Path, target: str, owned_paths: list[str], require_verification: bool = False,
         verification_profile: dict | None = None,
+        reviewer_profile: dict | None = None,
     ) -> dict[str, Any]:
+        version = 2 if require_verification else 1
         if verification_profile is not None:
             validate_profile(verification_profile)
             require_verification = True
+            version = 3
+        if reviewer_profile is not None:
+            if verification_profile is None:
+                raise ValueError("A reviewer profile requires a pinned verifier profile")
+            version = 4
         target = target if target.startswith("refs/heads/") else f"refs/heads/{target}"
         _git(self.origin, "check-ref-format", target)
         owned = sorted({_owned_path(raw) for raw in owned_paths}) or ["."]
@@ -269,9 +284,10 @@ class Worktrees:
             assignment = uuid.uuid4().hex
             baseline = _tree_status(self.origin)
             manifest = {
-                "version": 3 if verification_profile is not None else 2 if require_verification else 1,
+                "version": version,
                 **({"require_verification": True} if require_verification else {}),
                 **({"verification_profile": verification_profile} if verification_profile is not None else {}),
+                **({"reviewer_profile": reviewer_profile} if reviewer_profile is not None else {}),
                 "assignment": assignment,
                 "origin": str(self.origin),
                 "path": str(path),
@@ -519,6 +535,9 @@ class Worktrees:
                 raise ValueError(f"Path outside the assignment: {path!r}")
         return paths, touched
 
+    def reviewer_profile(self, assignment: str) -> dict | None:
+        return self._events(assignment)[0]["body"].get("reviewer_profile")
+
     def council_packet(self, assignment: str, base: str, head: str, verifications: list[int]) -> dict:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Worktree review requires the exact base and head object IDs")
@@ -529,11 +548,12 @@ class Worktrees:
                 raise ValueError("The assignment has not finished provisioning")
             self._check_revisions(manifest, base, head)
             self._check_ancestry(manifest, base, head)
+            profile = manifest.get("reviewer_profile")
             runs = _check_verifiers(events, base, head, verifications,
-                                   required=bool(manifest.get("require_verification")), approving=False)
+                                   required=bool(manifest.get("require_verification")), approving=bool(profile))
             patch = review_patch(self.origin, base, head)
             paths, touched = self._changed_paths(manifest, base, head)
-            packet = review_packet(assignment, base, head, patch, paths, touched, runs)
+            packet = review_packet(assignment, base, head, patch, paths, touched, runs, profile)
             pin = f"refs/wairu/worktrees/{assignment}/advice/{packet['sha256']}"
             self._transaction(
                 f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
@@ -567,6 +587,9 @@ class Worktrees:
             self._check_revisions(manifest, base, head)
             self._check_ancestry(manifest, base, head)
             approving = decision == "approve"
+            profile = manifest.get("reviewer_profile")
+            if profile and approving and council_id is None:
+                raise ValueError("Approval requires a closed council from the pinned reviewer profile")
             require_receipts = manifest.get("require_verification") and (
                 approving or (council_id is not None and manifest.get("verification_profile"))
             )
@@ -576,8 +599,8 @@ class Worktrees:
             paths, touched = self._changed_paths(manifest, base, head)
             advice = None
             if patch is not None:
-                evidence = review_packet(assignment, base, head, patch, paths, touched, runs)
-                advice = council_advice(self.journal, council_id, council_seat, evidence, decision)
+                evidence = review_packet(assignment, base, head, patch, paths, touched, runs, profile)
+                advice = council_advice(self.journal, council_id, council_seat, evidence, decision, profile)
             result = {
                 "base": base, "head": head, "reviewer": reviewer.strip(), "decision": decision,
                 "checks": checks, "paths": paths, "touched_paths": touched,
