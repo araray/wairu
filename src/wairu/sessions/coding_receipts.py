@@ -356,6 +356,8 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["binding_policy"] != RECORDED_PROJECT_BINDING
             ):
                 raise ValueError("Invalid recorded project binding policy")
+            if "submission_id" in body and (version not in _INTERACTIVE_VERSIONS or not _valid_identifier(body["submission_id"])):
+                raise ValueError("Invalid attached prompt ID")
             self.opened = body
         elif kind == "turn.pool_admitted":
             from wairu.sessions.coding_pool import CodingPool
@@ -730,8 +732,9 @@ class CodingReceipts(JournalWriter):
                     await self.add("recovery.blocked", str(self.tail), **diagnostic)
                 raise
 
-    async def open_interactive(self, **body) -> None:
+    async def open_interactive(self, *, submission=None, **body) -> None:
         from wairu.sessions.coding_handoff import handoff_pin
+        from wairu.sessions.turn_submissions import bind_submission
 
         current = body["llmcore_session_id"]
 
@@ -771,11 +774,13 @@ class CodingReceipts(JournalWriter):
                 raise JournalConflict("Conversation was archived. Reopen the parent session.")
             if pin != handoff_pin(db, self.workspace, self.parent, current):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
+            bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission)
 
         await self.add(
             "turn.opened", "", version=version,
             parent_session=self.parent, output_reader=OUTPUT_READER_VERSION, before_insert=require_idle,
-            **({"history_handoff": pin} if pin else {}), **body,
+            **({"history_handoff": pin} if pin else {}),
+            **({"submission_id": submission.command_id} if submission is not None else {}), **body,
         )
 
     @property

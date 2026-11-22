@@ -119,6 +119,16 @@ class HostClient:
             raise HostConnectionError("Invalid live response snapshot")
         return reply
 
+    async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:
+        """Queue text at a settled conversation cursor using a caller-owned command ID."""
+        return await self.call(
+            "turn.submit", anchor_turn_id=anchor_turn_id, command_id=command_id, at=at, text=text,
+        )
+
+    async def turn_submission(self, anchor_turn_id: str, command_id: str) -> dict[str, Any]:
+        """Read the durable prompt submission receipt without affecting execution."""
+        return await self.call("turn.submit.status", anchor_turn_id=anchor_turn_id, command_id=command_id)
+
     async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"

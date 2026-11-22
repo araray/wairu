@@ -4,7 +4,11 @@ import json
 from base64 import b64encode
 
 from wairu.host.protocol import MAX_FRAME, HostError
-from wairu.sessions.conversation_index import conversation_parent, conversation_positions
+from wairu.sessions.conversation_index import (
+    conversation_parent,
+    conversation_positions,
+    conversation_tail,
+)
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 
 TEXT_RANGE_LIMIT = 64 * 1024
@@ -95,7 +99,7 @@ def read_conversation(db, workspace, anchor, after, through, limit):
     if parent is None:
         raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
     selection, scope = conversation_positions(db, workspace, parent)
-    tail = db.execute(f"SELECT coalesce(max(position),0) FROM ({selection})", scope).fetchone()[0]
+    tail = conversation_tail(db, workspace, parent)
     if after > tail or (through is not None and through > tail):
         raise HostError("cursor_ahead", "Cursor is ahead of the committed conversation", through_position=tail)
     through = tail if through is None else through

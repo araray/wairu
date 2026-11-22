@@ -72,3 +72,8 @@ def conversation_positions(db, workspace, parent):
             WHERE s.workspace=? AND s.parent=? AND {_INTERACTIVE}""",
         (workspace, parent),
     )
+
+
+def conversation_tail(db, workspace, parent):
+    selection, scope = conversation_positions(db, workspace, parent)
+    return db.execute(f"SELECT coalesce(max(position),0) FROM ({selection})", scope).fetchone()[0]

@@ -40,12 +40,13 @@ from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
+from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
-         "conversation.transcript", "interaction.read",
+         "conversation.transcript", "turn.submit.status", "interaction.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
-_CONTROL = ("interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
+_CONTROL = ("turn.submit", "interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
 _VIEW_CHUNK = 128 * 1024
 _MAX_CURSOR = 2**63 - 1
@@ -208,6 +209,25 @@ class HostService:
                     raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
                 field, value = next(iter(params.items()))
                 return self._live(_stream_id(value, field), conversation=field == "anchor_turn_id")
+            case "turn.submit":
+                require_fields(params, ("anchor_turn_id", "command_id", "at", "text"))
+                anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                command = _stream_id(params["command_id"], "command_id")
+                at = _number(params["at"], "at", 1)
+                text = params["text"]
+                try:
+                    validate_prompt(text)
+                except ValueError as exc:
+                    raise HostError("invalid_params", str(exc)) from exc
+                return queue_submission(self.journal, self.workspace, self._parent(anchor), command, at, text)
+            case "turn.submit.status":
+                require_fields(params, ("anchor_turn_id", "command_id"))
+                anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                command = _stream_id(params["command_id"], "command_id")
+                result = submission_status(self.journal, self.workspace, self._parent(anchor), command)
+                if result is None:
+                    raise HostError("not_found", "Unknown submission in this conversation")
+                return result
             case "interaction.read":
                 require_fields(params, ("turn_id", "request_id"))
                 return self._interaction(params["turn_id"], params["request_id"])
@@ -299,6 +319,13 @@ class HostService:
     def _scope(self, category, stream):
         with self.journal.transaction() as db:
             return self._scope_in(db, category, stream)
+
+    def _parent(self, anchor):
+        with self.journal.transaction() as db:
+            parent = conversation_parent(db, self.workspace, anchor)
+        if parent is None:
+            raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+        return parent
 
     def _live(self, target, *, conversation):
         with self.journal.transaction() as db:
