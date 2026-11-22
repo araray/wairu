@@ -71,7 +71,7 @@ from wairu.sessions.swarm_streams import (
     RecordedWorker,
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_compaction
-from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, WorkerCheckout, member_worktrees
+from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, WorkerCheckout, member_worktrees, worker_settlement
 from wairu.sessions.worktrees import Worktrees
 
 if TYPE_CHECKING:
@@ -594,6 +594,7 @@ class LocalSwarm:
 
     async def _continuations(self, receipt, requests, policy, budget_id, scoped):
         sources, routes, items, packets = [], [], [], []
+        writers = {}
         batches = {}
         seen = set()
         for ref in requests:
@@ -616,13 +617,12 @@ class LocalSwarm:
                     raise ValueError("Enable --guarded-stream to continue a guarded worker")
                 if "reader_catalog" in opened["body"] and opened["body"]["reader_catalog"] != reader_catalog(scoped):
                     raise ValueError("Source worker reader schemas differ from the admitted catalog")
-                batches[batch] = roster, continuation_records(opened["body"]), manifest_roles(opened["body"])
-            roster, ancestry, archived = batches[batch]
+                manifest = opened["body"]
+                batches[batch] = roster, continuation_records(manifest), manifest_roles(manifest), manifest
+            roster, ancestry, archived, manifest = batches[batch]
             if ordinal > len(roster["members"]):
                 raise ValueError("Unknown source member ordinal")
             member = roster["members"][ordinal - 1]
-            if member.get("worktree"):
-                raise ValueError("Use the original batch to recover a writable worktree member")
             if member["agent_id"] in seen or member.get("continued_as"):
                 raise ValueError("Repeated agent or stale continuation handle")
             seen.add(member["agent_id"])
@@ -631,6 +631,13 @@ class LocalSwarm:
             if any(m["state"] != "delivered" for m in member.get("messages", [])):
                 raise ValueError("Resolve outstanding steering in the original worker before continuing")
             result = member["result"]
+            if member.get("worktree"):
+                binding = member_worktrees(manifest)[ordinal - 1]
+                if binding["assignment"] not in self.worktree_grants:
+                    raise ValueError("Grant the original worktree assignment before continuing its writer")
+                if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
+                    raise ValueError("Continue a writer under its original transport and budget")
+                writers[len(sources) + 1] = (binding, worker_settlement(binding, result), manifest)
             service = result.get("last_service") or {}
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
                 raise ValueError("Source worker has no confirmed configured serving instance")
@@ -676,7 +683,32 @@ class LocalSwarm:
             )
             routes.append(resolved)
             items.append(member["item"])
-        return sources, routes, items, packets
+        return sources, routes, items, packets, writers
+
+    async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store):
+        from wairu.subagents import subagent_system_prompt
+
+        if not (self.guarded_streams or worker_store):
+            raise ValueError("Writable worktrees require checkpointed native workers")
+        manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))
+        worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope)
+        catalog = worktree_scope[1]
+        bindings = [None] * count
+        for ordinal, (binding, previous, manifest) in writers.items():
+            if catalog != manifest["worktree_catalog"]:
+                raise ValueError("The continued writer's worktree tool catalog changed")
+            if manifest.get("worker_checkpoint", {}).get("store") != worker_store:
+                raise ValueError("The continued writer's session store changed")
+            bindings[ordinal - 1] = await asyncio.to_thread(manager.continue_worker, binding, previous)
+        for ordinal, assignment in enumerate(fresh, continued + 1):
+            if assignment is not None:
+                bindings[ordinal - 1] = await asyncio.to_thread(manager.bind_worker, assignment)
+        checkouts = {ordinal: WorkerCheckout(manager, binding) for ordinal, binding in enumerate(bindings, 1) if binding}
+        system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
+        return checkouts, worktree_scope, {
+            "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
+            "worktree_binding": contract_digest({"members": bindings, "catalog": catalog, "system": system}),
+        }
 
     def _fresh_roles(self, role, member_roles, count, offset):
         if role is _OMITTED and member_roles is _OMITTED:
@@ -828,31 +860,12 @@ class LocalSwarm:
                 if (_parent_effect or assignments) and not (budget_id or self.allow_peers or self.peer_group or _wake_request):
                     worker_store = self.plugin.buffered_worker_store()
                 checkout_mounts, worktree_scope, worktree_manifest = {}, None, {}
-                if assignments:
-                    from wairu.subagents import subagent_system_prompt
-
-                    if not (guarded or worker_store):
-                        raise ValueError("Writable worktrees require checkpointed native workers")
-                    manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))
-                    bindings = [None] * (len(items) + len(requests))
-                    for ordinal, assignment in enumerate(member_worktrees, len(requests) + 1):
-                        if assignment is not None:
-                            binding = await asyncio.to_thread(manager.bind_worker, assignment)
-                            bindings[ordinal - 1] = binding
-                            checkout_mounts[ordinal] = WorkerCheckout(manager, binding)
-                    worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope)
-                    catalog = worktree_scope[1]
-                    system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
-                    worktree_manifest = {
-                        "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
-                        "worktree_binding": contract_digest({"members": bindings, "catalog": catalog, "system": system}),
-                    }
                 if any(selected_roles) or requests or worker_store or self.nested_reviewers or nested_parent:
                     scoped = freeze_readers(scoped)
-                sources, packets = [], []
+                sources, packets, writers = [], [], {}
                 if requests:
                     try:
-                        sources, prior_routes, prior_items, packets = await self._continuations(
+                        sources, prior_routes, prior_items, packets, writers = await self._continuations(
                             receipt, requests, policy, budget_id, scoped
                         )
                     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -860,6 +873,10 @@ class LocalSwarm:
                     routes = prior_routes + (routes or [None] * len(items))
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
+                if assignments or writers:
+                    checkout_mounts, worktree_scope, worktree_manifest = await self._worktree_assignments(
+                        receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
+                    )
                 role_manifest = {}
                 if any(packets) or any(selected_roles):
                     from wairu.subagents import subagent_system_prompt
@@ -1025,7 +1042,7 @@ class LocalSwarm:
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
                 )
-        except (ValueError, sqlite3.Error) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
         finally:
             self._running = False
@@ -1192,8 +1209,12 @@ class LocalSwarm:
                     for ordinal, binding in selected_bindings:
                         if binding["assignment"] not in self.worktree_grants:
                             raise ValueError("Reattach the original worktree grant before resuming")
-                        await asyncio.to_thread(manager.check_worker_checkout, binding)
-                        checkouts[ordinal] = WorkerCheckout(manager, binding)
+                        checkout = WorkerCheckout(manager, binding)
+                        origin = roster["members"][ordinal - 1].get("stream_origin", 1)
+                        await asyncio.to_thread(
+                            checkout.check_before_dispatch, receipt.workspace, receipt.parent, receipt.id, ordinal, origin,
+                        )
+                        checkouts[ordinal] = checkout
                 pending = [
                     m
                     for m in roster["members"]
@@ -1605,6 +1626,7 @@ class LocalSwarm:
             self.start_peer_wakes()
 
         async def member_event(position, result):
+            ordinal = ordinals[position - 1]
             if (
                 result
                 and not result.cancelled
@@ -1616,7 +1638,11 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__
                     )
-            ordinal = ordinals[position - 1]
+            if result and result.ok and result.transcript and (checkout := (checkouts or {}).get(ordinal)):
+                try:
+                    result.worktree_checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
+                except (OSError, ValueError) as exc:
+                    logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
             )
@@ -1687,12 +1713,12 @@ class LocalSwarm:
             for pos, packet in enumerate(packets or ([None] * len(items) if checkouts else [])):
                 if packet:
                     systems.append(packet["system"])
+                elif histories and histories[pos]:
+                    systems.append(None)  # A continuation verifies its stored system.
                 elif checkouts and ordinals[pos] in checkouts:
                     checkout = checkouts[ordinals[pos]]
                     paths = checkout.binding["owned_paths"]
                     systems.append(f"{worktree_system}\nYour editable paths are {paths!r}.")
-                elif histories and histories[pos]:
-                    systems.append(None)  # A legacy continuation verifies its stored system.
                 else:
                     systems.append(default_system)
             if workflow_review:

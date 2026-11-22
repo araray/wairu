@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -88,6 +90,46 @@ def _tree_status(cwd: Path) -> bytes:
     return _git(
         cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none",
     ).stdout
+
+
+def _checkout_content(path: Path) -> str:
+    """Hash the physical checkout without reading through a symbolic link."""
+    def walk_error(error):
+        raise error
+
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    digest = hashlib.sha256()
+    for directory, dirs, files in os.walk(path, onerror=walk_error, followlinks=False):
+        current = Path(directory)
+        if current.resolve() != current:
+            raise ValueError("A worktree directory changed during inspection")
+        dirs[:] = sorted(name for name in dirs if name.lower() != ".git")
+        for name in sorted([*dirs, *files]):
+            if name.lower() == ".git":
+                continue
+            file = current / name
+            before = file.lstat()
+            if stat.S_ISLNK(before.st_mode):
+                content = os.readlink(file)
+                if name in dirs:
+                    dirs.remove(name)
+            elif stat.S_ISDIR(before.st_mode):
+                content = None
+            elif stat.S_ISREG(before.st_mode):
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(file, flags), "rb") as source:
+                    if identity(os.fstat(source.fileno())) != identity(before):
+                        raise ValueError("A worktree file changed during inspection")
+                    content = hashlib.file_digest(source, "sha256").hexdigest()
+            else:
+                raise ValueError("Cannot seal a checkout with a special file")
+            if identity(file.lstat()) != identity(before):
+                raise ValueError("A worktree entry changed during inspection")
+            row = [file.relative_to(path).as_posix(), before.st_mode, content]
+            digest.update(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n")
+    return digest.hexdigest()
 
 
 def _owned_path(raw: str) -> str:
@@ -378,8 +420,32 @@ class Worktrees:
 
     def check_worker_checkout(self, binding: dict) -> None:
         state, head, _ = self._live_tree(binding, status=False)
-        if binding["common"] != str(self.common) or state != "ready" or head != binding["base"]:
+        expected = binding.get("checkpoint", {}).get("head", binding["base"])
+        if binding["common"] != str(self.common) or state != "ready" or head != expected:
             raise ValueError("The worker's registered checkout or base changed")
+
+    def worker_checkpoint(self, binding: dict, *, advance: bool = False) -> dict:
+        state, head, _ = self._live_tree(binding, status=False)
+        expected = binding.get("checkpoint", {}).get("head", binding["base"])
+        if binding["common"] != str(self.common) or state != "ready" or (head != expected and not advance):
+            raise ValueError("The worker's registered checkout or base changed")
+        if head != expected:
+            self._check_ancestry(binding, expected, head)
+            self._changed_paths(binding, expected, head, require_changes=False)
+        path = Path(binding["path"])
+        index_check = ("diff", "--cached", *_PATH_DIFF, head, "--")
+        if _git(path, *index_check).stdout:
+            raise ValueError("A writable continuation requires an unstaged or committed checkout")
+        content = _checkout_content(path)
+        if self._live_tree(binding, status=False)[:2] != (state, head) or _git(path, *index_check).stdout:
+            raise ValueError("The worktree changed during inspection")
+        return {"version": 1, "head": head, "content_sha256": content}
+
+    def continue_worker(self, binding: dict, previous: dict) -> dict:
+        checkpoint = self.worker_checkpoint(binding, advance=True)
+        if checkpoint["content_sha256"] != previous["content_sha256"]:
+            raise ValueError("The checkout differs from the settled worker's files")
+        return {**binding, "checkpoint": checkpoint}
 
     def _check_revisions(self, manifest: dict[str, Any], base: str, head: str) -> None:
         state, worktree_head, dirty = self._live_tree(manifest)
@@ -528,10 +594,10 @@ class Worktrees:
                 state = "passed" if preserved else "snapshot_changed"
             return {**result, "state": state}
 
-    def _changed_paths(self, manifest, base, head):
+    def _changed_paths(self, manifest, base, head, *, require_changes=True):
         changed = _git(self.origin, "diff", *_PATH_DIFF, base, head, "--").stdout
         paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
-        if not paths:
+        if require_changes and not paths:
             raise ValueError("The selected commits have no net changes")
         history = _git(
             self.origin, "log", *_PATH_DIFF, "--format=", "--full-history",

@@ -155,6 +155,7 @@ class SubagentResult:
     unmetered_calls: int = 0
     last_service: dict[str, str] | None = None
     transcript: dict[str, Any] | None = None
+    worktree_checkpoint: dict[str, Any] | None = None
     cancelled: bool = False
     recovery_state: str | None = None
 
@@ -168,6 +169,8 @@ class SubagentResult:
         }
         if self.transcript is not None:
             payload["transcript"] = self.transcript
+        if self.worktree_checkpoint is not None:
+            payload["worktree_checkpoint"] = self.worktree_checkpoint
         if self.last_service is not None:
             payload["last_service"] = self.last_service
         if self.cancelled:
@@ -476,7 +479,10 @@ class SubagentRunner:
             result.error = "no tools available to the subagent after scoping"
             return
         if self._checkout:
-            await asyncio.to_thread(self._checkout.worktrees.check_worker_checkout, self._checkout.binding)
+            if self._recorded_worker:
+                await asyncio.to_thread(self._recorded_worker.check_worktree_input)
+            else:
+                await asyncio.to_thread(self._checkout.worktrees.check_worker_checkout, self._checkout.binding)
 
         child_session_id = f"{self._parent_session_id}-sub{self._child_index}-{uuid.uuid4().hex[:8]}"
         instruction = self._system_prompt

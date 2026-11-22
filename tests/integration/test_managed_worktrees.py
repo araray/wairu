@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 from wairu.cli.commands import worktree as commands
 from wairu.cli.main import app
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.worktrees import Worktrees
 
 
@@ -81,6 +82,21 @@ def test_two_assignments_keep_the_dirty_origin_and_each_others_files(workspace, 
     assert command("show", left["assignment"])["dirty"]
     assert {row["assignment"] for row in command("list")} == {left["assignment"], right["assignment"]}
     assert command("retry", left["assignment"])["through_seq"] == 2
+
+
+def test_worker_cannot_write_through_a_hard_link_to_the_origin(workspace, tmp_path):
+    origin, journal = workspace
+    worktrees = Worktrees(journal, origin)
+    path = tmp_path / "writer"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt")["assignment"]
+    checkout = WorkerCheckout(worktrees, worktrees.bind_worker(assignment))
+    file = path / "left.txt"
+    file.unlink()
+    os.link(origin / "left.txt", file)
+    assert checkout.resolve("left.txt", []) == file
+    with pytest.raises(PermissionError):
+        checkout.resolve("left.txt", [], write=True)
+    assert (origin / "left.txt").read_bytes() == b"base\n"
 
 
 def test_reserved_assignment_retries_without_claiming_an_existing_directory(workspace, tmp_path, monkeypatch):

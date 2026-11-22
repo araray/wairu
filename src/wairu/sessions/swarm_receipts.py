@@ -35,7 +35,7 @@ from wairu.sessions.swarm_streams import (
     RecordedWorker,
 )
 from wairu.sessions.swarm_wake import admit_wake
-from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, worktree_progress
+from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, worker_settlement, worktree_progress
 from wairu.subagents import SubagentResult
 
 
@@ -105,7 +105,7 @@ class SwarmReceipts(JournalWriter):
                 if kind == "batch.closed":
                     supersede_queued_retries(db, self.id)
             if worktrees:
-                reserve_worktrees(db, self.id, worktrees)
+                reserve_worktrees(db, self.id, worktrees, body.get("continuations", []))
             if kind == "batch.opened" and "worker_transport" in body:
                 ensure_stop_table(db)
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_worker_transport BEFORE INSERT ON events
@@ -453,6 +453,10 @@ def read_swarm(
                     member["stream_origin"] = origin
             else:
                 result = body["result"]
+                if "worktree_checkpoint" in result:
+                    if not worktrees or not worktrees[body["ordinal"] - 1]:
+                        raise ValueError("A read-only member cannot settle a worktree")
+                    worker_settlement(worktrees[body["ordinal"] - 1], result)
                 member["state"] = (
                     "cancelled"
                     if result.get("cancelled")

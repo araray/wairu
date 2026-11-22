@@ -41,8 +41,205 @@ async def before_memo(self, command, kind, body, **options):
     await record(self, command, kind, body, **options)
 
 JournalWriter.record = before_memo
+from wairu.sessions.swarm_receipts import SwarmReceipts
+
+swarm_record = SwarmReceipts.record
+async def before_continuation_dispatch(self, command, kind, body, **options):
+    result = await swarm_record(self, command, kind, body, **options)
+    if os.getenv("CUT_WRITER_CONTINUATION") and kind == "batch.opened" and body.get("continuations"):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return result
+
+SwarmReceipts.record = before_continuation_dispatch
 main()
 """
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered-dirty", "guarded-committed"])
+def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path, monkeypatch, guarded):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+    from wairu.sessions.journal import SessionJournal
+
+    first, stale, follow = (
+        "Delegate the first assigned edit.",
+        "Try continuing the writer with the changed checkout.",
+        "Continue the same writer and improve its prior edit.",
+    )
+    instructions = "Adjust the original assignment using your earlier result."
+    done = {first: "FIRST_WRITE_FINISHED", stale: "STALE_CHECKOUT_REFUSED", follow: "CONTINUED_WRITE_FINISHED"}
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "answer.txt").write_text("value = 1\n")
+    (origin / "outside.txt").write_text("outside assignment\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    (origin / "answer.txt").write_text("owner staged\n")
+    fixture.git(origin, "add", "answer.txt")
+    before = fixture.snapshot(origin), fixture.git_state(origin)
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    checkout = tmp_path / "writer assignment"
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+            self.worker = None
+            self.assignment = None
+            self.writer_requests = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            users = [m["content"] for m in messages if m["role"] == "user"]
+            names = {tool["function"]["name"] for tool in body.get("tools") or []}
+            if any(fixture.TITLE in user for user in users):
+                return "Writable continuation"
+            prompt = next((user for user in reversed(users) if user in done), None)
+            if prompt:
+                call = {first: "start-writer", stale: "refuse-writer", follow: "continue-writer"}[prompt]
+                if pair := fixture.native_feedback(messages, call):
+                    raw = json.loads(pair[-1][1])
+                    if prompt == stale:
+                        assert not raw["ok"] and "differs from the settled worker" in raw["error"]
+                    else:
+                        assert raw["ok"] and raw["members"][0]["worktree_assignment"] == self.assignment
+                    return done[prompt]
+                assert "agent_swarm" in names
+                args = {"description": "Edit the managed assignment"}
+                if prompt == first:
+                    args.update(prompt_template="Work on part {{item}}.", items=["writer", "observer"],
+                                member_worktrees=[self.assignment, None])
+                else:
+                    args["resume_agent_ids"] = {self.worker: instructions}
+                    if prompt == follow:
+                        args.update(prompt_template="Work on part {{item}}.", items=["new observer"])
+                return call, "agent_swarm", args
+            if not any("Work on part writer." in user for user in users):
+                return "Observed the surrounding files. GOAL_COMPLETE"
+            assert names == {"read_file_lines", "patch_file", "edit_file"}
+            if any(instructions in user for user in users):
+                self.writer_requests.append("continuation")
+                prior = fixture.native_feedback(messages, "original-edit")
+                assert prior and "answer.txt" in prior[-1][1]
+                if fixture.native_feedback(messages, "continued-edit"):
+                    return "Improved the same file. GOAL_COMPLETE"
+                assert (checkout / "answer.txt").read_text() == "value = 2\n"
+                return "continued-edit", "patch_file", {
+                    "path": "answer.txt", "old_string": "value = 2", "new_string": "value = 3",
+                }
+            self.writer_requests.append("original")
+            if fixture.native_feedback(messages, "original-edit"):
+                return "Made the original edit. GOAL_COMPLETE"
+            return "original-edit", "patch_file", {
+                "path": "answer.txt", "old_string": "value = 1", "new_string": "value = 2",
+            }
+
+    script = Script()
+    timeout = 45
+    with fixture.serve(script) as base_url:
+        env, _ = fixture.configure("wairu", tmp_path, base_url)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        config = ["--config", str(tmp_path / "wairu.toml")]
+        launch = [*config, "run", "--engine", "lite", "--tui-backend", "avui",
+                  "--provider", "deepseek", "--model", fixture.MODEL]
+
+        def cli(*args):
+            code, expired, output, error = fixture.invoke(host, [*config, *args], env, origin, timeout)
+            assert not expired and code == 0, (output + error).decode(errors="replace")
+            return json.loads(output)
+
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt")
+        script.assignment = assignment["assignment"]
+        grant = f"/swarm on --worktree {script.assignment}"
+        if guarded:
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+            grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
+
+        def admit(peer, prompt, number=1):
+            peer.send(prompt.encode() + b"\r")
+            grant_command = f"/allow {number}".encode()
+            peer.terminal(grant_command)
+            peer.send(grant_command + b"\r")
+
+        with Peer([str(host), *launch, "--record-turns", "--session", "owner"], env, origin,
+                  timeout, tmp_path / "start.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(grant.encode() + b"\r")
+            peer.terminal(b"Local swarm on.")
+            admit(peer, first)
+            peer.terminal(done[first].encode())
+
+        [source] = cli("swarm", "list")
+        source_id = source["id"]
+        source = cli("swarm", "status", source_id)
+        writer = source["members"][0]
+        script.worker = writer["agent_id"]
+        seal = writer["result"]["worktree_checkpoint"]
+        assert seal["head"] == assignment["base"]
+
+        with Peer([str(host), *launch, "--record-turns", "--session", "owner"],
+                  {**env, "CUT_WRITER_CONTINUATION": "1"}, origin, timeout, tmp_path / "transfer.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(grant.encode() + b"\r")
+            peer.terminal(b"Local swarm on.")
+            (checkout / "answer.txt").write_text("value = outside\n")
+            admit(peer, stale)
+            peer.terminal(done[stale].encode())
+            assert len(cli("swarm", "list")) == 1 and script.writer_requests == ["original", "original"]
+            (checkout / "answer.txt").write_text("value = 2\n")
+            if guarded:
+                fixture.git(checkout, "add", "answer.txt")
+                fixture.git(checkout, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "-qm", "worker's first edit")
+            expected_head = fixture.git(checkout, "rev-parse", "HEAD").strip()
+            admit(peer, follow, number=2)
+            assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
+
+        pending = cli("turn", "list")[0]
+        assert not cli("turn", "show", pending["id"])["closed"]
+        [destination] = [row for row in cli("swarm", "list") if row["id"] != source_id]
+        destination_id = destination["id"]
+        transferred = cli("swarm", "status", source_id)
+        assert transferred["members"][0]["continued_as"] == f"{destination_id}/1"
+        assert transferred["members"][1]["result"] == source["members"][1]["result"]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        with journal.transaction() as db:
+            owner = db.execute(
+                "SELECT batch, member FROM swarm_worktree_owners WHERE assignment=?", (script.assignment,),
+            ).fetchone()
+        assert tuple(owner) == (destination_id, 1)
+        recovery = f"/swarm recover {destination_id} --generation 1 --member 1 --member 2 --retry-unknown\r"
+        with Peer([str(host), *launch, "--resume-turn", pending["id"]], env, origin,
+                  timeout, tmp_path / "recover.log") as peer:
+            peer.terminal(b"swarm_pending")
+            (checkout / "answer.txt").write_text("value = after admission\n")
+            peer.send(recovery.encode())
+            peer.terminal(b"checkout changed after admission")
+            assert "continuation" not in script.writer_requests
+            (checkout / "answer.txt").write_text("value = 2\n")
+            peer.send(recovery.encode())
+            peer.terminal(done[follow].encode())
+
+        result = cli("swarm", "status", destination_id)
+        continued = result["members"][0]
+        assert result["generation"] == 2 and continued["agent_id"] == script.worker
+        if guarded:
+            assert result["budget_id"] == budget
+        assert continued["worktree"]["checkpoint"]["head"] == expected_head
+        assert continued["worktree"]["checkpoint"]["content_sha256"] == seal["content_sha256"]
+        assert continued["result"]["worktree_checkpoint"]["head"] == expected_head
+        assert (checkout / "answer.txt").read_text() == "value = 3\n"
+        assert (checkout / "outside.txt").read_text() == "outside assignment\n"
+        assert (fixture.snapshot(origin), fixture.git_state(origin)) == before
+        assert script.writer_requests == ["original"] * 2 + ["continuation"] * 2
+        assert not script.failures
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])

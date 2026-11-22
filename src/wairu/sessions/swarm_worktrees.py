@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from pathlib import Path
 
 from wairu.plugins.workspace import resolve_workspace_path
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.worktree_handoffs import handoff_progress
 from wairu.sessions.worktree_verifiers import (
     PROFILED_WORKTREE_CATEGORY,
@@ -29,6 +31,26 @@ WORKTREE_READS = frozenset({"read_file_lines"})
 WORKTREE_EDITS = frozenset({"patch_file", "edit_file"})
 
 
+def _valid_checkpoint(checkpoint):
+    return (
+        isinstance(checkpoint, dict) and set(checkpoint) == {"version", "head", "content_sha256"}
+        and type(checkpoint["version"]) is int and checkpoint["version"] == 1
+        and isinstance(checkpoint["head"], str)
+        and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", checkpoint["head"]) is not None
+        and isinstance(checkpoint["content_sha256"], str)
+        and re.fullmatch(r"[0-9a-f]{64}", checkpoint["content_sha256"]) is not None
+    )
+
+
+def worker_settlement(binding, result):
+    checkpoint = result.get("worktree_checkpoint")
+    head = binding.get("checkpoint", {}).get("head", binding["base"])
+    if (result.get("ok") is not True or result.get("cancelled") or result.get("recovery_state")
+        or not result.get("transcript") or not _valid_checkpoint(checkpoint) or checkpoint["head"] != head):
+        raise ValueError("This writer has no verified settled checkout to continue")
+    return checkpoint
+
+
 def member_worktrees(manifest):
     bindings = manifest.get("member_worktrees")
     if bindings is None:
@@ -47,12 +69,15 @@ def member_worktrees(manifest):
     ):
         raise ValueError("Invalid recorded swarm worktree binding")
     seen = set()
-    for binding in bindings:
+    sources = manifest.get("continuations", [])
+    for member, binding in enumerate(bindings, 1):
         if binding is None:
             continue
         if (
             not isinstance(binding, dict)
-            or set(binding) != {"assignment", "path", "branch", "base", "owned_paths", "common"}
+            or set(binding) - {"checkpoint"} != {"assignment", "path", "branch", "base", "owned_paths", "common"}
+            or ("checkpoint" in binding) != (isinstance(sources, list) and member <= len(sources))
+            or ("checkpoint" in binding and not _valid_checkpoint(binding["checkpoint"]))
             or not all(isinstance(binding[key], str) for key in ("assignment", "path", "branch", "base", "common"))
             or not ASSIGNMENT_ID.fullmatch(binding["assignment"])
             or binding["assignment"] in seen
@@ -67,12 +92,15 @@ def member_worktrees(manifest):
     return bindings
 
 
-def reserve_worktrees(db, batch, bindings):
+def reserve_worktrees(db, batch, bindings, sources):
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_worktree_owners (
         assignment TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL
     )""")
     for member, binding in enumerate(bindings, 1):
-        if binding and not db.execute(
+        if binding and "checkpoint" in binding:
+            source = sources[member - 1]
+            _transfer_worktree(db, batch, member, binding, source)
+        elif binding and not db.execute(
             "INSERT INTO swarm_worktree_owners VALUES (?,?,?) ON CONFLICT DO NOTHING",
             (binding["assignment"], batch, member),
         ).rowcount:
@@ -82,6 +110,29 @@ def reserve_worktrees(db, batch, bindings):
           AND kind='batch.opened' AND json_extract(body,'$.worktree_binding') IS NOT NULL
           AND json_extract(body,'$.worktree_binding') IS NOT json_extract(NEW.body,'$.worktree_binding'))
         BEGIN SELECT RAISE(ABORT,'This batch requires its original worktree binding'); END""")
+
+
+def _transfer_worktree(db, batch, member, binding, source):
+    prior_batch, prior_member = member_ref(source["source_id"])
+    opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (prior_batch,)).fetchone()
+    settled = db.execute(
+        "SELECT body FROM events WHERE stream=? AND command=? AND kind='member.result'",
+        (prior_batch, f"{source['generation']}:result-{prior_member}"),
+    ).fetchone()
+    if not opening or not settled:
+        raise ValueError("The original writer has no settled assignment")
+    prior = member_worktrees(json.loads(opening["body"]))
+    previous = prior[prior_member - 1] if 0 < prior_member <= len(prior) else None
+    if not previous or ({k: v for k, v in previous.items() if k != "checkpoint"} !=
+                        {k: v for k, v in binding.items() if k != "checkpoint"}):
+        raise ValueError("The continued writer's worktree assignment changed")
+    if worker_settlement(previous, json.loads(settled["body"])["result"])["content_sha256"] != binding["checkpoint"]["content_sha256"]:
+        raise ValueError("The continued writer's checkout does not match its sealed result")
+    if not db.execute(
+        "UPDATE swarm_worktree_owners SET batch=?, member=? WHERE assignment=? AND batch=? AND member=?",
+        (batch, member, binding["assignment"], prior_batch, prior_member),
+    ).rowcount:
+        raise JournalConflict("The writer's worktree is already assigned to a different swarm member")
 
 
 def worktree_progress(journal, bindings):
@@ -145,6 +196,23 @@ class WorkerCheckout:
         self.root = Path(binding["path"])
         self.owned = [Path(path) for path in binding["owned_paths"]]
 
+    def check_before_dispatch(self, workspace, parent, batch, member, origin):
+        self.worktrees.check_worker_checkout(self.binding)
+        checkpoint = self.binding.get("checkpoint")
+        if checkpoint is None:
+            return
+        with self.worktrees.journal.transaction() as db:
+            effects = db.execute("""SELECT 1 FROM streams s JOIN events opening
+                ON opening.stream=s.id AND opening.seq=1 WHERE s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+                AND json_extract(opening.body,'$.worker.batch')=?
+                AND json_extract(opening.body,'$.worker.member')=?
+                AND json_extract(opening.body,'$.worker.origin')=?
+                AND EXISTS(SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind='effect.started') LIMIT 1
+            """, (workspace, parent, batch, member, origin)).fetchone()
+        # Once this assignment has its own effects, recovery checks the per-file receipts.
+        if not effects and self.worktrees.worker_checkpoint(self.binding) != checkpoint:
+            raise ValueError("The continued worker's checkout changed after admission")
+
     def resolve(self, path: str, allowed_dirs: list[str], *, write: bool = False) -> Path:
         try:
             self.worktrees.check_worker_checkout(self.binding)
@@ -154,8 +222,16 @@ class WorkerCheckout:
             lexical = requested.relative_to(self.root)
             if any(part.lower() == ".git" for part in (*lexical.parts, *relative.parts)):
                 raise ValueError
-            if write and (lexical != relative or not any(relative.is_relative_to(scope) for scope in self.owned)):
-                raise ValueError
+            if write:
+                if lexical != relative or not any(relative.is_relative_to(scope) for scope in self.owned):
+                    raise ValueError
+                try:
+                    info = resolved.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError
         except (OSError, ValueError, RuntimeError) as exc:
             raise PermissionError("Path is outside the admitted worktree scope or the checkout changed") from exc
         return resolved

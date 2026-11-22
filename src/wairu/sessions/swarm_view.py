@@ -92,6 +92,10 @@ def _summary(record: dict) -> str:
             "Owned paths " + ", ".join(worktree["owned_paths"]),
             f"wairu worktree show {worktree['assignment']}",
         ))
+        if checkpoint := worktree.get("checkpoint"):
+            lines.append(f"Continuation head {checkpoint['head']}")
+        if result.get("worktree_checkpoint"):
+            lines.append("Worktree sealed for a follow-up")
         if review:
             lines.append(f"Reviewed base {review['base']}")
             lines.append(f"Reviewed head {review['head']}")

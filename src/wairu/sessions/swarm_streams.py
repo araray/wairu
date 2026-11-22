@@ -99,6 +99,10 @@ class RecordedWorker:
         with self.journal.transaction() as db:
             return _stopped(db, self.batch, self.member, self.generation)
 
+    def check_worktree_input(self) -> None:
+        if self.checkout:
+            self.checkout.check_before_dispatch(self.workspace, self.parent, self.batch, self.member, self.origin)
+
     def require_current(self, db) -> None:
         admission = _scope(db, self.workspace, self.parent, self.batch, require_steering=False)
         if (
@@ -147,6 +151,11 @@ class RecordedWorker:
             from wairu.sessions.swarm_nested import fence_nested_owner
 
             fence_nested_owner(db, self)
+        if worktree and not db.execute(
+            "SELECT 1 FROM swarm_worktree_owners WHERE assignment=? AND batch=? AND member=?",
+            (worktree["assignment"], self.batch, self.member),
+        ).fetchone():
+            raise ValueError("This worker no longer owns its worktree assignment")
 
     def turn(self, iteration: int) -> RecordedWorkerTurn:
         return RecordedWorkerTurn(self, iteration)
