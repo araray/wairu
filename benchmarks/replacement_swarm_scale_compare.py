@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from uuid import uuid4
 from xml.etree import ElementTree
 
@@ -562,7 +563,8 @@ def run_sdk(command, env, root, workspace, script):
         return {"session": session, "stop": receipts[STOPPED], "worker_ids": script.ids}
 
 
-def run_arm(arm, command, build, root, timeout, *, lifecycle=None, graduate=None, grade_reference=None):
+def run_arm(arm, command, build, root, timeout, *, lifecycle=None, graduate=None, provision=None,
+            grade_reference=None):
     if arm == "wairu":
         trial = run_trial(command, root, timeout, lifecycle=lifecycle, graduate=graduate)
         return {"arm": arm, "build": build, "pass": trial["pass"], "total_requests": trial["wire_requests"],
@@ -577,9 +579,13 @@ def run_arm(arm, command, build, root, timeout, *, lifecycle=None, graduate=None
     workspace = root / "workspace"
     seed(workspace, lifecycle)
     before = fixture.snapshot(workspace), fixture.git_state(workspace)
-    worktrees = {item: root / item for item in WRITERS}
-    for item, checkout in worktrees.items():
-        fixture.git(workspace, "worktree", "add", "-q", "-b", f"fixture/{item}", str(checkout), "HEAD")
+    native = provision(arm, root, workspace, lifecycle, timeout) if provision else None
+    if native:
+        worktrees = {item: Path(row["path"]) for item, row in native["worktrees"].items()}
+    else:
+        worktrees = {item: root / item for item in WRITERS}
+        for item, checkout in worktrees.items():
+            fixture.git(workspace, "worktree", "add", "-q", "-b", f"fixture/{item}", str(checkout), "HEAD")
 
     script = ReferenceScript(arm, timeout, worktrees, lifecycle)
     evidence, error = None, None
@@ -615,7 +621,10 @@ def run_arm(arm, command, build, root, timeout, *, lifecycle=None, graduate=None
         "workspace_preserved": before == (fixture.snapshot(workspace), fixture.git_state(workspace)),
         "provider_contract": not script.failures,
     }
-    graduation = grade_reference(arm, root, workspace, script, before) if grade_reference and all(checked.values()) else {}
+    graduation = (grade_reference(arm, root, workspace, script, native, before)
+                  if grade_reference and all(checked.values()) else {})
+    if graduation:
+        checked["worktree_lifecycle"] = graduation["pass_checks"]
     return {
         "arm": arm, "build": build, "pass": all(checked.values()), "checked": checked,
         "verified_steps": script.parent_steps, "total_requests": len(script.requests),
@@ -623,7 +632,7 @@ def run_arm(arm, command, build, root, timeout, *, lifecycle=None, graduate=None
         "edit_feedback": script.edit_feedback_mode, "retry_seconds_after_429": elapsed,
         "honored_retry_after": elapsed >= RETRY_AFTER if elapsed is not None else None,
         "parent_reused": False if evidence else None, "stop_requests": len(script.steps[STOPPED]),
-        "worktree_assignment": "fixture-provisioned", "shared_budget": None,
+        "worktree_assignment": "reference-worktree-service" if native else "fixture-provisioned", "shared_budget": None,
         "capacity": script.sdk_capacity, "capacity_denials": sorted(script.capacity_denials),
         "pre_restart_retries": script.steps[THROTTLED].count("retry-before-restart"),
         **({"worktree_lifecycle": graduation} if graduation else {}),
