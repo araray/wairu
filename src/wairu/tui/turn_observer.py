@@ -1,0 +1,218 @@
+"""Watch and review a recorded turn through the workspace companion socket."""
+
+import asyncio
+import json
+import re
+from datetime import datetime
+
+from avui import Application
+from avui.layout import Length
+from avui.widget import WidgetConfig
+from avui.widgets import (
+    AgentComposer,
+    AgentComposerConfig,
+    AgentTranscript,
+    AgentTranscriptModel,
+    Label,
+    Stack,
+    TranscriptRole,
+    TranscriptStatus,
+)
+
+from wairu.host.client import attach_host
+from wairu.host.protocol import HostError
+
+_SYSTEM_ROWS = {
+    "archive.requested": "Turn archive requested.",
+    "turn.archived": "Turn archived.",
+    "recovery.blocked": "Turn recovery blocked.",
+}
+_APPROVAL_BYTES = 128 * 1024
+
+
+class TurnObserver:
+    def __init__(self, endpoint, workspace, turn_id, *, backend=None):
+        self.endpoint = endpoint
+        self.workspace = workspace
+        self.turn_id = turn_id
+        self.cursor = 0
+        self.pending = {}
+        self.review = None
+        self.unconfirmed = None
+        self.latest_state = "open"
+        self.client = None
+        self.action = None
+        self.model = AgentTranscriptModel()
+        self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
+        self.composer = AgentComposer(
+            WidgetConfig("turn-command", focusable=True, tab_index=1),
+            AgentComposerConfig(persist_history=False),
+        )
+        self.composer.set_submission_handler(self._submit)
+        self.status = Label("Connecting to shared host…")
+        root = Stack(
+            self.transcript, self.status, Label("/review [sequence] · /allow sequence · /deny sequence · Ctrl+Q"),
+            self.composer,
+        )
+        root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(3)])
+        self.app = Application(id="wairu-turn", title="Wairu recorded turn", backend=backend)
+        self.app.set_root(root)
+
+    def _record(self, row):
+        kind, seq = row["kind"], row["seq"]
+        role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
+        if kind in ("turn.opened", "turn.closed"):
+            role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
+            text = row["text"]
+            if len(text.encode("utf-8")) < row["text_bytes"]:
+                text += f"\n[Preview · {row['text_bytes']} bytes · sequence {seq}]"
+        elif kind == "approval.requested":
+            self.pending[seq] = row
+            text = f"{row['tool']} requires approval · /review {seq}"
+            status = TranscriptStatus.PENDING
+        elif kind == "approval.decided":
+            for request_seq, request in list(self.pending.items()):
+                if request["request_id"] == row["request_id"]:
+                    del self.pending[request_seq]
+                    text = f"Approval {request_seq} {'allowed' if row['approved'] else 'denied'}."
+                    break
+            else:
+                text = f"Approval {'allowed' if row['approved'] else 'denied'}."
+        elif kind == "tool.result":
+            text = f"{row['tool']} · {row['state']}"
+            if row["state"] == "failed":
+                status = TranscriptStatus.FAILED
+        else:
+            text = _SYSTEM_ROWS[kind]
+        timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
+        self.model.append_block(role, text, timestamp, status)
+
+    async def _follow(self):
+        while True:
+            try:
+                async with attach_host(self.endpoint, workspace=self.workspace, request_timeout=3) as client:
+                    if "session.transcript" not in client.hello["capabilities"]:
+                        self.status.set_text("Shared host does not offer recorded turn transcripts")
+                        return
+                    while True:
+                        async for page in client.transcript_pages(self.turn_id, after_seq=self.cursor, follow=True):
+                            for row in page["records"]:
+                                self._record(row)
+                            self.cursor = page["next_after"]
+                            if page["has_more"]:
+                                continue
+                            if page["turn_state"] != "open":
+                                self.pending.clear()
+                            changed = self.client is None or self.latest_state != page["turn_state"]
+                            self.client = client
+                            self.latest_state = page["turn_state"]
+                            if changed and not self.action:
+                                self.status.set_text(f"Shared host connected · turn {self.latest_state}")
+                        # A lost decision reply may remain unconfirmed even
+                        # after the original coordinator closes the turn.
+                        await asyncio.sleep(0.5)
+            except (OSError, HostError) as exc:
+                self.client = None
+                self.status.set_text(f"Shared host unavailable · {exc}")
+                await asyncio.sleep(0.5)
+            finally:
+                self.client = None
+
+    def _submit(self, draft, done):
+        if self.action is not None:
+            done(False, "A review or decision is in progress")
+            return
+        self.action = asyncio.create_task(self._command(draft, done))
+
+    async def _command(self, draft, done):
+        try:
+            words = draft.split()
+            if not words:
+                raise ValueError("Enter /review, /allow, or /deny")
+            command, *rest = words
+            if command == "/quit" and not rest:
+                self.app.stop(reason="operator quit")
+            elif command == "/review" and not rest and len(self.pending) == 1:
+                await self._review(next(iter(self.pending)))
+            elif len(rest) == 1 and re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
+                seq = int(rest[0])
+                if command == "/review":
+                    await self._review(seq)
+                elif command in ("/allow", "/deny"):
+                    await self._decide(seq, command == "/allow")
+                else:
+                    raise ValueError("Enter /review, /allow, or /deny")
+            else:
+                raise ValueError("Use /review [sequence], /allow sequence, or /deny sequence")
+        except (OSError, ValueError) as exc:
+            self.status.set_text(str(exc))
+            done(False, str(exc))
+        else:
+            done(True, "")
+        finally:
+            self.action = None
+
+    def _connected(self, method):
+        if self.client is None:
+            raise ValueError("Wait for the shared host to reconnect")
+        if method not in self.client.hello["capabilities"]:
+            raise ValueError("Shared host is read-only" if method == "interaction.decide" else "Review unavailable")
+        return self.client
+
+    async def _review(self, seq):
+        if self.unconfirmed is not None:
+            raise ValueError("Repeat the unconfirmed decision to check its receipt first")
+        client = self._connected("interaction.read")
+        if seq not in self.pending:
+            raise ValueError("Select a pending approval sequence")
+        request_id = self.pending[seq]["request_id"]
+        self.review = None
+        record = await client.call("interaction.read", turn_id=self.turn_id, request_id=request_id)
+        if record.get("state") != "pending" or record["sequence"] != seq or record["request_id"] != request_id:
+            raise ValueError("Approval has changed. Wait for the transcript to refresh")
+        arguments = json.dumps(record["arguments"], indent=2)
+        text = f"{record['tool']} review {seq}\n{arguments}"
+        if diff := record.get("diff"):
+            if any(ch != "\n" and not ch.isprintable() for ch in diff):
+                diff = "\n".join(json.dumps(line) for line in diff.split("\n"))
+            text += f"\n{diff}"
+        if len(text.encode("utf-8")) > _APPROVAL_BYTES or text.count("\n") > 4096:
+            raise ValueError("Approval details exceed the terminal review limit")
+        self.model.append_block(TranscriptRole.SYSTEM, text, int(datetime.now().timestamp() * 1000))
+        self.review = (seq, request_id, record["arguments_sha256"], record["through_seq"])
+        if "interaction.decide" in client.hello["capabilities"]:
+            self.status.set_text(f"Reviewed {seq} · /allow {seq} or /deny {seq}")
+        else:
+            self.status.set_text(f"Reviewed {seq} · shared host is read-only")
+
+    async def _decide(self, seq, approved):
+        client = self._connected("interaction.decide")
+        if self.review is None or self.review[0] != seq:
+            raise ValueError(f"Use /review {seq} before deciding")
+        if self.unconfirmed is not None and approved != self.unconfirmed:
+            raise ValueError("Repeat the same decision to confirm its receipt")
+        _, request_id, digest, at = self.review
+        try:
+            receipt = await client.call(
+                "interaction.decide", turn_id=self.turn_id, request_id=request_id,
+                arguments_sha256=digest, at=at, approved=approved,
+            )
+        except OSError as exc:
+            self.unconfirmed = approved
+            raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting") from exc
+        except HostError as exc:
+            if exc.error["code"] in ("conflict", "not_found"):
+                self.review = self.unconfirmed = None
+            raise
+        self.review = self.unconfirmed = None
+        self.status.set_text(f"Decision recorded · sequence {receipt['sequence']}")
+
+    async def run(self):
+        update = asyncio.create_task(self._follow())
+        try:
+            await self.app.run_until_stopped()
+        finally:
+            if self.action is not None:
+                await asyncio.gather(self.action, return_exceptions=True)
+            update.cancel()
+            await asyncio.gather(update, return_exceptions=True)

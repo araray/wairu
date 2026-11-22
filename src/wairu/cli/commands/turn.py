@@ -5,6 +5,7 @@ import json
 import sqlite3
 from base64 import b64encode
 from pathlib import Path
+from uuid import UUID
 
 import typer
 
@@ -14,6 +15,26 @@ from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, WorkspaceOutputQuota
 
 app = typer.Typer(help="Inspect, approve, archive and compact recorded coding turns.")
+
+
+@app.command("attach")
+def attach_turn(
+    turn_id: str,
+    socket_path: Path = typer.Option(..., "--socket", help="Use this shared local Wairu host."),
+) -> None:
+    """Watch a recorded turn and review its approvals in an AVUI terminal."""
+    from wairu.host.local_socket import require_peer_credentials
+
+    try:
+        from wairu.tui.turn_observer import TurnObserver
+    except ImportError as exc:
+        raise typer.BadParameter("Turn attach requires AVUI with its Python agent widgets") from exc
+    try:
+        require_peer_credentials()
+        observer = TurnObserver(socket_path, str(Path.cwd().resolve()), UUID(turn_id).hex)
+        asyncio.run(observer.run())
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command("list")

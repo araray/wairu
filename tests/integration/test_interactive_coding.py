@@ -3,9 +3,14 @@
 import asyncio
 import json
 import multiprocessing
+import os
+import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier
 
 import pytest
@@ -18,6 +23,7 @@ from tests.integration.test_coding_recovery import (
 from tests.integration.test_coding_recovery import (
     workspace as coding_workspace,
 )
+from tests.integration.test_companion_socket import local_host
 from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
@@ -213,6 +219,12 @@ async def _approve_via_host(workspace, turn_id, pending):
         page = await observer.call("session.read", turn_id=turn_id, limit=1)
         assert page["has_more"] and page["next_after"] == 1 and page["through_seq"] == snapshot["through_seq"]
         assert PROMPT not in json.dumps(page)
+        transcript = [record async for part in observer.transcript_pages(turn_id, limit=2)
+                      for record in part["records"]]
+        assert transcript[0]["text"] == PROMPT
+        assert [(row["request_id"], row["seq"]) for row in transcript if row["kind"] == "approval.requested"] == [
+            (request_id, pending["sequence"]),
+        ]
         review = await observer.call("interaction.read", **target)
         assert review["tool"] == "patch_file" and review["state"] == "pending"
         assert "value = 2" in review["diff"] and review["arguments"]["path"] == "answer.py"
@@ -259,6 +271,12 @@ async def _verify_host_catchup(workspace, turn, from_seq, request_id):
         assert resolved["state"] == "decided" and resolved["sequence"] == decision["seq"]
         snapshot = await observer.call("session.load", turn_id=turn.id)
         assert snapshot["closed"] and snapshot["through_seq"] == after == turn.tail
+        transcript = [
+            record async for part in observer.transcript_pages(turn.id, after_seq=from_seq, limit=2, follow=True)
+            for record in part["records"]
+        ]
+        assert [row["seq"] for row in transcript if row.get("request_id") == request_id] == [decision["seq"]]
+        assert [row["text"] for row in transcript if row["kind"] == "turn.closed"] == [turn.closed["response"]]
 
 
 @pytest.mark.parametrize("transport", ("cli", "stdio"))
@@ -312,6 +330,65 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     if transport == "stdio":
         asyncio.run(_verify_host_catchup(workspace, closed, from_seq, pending["request_id"]))
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_avui_turn_attachment_approves_then_follows_a_recovered_turn(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.setenv("HOME", str(workspace))
+    (workspace / "reuse-ids").touch()
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    process, marker, output = _start(
+        workspace, ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"],
+        crash="patch_file", initial=True,
+    )
+    try:
+        turn = _eventually(process, output, lambda: _pending(workspace))
+        [request] = turn.requests.values()
+        with TemporaryDirectory(prefix="wairu-turn-") as directory, ExitStack() as hosts:
+            endpoint = Path(directory) / "host.sock"
+            listener = hosts.enter_context(local_host(workspace, workspace, endpoint))
+
+            def disconnect():
+                _eventually(process, output, marker.is_set)
+                process.kill()
+                process.join(5)
+                assert process.exitcode < 0 and (workspace / "answer.py").read_text() == "value = 2\n"
+                listener.kill()
+                assert listener.wait(timeout=5) < 0
+                return b""
+
+            def recover():
+                hosts.enter_context(local_host(workspace, workspace, endpoint))
+                text = _complete(workspace, ["run", "--engine", "lite", "--no-tui", "--resume-turn", turn.id])
+                assert "Verified the edit." in text
+                return b""
+
+            command = [
+                sys.executable, "-c", "from wairu.cli.main import main; main()",
+                "turn", "attach", turn.id, "--socket", str(endpoint),
+            ]
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [
+                    (b"patch_file requires approval", b"/review\r"),
+                    (b"+value = 2", f"/allow {request['sequence']}\r".encode()),
+                    (b"Decision recorded", disconnect),
+                    (b"Shared host unavailable", recover),
+                    (b"Verified the edit.", b"\x11"),
+                ],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+    finally:
+        _stop(process, output)
+    assert not (observer / ".local/share/wairu/journal").exists()
+    assert _turn(workspace).closed["response"] == "Verified the edit."
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 
 
 @pytest.mark.parametrize("disposition", ["resume", "archive"])

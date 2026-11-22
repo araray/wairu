@@ -2982,10 +2982,32 @@ verifies the current roster before it enables controls. For steering, retry
 and wake, resubmitting the same retained draft after a lost reply reuses its
 command ID. The listener's `--read-only` option applies to the inspector too.
 
+Attach to a specific recorded coding turn from another terminal in the same
+workspace. `wairu turn list` gives the turn ID from the owner's environment.
+
+```sh
+wairu turn attach TURN_ID --socket /path/to/host.sock
+```
+
+The transcript follows committed prompts, approval decisions, tool outcomes
+and the saved final response. Use `/review` for the only pending approval, or
+`/review SEQUENCE` to choose one. After reading the arguments and any patch
+preview, enter `/allow SEQUENCE` or `/deny SEQUENCE`. A read-only host permits
+review and refuses decisions. If the decision reply is lost, repeat the same
+command after reconnecting to check its receipt. The original coordinator
+executes approved work. If it exits, resume it from the original environment
+with `wairu run --resume-turn TURN_ID`. Press Ctrl+Q to close the observer.
+
 In the Python example above, replace `connect_host(Path.cwd(), read_only=True)`
 with `attach_host(socket_path, workspace=Path.cwd())` and import `attach_host`
 from the same module. Set `socket_path` to the running host's path.
 `--read-only` on the listener applies to every connected client.
+`HostClient.transcript_pages(turn_id, after_seq=cursor, follow=True)` replays
+the committed transcript and then polls for new rows until the turn closes or
+is archived. Store each consumed page's `next_after` for reconnect. Read
+truncated prompt and response previews with `session.transcript.text`, passing
+`turn_id`, the record's `seq`, and a byte `offset`. Decode and concatenate
+the Base64 ranges before decoding the resulting text as UTF-8.
 
 For an interrupted recorded review, call `swarm.tree` from any batch to find
 the original root. Call `swarm.retry` with the root `batch_id`, optional
