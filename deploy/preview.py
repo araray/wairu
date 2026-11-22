@@ -1,0 +1,347 @@
+"""Build, verify, or install a wheel bundle for the local Wairu preview."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from email.parser import BytesParser
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
+
+SCHEMA = "wairu.preview.bundle.v1"
+
+
+@dataclass(frozen=True)
+class Source:
+    ref: str
+    subdir: str = ""
+    extras: str = ""
+
+
+SOURCES = {
+    "avui": Source("1d64f26e74a560647ef4cd87a0c6ea2e06091013", "python"),
+    "confy": Source("0a58bd81b7a019e9a152cd01fe59bdd15c7e5333"),
+    "grimoire": Source("2b817614e1d24272c2568073048c8794bf274d69"),
+    "llmcore": Source("e6c498d7ba792833a9e05996a21ddfd681512245", extras="chromadb,kimi"),
+    "semantiscan": Source("fe0dd13591e9ca5edf14a136d37c25e3482e1a6d"),
+    "wairu": Source("HEAD", extras="index-evidence,mcp"),
+}
+
+
+def _run(args, *, cwd: Path | None = None, capture: bool = False, env: dict | None = None) -> str:
+    process_env = os.environ.copy() if env is None else env.copy()
+    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX"):
+        process_env.pop(name, None)
+    result = subprocess.run(
+        args,
+        cwd=cwd,
+        env=process_env,
+        check=True,
+        capture_output=capture,
+        text=True,
+    )
+    return result.stdout.strip() if capture else ""
+
+
+def _uv(*args, **kwargs) -> str:
+    return _run(["uv", "--no-config", *args], **kwargs)
+
+
+def _python(env: Path) -> Path:
+    return env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _interpreter(python: Path) -> dict:
+    return json.loads(
+        _run(
+            [
+                python,
+                "-I",
+                "-c",
+                "import json, platform, sys, sysconfig; "
+                "print(json.dumps(dict(implementation=platform.python_implementation(), "
+                "version=platform.python_version(), minor=list(sys.version_info[:2]), "
+                "platform=sysconfig.get_platform(), abi=sysconfig.get_config_var('SOABI'))))",
+            ],
+            capture=True,
+        )
+    )
+
+
+def _wheel(path: Path) -> dict:
+    if (
+        path.is_symlink()
+        or not path.is_file()
+        or not re.fullmatch(r"[A-Za-z0-9_.+-]+\.whl", path.name)
+    ):
+        raise ValueError(f"Invalid wheel file {path.name!r}")
+    try:
+        with ZipFile(path) as archive:
+            (metadata,) = [
+                name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+            ]
+            fields = BytesParser().parsebytes(archive.read(metadata))
+    except (BadZipFile, ValueError) as exc:
+        raise ValueError(f"Unreadable wheel metadata in {path.name}") from exc
+    name = re.sub(r"[-_.]+", "-", fields.get("Name", "").lower())
+    version = fields.get("Version", "")
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or not re.fullmatch(
+        r"[a-zA-Z0-9!+._-]+", version
+    ):
+        raise ValueError(f"Invalid distribution metadata for {path.name}")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {"name": name, "version": version, "file": path.name, "sha256": digest}
+
+
+def _wheels(folder: Path) -> list[dict]:
+    wheels = sorted(
+        (_wheel(path) for path in folder.glob("*.whl")), key=lambda wheel: wheel["name"]
+    )
+    names = {wheel["name"] for wheel in wheels}
+    if len(wheels) != len(names) or not SOURCES.keys() <= names:
+        raise ValueError(
+            "The wheelhouse must contain one wheel per distribution and all six source packages"
+        )
+    return wheels
+
+
+def _requirements(wheels: list[dict]) -> str:
+    return "".join(
+        f"{wheel['name']}=={wheel['version']} --hash=sha256:{wheel['sha256']}\n" for wheel in wheels
+    )
+
+
+def verify(bundle: Path) -> dict:
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("schema") != SCHEMA:
+        raise ValueError("Unsupported preview bundle manifest")
+    sources = manifest.get("sources", {})
+    if set(sources) != SOURCES.keys() or any(
+        not re.fullmatch(r"[0-9a-f]{40}", source.get("commit", "")) for source in sources.values()
+    ):
+        raise ValueError("Preview bundle source commit receipts are incomplete")
+    wheels = _wheels(bundle / "wheels")
+    files = {wheel["name"]: wheel["file"] for wheel in wheels}
+    if any(source.get("wheel") != files[name] for name, source in sources.items()):
+        raise ValueError("Source commit receipts do not name the corresponding wheels")
+    if wheels != manifest["wheels"] or _requirements(wheels) != (
+        bundle / "requirements.txt"
+    ).read_text(encoding="utf-8"):
+        raise ValueError("Wheelhouse contents or lock differ from the preview manifest")
+    return manifest
+
+
+def install(bundle: Path, destination: Path, python: str) -> dict:
+    manifest = verify(bundle)
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Choose a new environment path")
+    with TemporaryDirectory(prefix="wairu-preview-check-") as directory:
+        clean = Path(directory)
+        _uv(
+            "venv",
+            "--offline",
+            "--no-python-downloads",
+            "--python",
+            python,
+            clean / "interpreter",
+            cwd=clean,
+        )
+        selected = _interpreter(_python(clean / "interpreter"))
+        pins = ("implementation", "minor", "platform", "abi")
+        if any(selected[key] != manifest["interpreter"][key] for key in pins):
+            raise ValueError(
+                "Selected Python is incompatible with the wheelhouse interpreter or platform"
+            )
+        # Create the venv at its final path so console script shebangs stay valid.
+        destination.mkdir()
+        try:
+            _uv(
+                "venv",
+                "--offline",
+                "--no-python-downloads",
+                "--python",
+                python,
+                destination,
+                cwd=clean,
+            )
+            target = _python(destination)
+            _uv(
+                "pip",
+                "sync",
+                "--python",
+                target,
+                "--offline",
+                "--no-index",
+                "--no-cache",
+                "--find-links",
+                bundle / "wheels",
+                "--require-hashes",
+                "--only-binary",
+                ":all:",
+                bundle / "requirements.txt",
+                cwd=clean,
+            )
+            _uv("pip", "check", "--python", target, cwd=clean)
+            probe_env = {
+                "PATH": os.defpath,
+                "HOME": str(clean),
+                "USERPROFILE": str(clean),
+                "XDG_CONFIG_HOME": str(clean / "config"),
+                "XDG_DATA_HOME": str(clean / "data"),
+            }
+            report = subprocess.run(
+                [target, "-I", "-m", "wairu.preview_check"],
+                cwd=clean,
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if report.returncode:
+                raise ValueError(
+                    f"Installed Wairu preview contracts failed\n{report.stdout.strip()}"
+                )
+            checked = json.loads(report.stdout)
+            if checked.get("ready") is not True or checked["packages"] != {
+                wheel["name"]: wheel["version"]
+                for wheel in manifest["wheels"]
+                if wheel["name"] in SOURCES
+            }:
+                raise ValueError("Installed packages do not match the preview report")
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+    return checked
+
+
+def _source_tree(repository: Path, source: Source, output: Path) -> str:
+    revision = _run(
+        [
+            "git",
+            "-C",
+            repository,
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{source.ref}^{{commit}}",
+        ],
+        capture=True,
+    )
+    tree = f"{revision}:{source.subdir}" if source.subdir else revision
+    archive = output.with_suffix(".tar")
+    _run(["git", "-C", repository, "archive", "--format=tar", "--output", archive, tree])
+    output.mkdir()
+    _run(["tar", "-xf", archive, "-C", output])
+    archive.unlink()
+    return revision
+
+
+def build(repositories: Path, destination: Path, python: str, wairu_ref: str) -> dict:
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Choose a new bundle directory")
+    with TemporaryDirectory(dir=destination.parent, prefix=".wairu-preview-") as directory:
+        scratch = Path(directory)
+        bundle = scratch / "bundle"
+        wheels = bundle / "wheels"
+        wheels.mkdir(parents=True)
+        resolver = scratch / "resolver"
+        _uv("venv", "--seed", "--no-python-downloads", "--python", python, resolver, cwd=scratch)
+        interpreter = _python(resolver)
+        runtime = _interpreter(interpreter)
+        projects = {}
+        roots = []
+        for name, source in {
+            **SOURCES,
+            "wairu": Source(wairu_ref, extras=SOURCES["wairu"].extras),
+        }.items():
+            path = scratch / name
+            commit = _source_tree(repositories / name, source, path)
+            output = scratch / f"build-{name}"
+            _uv("build", "--wheel", "--python", interpreter, "--out-dir", output, path, cwd=scratch)
+            (built,) = output.glob("*.whl")
+            wheel = wheels / built.name
+            shutil.copyfile(built, wheel)
+            if _wheel(wheel)["name"] != name:
+                raise ValueError(f"Unexpected wheel built for {name}")
+            extras = f"[{source.extras}]" if source.extras else ""
+            roots.append(f"{name}{extras} @ {wheel.as_uri()}")
+            projects[name] = {
+                "commit": commit,
+                "wheel": wheel.name,
+                "extras": source.extras.split(",") if source.extras else [],
+            }
+        _run(
+            [
+                interpreter,
+                "-I",
+                "-m",
+                "pip",
+                "--isolated",
+                "download",
+                "--only-binary=:all:",
+                "--dest",
+                wheels,
+                *roots,
+            ],
+            cwd=scratch,
+        )
+        locked = _wheels(wheels)
+        manifest = {"schema": SCHEMA, "interpreter": runtime, "sources": projects, "wheels": locked}
+        (bundle / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        (bundle / "requirements.txt").write_text(_requirements(locked), encoding="utf-8")
+        shutil.copyfile(Path(__file__), bundle / "preview.py")
+        report = install(bundle, scratch / "qualification", str(interpreter))
+        (bundle / "qualification.json").write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        if destination.exists() or destination.is_symlink():
+            raise ValueError("Bundle destination was created during the build")
+        bundle.rename(destination)
+    return manifest
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    builder = commands.add_parser(
+        "build", help="Build a pinned wheelhouse and qualify it in a new environment"
+    )
+    builder.add_argument("bundle", type=Path)
+    builder.add_argument("--repos", type=Path, default=Path("/av/repos"))
+    builder.add_argument("--wairu-ref", default="HEAD")
+    builder.add_argument("--python", default="3.12")
+    verifier = commands.add_parser("verify", help="Verify wheel hashes and the exact lock")
+    verifier.add_argument("bundle", type=Path)
+    installer = commands.add_parser("install", help="Create and check a new environment offline")
+    installer.add_argument("bundle", type=Path)
+    installer.add_argument("destination", type=Path)
+    installer.add_argument("--python", default="3.12")
+    args = parser.parse_args()
+    bundle = args.bundle.resolve()
+    try:
+        if args.action == "build":
+            result = build(args.repos.resolve(), bundle, args.python, args.wairu_ref)
+        elif args.action == "install":
+            result = install(bundle, args.destination.absolute(), args.python)
+        else:
+            result = verify(bundle)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        print(f"Preview {args.action} failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
