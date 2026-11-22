@@ -34,6 +34,8 @@ from tests.integration.test_interactive_coding import (
     _stop,
 )
 from tests.integration.test_interactive_coding import workspace as coding_workspace
+from wairu.host.client import connect_host
+from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
@@ -49,14 +51,15 @@ _ENTRY = "from tests.integration.test_acp_recorded import _run_acp; _run_acp()"
 
 
 def _run_acp():
-    class ReachedAdmission:
+    class ReachedBoundary:
         def set(self):
-            Path(f"editor-{crash}").touch()
+            Path(f"editor-{crash.replace('/', '-')}").touch()
 
     options = sys.argv[1:]
     command = ["acp", *(option for option in options if option.startswith("--"))]
     crash = next((option for option in options if not option.startswith("--")), None)
-    reached = ReachedAdmission() if crash in ("background-admitted", "submission-admitted") else Event()
+    cuts = {"background-admitted", "submission-admitted", "provider-feedback", "response-saved/1"}
+    reached = ReachedBoundary() if crash in cuts else Event()
     _interactive_host(Path.cwd(), command, crash, reached, None, False, terminal=True)
 
 
@@ -158,6 +161,13 @@ async def _new(connection, workspace, *, forms=False, notices=False):
 
 async def _prompt(connection, session_id, text):
     return await asyncio.wait_for(connection.prompt(session_id, [schema.TextContentBlock(text=text)]), timeout=30)
+
+
+async def _wait_for_cut(work, path):
+    async with asyncio.timeout(20):
+        while not path.exists():
+            assert not work.done(), work.exception()
+            await asyncio.sleep(0.05)
 
 
 def _turn(workspace, session_id):
@@ -458,6 +468,115 @@ async def test_acp_reconnect_resumes_original_pending_proposal(workspace):
     assert len(starts) == 1
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(workspace):
+    command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "host"]
+    env = {**os.environ, "HOME": str(workspace)}
+    async with connect_host(workspace, command=command, env=env) as companion:
+        async with _connection(workspace, EditorClient(workspace), "provider-feedback") as (connection, process):
+            session_id = await _new(connection, workspace)
+            work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+            try:
+                await _wait_for_cut(work, workspace / "editor-provider-feedback")
+                turn = _turn(workspace, session_id)
+                assert turn.inflight == 2 and turn.provider_retry_eligible
+                before = await companion.provider_recovery(turn.id)
+                assert before["recovery"] == {"state": "unsettled", "step": 2,
+                                               "attempt_sequence": turn.provider_attempt["sequence"], "retry_eligible": True}
+                with pytest.raises(HostError) as busy:
+                    await companion.authorize_provider_retry(turn.id, at=before["through_seq"])
+                assert busy.value.error["code"] == "busy"
+                process.kill()
+                await process.wait()
+            finally:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+        resumed = EditorClient(workspace)
+        async with _connection(workspace, resumed) as (connection, _):
+            foreign = await _new(connection, workspace)
+            loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+            assert loaded.field_meta["wairu.dev/providerRecovery"] == before
+            assert "check for a saved reply" in _messages(resumed, "agent_message_chunk")
+            result = await _prompt(connection, session_id, "resume")
+            snapshot = result.field_meta["wairu.dev/providerRecovery"]
+            assert result.stop_reason == "end_turn" and snapshot["blocked"] == "provider_outcome_unknown"
+            assert snapshot["through_seq"] > before["through_seq"]
+            at = snapshot["through_seq"]
+            decision = f"retry-provider {turn.id} {at}"
+            status = await _prompt(connection, session_id, "recovery")
+            assert status.field_meta["wairu.dev/providerRecovery"] == await companion.provider_recovery(turn.id)
+            for target, invalid in ((foreign, decision), (session_id, f"retry-provider {turn.id} {before['through_seq']}")):
+                with pytest.raises(acp.RequestError) as refused:
+                    await _prompt(connection, target, invalid)
+                assert refused.value.code == -32602
+            async with connect_host(workspace, command=command, env=env, read_only=True) as viewer:
+                assert await viewer.provider_recovery(turn.id) == status.field_meta["wairu.dev/providerRecovery"]
+                with pytest.raises(HostError) as denied:
+                    await viewer.authorize_provider_retry(turn.id, at=at)
+                assert denied.value.error["code"] == "forbidden"
+            authorized = await _prompt(connection, session_id, decision)
+            receipt = authorized.field_meta["wairu.dev/providerRetry"]
+            assert receipt == await companion.authorize_provider_retry(turn.id, at=at)
+            assert receipt["attempt_sequence"] == before["recovery"]["attempt_sequence"] and "replay_pin" not in receipt
+            assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+            assert (workspace / "answer.py").read_text() == "value = 2\n"
+            assert not (workspace / "checks").exists()
+            assert not resumed.permissions
+
+        recovered = EditorClient(workspace)
+        async with _connection(workspace, recovered) as (connection, _):
+            await _initialize(connection)
+            loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+            assert loaded.field_meta["wairu.dev/providerRecovery"]["recovery"]["state"] == "authorized"
+            assert (await _prompt(connection, session_id, decision)).field_meta["wairu.dev/providerRetry"] == receipt
+            outcome = await _prompt(connection, session_id, "resume")
+            assert outcome.field_meta["wairu.dev/turnId"] == turn.id
+            assert (await _prompt(connection, session_id, decision)).field_meta["wairu.dev/providerRetry"] == receipt
+        assert (await companion.provider_recovery(turn.id))["recovery"] is None
+    turn.load()
+    assert len(turn.provider_retries) == 1 and turn.closed["response"] == "Verified the edit."
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
+@pytest.mark.parametrize("preauthorize", [False, True], ids=["ordinary-resume", "authorized-before-lookup"])
+async def test_acp_reuses_a_saved_reply_before_resending(preauthorize, workspace):
+    async with _connection(workspace, EditorClient(workspace), "response-saved/1") as (connection, process):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await _wait_for_cut(work, workspace / "editor-response-saved-1")
+            turn = _turn(workspace, session_id)
+            assert turn.inflight == 1 and not turn.requests
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    resumed = EditorClient(workspace, hold=True)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert loaded.field_meta["wairu.dev/providerRecovery"]["recovery"]["state"] == "unsettled"
+        if preauthorize:
+            result = await _prompt(connection, session_id, f"retry-provider {turn.id} {turn.tail}")
+            assert result.field_meta["wairu.dev/providerRetry"]["step"] == 1
+        work = asyncio.create_task(_prompt(connection, session_id, "resume"))
+        try:
+            await asyncio.wait_for(resumed.patch_ready.wait(), timeout=15)
+            turn.load()
+            assert turn.reconciled_attempts[1]["attempt_sequence"] == turn.provider_attempt["sequence"]
+            assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+            assert (workspace / "answer.py").read_text() == "value = 1\n"
+        finally:
+            resumed.allow.set()
+        assert (await work).field_meta["wairu.dev/turnId"] == turn.id
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 
 
 async def test_acp_cancel_commits_native_stop_before_pending_edit(workspace):

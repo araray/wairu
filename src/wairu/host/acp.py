@@ -87,6 +87,18 @@ def _submission_hint(turn_id):
     return f"A companion prompt is queued. Enter `resume {turn_id}` to run it."
 
 
+def _provider_recovery_hint(snapshot):
+    recovery = snapshot["recovery"]
+    step, attempt = recovery["step"] + 1, recovery["attempt_sequence"]
+    if recovery["state"] == "authorized":
+        return f"A resend is authorized for model step {step}, request #{attempt}. Enter `resume` to continue this turn."
+    hint = f"Model step {step} has a started request at journal #{attempt}. Enter `resume` to check for a saved reply."
+    if recovery["retry_eligible"]:
+        hint += (f"\n\nTo authorize a resend, enter `retry-provider {snapshot['turn_id']} {snapshot['through_seq']}`. "
+                 "The earlier request may have incurred usage charges.")
+    return hint
+
+
 def _tool_id(turn, step, wire_id):
     return contract_digest({"turn": turn, "step": step, "call": wire_id})
 
@@ -423,6 +435,8 @@ class WairuAcp:
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
             AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
+            AvailableCommand(name="recovery", description="Inspect an unsettled model request"),
+            AvailableCommand(name="retry-provider", description="Authorize a resend at the reviewed turn and cursor"),
             AvailableCommand(name="questions", description="Browse open background questions and queued answers"),
             AvailableCommand(name="question", description="Review a background question by its displayed address"),
             AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
@@ -449,25 +463,30 @@ class WairuAcp:
             except (FileNotFoundError, ValueError) as exc:
                 raise RequestError.resource_not_found() from exc
             self.replayed_tools.pop(session_id, None)
-            meta = None
+            meta = {}
             if anchor:
                 self.replayed_tools[session_id] = await self._replay(session_id, anchor)
                 bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
                 pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
                 if pending and (question := await self._pending_question(pending)) and question["state"] == "pending":
                     await bridge.send_text(question_notice(question, can_resume_form=self.elicit_form))
+                if pending:
+                    snapshot = await self._provider_recovery(pending)
+                    if snapshot["recovery"]:
+                        await bridge.send_text("\n\n" + _provider_recovery_hint(snapshot))
+                        meta["wairu.dev/providerRecovery"] = snapshot
                 await self._show_background(bridge, anchor)
                 if not pending and (submission := await self._next_submission(session_id)):
                     await bridge.send_text("\n\n" + _submission_hint(submission.turn_id))
                     if self.inbox_monitor:
                         self.noticed_followups[session_id, "prompt"] = submission.turn_id
-                    meta = {"wairu.dev/promptSubmission": _prompt_submission({
+                    meta["wairu.dev/promptSubmission"] = _prompt_submission({
                         "command_id": submission.command_id, "turn_id": submission.turn_id, "at": submission.at,
                         "state": "queued",
-                    })}
+                    })
             await self._command_palette(session_id)
             self.sessions.add(session_id)
-            return LoadSessionResponse(field_meta=meta)
+            return LoadSessionResponse(field_meta=meta or None)
         finally:
             self.loading.discard(session_id)
 
@@ -522,6 +541,34 @@ class WairuAcp:
 
     async def _next_submission(self, session_id):
         return await asyncio.to_thread(next_submission, self.journal, self.workspace, session_id)
+
+    async def _provider_recovery(self, turn_id):
+        return await asyncio.to_thread(self.host.call, "turn.provider_retry.inspect", {"turn_id": turn_id})
+
+    async def _recovery_command(self, bridge, pending):
+        snapshot = await self._provider_recovery(pending) if pending else None
+        if snapshot and snapshot["recovery"]:
+            await bridge.send_text(_provider_recovery_hint(snapshot))
+        else:
+            await bridge.send_text("There is no unsettled model request in this Wairu session.")
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providerRecovery": snapshot})
+
+    async def _retry_provider(self, bridge, parts):
+        if len(parts) != 3 or not _TURN_ID.fullmatch(parts[1]) or not re.fullmatch(r"[1-9][0-9]{0,18}", parts[2]):
+            raise _invalid("Use retry-provider TURN_ID CURSOR from recovery")
+        turn_id, at = parts[1], int(parts[2])
+        await asyncio.to_thread(self._check_conversation_turn, bridge.session_id, turn_id)
+        try:
+            receipt = await asyncio.to_thread(self.host.call, "turn.provider_retry.authorize", {"turn_id": turn_id, "at": at})
+        except HostError as exc:
+            raise _invalid(str(exc)) from exc
+        snapshot = await self._provider_recovery(turn_id)
+        recovery = snapshot["recovery"]
+        if recovery and recovery.get("authorization_sequence") == receipt["sequence"]:
+            await bridge.send_text(_provider_recovery_hint(snapshot))
+        else:
+            await bridge.send_text(f"Resend authorization recovered at journal #{receipt['sequence']}.")
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providerRetry": receipt})
 
     async def _select_followup(self, session_id, selected):
         answer = await self._next_background(session_id)
@@ -746,6 +793,10 @@ class WairuAcp:
                 return await self._list_question_pages(bridge, parts)
 
             pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
+            if name == "recovery" and len(parts) == 1:
+                return await self._recovery_command(bridge, pending)
+            if name == "retry-provider" and (pending or command.startswith("/") or len(parts) > 1):
+                return await self._retry_provider(bridge, parts)
             if name == "question" and len(parts) == 1:
                 anchor = await asyncio.to_thread(self._anchor, session_id)
                 page = await self._background_listing(anchor)
@@ -837,6 +888,18 @@ class WairuAcp:
             return PromptResponse(stop_reason="cancelled", field_meta=meta)
         if not receipts.closed:
             blocked = receipts.blocked or {}
+            snapshot = receipts.provider_recovery_status()
+            if snapshot["recovery"] and blocked.get("state") in {
+                "provider_outcome_unknown", "history_changed", "history_unavailable", "provider_retry_changed",
+            }:
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                if blocked["state"] == "provider_outcome_unknown":
+                    hint = _provider_recovery_hint(snapshot)
+                else:
+                    hint = "The recorded input could not be verified. Restore the original Wairu profile and session, then enter `resume`."
+                await bridge.send_text("\n\n" + hint)
+                meta["wairu.dev/providerRecovery"] = {**snapshot, "blocked": blocked["state"]}
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if blocked.get("state", "").startswith("editor_handoff_"):
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 await bridge.send_text(blocked["detail"] + " Send `resume` to reopen the recorded handoff.")

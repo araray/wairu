@@ -1333,6 +1333,19 @@ class CodingReceipts(JournalWriter):
                 ))
             return _public_provider_retry(self.provider_retries[observed_sequence])
 
+    def provider_recovery_status(self) -> dict[str, Any]:
+        """Project a journal observation without exposing the pinned provider request."""
+        recovery = None
+        if not (self.closed or self.cancelled or self.archive_request or self.archived):
+            if retry := self.pending_provider_retry:
+                recovery = {"state": "authorized", "step": retry["step"], "attempt_sequence": retry["attempt_sequence"],
+                            "authorization_sequence": retry["sequence"], "retry_eligible": False}
+            elif self.inflight is not None and self.provider_attempt is not None:
+                recovery = {"state": "unsettled", "step": self.inflight,
+                            "attempt_sequence": self.provider_attempt["sequence"],
+                            "retry_eligible": self.provider_retry_eligible}
+        return {"turn_id": self.id, "through_seq": self.tail, "recovery": recovery}
+
     def attempt_key(self, step: int) -> str:
         generation = (
             self.rejections.get(step, 0) + self.context_rejections.get(step, 0)

@@ -165,6 +165,14 @@ class HostClient:
         """Inspect admission and settlement of an existing steering command."""
         return await self.call("turn.steer.status", turn_id=turn_id, command_id=command_id)
 
+    async def provider_recovery(self, turn_id: str) -> dict[str, Any]:
+        """Inspect the reviewed cursor and unsettled attempt for a recorded turn."""
+        return await self.call("turn.provider_retry.inspect", turn_id=turn_id)
+
+    async def authorize_provider_retry(self, turn_id: str, *, at: int) -> dict[str, Any]:
+        """Authorize one resend at the reviewed cursor without starting a request."""
+        return await self.call("turn.provider_retry.authorize", turn_id=turn_id, at=at)
+
     async def pending_question(
         self, turn_id: str, *, conversation: bool = False, form: bool = False,
     ) -> dict[str, Any] | None:

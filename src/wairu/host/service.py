@@ -55,13 +55,13 @@ from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
-         "turn.steer.status", "interaction.read", "question.pending", "question.read",
+         "turn.steer.status", "turn.provider_retry.inspect", "interaction.read", "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
-            "question.background.answer", "question.background.withdraw",
+            "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
 _VIEW_CHUNK = 128 * 1024
@@ -298,6 +298,14 @@ class HostService:
                 if receipt is None:
                     raise HostError("not_found", "Unknown steering command for this turn")
                 return receipt
+            case "turn.provider_retry.inspect":
+                require_fields(params, ("turn_id",))
+                return self._turn(params["turn_id"]).provider_recovery_status()
+            case "turn.provider_retry.authorize":
+                require_fields(params, ("turn_id", "at"))
+                at = _number(params["at"], "at", 1)
+                turn = self._turn(params["turn_id"])
+                return {"turn_id": turn.id, **turn.authorize_provider_retry(at)}
             case "interaction.read":
                 require_fields(params, ("turn_id", "request_id"))
                 return self._interaction(params["turn_id"], params["request_id"])
