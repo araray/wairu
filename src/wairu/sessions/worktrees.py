@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import uuid
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -22,6 +23,16 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch
+from wairu.sessions.worktree_retirement import (
+    CANCELLED,
+    REQUESTED,
+    RETIRED,
+    install_fence,
+    require_active_assignment,
+    require_idle,
+    retirement_state,
+    worktree_owner,
+)
 from wairu.sessions.worktree_verifiers import (
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
@@ -92,44 +103,105 @@ def _tree_status(cwd: Path) -> bytes:
     ).stdout
 
 
-def _checkout_content(path: Path) -> str:
-    """Hash the physical checkout without reading through a symbolic link."""
+def _file_identity(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _physical_entries(path: Path, *, skip_nested_git: bool):
     def walk_error(error):
         raise error
 
-    def identity(info):
-        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-    digest = hashlib.sha256()
     for directory, dirs, files in os.walk(path, onerror=walk_error, followlinks=False):
         current = Path(directory)
         if current.resolve() != current:
             raise ValueError("A worktree directory changed during inspection")
-        dirs[:] = sorted(name for name in dirs if name.lower() != ".git")
+
+        def included(name, *, root_level=current == path):
+            if skip_nested_git:
+                return name.lower() != ".git"
+            return not root_level or name != ".git"
+
+        dirs[:] = sorted(name for name in dirs if included(name))
         for name in sorted([*dirs, *files]):
-            if name.lower() == ".git":
+            if not included(name):
                 continue
             file = current / name
             before = file.lstat()
-            if stat.S_ISLNK(before.st_mode):
-                content = os.readlink(file)
-                if name in dirs:
-                    dirs.remove(name)
-            elif stat.S_ISDIR(before.st_mode):
-                content = None
-            elif stat.S_ISREG(before.st_mode):
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                with os.fdopen(os.open(file, flags), "rb") as source:
-                    if identity(os.fstat(source.fileno())) != identity(before):
-                        raise ValueError("A worktree file changed during inspection")
-                    content = hashlib.file_digest(source, "sha256").hexdigest()
-            else:
-                raise ValueError("Cannot seal a checkout with a special file")
-            if identity(file.lstat()) != identity(before):
+            if stat.S_ISLNK(before.st_mode) and name in dirs:
+                dirs.remove(name)
+            yield file, before
+            if _file_identity(file.lstat()) != _file_identity(before):
                 raise ValueError("A worktree entry changed during inspection")
-            row = [file.relative_to(path).as_posix(), before.st_mode, content]
-            digest.update(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n")
+
+
+def _hash_file(file: Path, before, digest) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(file, flags), "rb") as source:
+        if _file_identity(os.fstat(source.fileno())) != _file_identity(before):
+            raise ValueError("A worktree file changed during inspection")
+        return hashlib.file_digest(source, lambda: digest).hexdigest()
+
+
+def _checkout_content(path: Path) -> str:
+    """Hash the physical checkout without reading through a symbolic link."""
+    digest = hashlib.sha256()
+    for file, before in _physical_entries(path, skip_nested_git=True):
+        if stat.S_ISLNK(before.st_mode):
+            content = os.readlink(file)
+        elif stat.S_ISDIR(before.st_mode):
+            content = None
+        elif stat.S_ISREG(before.st_mode):
+            content = _hash_file(file, before, hashlib.sha256())
+        else:
+            raise ValueError("Cannot seal a checkout with a special file")
+        row = [file.relative_to(path).as_posix(), before.st_mode, content]
+        digest.update(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n")
     return digest.hexdigest()
+
+
+def _check_retirable_content(path: Path, head: str) -> None:
+    # A clean Git status can hide ignored files, index flags and checkout filters.
+    pointer = (path / ".git").lstat()
+    if not stat.S_ISREG(pointer.st_mode) or pointer.st_nlink != 1:
+        raise ValueError("The linked checkout's Git pointer changed")
+    for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
+                      "rebase-apply", "rebase-merge", "sequencer", "index.lock"):
+        if _git_path(path, "--git-path", operation).exists():
+            raise ValueError("Finish the outstanding Git operation before retiring this checkout")
+    if _git(path, "diff", "--cached", *_PATH_DIFF, head, "--").stdout:
+        raise ValueError("The checkout contains staged changes")
+    entries = {}
+    for row in _git(path, "ls-tree", "-r", "-t", "-z", head).stdout.split(b"\0"):
+        if row:
+            entry, name = row.split(b"\t", 1)
+            mode, _, oid = entry.decode("ascii").split()
+            if mode == "160000":
+                raise ValueError("A checkout containing submodules cannot be retired")
+            entries[os.fsdecode(name)] = mode, oid
+    root = path.lstat()
+    for file, info in _physical_entries(path, skip_nested_git=False):
+        relative = file.relative_to(path).as_posix()
+        if relative not in entries:
+            raise ValueError(f"Unretained worktree entry: {relative!r}")
+        mode, oid = entries.pop(relative)
+        if info.st_dev != root.st_dev:
+            raise ValueError(f"Worktree entry crosses a filesystem boundary: {relative!r}")
+        if mode == "040000" and stat.S_ISDIR(info.st_mode):
+            continue
+        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+        if mode == "120000" and stat.S_ISLNK(info.st_mode):
+            target = os.fsencode(os.readlink(file))
+            digest.update(f"blob {len(target)}\0".encode("ascii") + target)
+            actual = digest.hexdigest()
+        elif stat.S_ISREG(info.st_mode) and mode == ("100755" if info.st_mode & stat.S_IXUSR else "100644"):
+            digest.update(f"blob {info.st_size}\0".encode("ascii"))
+            actual = _hash_file(file, info, digest)
+        else:
+            actual = None
+        if actual != oid:
+            raise ValueError(f"Worktree entry differs from the retained commit: {relative!r}")
+    if entries or _file_identity(path.lstat()) != _file_identity(root):
+        raise ValueError("The worktree is incomplete or changed during inspection")
 
 
 def _owned_path(raw: str) -> str:
@@ -211,12 +283,14 @@ class Worktrees:
         return events
 
     def _append(
-        self, manifest: dict[str, Any], tail: int, command: str, kind: str, body: dict[str, Any]
+        self, manifest: dict[str, Any], tail: int, command: str, kind: str, body: dict[str, Any],
+        *, before_insert=None,
     ) -> int:
         return self.journal.append(
             stream=manifest["assignment"], workspace=self.workspace, parent=manifest["target"],
             category=WORKTREE_CATEGORIES[manifest["version"] - 1],
             expected_tail=tail, command=command, kind=kind, body=body,
+            before_insert=before_insert,
         )
 
     def _registered(self) -> list[dict[str, bytes]]:
@@ -367,7 +441,14 @@ class Worktrees:
     def show(self, assignment: str) -> dict[str, Any]:
         events = self._events(assignment)
         manifest = events[0]["body"]
-        state, head, dirty = self._live_tree(manifest)
+        retirement = retirement_state(events)
+        if retirement and retirement["state"] == "retired":
+            state, head, dirty = "retired", retirement["head"], None
+        else:
+            state, head, dirty = self._live_tree(manifest)
+            dirty = bool(dirty) if head is not None else None
+            if retirement and retirement["state"] == "retire_pending":
+                state = "retire_pending"
         verifications = verifier_runs(events)
         rounds = profile_rounds(events)
         current_rounds = {(entry["base"], entry["head"]): entry["round"] for entry in rounds}
@@ -376,7 +457,9 @@ class Worktrees:
             "provisioned": len(events) > 1,
             "state": state if len(events) > 1 else "reserved",
             "head": head,
-            "dirty": bool(dirty) if head is not None else None,
+            "dirty": dirty,
+            **({"retirement": {key: value for key, value in retirement.items() if key != "location"}}
+               if retirement else {}),
             "target_head": self._ref(manifest["target"]),
             "reviews": [
                 {"seq": event["seq"], **event["body"]}
@@ -397,6 +480,111 @@ class Worktrees:
             ]} if rounds else {}),
             "through_seq": events[-1]["seq"],
         }
+
+    def _retirement_checkout(self, manifest, head, *, location=None, allow_absent=False) -> list[int] | None:
+        path = Path(manifest["path"])
+        if self.origin.is_relative_to(path):
+            raise ValueError("Run retirement from another checkout in the same repository")
+        if path.resolve() != path:
+            raise ValueError("The worktree path no longer matches its recorded location")
+        row = next((row for row in self._registered() if os.fsdecode(row["worktree"]) == str(path)), None)
+        if row is None and allow_absent and not path.exists() and not path.is_symlink():
+            return None
+        if row is None or "locked" in row or row.get("branch") != manifest["branch"].encode():
+            raise ValueError("The original unlocked worktree is required for retirement")
+        if row["HEAD"] != head.encode():
+            raise ValueError("The worktree no longer points to the selected commit")
+        if allow_absent and "prunable" in row and not path.exists() and not path.is_symlink():
+            return location  # Only the exact recorded Git registration remains.
+        state, current, _ = self._live_tree(manifest, status=False)
+        if state != "ready" or current != head:
+            raise ValueError("The original worktree no longer points to the selected commit")
+        info = path.lstat()
+        identity = [info.st_dev, info.st_ino]
+        if location is not None and identity != location:
+            raise ValueError("The worktree directory was replaced after retirement was requested")
+        _check_retirable_content(path, head)
+        return identity
+
+    def _retirement_leases(self, stack, assignment, events, owner):
+        ids = [uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:{scope}:{self.workspace}:{assignment}").hex
+               for scope in ("verify-profile", "worktree-handoff-worker")]
+        ids.extend(uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:verify:{self.workspace}:{assignment}:{run}").hex
+                   for run, receipt in verifier_runs(events).items() if receipt["state"] == "unconfirmed")
+        if owner:
+            ids.append(owner[0])
+        for id_ in ids:
+            stack.enter_context(JournalWriter(self.journal, self.workspace, "", _CATEGORY, id_).claim())
+
+    def retire(self, assignment: str, at: int, head: str) -> dict[str, Any]:
+        """Remove only the approved checkout and keep its commit and receipts."""
+        if type(at) is not int or at < 1 or not _OID.fullmatch(head):
+            raise ValueError("Retirement requires the observed journal sequence and exact head object ID")
+        with self.coordinator.claim(), ExitStack() as stack:
+            events = self._events(assignment)
+            manifest, tail = events[0]["body"], events[-1]["seq"]
+            pin = f"refs/wairu/worktrees/{assignment}/retired/{at}"
+            previous = retirement_state(events)
+            request = {"at": at, "head": head, "ref": pin}
+            if previous and previous["state"] != "cancelled":
+                if any(previous[key] != value for key, value in request.items()):
+                    raise ValueError("Use the exact retirement sequence and commit already recorded")
+                if previous["state"] == "retired":
+                    if self._ref(pin) != head:
+                        raise ValueError("The retained worktree commit ref changed")
+                    return self.show(assignment)
+                request_seq = previous["request_seq"]
+                location = previous["location"]
+            else:
+                if tail != at or len(events) == 1:
+                    raise ValueError("Retirement requires the current provisioned worktree sequence")
+                request_seq = None
+            with self.journal.transaction() as db:
+                owner = worktree_owner(db, assignment)
+                require_idle(db, self.workspace, assignment, owner)
+            self._retirement_leases(stack, assignment, events, owner)
+            if request_seq is None:
+                location = self._retirement_checkout(manifest, head)
+
+                def admit(db):
+                    require_idle(db, self.workspace, assignment, owner)
+                    install_fence(db)
+
+                request_seq = tail = self._append(
+                    manifest, tail, f"retire:{at}", REQUESTED, {**request, "location": location}, before_insert=admit,
+                )
+            retained = self._ref(pin)
+            if retained is None:
+                if previous and previous["state"] == "retire_pending":
+                    self._retirement_checkout(manifest, head, location=location)
+                self._transaction(f"verify {manifest['branch']} {head}", f"create {pin} {head}")
+            elif retained != head:
+                raise ValueError("The retained worktree commit ref changed")
+            path = Path(manifest["path"])
+            if self._retirement_checkout(manifest, head, location=location, allow_absent=True) is not None:
+                _git(self.origin, "worktree", "remove", "--", str(path))
+            if (self._retirement_checkout(manifest, head, location=location, allow_absent=True) is not None
+                    or self._ref(pin) != head):
+                raise ValueError("The worktree removal or retained commit could not be confirmed")
+            self._append(manifest, tail, f"retired:{at}", RETIRED, {"request_seq": request_seq})
+            return self.show(assignment)
+
+    def cancel_retirement(self, assignment: str, at: int) -> dict[str, Any]:
+        """Release the reservation while the original checkout still exists."""
+        with self.coordinator.claim():
+            events = self._events(assignment)
+            previous = retirement_state(events)
+            if type(at) is not int or not previous or previous["request_seq"] != at or previous["state"] == "retired":
+                raise ValueError("Choose the exact pending retirement request sequence")
+            if previous["state"] != "cancelled":
+                manifest = events[0]["body"]
+                if self._live_tree(manifest, status=False)[0] != "ready":
+                    raise ValueError("The original registered checkout must still exist to cancel retirement")
+                info = Path(manifest["path"]).lstat()
+                if [info.st_dev, info.st_ino] != previous["location"]:
+                    raise ValueError("The worktree directory was replaced after retirement was requested")
+                self._append(manifest, events[-1]["seq"], f"retire-cancel:{at}", CANCELLED, {"request_seq": at})
+            return self.show(assignment)
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
         try:
@@ -419,12 +607,16 @@ class Worktrees:
         } | {"common": str(self.common)}
 
     def check_worker_checkout(self, binding: dict) -> None:
+        with self.journal.transaction() as db:
+            require_active_assignment(db, binding["assignment"])
         state, head, _ = self._live_tree(binding, status=False)
         expected = binding.get("checkpoint", {}).get("head", binding["base"])
         if binding["common"] != str(self.common) or state != "ready" or head != expected:
             raise ValueError("The worker's registered checkout or base changed")
 
     def worker_checkpoint(self, binding: dict, *, advance: bool = False) -> dict:
+        with self.journal.transaction() as db:
+            require_active_assignment(db, binding["assignment"])
         state, head, _ = self._live_tree(binding, status=False)
         expected = binding.get("checkpoint", {}).get("head", binding["base"])
         if binding["common"] != str(self.common) or state != "ready" or (head != expected and not advance):
@@ -448,6 +640,8 @@ class Worktrees:
         return {**binding, "checkpoint": checkpoint}
 
     def _check_revisions(self, manifest: dict[str, Any], base: str, head: str) -> None:
+        with self.journal.transaction() as db:
+            require_active_assignment(db, manifest["assignment"])
         state, worktree_head, dirty = self._live_tree(manifest)
         if state != "ready" or dirty:
             raise ValueError("The assignment is not a clean checkout")

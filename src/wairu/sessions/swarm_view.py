@@ -50,6 +50,11 @@ def _summary(record: dict) -> str:
         lines.append(f"Role SHA256 {role['sha256']}")
         lines.append(f"System SHA256 {role['system_sha256']}")
     if worktree := record.get("worktree"):
+        retirement = worktree.get("retirement") or {}
+        if retirement.get("state") == "retire_pending":
+            lines.append(f"Retirement pending · request #{retirement['request_seq']}")
+        elif retirement.get("state") == "retired":
+            lines.extend((f"Retired worktree · request #{retirement['request_seq']}", f"Retained commit {retirement['head']}"))
         if handoff := worktree.get("handoff"):
             state = handoff["state"].replace("_", " ")
             lines.append(f"Handoff {handoff['id'][:8]} · {state}")
@@ -78,7 +83,7 @@ def _summary(record: dict) -> str:
                 voter = f" · {council['seat']}" if "seat" in council else ""
                 label = f"Council advice · {policy['name']} ·" if policy else "Council advice"
                 lines.append(f"{label} {council['id']} · memo #{council['seq']}{voter}")
-        else:
+        elif retirement.get("state") != "retired":
             lines.append("Awaiting worktree review")
             if policy:
                 lines.append(f"Reviewer profile {policy['name']} · {policy['sha256'][:8]}")

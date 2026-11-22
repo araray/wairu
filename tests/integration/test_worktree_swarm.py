@@ -62,6 +62,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
     from replacement_interactive import Peer
+
     from wairu.sessions.journal import SessionJournal
 
     first, stale, follow = (
@@ -215,6 +216,11 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
                 "SELECT batch, member FROM swarm_worktree_owners WHERE assignment=?", (script.assignment,),
             ).fetchone()
         assert tuple(owner) == (destination_id, 1)
+        code, expired, output, error = fixture.invoke(
+            host, [*config, "worktree", "retire", script.assignment, "--at", str(assignment["through_seq"]),
+                   "--head", expected_head], env, origin, timeout,
+        )
+        assert code != 0 and not expired and b"swarm batch is still open" in output + error
         recovery = f"/swarm recover {destination_id} --generation 1 --member 1 --member 2 --retry-unknown\r"
         with Peer([str(host), *launch, "--resume-turn", pending["id"]], env, origin,
                   timeout, tmp_path / "recover.log") as peer:
@@ -240,6 +246,20 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
         assert (fixture.snapshot(origin), fixture.git_state(origin)) == before
         assert script.writer_requests == ["original"] * 2 + ["continuation"] * 2
         assert not script.failures
+        if guarded:
+            fixture.git(checkout, "add", "answer.txt")
+            fixture.git(checkout, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "worker's continued edit")
+            retained = fixture.git(checkout, "rev-parse", "HEAD").strip()
+            retired = cli("worktree", "retire", script.assignment, "--at", str(assignment["through_seq"]),
+                          "--head", retained)
+            assert not checkout.exists() and retired["state"] == "retired"
+            assert fixture.git(origin, "show", f"{retired['retirement']['ref']}:answer.txt").strip() == "value = 3"
+            for batch in (source_id, destination_id):
+                binding = cli("swarm", "status", batch)["members"][0]["worktree"]
+                assert binding["retirement"]["state"] == "retired"
+                assert binding["retirement"]["head"] == retained
+            assert (fixture.snapshot(origin), fixture.git_state(origin)) == before
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])

@@ -3,9 +3,11 @@
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14,8 +16,9 @@ from typer.testing import CliRunner
 
 from wairu.cli.commands import worktree as commands
 from wairu.cli.main import app
-from wairu.sessions.journal import SessionJournal
-from wairu.sessions.swarm_worktrees import WorkerCheckout
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
+from wairu.sessions.swarm_view import _summary
+from wairu.sessions.swarm_worktrees import WorkerCheckout, reserve_worktrees, worktree_progress
 from wairu.sessions.worktrees import Worktrees
 
 
@@ -224,6 +227,194 @@ def test_reviewed_handoffs_integrate_two_distinct_changes_after_refresh(workspac
     assert git(origin, "rev-parse", "HEAD") == base
     assert git(origin, "status", "--porcelain") == "?? untracked.txt"
     assert command("show", right["assignment"])["reviews"] == [second, renewed]
+
+
+def test_retirement_retains_the_reviewed_commit_and_refuses_stale_or_locked_selection(workspace, tmp_path):
+    origin, _ = workspace
+    path = tmp_path / "retire candidate"
+    (origin / "owner.txt").write_text("keep this unrelated file\n")
+    record = command("create", path, "--target", "main", "--owns", "left.txt")
+    assignment = record["assignment"]
+    head = write_commit(path, "left.txt", "retained review\n")
+    approved = review(assignment, record["base"], head)
+    prepared = command("prepare", assignment, "--review", approved["seq"])
+    current = command("show", assignment)
+    assert "current provisioned worktree sequence" in call(
+        "retire", assignment, "--head", head, "--at", record["through_seq"],
+    ).output
+    assert "selected commit" in call(
+        "retire", assignment, "--head", record["base"], "--at", current["through_seq"],
+    ).output
+    options = ("retire", assignment, "--head", head, "--at", current["through_seq"])
+    git(origin, "worktree", "lock", str(path))
+    assert "original unlocked worktree" in call(*options).output
+    git(origin, "worktree", "unlock", str(path))
+    retired = command(*options)
+    assert retired["state"] == "retired" and retired["head"] == head and retired["dirty"] is None
+    assert retired["reviews"] == [approved] and len(retired["prepared"]) == 1
+    assert git(origin, "rev-parse", retired["retirement"]["ref"]) == head
+    assert git(origin, "rev-parse", retired["branch"]) == git(origin, "rev-parse", prepared["branch"]) == head
+    assert git(origin, "show", f"{retired['retirement']['ref']}:left.txt") == "retained review"
+    assert git(origin, "status", "--porcelain") == "?? owner.txt"
+    assert not path.exists() and str(path) not in git(origin, "worktree", "list", "--porcelain")
+    assert command(*options) == retired
+    assert command("prepare", assignment, "--review", approved["seq"]) == prepared
+    assert command("retry", assignment) == retired
+    path.mkdir()
+    (path / "new-owner.txt").write_text("unrelated checkout location\n")
+    assert command(*options) == retired
+    assert (path / "new-owner.txt").read_text() == "unrelated checkout location\n"
+
+
+@pytest.mark.parametrize("local_entry", ["ignored", "assume-unchanged", "staged", "empty", "nested-git"])
+def test_retirement_preserves_data_even_when_git_reports_clean(workspace, tmp_path, local_entry):
+    origin, _ = workspace
+    path = tmp_path / "protected"
+    record = command("create", path, "--target", "main")
+    if local_entry == "ignored":
+        (origin / ".git/info/exclude").write_text("keep.log\n")
+        extra = path / "keep.log"
+    elif local_entry == "nested-git":
+        extra = path / "subdir" / ".git"
+        extra.parent.mkdir()
+    elif local_entry == "empty":
+        extra = path / "empty"
+        extra.mkdir()
+    else:
+        extra = path / "left.txt"
+    if local_entry == "assume-unchanged":
+        git(path, "update-index", "--assume-unchanged", "left.txt")
+    if local_entry != "empty":
+        extra.write_text("checkout only\n")
+    if local_entry == "staged":
+        git(path, "add", "left.txt")
+    if local_entry in ("ignored", "assume-unchanged", "empty"):
+        assert git(path, "status", "--porcelain") == ""
+    result = call("retire", record["assignment"], "--at", record["through_seq"], "--head", record["head"])
+    assert result.exit_code != 0 and any(term in result.output for term in ("entry", "staged changes"))
+    assert command("show", record["assignment"])["through_seq"] == record["through_seq"]
+    assert extra.is_dir() if local_entry == "empty" else extra.read_text() == "checkout only\n"
+
+
+@pytest.mark.parametrize("cut", ["before-pin", "after-remove"])
+def test_retirement_recovers_from_a_process_kill(workspace, tmp_path, cut):
+    origin, journal = workspace
+    path = tmp_path / "recover retirement"
+    record = command("create", path, "--target", "main")
+    worker = """
+import os
+import signal
+import sys
+from pathlib import Path
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.worktrees import Worktrees
+from wairu.sessions.worktree_retirement import RETIRED
+
+w = Worktrees(SessionJournal(Path(sys.argv[1])), Path.cwd())
+def cut():
+    os.kill(os.getpid(), signal.SIGKILL)
+append = w._append
+def before_receipt(manifest, tail, command, kind, body, **kwargs):
+    if kind == RETIRED:
+        cut()
+    return append(manifest, tail, command, kind, body, **kwargs)
+if sys.argv[5] == "before-pin":
+    w._transaction = lambda *_: cut()
+else:
+    w._append = before_receipt
+w.retire(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+"""
+    stopped = subprocess.run(
+        [sys.executable, "-c", worker, str(journal.path.parent), record["assignment"], str(record["through_seq"]),
+         record["head"], cut], cwd=origin, check=False, timeout=30,
+    )
+    assert stopped.returncode == -signal.SIGKILL
+    pending = command("show", record["assignment"])
+    assert pending["state"] == "retire_pending" and pending["through_seq"] == record["through_seq"] + 1
+    assert path.exists() == (cut == "before-pin")
+    ref = pending["retirement"]["ref"]
+    worktrees = Worktrees(journal, origin)
+    assert worktrees._ref(ref) == (None if cut == "before-pin" else record["head"])
+    if cut == "after-remove":
+        failed = call("cancel-retirement", record["assignment"], "--at", pending["through_seq"])
+        assert failed.exit_code != 0 and "must still exist" in failed.output
+    retired = command("retire", record["assignment"], "--at", record["through_seq"], "--head", record["head"])
+    assert retired["state"] == "retired" and retired["through_seq"] == pending["through_seq"] + 1
+    assert not path.exists() and worktrees._ref(ref) == record["head"]
+
+
+def test_cancel_releases_a_reservation_and_journal_fences_do_not_assume_a_new_client(workspace, tmp_path, monkeypatch):
+    origin, journal = workspace
+    worktrees = Worktrees(journal, origin)
+    path = tmp_path / "pending"
+    record = command("create", path, "--target", "main")
+    assignment = record["assignment"]
+    binding = worktrees.bind_worker(assignment)
+    batch, job, schedule = (uuid.uuid4().hex for _ in range(3))
+
+    def append(stream, category, kind, body, *, parent="", tail=0, name=None, before_insert=None):
+        return journal.append(stream=stream, workspace=worktrees.workspace, parent=parent, category=category,
+                              expected_tail=tail, command=name or kind, kind=kind, body=body,
+                              before_insert=before_insert)
+
+    admitted = {"member_worktrees": [None, binding], "generation": 1}
+    target = {"target": {"assignment": assignment}, "state": "active"}
+    append(schedule, "worktree-handoff-schedule", "schedule.opened", target)
+    with pytest.raises(ValueError, match="Pause the active"):
+        worktrees.retire(assignment, record["through_seq"], record["head"])
+    append(schedule, "worktree-handoff-schedule", "schedule.paused", {**target, "state": "paused"}, tail=1)
+    append(job, "worktree-handoff", "handoff.opened", {"due_utc": 100}, parent=assignment)
+    with pytest.raises(ValueError, match="pending worktree handoff"):
+        worktrees.retire(assignment, record["through_seq"], record["head"])
+    append(job, "worktree-handoff", "handoff.disposition", {"state": "cancelled"}, parent=assignment, tail=1)
+    append(batch, "swarm", "batch.opened", admitted,
+           before_insert=lambda db: reserve_worktrees(db, batch, [None, binding], []))
+    with pytest.raises(ValueError, match="swarm batch is still open"):
+        worktrees.retire(assignment, record["through_seq"], record["head"])
+    append(batch, "swarm", "member.result", {"generation": 1, "ordinal": 2, "result": {"ok": True}},
+           tail=1, name="1:result-2")
+    append(batch, "swarm", "batch.closed", {"generation": 1}, tail=2, name="1:close")
+    with JournalWriter(journal, worktrees.workspace, "", "swarm", batch).claim():
+        with pytest.raises(CoordinatorBusy):
+            worktrees.retire(assignment, record["through_seq"], record["head"])
+
+    # A local writer appeared after the Git pin. Preserve it and release the reservation.
+    original = worktrees._transaction
+    scratch = path / "operator-note"
+    with monkeypatch.context() as scope:
+        def write_after_pin(*commands):
+            original(*commands)
+            scratch.write_text("keep this local note\n")
+        scope.setattr(worktrees, "_transaction", write_after_pin)
+        with pytest.raises(ValueError, match="Unretained worktree entry"):
+            worktrees.retire(assignment, record["through_seq"], record["head"])
+    shown = command("show", assignment)
+    assert shown["state"] == "retire_pending"
+    assert shown["retirement"]["ref"]
+    progress = worktree_progress(journal, [binding])[assignment]
+    assert "Retirement pending" in _summary({"worktree": {**binding, **progress}})
+    with pytest.raises(ValueError, match="retirement is pending"):
+        worktrees.check_worker_checkout(binding)
+    with pytest.raises(sqlite3.IntegrityError, match="retirement is pending"):
+        append(uuid.uuid4().hex, "swarm", "batch.opened", admitted)
+    with pytest.raises(sqlite3.IntegrityError, match="retirement is pending"):
+        append(uuid.uuid4().hex, "worktree-handoff", "handoff.opened", {}, parent=assignment)
+    with pytest.raises(sqlite3.IntegrityError, match="retirement is pending"):
+        append(schedule, "worktree-handoff-schedule", "schedule.resumed", target, tail=2)
+    with pytest.raises(sqlite3.IntegrityError, match="retirement is pending"):
+        append(batch, "swarm", "batch.resumed", {"ordinals": [2], "generation": 2}, tail=3)
+    append(batch, "swarm", "batch.resumed", {"ordinals": [1], "generation": 2}, tail=3)
+    append(batch, "swarm", "batch.closed", {"generation": 2}, tail=4, name="2:close")
+    cancelled = command("cancel-retirement", assignment, "--at", shown["through_seq"])
+    assert cancelled["state"] == "ready" and cancelled["retirement"]["state"] == "cancelled"
+    assert command("cancel-retirement", assignment, "--at", shown["through_seq"]) == cancelled
+    assert scratch.read_text() == "keep this local note\n"
+    assert git(origin, "rev-parse", shown["retirement"]["ref"]) == record["head"]
+    scratch.unlink()
+    retired = command("retire", assignment, "--at", cancelled["through_seq"], "--head", record["head"])
+    progress = worktree_progress(journal, [binding])[assignment]
+    assert retired["retirement"]["ref"] != shown["retirement"]["ref"]
+    assert f"Retained commit {record['head']}" in _summary({"worktree": {**binding, **progress}})
 
 
 def test_review_fences_scope_head_and_supersession(workspace, tmp_path):

@@ -11,6 +11,11 @@ from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.worktree_handoffs import handoff_progress
+from wairu.sessions.worktree_retirement import (
+    RETIREMENT_EVENTS,
+    require_active_assignment,
+    retirement_state,
+)
 from wairu.sessions.worktree_verifiers import (
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
@@ -97,6 +102,8 @@ def reserve_worktrees(db, batch, bindings, sources):
         assignment TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL
     )""")
     for member, binding in enumerate(bindings, 1):
+        if binding:
+            require_active_assignment(db, binding["assignment"])
         if binding and "checkpoint" in binding:
             source = sources[member - 1]
             _transfer_worktree(db, batch, member, binding, source)
@@ -150,12 +157,13 @@ def worktree_progress(journal, bindings):
               (e.kind IN ('worktree.reviewed','worktree.prepared')
                 AND e.seq=(SELECT max(latest.seq) FROM events latest
                            WHERE latest.stream=e.stream AND latest.kind=e.kind))
-              OR (s.category IN (?, ?, ?) AND e.kind IN ('worktree.reserved', ?, ?, ?)))
+              OR (s.category IN (?, ?, ?) AND e.kind IN ('worktree.reserved', ?, ?, ?))
+              OR e.kind IN (?, ?, ?))
             ORDER BY e.seq""", (VERIFIER_FINISHED, *WORKTREE_CATEGORIES, *scopes, PROFILED_WORKTREE_CATEGORY,
                                REVIEWER_WORKTREE_CATEGORY, BOUND_REVIEWER_WORKTREE_CATEGORY,
-                               ROUND_STARTED, VERIFIER_STARTED, VERIFIER_FINISHED)).fetchall()
+                               ROUND_STARTED, VERIFIER_STARTED, VERIFIER_FINISHED, *RETIREMENT_EVENTS)).fetchall()
     progress = {assignment: {"handoff": state} for assignment, state in handoffs.items()}
-    published, verification_events = {}, {}
+    published, verification_events, retirement_events = {}, {}, {}
     for row in rows:
         assignment = row["stream"]
         if row["workspace"] != scopes[assignment]:
@@ -168,6 +176,8 @@ def worktree_progress(journal, bindings):
             }
         elif row["kind"] == "worktree.prepared":
             published[assignment] = {"review_seq": body["review_seq"], "branch": body["branch"]}
+        elif row["kind"] in RETIREMENT_EVENTS:
+            retirement_events.setdefault(assignment, []).append({"kind": row["kind"], "seq": row["seq"], "body": body})
         else:
             verification_events.setdefault(assignment, []).append({"kind": row["kind"], "seq": row["seq"], "body": body})
     for assignment, events in verification_events.items():
@@ -180,6 +190,11 @@ def worktree_progress(journal, bindings):
             progress.setdefault(assignment, {})["verification_round"] = round_summary(
                 profile, rounds[-1], verifier_runs(events),
             )
+    for assignment, events in retirement_events.items():
+        retired = retirement_state(events)
+        progress.setdefault(assignment, {})["retirement"] = {
+            key: retired[key] for key in ("state", "request_seq", "head", "ref")
+        }
     for assignment, record in progress.items():
         review = record.get("review")
         if review and (branch := published.get(assignment)) and branch["review_seq"] == review["seq"]:

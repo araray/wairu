@@ -28,6 +28,7 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_retry import attached_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
+from wairu.sessions.worktree_retirement import require_active_assignment
 
 if TYPE_CHECKING:
     from wairu.sessions.trace import TraceRecorder
@@ -151,11 +152,13 @@ class RecordedWorker:
             from wairu.sessions.swarm_nested import fence_nested_owner
 
             fence_nested_owner(db, self)
-        if worktree and not db.execute(
-            "SELECT 1 FROM swarm_worktree_owners WHERE assignment=? AND batch=? AND member=?",
-            (worktree["assignment"], self.batch, self.member),
-        ).fetchone():
-            raise ValueError("This worker no longer owns its worktree assignment")
+        if worktree:
+            require_active_assignment(db, worktree["assignment"])
+            if not db.execute(
+                "SELECT 1 FROM swarm_worktree_owners WHERE assignment=? AND batch=? AND member=?",
+                (worktree["assignment"], self.batch, self.member),
+            ).fetchone():
+                raise ValueError("This worker no longer owns its worktree assignment")
 
     def turn(self, iteration: int) -> RecordedWorkerTurn:
         return RecordedWorkerTurn(self, iteration)

@@ -75,6 +75,25 @@ def retry(assignment: str) -> None:
 
 
 @app.command()
+def retire(
+    assignment: str,
+    at: Annotated[int, typer.Option(min=1, help="Observed through_seq from worktree show.")],
+    head: Annotated[str, typer.Option(help="Exact Git object ID to retain.")],
+) -> None:
+    """Release the exact clean checkout and keep its commit and journal."""
+    _run("retire", assignment, at, head)
+
+
+@app.command()
+def cancel_retirement(
+    assignment: str,
+    at: Annotated[int, typer.Option(min=1, help="Observed retirement request_seq from worktree show.")],
+) -> None:
+    """Release a pending retirement while the original checkout still exists."""
+    _run("cancel_retirement", assignment, at)
+
+
+@app.command()
 def verify(
     assignment: str,
     argv: Annotated[list[str], typer.Argument(help="Exact command and arguments after --.")],
