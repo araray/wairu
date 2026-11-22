@@ -285,6 +285,7 @@ async def test_acp_recovers_the_original_elicitation_after_a_process_kill(worksp
         assert FORM_NOTE not in _messages(resumed, "user_message_chunk")
     else:
         assert message == QUESTION_TEXT
+        assert fields["q1"]["title"] == "Response"
         assert [choice["title"] for choice in fields["q1"]["oneOf"]] == ["Brief", "Full"]
     assert any(update.session_update == "tool_call" and update.status == "pending"
                and update.tool_call_id == mode.tool_call_id for _, update in resumed.updates)

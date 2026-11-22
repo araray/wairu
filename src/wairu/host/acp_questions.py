@@ -17,10 +17,11 @@ def question_address(question):
 
 def elicitation_schema(question):
     properties, required = {}, []
+    grouped = "questions" in question
     for number, item in enumerate(question.get("questions", [question]), 1):
         key = f"q{number}"
         choices, allow_text = item["choices"], item["allow_text"]
-        title = item["question"]
+        title = item["question"] if grouped else "Response"
         if choices:
             options = [{"const": choice["id"], "title": choice["label"],
                         **({"description": choice["description"]} if choice.get("description") else {})}
