@@ -1,5 +1,6 @@
 """Exercise native nested review scope, capacity and coordinator recovery."""
 
+import asyncio
 import json
 import sys
 import threading
@@ -10,6 +11,8 @@ from pathlib import Path
 import pytest
 
 import wairu
+from wairu.host.client import connect_host
+from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
@@ -59,6 +62,32 @@ main()
 START = "Cross-check the fixture with a lead and an independent reviewer."
 FINAL = "Q06_NESTED_REVIEW_END"
 ORIGINAL = "Original sample content."
+
+
+async def _stop_via_host(command, env, workspace, root, leaf):
+    async with connect_host(workspace, command=command, env=env) as client:
+        tree = await client.call("swarm.tree", batch_id=leaf)
+        assert tree["root_batch"] == root and tree["selected_batch"] == leaf
+        assert [node["depth"] for node in tree["nodes"]] == [0, 1, 2, 3]
+        assert all(node["state"] == "open" for node in tree["nodes"])
+        cursor = tree["nodes"][0]["through_sequence"]
+        with pytest.raises(HostError) as stale:
+            await client.call("swarm.stop", batch_id=root, member=1, generation=2)
+        assert stale.value.error["code"] == "conflict"
+        stop = await client.call("swarm.stop", batch_id=root, member=1, generation=1)
+        assert stop == await client.call("swarm.stop", batch_id=root, member=1, generation=1)
+        return cursor
+
+
+async def _read_stopped_tree(command, env, workspace, root, leaf, cursor):
+    async with connect_host(workspace, command=command, env=env, read_only=True) as client:
+        snapshot = await client.call("swarm.tree", batch_id=leaf)
+        assert [node["state"] for node in snapshot["nodes"]] == ["partial", "cancelled", "cancelled", "cancelled"]
+        events = await client.call("swarm.read", batch_id=root, after_seq=cursor)
+        assert events["next_after"] == snapshot["nodes"][0]["through_sequence"]
+        [cancelled] = [event for event in events["events"] if event["kind"] == "member.result"]
+        assert cancelled["member"] == 1 and cancelled["generation"] == 1 and cancelled["state"] == "cancelled"
+        assert ORIGINAL not in json.dumps(events)
 
 
 class NestedScript:
@@ -232,7 +261,10 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert peer.process.poll() is None and time.monotonic() < deadline
                 time.sleep(.025)
             if cut == "stop":
-                cli("swarm", "stop", root["id"], "--member", "1", "--generation", "1")
+                if depth == 3:
+                    cursor = asyncio.run(_stop_via_host([*command, "host"], env, workspace, root["id"], nested["id"]))
+                else:
+                    cli("swarm", "stop", root["id"], "--member", "1", "--generation", "1")
                 peer.terminal(FINAL.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
@@ -261,6 +293,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         ]
         assert START not in json.dumps(tree) and ORIGINAL not in json.dumps(tree)
         if cut == "stop":
+            if depth == 3:
+                asyncio.run(_read_stopped_tree([*command, "host"], env, workspace, root["id"], nested["id"], cursor))
             roster = cli("swarm", "status", root["id"])
             assert [item["state"] for item in roster["members"]] == ["cancelled", "completed"]
             assert all(cli("swarm", "status", child["id"])["state"] == "cancelled" for child in chain[1:])

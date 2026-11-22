@@ -2914,6 +2914,49 @@ JSON output is a single object:
 }
 ```
 
+### Attach a companion client to a recorded turn
+
+Launch `wairu host` in the same workspace as a recorded turn. The process
+accepts one JSON request per line on stdin and writes its reply on stdout.
+Use `--read-only` to inspect the workspace and pending proposals with
+approval and stop methods disabled.
+
+This Python client lists recorded turns, reads the latest turn's snapshot and
+prints the committed event headers after that snapshot. Save `next_after`
+as your cursor, and pass it as `after_seq` when you reconnect.
+
+```python
+import asyncio
+from pathlib import Path
+
+from wairu.host.client import connect_host
+
+
+async def inspect():
+    async with connect_host(Path.cwd(), read_only=True) as host:
+        latest = (await host.call("session.list", limit=1))["streams"]
+        if latest:
+            turn_id = latest[0]["id"]
+            snapshot = await host.call("session.load", turn_id=turn_id)
+            page = await host.call("session.read", turn_id=turn_id, after_seq=snapshot["through_seq"])
+            print(page)
+
+
+asyncio.run(inspect())
+```
+
+Use `interaction.read` to view a pending tool call, including its original
+arguments and file diff if present. To answer through a control connection,
+send `interaction.decide` with its `turn_id`, `request_id`,
+`arguments_sha256`, `through_seq` as `at`, and the boolean `approved`.
+If a reply is lost, reconnect and replay the same decision or inspect the
+request. The recorded terminal proceeds from the original decision receipt.
+
+`swarm.tree` accepts any batch ID in the review tree. To stop one member,
+send `swarm.stop` with the exact `batch_id`, original one-based `member`
+ordinal and observed `generation`. Follow the settlement with
+`swarm.read` using the last observed cursor for that batch.
+
 ### Tool approval policy
 
 There is no human to approve tools, so approval-gated tools

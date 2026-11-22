@@ -3,6 +3,7 @@
 import asyncio
 import json
 import multiprocessing
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -17,6 +18,8 @@ from tests.integration.test_coding_recovery import (
 from tests.integration.test_coding_recovery import (
     workspace as coding_workspace,
 )
+from wairu.host.client import connect_host
+from wairu.host.protocol import HostError
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
@@ -196,7 +199,70 @@ def _pending(root):
     return None
 
 
-def test_interactive_edit_approved_by_second_client_recovers_without_reexecution(workspace, monkeypatch):
+HOST = (sys.executable, "-c", "from wairu.cli.main import main; main()", "host")
+
+
+async def _approve_via_host(workspace, turn_id, pending):
+    request_id = pending["request_id"]
+    target = {"turn_id": turn_id, "request_id": request_id}
+    async with connect_host(workspace, command=HOST, read_only=True) as observer:
+        assert "interaction.decide" not in observer.hello["capabilities"]
+        instance = observer.hello["instance_id"]
+        snapshot = await observer.call("session.load", turn_id=turn_id)
+        assert snapshot["pending_approvals"] == [pending]
+        page = await observer.call("session.read", turn_id=turn_id, limit=1)
+        assert page["has_more"] and page["next_after"] == 1 and page["through_seq"] == snapshot["through_seq"]
+        assert PROMPT not in json.dumps(page)
+        review = await observer.call("interaction.read", **target)
+        assert review["tool"] == "patch_file" and review["state"] == "pending"
+        assert "value = 2" in review["diff"] and review["arguments"]["path"] == "answer.py"
+        args = {**target, "at": review["through_seq"], "approved": True,
+                "arguments_sha256": review["arguments_sha256"]}
+        with pytest.raises(HostError) as forbidden:
+            await observer.call("interaction.decide", **args)
+        assert forbidden.value.error["code"] == "forbidden"
+
+    async with connect_host(workspace, command=HOST) as first, connect_host(workspace, command=HOST) as second:
+        assert len({first.hello["instance_id"], second.hello["instance_id"], instance}) == 3
+        assert await first.call("interaction.read", **target) == review
+        for stale in ({**args, "at": 1}, {**args, "arguments_sha256": "0" * 64}):
+            with pytest.raises(HostError) as conflict:
+                await first.call("interaction.decide", **stale)
+            assert conflict.value.error["code"] == "conflict"
+        accepted, repeated = await asyncio.gather(first.call("interaction.decide", **args),
+                                                   second.call("interaction.decide", **args))
+        assert accepted == repeated and accepted["sequence"] == review["through_seq"] + 1
+        with pytest.raises(HostError) as conflict:
+            await second.call("interaction.decide", **{**args, "approved": False})
+        assert conflict.value.error["code"] == "conflict"
+    return snapshot["through_seq"]
+
+
+async def _verify_host_catchup(workspace, turn, from_seq, request_id):
+    async with connect_host(workspace, command=HOST, read_only=True) as observer:
+        after = from_seq
+        records = []
+        while True:
+            page = await observer.call("session.read", turn_id=turn.id, after_seq=after, limit=2)
+            records.extend(page["events"])
+            after = page["next_after"]
+            if not page["has_more"]:
+                break
+        expected = turn.journal.events(str(workspace), "coding", turn.id, after=from_seq)
+        assert [(row["seq"], row["kind"]) for row in records] == [(row["seq"], row["kind"]) for row in expected]
+        [decision] = [
+            row for row in records
+            if row["kind"] == "approval.decided" and row.get("request_id") == request_id
+        ]
+        assert decision["approved"] is True
+        resolved = await observer.call("interaction.read", turn_id=turn.id, request_id=decision["request_id"])
+        assert resolved["state"] == "decided" and resolved["sequence"] == decision["seq"]
+        snapshot = await observer.call("session.load", turn_id=turn.id)
+        assert snapshot["closed"] and snapshot["through_seq"] == after == turn.tail
+
+
+@pytest.mark.parametrize("transport", ("cli", "stdio"))
+def test_interactive_edit_approved_by_second_client_recovers_without_reexecution(workspace, monkeypatch, transport):
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     (workspace / "reuse-ids").touch()
@@ -211,15 +277,18 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
         events = _command(["turn", "show", turn.id, "--events"])
         request = next(row for row in events if row["seq"] == pending["sequence"])
         assert "value = 2" in request["body"]["diff"]
-        decide = ["turn", "decide", turn.id, pending["request_id"]]
-        cursor = str(pending["sequence"])
-        _command([*decide, "allow", "--session", "other", "--at", cursor], error="different")
-        _command([*decide, "allow", "--session", "owner", "--at", "1"], error="Stale")
-        args = [*decide, "allow", "--session", "owner", "--at", cursor]
-        approved = _command(args)
-        assert approved["sequence"] == pending["sequence"] + 1
-        assert _command(args) == approved
-        _command([*decide, "deny", "--session", "owner", "--at", cursor], error="different decision")
+        if transport == "stdio":
+            from_seq = asyncio.run(_approve_via_host(workspace, turn.id, pending))
+        else:
+            decide = ["turn", "decide", turn.id, pending["request_id"]]
+            cursor = str(pending["sequence"])
+            _command([*decide, "allow", "--session", "other", "--at", cursor], error="different")
+            _command([*decide, "allow", "--session", "owner", "--at", "1"], error="Stale")
+            args = [*decide, "allow", "--session", "owner", "--at", cursor]
+            approved = _command(args)
+            assert approved["sequence"] == pending["sequence"] + 1
+            assert _command(args) == approved
+            _command([*decide, "deny", "--session", "owner", "--at", cursor], error="different decision")
         _eventually(process, output, marker.is_set)
     finally:
         _stop(process, output)
@@ -241,6 +310,8 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
     assert (workspace / "requests").read_text() == sends
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    if transport == "stdio":
+        asyncio.run(_verify_host_catchup(workspace, closed, from_seq, pending["request_id"]))
 
 
 @pytest.mark.parametrize("disposition", ["resume", "archive"])
