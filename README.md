@@ -70,7 +70,10 @@ pip install -e ".[mcp]"     # MCP client + server (mcp SDK)
 pip install -e ".[all]"     # everything, including dev tooling
 ```
 
-Requires Python 3.11+ and `llmcore>=0.49.14` (pulled in automatically).
+Requires Python 3.11+ and `llmcore>=0.52.0`.
+
+For the Wairu NEXT trial with AVUI, versioned roles, guarded model calls,
+and indexed evidence, use the [pinned preview bundle](deploy/README.md#install-the-pinned-preview).
 
 ## Quick start
 
@@ -215,7 +218,7 @@ Live-provider and sandbox end-to-end tests are gated behind opt-in markers
 ## Requirements
 
 - Python 3.11+
-- llmcore >= 0.49.14
+- llmcore >= 0.52.0
 - typer >= 0.12, rich >= 14.3, prompt_toolkit >= 3.0, pydantic >= 2.0
 
 ## See also
