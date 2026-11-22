@@ -1635,7 +1635,7 @@ class ToolDispatcher:
             old_pin = receipts.active_handoff
             try:
                 pressure_prompt, pressure_guidance = request_text, guidance
-                if worker_turn and worker_turn.worker.wake_inputs:
+                if worker_turn and worker_turn.worker.wake_inputs and worker_turn.iteration == 0:
                     _, pressure_prompt, wake_guidance = await self._assemble_worker_input(worker_turn, 0, request_text)
                     pressure_guidance = " ".join(wake_guidance)
                 await record_context_pressure(
