@@ -3058,6 +3058,37 @@ to eight corrections of up to 4,096 UTF-8 bytes each. From Python, get the
 exact turn ID and sequence with `cancellation_target`, submit with `steer_turn`,
 and read the receipt with `turn_steering`.
 
+Enable native operator questions for recorded Lite sessions with the following
+settings in the owner's profile.
+
+```toml
+[wairu.protocol]
+tool_loop = "coding"
+interactive_questions = true
+```
+
+Start the owner with `wairu run --record-turns --engine lite --tui-backend avui`.
+When the model calls `ask_user_question`, the terminal displays the question,
+available choices, and the exact answer command. Use `/choose ID CHOICE` to
+select a displayed choice, or `/answer ID TEXT` when free text is offered. The
+same commands work in a writable attached terminal. A read-only observer can
+inspect the pending question. A classic terminal shows the same commands in
+its answer prompt.
+
+The question keeps its deadline after the owner exits. An attached client can
+answer while the owner is stopped. Resume the original turn with
+`wairu run --resume-turn TURN_ID` to send the committed answer as the original
+tool call's result. If the listener loses the answer reply, repeat the same
+command after reconnecting. A deadline without an answer produces an `expired`
+result. Each question accepts one answer, and a queued turn cancellation
+closes admission to new answers. This profile requires native llmcore tool
+feedback and a tool catalog without per-tool hooks or a conflicting tool name.
+
+From Python, use `HostClient.pending_question` to discover the exact revision,
+`answer_question` to submit with a stable command ID, and `read_question` to
+inspect its receipt. The receipt reports the outcome without echoing the
+answer content.
+
 On Linux, either scope also shows a **Live response** panel when the owner
 uses a supported recorded streaming profile. For native tool rounds, enable
 `[wairu.protocol] stream_tools = true` on a supported direct route and use the

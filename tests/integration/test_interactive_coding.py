@@ -63,6 +63,7 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         if any(m.role == "user" and m.content == QUESTION_PROMPT for m in context):
             assert sum(m.role == "user" and m.content == QUESTION_PROMPT for m in context) == 1
             feedback = [m for m in context if m.role == "tool"]
+            expiry = (root / "expire-question").exists()
             with (root / "requests").open("a") as log:
                 log.write("answer feedback\n" if feedback else "ask\n")
             if not feedback:
@@ -72,6 +73,7 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                         "name": "ask_user_question", "arguments": json.dumps({
                             "question": QUESTION_TEXT,
                             "choices": [{"id": "brief", "label": "Brief"}, {"id": "full", "label": "Full"}],
+                            **({"timeout_seconds": 5} if expiry else {}),
                         }),
                     },
                 }]}}
@@ -79,6 +81,9 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             source = context[context.index(answer) - 1]
             assert source.tool_calls[0]["id"] == answer.tool_call_id == "ask-format"
             payload = json.loads(answer.content)
+            if expiry:
+                assert payload["state"] == "expired" and "answer" not in payload
+                return {"message": {"role": "assistant", "content": "The format question expired."}}
             assert payload["state"] == "answered" and payload["answer"] == {"choice_id": "brief"}
             assert not any(m.role == "user" and m.content == "brief" for m in context)
             return {"message": {"role": "assistant", "content": "Prepared the brief summary."}}
@@ -1419,15 +1424,19 @@ def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, 
         _stop(owner, output)
 
 
+def _question_profile(workspace):
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\ninteractive_questions=true\ntool_loop='coding'\n")
+    return ["run", "--engine", "lite", "--session", "owner", "--record-turns"]
+
+
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 def test_attached_question_survives_owner_death_and_lost_answer_reply(workspace, monkeypatch):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
     monkeypatch.setenv("HOME", str(workspace))
-    with (workspace / "fixture.toml").open("a") as config:
-        config.write("\n[wairu.protocol]\ninteractive_questions=true\ntool_loop='coding'\n")
-    profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
+    profile = [*_question_profile(workspace), "--no-tui"]
     owner, _, output = _start(workspace, profile, initial=QUESTION_PROMPT)
     try:
         _eventually(owner, output, (workspace / "question-displayed").exists)
@@ -1483,6 +1492,45 @@ def test_attached_question_survives_owner_death_and_lost_answer_reply(workspace,
     assert len(turn.questions) == len(turn.question_resolutions) == len(turn.results) == 1
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
     assert not (observer_home / ".local/share/wairu/journal").exists()
+
+
+def test_avui_owner_answers_a_native_question_in_its_composer(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    profile = [*_question_profile(workspace), "--tui-backend", "avui"]
+    command = [
+        sys.executable, "-c",
+        "import sys; from pathlib import Path;"
+        "from tests.integration.test_interactive_coding import _interactive_host;"
+        "_interactive_host(Path.cwd(), sys.argv[1:], None, None, None, False, terminal=True)",
+        *profile,
+    ]
+
+    def submit_answer():
+        [question] = _turn(workspace).questions.values()
+        return f"/choose {question['question_id'][:12]} brief\r".encode()
+
+    run_terminal_case(
+        command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
+        [(b"Enter sends", QUESTION_PROMPT.encode() + b"\r"),
+         (QUESTION_TEXT.encode(), submit_answer), (b"Prepared the brief summary.", b"\x11")],
+        cwd=workspace, dimensions=(24, 80), line_input=False,
+    )
+    turn = _turn(workspace)
+    assert turn.closed["response"] == "Prepared the brief summary."
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+
+def test_expired_question_returns_typed_native_feedback(workspace):
+    profile = [*_question_profile(workspace), "--no-tui"]
+    (workspace / "expire-question").touch()
+    response = _complete(workspace, profile, initial=QUESTION_PROMPT)
+    assert "The format question expired." in " ".join(response.split())
+    turn = _turn(workspace)
+    [resolution] = turn.question_resolutions.values()
+    assert resolution["state"] == "expired" and "answer" not in resolution
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):
