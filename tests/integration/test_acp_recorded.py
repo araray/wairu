@@ -245,7 +245,7 @@ async def test_acp_recovers_the_original_elicitation_after_a_process_kill(worksp
     _question_profile(workspace)
     if grouped:
         (workspace / "question-form").touch()
-    content = {"q1": ["intro", "checks"], "q2_text": FORM_NOTE} if grouped else {"q1": "brief"}
+    content = {"q1": ["checks", "intro"], "q2_text": FORM_NOTE} if grouped else {"q1": "brief"}
     reply = {"action": "accept", "content": content}
     first = EditorClient(workspace, hold=True, form_reply=reply)
     async with _connection(workspace, first) as (connection, process):

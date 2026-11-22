@@ -43,8 +43,9 @@ def elicitation_schema(question):
 
 def elicitation_answer(question, content):
     remaining = dict(content or {})
+    items = question.get("questions", [question])
     answers = []
-    for number, item in enumerate(question.get("questions", [question]), 1):
+    for number, item in enumerate(items, 1):
         key = f"q{number}"
         choice = remaining.pop(key, None)
         text = remaining.pop(f"{key}_text", None)
@@ -57,6 +58,11 @@ def elicitation_answer(question, content):
         raise ValueError("The form included an unknown field")
     result = {"answers": answers} if "questions" in question else answers[0]["answer"]
     validate_answer(question, result)
+    # Checkbox clients can send a set in any order. Use the displayed order
+    # after validating the original list, including duplicates.
+    for item, entry in zip(items, answers, strict=True):
+        if selected := entry["answer"].get("choice_ids"):
+            entry["answer"]["choice_ids"] = [choice["id"] for choice in item["choices"] if choice["id"] in selected]
     return result
 
 
