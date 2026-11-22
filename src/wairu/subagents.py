@@ -480,8 +480,9 @@ class SubagentRunner:
         instruction = self._system_prompt
         checkpoint = self._inbox.checkpoint if self._inbox else None
         history = checkpoint["history"] if checkpoint else self._fork_history
+        prefix = None
         if self._recorded_worker:
-            child_session_id, instruction = await self._open_recorded_worker_session(history, instruction)
+            child_session_id, instruction, prefix = await self._open_recorded_worker_session(history, instruction)
         elif history is None:
             await self._ensure_session(child_session_id)
         else:
@@ -573,7 +574,9 @@ class SubagentRunner:
             last_peer_receipt = peers.last_receipt if peers else None
             try:
                 if self._recorded_worker:
-                    turn, worker_output = await self._run_recorded_worker_turn(dispatcher, turns, message, instruction, worker_output)
+                    turn, worker_output = await self._run_recorded_worker_turn(
+                        dispatcher, turns, message, instruction, worker_output, prefix=prefix,
+                    )
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -677,15 +680,18 @@ class SubagentRunner:
             if history:
                 await fork_worker(client, history, session_id, instruction, destination=session_id)
             else:
-                return session_id, instruction
+                return session_id, instruction, None
         saved = await client.get_session(session_id)
         if [message.content for message in saved.messages if message.role == "system"] != [instruction]:
             raise ValueError("The recorded worker's saved system instruction changed")
-        if history and content_digest(conversation(saved)[:history["messages"]]) != history["digest"]:
-            raise ValueError("The recorded worker's admitted conversation prefix changed")
-        return session_id, instruction
+        prefix = None
+        if history:
+            prefix = conversation(saved)[:history["messages"]]
+            if content_digest(prefix) != history["digest"]:
+                raise ValueError("The recorded worker's admitted conversation prefix changed")
+        return session_id, instruction, prefix
 
-    async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output):
+    async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
 
@@ -716,6 +722,8 @@ class SubagentRunner:
                 }, send_system=pin["digest"] is None)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
+                if recorder and prefix:
+                    recorder.select_worker_history(prefix)
                 with dispatcher.capture(recorder) if recorder else nullcontext():
                     await receipts.admit_pool()
                     if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:

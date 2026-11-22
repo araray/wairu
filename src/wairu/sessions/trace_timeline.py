@@ -75,6 +75,9 @@ def read_timeline_capture(path):
         if link is not None:
             if "worker_input_basis" in row:
                 link["worker_input_basis"] = row["worker_input_basis"]
+                if "worker_history_positions" in row:
+                    link["worker_input_basis"] = {**row["worker_input_basis"],
+                                                   "history_positions": row["worker_history_positions"]}
             marks.append({**link, "trace_sequence": row["seq"]})
 
     marks = []

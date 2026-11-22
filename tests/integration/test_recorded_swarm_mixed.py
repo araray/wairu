@@ -1,5 +1,6 @@
 """An operator stop survives loss of the recorded mixed swarm coordinator."""
 
+import inspect
 import json
 import signal
 import sys
@@ -23,10 +24,15 @@ def test_recorded_mixed_parent_seals_after_a_durable_selected_stop(tmp_path, mon
     from replacement_swarm_mixed import run_arm
 
     launcher = tmp_path / "wairu"
+    trace_dir = tmp_path / "worker captures"
+    trace_dir.mkdir()
     package_root = str(Path(wairu.__file__).resolve().parents[1])
     launcher.write_text(
         f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {package_root!r})\n"
-        "from wairu.cli.main import main\nmain()\n"
+        "from wairu.cli.main import main\n"
+        "if sys.argv[3:4] == ['run']:\n"
+        f"    sys.argv.extend(['--trace-dir', {str(trace_dir)!r}, '--trace-workers', '--trace-context'])\n"
+        "main()\n"
     )
     launcher.chmod(0o700)
     fixture = tmp_path / cut
@@ -35,7 +41,9 @@ def test_recorded_mixed_parent_seals_after_a_durable_selected_stop(tmp_path, mon
     evidence = json.loads((fixture / "evidence.json").read_text())
     member = evidence["roster"]["members"][0]
     journal = SessionJournal(fixture / "home/.local/share/wairu/journal")
-    report = inspect_swarm_lineage(journal, str(fixture / "workspace"), member["agent_id"])
+    paths = list(trace_dir.glob(f"swarm-{evidence['mixed_batch']}-1-*.jsonl"))
+    assert paths
+    report = inspect_swarm_lineage(journal, str(fixture / "workspace"), member["agent_id"], captures=paths)
     original, continued = report["positions"]
     assert report["head"] == member["id"]
     assert original["batch_id"] == evidence["original_batch"] and original["parent"]["kind"] == "coding"
@@ -45,3 +53,18 @@ def test_recorded_mixed_parent_seals_after_a_durable_selected_stop(tmp_path, mon
     assert receipt["generation"] == 1
     assert all(entry["member"] == position["member"]
                for position in (original, continued) for entry in position["worker_events"])
+    opening = next(entry for entry in continued["worker_events"] if entry["kind"] == "attempt.started")
+    [observation] = opening["observed_in"]
+    prefix = observation["input_basis"]["prefix"]
+    source = next(row["body"]["result"] for row in journal.replay(str(fixture / "workspace"), "swarm", original["batch_id"])
+                  if row["seq"] == continued["continued_from"]["result_sequence"])
+    assert prefix == {"source": "continued_worker", "messages": source["transcript"]["messages"]}
+    [route] = observation["routes"]
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    history = route["prepared_inputs"]["history"]
+    if "history_probes" in inspect.signature(AttemptContextPolicy).parameters:
+        assert len(history) == prefix["messages"] and all(item["status"] == "matched" for item in history)
+        assert any(item["request_position"] is not None for item in history)
+    else:
+        assert history is None

@@ -211,6 +211,7 @@ class ProviderProjection:
             matches = validate_council_input_matches(row["council_input_matches"], event.get("messages"))
             if self.include_context:
                 item["council_input_matches"] = matches
+        context = None
         if "context_manifest" in row:
             if phase != "adapter_entered":
                 raise ValueError("Invalid context manifest boundary")
@@ -218,10 +219,16 @@ class ProviderProjection:
             item["context"] = context_summary(context)
             if self.include_context:
                 item["context_manifest"] = context
-        if "worker_input_matches" in row:
+        if {"worker_input_matches", "worker_history_matches"} & row.keys():
             if phase != "adapter_entered":
                 raise ValueError("Invalid prepared worker input boundary")
-            item["worker_input_matches"] = validate_worker_input_matches(row["worker_input_matches"], event.get("messages"))
+            handoff = context.get("history_handoff") if context else None
+            matches = row.get("worker_input_matches")
+            if isinstance(matches, dict) and "worker_history_matches" in row:
+                matches = {**matches, "history": row["worker_history_matches"]}
+            item["worker_input_matches"] = validate_worker_input_matches(
+                matches, event.get("messages"), handoff_position=handoff["position"] if handoff else None,
+            )
         item["producer_dropped_before"] = event["dropped_before"]
 
     def result(self):

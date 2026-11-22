@@ -187,6 +187,7 @@ class TraceRecorder:
         self._attempt = 0
         self._context_bindings: dict = {}
         self._worker_input_probe = None
+        self._worker_history = ()
         self._call = 0
         self._dropped = 0
         self._run = uuid.uuid4().hex
@@ -275,6 +276,8 @@ class TraceRecorder:
         self._worker_input_probe = worker_input
         if worker_input is not None:
             self._context_bindings["worker_input_basis"] = worker_input.basis
+            if self._worker_history:
+                self._context_bindings["worker_history_positions"] = [position for position, _ in self._worker_history]
         try:
             yield
         finally:
@@ -287,6 +290,16 @@ class TraceRecorder:
     @property
     def captures_worker_inputs(self) -> bool:
         return self._worker_bound and self._context_key is not None
+
+    def select_worker_history(self, prefix) -> None:
+        if not self.captures_worker_inputs:
+            return
+        try:
+            from llmcore.routing.context_manifest import prepared_history_selection
+
+            self._worker_history = prepared_history_selection(self._context_key, prefix)
+        except (ImportError, TypeError, ValueError):
+            self._worker_history = ()
 
     def capture_ancestry(self, receipts) -> dict | None:
         key = self._context_key
@@ -381,6 +394,8 @@ class TraceRecorder:
                         PreparedFeedbackProbe(message, request, call, prepared_text_identity(key, content))
                         for message, request, call, content in worker_input.feedback
                     )
+                if worker_input is not None and self._worker_history and "history_probes" in supported:
+                    options["history_probes"] = tuple(probe for _, probe in self._worker_history)
                 if self._context_key is not None or options:
                     policy = AttemptContextPolicy(key, PUBLIC_TOOLS, **options)
 
@@ -401,7 +416,13 @@ class TraceRecorder:
                     pass  # Preserve attempt metadata even if optional evidence is malformed.
                 if feedback_count is not None and probe is not None and fields["phase"] == "adapter_entered":
                     try:
-                        fields["worker_input_matches"] = worker_input_matches(manifest, fields.get("messages"), feedback_count)
+                        matches = worker_input_matches(
+                            manifest, fields.get("messages"), feedback_count,
+                            len(self._worker_history) if "context_manifest" in fields else 0,
+                        )
+                        if "history" in matches:
+                            fields["worker_history_matches"] = matches.pop("history")
+                        fields["worker_input_matches"] = matches
                     except (AttributeError, TypeError, ValueError):
                         pass
                 elif basis is not None and probe is not None and fields["phase"] == "adapter_entered":
@@ -607,10 +628,12 @@ class TraceProjection:
         ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
             raise ValueError("invalid trace journal cursor")
         start_link = model_start_link(row, turn_bound=self.turn_id is not None)
-        if "worker_input_basis" in row:
+        if {"worker_input_basis", "worker_history_positions"} & row.keys():
             if self.worker is None or not self.context_comparison or start_link is None:
                 raise ValueError("Worker input basis requires an opted-in worker request start")
-            validate_worker_input_basis(row["worker_input_basis"])
+            basis = validate_worker_input_basis(row.get("worker_input_basis"))
+            if "worker_history_positions" in row:
+                validate_worker_input_basis({**basis, "history_positions": row["worker_history_positions"]})
         link = effect_link(row, turn_bound=self.turn_id is not None)
         if link and kind != "effect.started":
             if self.effect_links.setdefault(link["journal_seq"], link) != link:
@@ -648,7 +671,7 @@ class TraceProjection:
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):
                 raise ValueError("Council inputs require an opted-in voting seat trace")
-            if "worker_input_matches" in row and (
+            if ({"worker_input_matches", "worker_history_matches"} & row.keys()) and (
                 self.worker is None or not self.context_comparison or kind != "provider.observation"
             ):
                 raise ValueError("Worker inputs require an opted-in worker trace")

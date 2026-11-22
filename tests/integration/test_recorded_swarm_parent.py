@@ -1,5 +1,6 @@
 """Exercise the native AVUI parent and its batch journal across real process cuts."""
 
+import inspect
 import json
 import shlex
 import signal
@@ -311,6 +312,19 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             [route] = observation["routes"]
             assert route["prepared_inputs"]["system"]["status"] == "matched"
             assert route["prepared_inputs"]["query"]["status"] == "matched"
+            from llmcore.routing.context_manifest import AttemptContextPolicy
+
+            if "history_probes" in inspect.signature(AttemptContextPolicy).parameters:
+                for row in joined["worker_events"]:
+                    if row["kind"] != "attempt.started":
+                        continue
+                    [request] = row["observed_in"]
+                    [candidate] = request["routes"]
+                    history = candidate["prepared_inputs"]["history"]
+                    count = roster["fork"]["messages"]
+                    assert len(history) == count and count > 0
+                    assert [item["prefix_position"] for item in history] == list(range(1, count + 1))
+                    assert all(item["status"] == "matched" for item in history)
         if partial:
             batch_events = {entry["sequence"]: entry for entry in timeline["batch_events"]}
             first_resume = next(entry for entry in batch_events.values() if entry["kind"] == "batch.resumed")

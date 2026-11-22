@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 MAX_FEEDBACK = 16
+MAX_HISTORY = 32
 _STATUSES = frozenset({"matched", "changed", "absent", "unavailable"})
 
 
@@ -50,9 +51,10 @@ def worker_input_probe(receipts, step, system, query, options):
 
 
 def validate_worker_input_basis(basis):
-    if not isinstance(basis, dict) or set(basis) != {
+    required = {
         "query", "feedback_count", "feedback_sequences", "projection_sequence",
-    }:
+    }
+    if not isinstance(basis, dict) or set(basis) - {"history_positions"} != required:
         raise ValueError("Invalid worker input basis")
     sequences = basis["feedback_sequences"]
     projection = basis["projection_sequence"]
@@ -64,14 +66,25 @@ def validate_worker_input_basis(basis):
         or (projection is not None and not _number(projection))
     ):
         raise ValueError("Invalid worker input selection")
+    if "history_positions" in basis:
+        positions = basis["history_positions"]
+        if (
+            not isinstance(positions, list) or not 1 <= len(positions) <= MAX_HISTORY
+            or any(not _number(position) for position in positions) or positions != sorted(set(positions))
+        ):
+            raise ValueError("Invalid worker history selection")
     return basis
 
 
-def _match(row, message_count, *, feedback=False):
-    keys = {"status", "position", "request_position"} if feedback else {"status", "position"}
+def _match(row, message_count, *, feedback=False, history=False, handoff_position=None):
+    keys = {"status", "position", "request_position"} if feedback or history else {"status", "position"}
     if not isinstance(row, dict) or set(row) != keys:
         raise ValueError("Invalid prepared worker input shape")
     status, position = row["status"], row["position"]
+    if status == "replaced" and history:
+        if position != handoff_position or not _number(position) or position > message_count or row["request_position"] is not None:
+            raise ValueError("Prepared history replacement lacks its observed handoff position")
+        return position
     if (
         not isinstance(status, str) or status not in _STATUSES
         or (position is not None and (not _number(position) or position > message_count))
@@ -79,49 +92,56 @@ def _match(row, message_count, *, feedback=False):
         or (status == "absent" and position is not None)
     ):
         raise ValueError("Invalid prepared worker input position")
-    if feedback:
+    if feedback or history:
         request = row["request_position"]
-        if (request is None) != (position is None) or (
-            request is not None and (not _number(request) or request >= position)
+        if (feedback and (request is None) != (position is None)) or (
+            request is not None and (position is None or not _number(request) or request >= position)
         ):
             raise ValueError("Invalid prepared feedback request position")
     return position
 
 
-def validate_worker_input_matches(matches, message_count):
-    if not _number(message_count, 0) or not isinstance(matches, dict) or set(matches) != {"system", "query", "feedback"}:
+def validate_worker_input_matches(matches, message_count, *, handoff_position=None):
+    if (not _number(message_count, 0) or not isinstance(matches, dict)
+        or set(matches) - {"history"} != {"system", "query", "feedback"}):
         raise ValueError("Invalid prepared worker input evidence")
     system, query = (_match(matches[key], message_count) for key in ("system", "query"))
     if system is not None and query == system:
         raise ValueError("System and query occupy the same prepared position")
-    feedback = matches["feedback"]
-    if feedback is not None:
-        if not isinstance(feedback, list) or len(feedback) > MAX_FEEDBACK:
-            raise ValueError("Invalid prepared feedback observations")
-        occupied = {system, query} - {None}
-        for row in feedback:
-            position = _match(row, message_count, feedback=True)
+    occupied = {system, query} - {None}
+    for name, limit in (("feedback", MAX_FEEDBACK), ("history", MAX_HISTORY)):
+        rows = matches.get(name)
+        if rows is None:
+            continue
+        if not isinstance(rows, list) or len(rows) > limit:
+            raise ValueError(f"Invalid prepared {name} observations")
+        for row in rows:
+            position = _match(row, message_count, feedback=name == "feedback", history=name == "history",
+                              handoff_position=handoff_position)
             if position is not None:
-                if position in occupied:
+                if position in occupied or (position == handoff_position and row["status"] != "replaced"):
                     raise ValueError("Duplicate prepared worker input position")
-                occupied.add(position)
+                if row["status"] != "replaced":
+                    occupied.add(position)
     return matches
 
 
-def worker_input_matches(manifest, count, feedback_count):
+def worker_input_matches(manifest, count, feedback_count, history_count=0):
     text = {
         item.source: {"status": item.status, "position": item.position}
         for item in manifest.prepared_text
     }
-    feedback = getattr(manifest, "prepared_feedback", ())
-    rows = None
-    if len(feedback) == feedback_count:
-        rows = [{"status": item.status, "position": item.position, "request_position": item.request_position}
-                for item in feedback]
-    return validate_worker_input_matches({**text, "feedback": rows}, count)
+    for name, selected in (("feedback", feedback_count), ("history", history_count)):
+        if name == "history" and not selected:
+            continue
+        rows = getattr(manifest, f"prepared_{name}", ())
+        text[name] = [{"status": item.status, "position": item.position, "request_position": item.request_position}
+                      for item in rows] if len(rows) == selected else None
+    handoff = getattr(manifest, "history_handoff", None)
+    return validate_worker_input_matches(text, count, handoff_position=handoff.position if handoff else None)
 
 
-def worker_input_origin(manifest, opening, role, continuation, iteration):
+def worker_input_origin(manifest, opening, role, continuation):
     system = opening.get("system_prompt")
     review = (manifest.get("parent_effect") or {}).get("review") or {}
     if role and role["system"] == system:
@@ -133,9 +153,9 @@ def worker_input_origin(manifest, opening, role, continuation, iteration):
     else:
         system_source = "recorded_worker_turn"
     origin = {"system_source": system_source}
-    if iteration == 0 and continuation:
+    if continuation:
         origin["prefix"] = {"source": "continued_worker", "messages": continuation["history"]["messages"]}
-    elif iteration == 0 and (fork := manifest.get("fork")):
+    elif fork := manifest.get("fork"):
         origin["prefix"] = {"source": "parent_fork", "messages": fork["messages"]}
     return origin
 
@@ -152,6 +172,13 @@ def verify_worker_input_basis(basis, entry, entries, start, origin, iteration):
         or entries[projection].get("step") != step
     ):
         raise ValueError("Prepared feedback refers to another projection")
+    if selected := basis.get("history_positions"):
+        total = origin.get("prefix", {}).get("messages", 0)
+        half = MAX_HISTORY // 2
+        expected = (list(range(1, total + 1)) if total <= MAX_HISTORY
+                    else [*range(1, half + 1), *range(total - half + 1, total + 1)])
+        if selected != expected:
+            raise ValueError("Prepared history differs from the admitted prefix selection")
     guarded = start.get("guarded_input") or {}
     inbox = guarded.get("sequences") or ([guarded["sequence"]] if "sequence" in guarded else [])
     return {
@@ -174,7 +201,15 @@ def worker_route_inputs(route, basis):
     results = None
     if feedback is not None and len(feedback) == len(expected):
         results = [{"result_sequence": sequence, **match} for sequence, match in zip(expected, feedback, strict=True)]
-    return {"status": "observed", "system": matches["system"], "query": matches["query"], "feedback": results}
+    result = {"status": "observed", "system": matches["system"], "query": matches["query"], "feedback": results}
+    if prefix := basis.get("prefix"):
+        positions = basis.get("history_positions", [])
+        rows = matches.get("history")
+        history = [] if not prefix["messages"] else None
+        if positions and rows is not None and len(rows) == len(positions):
+            history = [{"prefix_position": position, **row} for position, row in zip(positions, rows, strict=True)]
+        result["history"] = history
+    return result
 
 
 def format_worker_input_basis(basis):
@@ -183,6 +218,8 @@ def format_worker_input_basis(basis):
     lines = [f"  Turn opening #{basis['turn_opening_sequence']} · {basis['system_source'].replace('_', ' ')}"]
     if prefix := basis.get("prefix"):
         lines.append(f"  Admitted {prefix['source'].replace('_', ' ')} · {prefix['messages']} messages")
+        if selected := basis.get("history_positions"):
+            lines.append(f"  Prefix occurrences selected · {len(selected)} of {prefix['messages']}")
     lines.append(f"  Query source · {basis['query_source'].replace('_', ' ')}")
     if sequences := basis["inbox_sequences"]:
         details = ", ".join(f"#{sequence}" for sequence in sequences)
@@ -210,4 +247,13 @@ def format_worker_route_inputs(inputs):
             pair = (f" · assistant {row['request_position']} · result {row['position']}"
                     if row["position"] is not None else "")
             lines.append(f"      Feedback journal #{row['result_sequence']} · {row['status']}{pair}")
+    if "history" in inputs:
+        if inputs["history"] is None:
+            lines.append("      Prepared prefix observations unavailable")
+        else:
+            for row in inputs["history"]:
+                position = (f" · message {row['position']}" if row["position"] is not None else "")
+                if row["request_position"] is not None:
+                    position += f" · assistant {row['request_position']}"
+                lines.append(f"      Prefix message {row['prefix_position']} · {row['status']}{position}")
     return lines

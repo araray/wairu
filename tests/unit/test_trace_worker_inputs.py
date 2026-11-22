@@ -60,3 +60,25 @@ def test_feedback_projection_distinguishes_missing_producer_evidence():
         validate_worker_input_matches({**captured, "feedback": [
             {"status": "matched", "position": 4, "request_position": 4},
         ]}, 5)
+
+
+def test_prefix_selection_is_bound_to_admission_and_replacement_to_the_observed_handoff():
+    entry = {"kind": "attempt.started", "step": 0, "sequence": 2}
+    shape = {"query": True, "feedback_count": 0, "feedback_sequences": [], "projection_sequence": None}
+    positions = [*range(1, 17), *range(25, 41)]
+    origin = {"system_source": "recorded_worker_turn", "prefix": {"source": "continued_worker", "messages": 40}}
+    basis = validate_worker_input_basis({**shape, "history_positions": positions})
+    bound = verify_worker_input_basis(basis, entry, {2: entry}, {}, origin, 1)
+    assert bound["history_positions"] == positions
+    with pytest.raises(ValueError, match="admitted prefix"):
+        verify_worker_input_basis(basis, entry, {2: entry}, {}, {}, 1)
+    replacement = {"status": "replaced", "position": 2, "request_position": None}
+    absent = {"status": "absent", "position": None, "request_position": None}
+    captured = {"system": {"status": "matched", "position": 1}, "query": {"status": "matched", "position": 3},
+                "feedback": [], "history": [replacement, replacement, *([absent] * 30)]}
+    with pytest.raises(ValueError, match="observed handoff"):
+        validate_worker_input_matches(captured, 3)
+    route = {"worker_input_matches": validate_worker_input_matches(captured, 3, handoff_position=2)}
+    rows = worker_route_inputs(route, bound)["history"]
+    assert [row["prefix_position"] for row in rows] == positions
+    assert rows[1] == {"prefix_position": 2, **replacement}

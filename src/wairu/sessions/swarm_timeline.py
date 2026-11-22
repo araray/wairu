@@ -137,7 +137,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         ):
             raise ValueError("Worker turn differs from its recorded identity")
         trace_inputs = worker_input_origin(
-            manifest, opening, roles[ordinal - 1], sources[ordinal - 1] if ordinal <= len(sources) else None, iteration,
+            manifest, opening, roles[ordinal - 1], sources[ordinal - 1] if ordinal <= len(sources) else None,
         ) if row["id"] in captures else None
         turns.append((ordinal, origin, iteration, row["id"], trace_inputs))
 
