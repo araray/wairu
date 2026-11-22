@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import asdict, dataclass
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+
+
+def checked_destination(client, target) -> str:
+    preview = getattr(client, "preview_chat_destination", None)
+    if not callable(preview):
+        raise ValueError("Pinned reviewer destinations require llmcore destination preview")
+    destination = preview(target)
+    if destination.status != "resolved" or not destination.revision:
+        raise ValueError("A configured reviewer has no supported destination revision")
+    return destination.revision
 
 
 @dataclass(frozen=True)
@@ -23,7 +34,7 @@ class CodingPool:
         return {"grant": self.grant, "pool": asdict(self)}
 
     @classmethod
-    def preview(cls, client, name, output_limit):
+    def preview(cls, client, name, output_limit, *, bind_destinations=False):
         from llmcore.exceptions import ConfigError
 
         try:
@@ -32,7 +43,8 @@ class CodingPool:
             raise ValueError(str(exc)) from exc
         offers = [
             {"provider": target.provider, "instance": target.instance, "model": target.model,
-             "quote": asdict(quote)}
+             "quote": asdict(quote),
+             **({"destination_revision": checked_destination(client, target.spec())} if bind_destinations else {})}
             for target, quote in targets
         ]
         return cls(name, offers, contract_digest({"routing": client.config.get("routing", {})}))
@@ -44,8 +56,14 @@ class CodingPool:
                 return offer["quote"]
         raise ValueError("The selected provider is outside the recorded pool")
 
+    def destination_bindings(self) -> dict[str, str]:
+        return {
+            f"{offer['provider']}:{offer['model']}#{offer['instance']}": offer["destination_revision"]
+            for offer in self.offers if "destination_revision" in offer
+        }
+
     def require_current(self, client, output_limit):
-        if self != self.preview(client, self.name, output_limit):
+        if self != self.preview(client, self.name, output_limit, bind_destinations=bool(self.destination_bindings())):
             raise ValueError("The guarded pool membership, tariffs or routing policy changed")
 
     def require_spend(self, spending, completion_key):
@@ -74,9 +92,17 @@ class CodingPool:
         ):
             raise ValueError("Invalid recorded guarded pool")
         seen = set()
+        has_destinations = any(isinstance(offer, dict) and "destination_revision" in offer for offer in record["offers"])
+        fields = {"provider", "instance", "model", "quote"}
+        if has_destinations:
+            fields.add("destination_revision")
         for offer in record["offers"]:
-            if not isinstance(offer, dict) or set(offer) != {"provider", "instance", "model", "quote"}:
+            if not isinstance(offer, dict) or set(offer) != fields:
                 raise ValueError("Invalid recorded guarded pool member")
+            if has_destinations and (
+                not isinstance(revision := offer["destination_revision"], str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            ):
+                raise ValueError("Invalid recorded guarded pool destination")
             provider, instance, model = (offer[key] for key in ("provider", "instance", "model"))
             quote = offer["quote"]
             if (

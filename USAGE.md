@@ -2097,7 +2097,10 @@ wairu worktree review "$assignment" --base "$base" --head "$head" \
 
 The saved preset supplies the seats, roles, rounds and optional facilitator.
 Each new council checks that the configured routes, quotes and instructions
-still match the profile. Repeating the council command reopens the same
+still match the profile. New reviewer profiles require llmcore destination
+preview for each seat and pool member. Native Kimi and DeepSeek review
+requests check the approved endpoint and base path before reserving spend.
+Repeating the council command reopens the same
 review for that exact patch and verifier round. When an attempt stopped
 with an unknown outcome, use `council show` and the existing
 `council resume --retry-unknown-at` option from the enrolled directory.

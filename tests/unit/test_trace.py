@@ -73,7 +73,7 @@ def write_provider_trace(path):
             observe = recorder.provider_options(backend)["attempt_observer"]
             assert observe(event())
             assert observe(event(sequence=3, phase="finished", outcome="failed", elapsed_ns=1000,
-                                 dropped_before=1, status_code=429))
+                                 dropped_before=1, status_code=429, destination_revision="e" * 64))
             assert observe(event(attempt_id="c" * 32, ordinal=2, sequence=4, elapsed_ns=2000, dropped_before=1,
                                  configured_instance="fallback-seat", provider="kimi"))
     finally:
@@ -88,6 +88,7 @@ def test_provider_projection_preserves_gaps_and_incomplete_attempts(tmp_path):
     failed, unconfirmed = captured["provider_attempts"]
     assert captured["provider_capture"] == {"missing_observations": 1, "unavailable_calls": []}
     assert failed["outcome"] == "failed" and failed["status_code"] == 429
+    assert failed["destination_revision"] == "e" * 64
     assert failed["duration_ns"] == 1000 and failed["finished"]
     assert unconfirmed["outcome"] == "unconfirmed" and not unconfirmed["finished"]
     assert unconfirmed["duration_ns"] is None

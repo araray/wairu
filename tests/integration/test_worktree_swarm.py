@@ -193,7 +193,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             for path, name in zip(worktrees, items, strict=True)
         ]
         if guarded:
-            assert created[0]["version"] == 4 and not script.requests
+            assert created[0]["version"] == 5 and not script.requests
+            assert created[0]["reviewer_profile"]["version"] == 2
             config_file.write_text(original_config)
         script.assignments = [entry["assignment"] for entry in created]
         grant = "/swarm on " + " ".join("--worktree " + aid for aid in script.assignments)
@@ -276,6 +277,15 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             count = len(script.requests)
             preview = cli(*review_run, "--preview-roster")
             assert preview["roster_preview"]["sha256"] == created[0]["reviewer_profile"]["roster_sha256"]
+            expected_destinations = {row["name"]: row["destination_revision"] for row in preview["roster_preview"]["seats"]}
+            assert all(len(revision) == 64 for revision in expected_destinations.values())
+            moved_config = original_config.replace(f"{base_url}/v1", f"{base_url}/moved/v1")
+            assert moved_config != original_config
+            config_file.write_text(moved_config)
+            try:
+                refused(*review_run, reason="A route, role, price or transport changed")
+            finally:
+                config_file.write_text(original_config)
             assert len(script.requests) == count
             code, expired, output, error = fixture.invoke(
                 host, [*config, *review_run], {**env, "CUT_COUNCIL_MEMO": "1"}, origin, timeout,
@@ -288,6 +298,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert cli(*review_run) == council and len(script.requests) == count + 4
             assert len(council["rounds"]) == 2 and len(council["voter_roles"]) == 2
             assert council["review_evidence"]["reviewer_profile_sha256"] == created[0]["reviewer_profile"]["sha256"]
+            assert {row["seat"]: row["destination_revision"] for row in council["seats"]} == expected_destinations
         else:
             council = cli(*review_run, "--verification", str(verification["seq"]),
                           "--seat", f"primary=deepseek/{fixture.MODEL}", "--seat", "second=deepseek/deepseek-chat")

@@ -59,6 +59,7 @@ _COUNCIL_STATUSES = frozenset(
         "timed_out",
         "identity_unknown",
         "route_mismatch",
+        "destination_changed",
         "budget_denied",
         "budget_unconfirmed",
         "invalid_ballot",

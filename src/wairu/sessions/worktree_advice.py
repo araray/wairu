@@ -27,7 +27,7 @@ _MAX_PACKET = 64 * 1024
 
 def reviewer_profile(preset, roster_sha256, prompts_sha256, workspace, budget) -> dict:
     contract = {
-        "version": 1, "preset": preset, "roster_sha256": roster_sha256,
+        "version": 2, "preset": preset, "roster_sha256": roster_sha256,
         "prompts_sha256": prompts_sha256, "workspace": workspace, "budget": budget,
     }
     return {**contract, "sha256": contract_digest(contract)}
@@ -106,6 +106,7 @@ def review_packet(assignment, base, head, diff, paths, touched, runs, profile=No
         **({"verification_round": runs[0]["round"], "profile_sha256": runs[0]["profile_sha256"]}
            if runs and "round" in runs[0] else {}),
         **({"reviewer_profile_sha256": profile["sha256"]} if profile else {}),
+        **({"reviewer_profile_version": profile["version"]} if profile and profile["version"] >= 2 else {}),
     }
     if len(json.dumps(evidence, ensure_ascii=True).encode()) > _MAX_PACKET:
         raise ValueError("The complete worktree review packet exceeds 64 KiB")
@@ -114,7 +115,9 @@ def review_packet(assignment, base, head, diff, paths, touched, runs, profile=No
 
 def _voted_with_evidence(events, selected, digest):
     requests = {}
-    directions = ("seat", "resolved", "reported_model", "configured_instance", "ballot", "worktree_delivery")
+    directions = (
+        "seat", "resolved", "reported_model", "configured_instance", "destination_revision", "ballot", "worktree_delivery",
+    )
     for event in events:
         body = event["body"]
         if event["kind"] == "seat.started":
@@ -188,7 +191,8 @@ def council_advice(
         **({"reviewer_profile_sha256": profile["sha256"]} if profile else {}),
         **({"seat": seat} if seat is not None else {}),
         "voters": [
-            {key: row[key] for key in ("seat", "resolved", "reported_model", "configured_instance") if key in row}
+            {key: row[key] for key in
+             ("seat", "resolved", "reported_model", "configured_instance", "destination_revision") if key in row}
             for row in selected
         ],
     }

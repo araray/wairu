@@ -7,6 +7,7 @@ import re
 from wairu.sessions.trace_context import context_summary, validate_manifest
 
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
+_DESTINATION = "destination_revision"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _PHASE_ORDER = {
     "resolved": 0, "adapter_entered": 1, "budget_denied": 2, "sdk_entered": 2, "sdk_returned": 3,
@@ -27,7 +28,7 @@ _NAMES = {
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
     **{name: name for name in (
         "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS, _PREFLIGHT_SOURCE,
-        *_COUNTS, *_PREFLIGHT,
+        *_COUNTS, *_PREFLIGHT, _DESTINATION,
     )},
 }
 
@@ -104,6 +105,10 @@ def validate_provider_fields(row):
         raise ValueError("Invalid provider observation status")
     if row.get("reservation_id") is not None and not _identity(row["reservation_id"]):
         raise ValueError("Invalid provider reservation identity")
+    if (destination := row.get(_DESTINATION)) is not None and (
+        not isinstance(destination, str) or not re.fullmatch(r"[0-9a-f]{64}", destination)
+    ):
+        raise ValueError("Invalid provider destination revision")
     required, available = (row.get(key) for key in _PREFLIGHT)
     if (required is not None or available is not None) and (
         not _integer(required, 1) or not _integer(available) or available >= required
@@ -178,7 +183,9 @@ class ProviderProjection:
             captured != "resolved" for captured in item["phases"][:-1]
         ):
             raise ValueError("Required feedback preflight followed adapter entry")
-        for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code"):
+        if _DESTINATION in event and _DESTINATION in item and event[_DESTINATION] != item[_DESTINATION]:
+            raise ValueError("Inconsistent provider destination revision")
+        for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code", _DESTINATION):
             if key in event:
                 item[key] = event[key]
         if "context_manifest" in row:

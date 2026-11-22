@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_review import (
     LIVE_VERSION, POOLED_STREAM_TRANSPORT, POOLED_STREAM_VERSION, PROFILED_POOL_WORKTREE_VERSION,
     PROFILED_WORKTREE_VERSION, SCHEDULED_STREAM_TRANSPORT,
@@ -44,6 +44,7 @@ class Seat:
     adapter: str | None = None
     pool_name: str | None = None
     pool: CodingPool | None = None
+    destination_revision: str | None = None
 
     @property
     def target(self) -> str:
@@ -58,6 +59,8 @@ class Seat:
         if not self.pool_name:
             record.pop("pool_name")
             record.pop("pool")
+        if self.destination_revision is None:
+            record.pop("destination_revision")
         return record
 
     @classmethod
@@ -70,7 +73,7 @@ class Seat:
             raise ValueError("Invalid recorded council pool")
         return seat
 
-    def pin(self, llm, output_limit: int | None, *, guarded_stream: bool = False) -> Seat:
+    def pin(self, llm, output_limit: int | None, *, guarded_stream: bool = False, bind_destinations: bool = False) -> Seat:
         from llmcore.exceptions import ConfigError
 
         if self.pool_name:
@@ -79,7 +82,8 @@ class Seat:
                 or getattr(llm, "supports_guarded_chat_pools", False) is not True
             ):
                 raise ValueError("Council pools require --budget, --guarded-stream and llmcore guarded pool support")
-            return replace(self, pool=CodingPool.preview(llm, self.pool_name, output_limit))
+            return replace(self, pool=CodingPool.preview(llm, self.pool_name, output_limit,
+                                                        bind_destinations=bind_destinations))
         preview = getattr(llm, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Configured council presets require llmcore target preview")
@@ -92,7 +96,15 @@ class Seat:
             raise ValueError(str(exc)) from exc
         if not resolved.instance or not resolved.provider or resolved.model != self.model:
             raise ValueError(f"Cannot pin council route {self.target}")
-        return replace(self, instance=resolved.instance, adapter=resolved.provider)
+        revision = checked_destination(llm, resolved.spec()) if bind_destinations else None
+        return replace(self, instance=resolved.instance, adapter=resolved.provider, destination_revision=revision)
+
+    def destination_bindings(self) -> dict[str, str]:
+        if self.pool:
+            return self.pool.destination_bindings()
+        if self.destination_revision:
+            return {f"{self.adapter}:{self.model}#{self.instance}": self.destination_revision}
+        return {}
 
     @classmethod
     def from_spec(cls, spec: str) -> Seat:
@@ -126,13 +138,15 @@ TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
 def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
-    guarded_stream: bool = False,
+    guarded_stream: bool = False, bind_destinations: bool = False,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
 
-    pinned = [seat.pin(llm, output_limit, guarded_stream=guarded_stream) for seat in seats]
-    moderator = facilitator.pin(llm, output_limit, guarded_stream=guarded_stream) if facilitator else None
+    pin = partial(Seat.pin, llm=llm, output_limit=output_limit, guarded_stream=guarded_stream,
+                  bind_destinations=bind_destinations)
+    pinned = [pin(seat) for seat in seats]
+    moderator = pin(facilitator) if facilitator else None
     participants = [(s, rounds, "voter") for s in pinned]
     if moderator:
         participants.append((moderator, rounds - 1, "facilitator"))
@@ -259,6 +273,7 @@ async def _ask(
             seat.pool.require_current(llm, min(1200, guard.output_limit))
         except ValueError as exc:
             return {**record, "status": "pool_changed", "error": str(exc)}
+    destinations = seat.destination_bindings()
     try:
         chat = llm.chat_with_usage
         observation = trace.provider_options(chat, **(trace_scope or {})) if trace else {}
@@ -275,6 +290,7 @@ async def _ask(
                 **({"spend_guard": guard} if guard else {}),
                 **({"stream": True} if guarded_stream else {}),
                 **({"request_schedule": schedule} if schedule else {}),
+                **({"expected_destinations": destinations} if destinations else {}),
                 **observation,
             ),
             timeout=seat_seconds,
@@ -284,6 +300,11 @@ async def _ask(
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
     except Exception as exc:
+        if destinations:
+            from llmcore.routing.reservations import DestinationChanged
+
+            if isinstance(exc, DestinationChanged):
+                return {**record, "status": "destination_changed"}
         if guard and (status := guard.failure_status(exc)):
             return {**record, "status": status, "error": str(exc)}
         if schedule is not None:
@@ -310,6 +331,11 @@ async def _ask(
     instance = getattr(usage, "configured_instance", None)
     if isinstance(instance, str) and instance:
         record["configured_instance"] = instance
+    if destinations:
+        revision = getattr(usage, "destination_revision", None)
+        if not revision or destinations.get(f"{provider}:{model}#{instance}") != revision:
+            return {**record, "status": "route_mismatch"}
+        record["destination_revision"] = revision
     if seat.pool:
         try:
             charge = getattr(usage, "spend_attempt_id", None)
@@ -528,7 +554,9 @@ async def deliberate(
             try:
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
-                    guarded_stream=guarded_stream,
+                    guarded_stream=guarded_stream, bind_destinations=bool(
+                        evidence and evidence.get("reviewer_profile_version") == 2
+                    ),
                 )
             except ValueError as exc:
                 if expected_roster is not None:

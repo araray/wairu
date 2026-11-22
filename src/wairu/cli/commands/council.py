@@ -166,6 +166,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
+    bind_destinations=False,
 ):
     from wairu.sessions.council import council_roster
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -182,6 +183,7 @@ async def preview_roster(
     roles = voter_roles(runtime, selectors, base) if selectors else {}
     _, _, preview = council_roster(
         llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
+        bind_destinations=bind_destinations,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -203,7 +205,7 @@ async def pin_worktree_review(selector: str, budget: str, ctx: dict) -> dict:
     try:
         preview = await preview_roster(
             llm, selected.seats, selected.facilitator, selected.rounds, budget, runtime=runtime,
-            selectors=selected.roles, guarded_stream=True, workspace=workspace,
+            selectors=selected.roles, guarded_stream=True, workspace=workspace, bind_destinations=True,
         )
         if preview["one_attempt_total_nusd"] is None:
             raise ValueError("Pinned worktree review requires a quote for every seat")
@@ -338,6 +340,7 @@ async def consult_options(
             result = await preview_roster(
                 client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors,
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
+                bind_destinations=bool(policy and policy["version"] == 2),
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator) != policy["prompts_sha256"]):

@@ -30,7 +30,11 @@ from wairu.sessions.worktree_verifiers import (
 _CATEGORY = "worktree"
 VERIFIED_WORKTREE_CATEGORY = "worktree-verified"
 REVIEWER_WORKTREE_CATEGORY = "worktree-profiled-review"
-WORKTREE_CATEGORIES = (_CATEGORY, VERIFIED_WORKTREE_CATEGORY, PROFILED_WORKTREE_CATEGORY, REVIEWER_WORKTREE_CATEGORY)
+BOUND_REVIEWER_WORKTREE_CATEGORY = "worktree-destination-review"
+WORKTREE_CATEGORIES = (
+    _CATEGORY, VERIFIED_WORKTREE_CATEGORY, PROFILED_WORKTREE_CATEGORY,
+    REVIEWER_WORKTREE_CATEGORY, BOUND_REVIEWER_WORKTREE_CATEGORY,
+)
 _ASSIGNMENT_BRANCHES = "refs/heads/wairu/assignments/"
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
@@ -130,7 +134,7 @@ class Worktrees:
         try:
             with self.journal.transaction() as db:
                 row = db.execute(
-                    "SELECT category FROM streams WHERE id=? AND workspace=? AND category IN (?, ?, ?, ?)",
+                    "SELECT category FROM streams WHERE id=? AND workspace=? AND category IN (?, ?, ?, ?, ?)",
                     (assignment, self.workspace, *WORKTREE_CATEGORIES),
                 ).fetchone()
             if not row:
@@ -146,14 +150,14 @@ class Worktrees:
             manifest["version"] != version
             or bool(manifest.get("require_verification")) != (version >= 2)
             or ("verification_profile" in manifest) != (version >= 3)
-            or ("reviewer_profile" in manifest) != (version == 4)
+            or ("reviewer_profile" in manifest) != (version >= 4)
         ):
             raise ValueError("Unsupported worktree assignment policy")
         if version >= 3:
             validate_profile(manifest["verification_profile"])
-        if version == 4:
+        if version >= 4:
             policy = manifest["reviewer_profile"]
-            if policy.get("version") != 1 or policy.get("sha256") != contract_digest({
+            if policy.get("version") != version - 3 or policy.get("sha256") != contract_digest({
                 key: value for key, value in policy.items() if key != "sha256"
             }):
                 raise ValueError("Recorded reviewer profile digest changed")
@@ -268,7 +272,7 @@ class Worktrees:
         if reviewer_profile is not None:
             if verification_profile is None:
                 raise ValueError("A reviewer profile requires a pinned verifier profile")
-            version = 4
+            version = 5 if reviewer_profile["version"] == 2 else 4
         target = target if target.startswith("refs/heads/") else f"refs/heads/{target}"
         _git(self.origin, "check-ref-format", target)
         owned = sorted({_owned_path(raw) for raw in owned_paths}) or ["."]

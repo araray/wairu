@@ -23,7 +23,7 @@ def test_shareable_trace_preserves_route_order_and_loss_without_source(tmp_path)
     source.write_text("".join(json.dumps(row) + "\n" for row in rows) + '{"interrupted":"tail-sentinel')
     excluded = (
         "review-seat", "fallback-seat", "deepseek", "kimi", "daily", "/private-sentinel", "tail-sentinel",
-        "a" * 32, "b" * 32, "c" * 32, rows[0]["run"],
+        "a" * 32, "b" * 32, "c" * 32, "e" * 64, rows[0]["run"],
     )
     report = export_shareable_trace(source, output)
     source.unlink()
