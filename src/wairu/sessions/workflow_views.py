@@ -1,0 +1,100 @@
+"""Read workflow progress and child receipts without driving the coordinator."""
+
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+from wairu.sessions.trace_timeline import inspect_timeline
+from wairu.sessions.workflow_plan import COUNCIL, REVIEW
+
+WORKFLOW_VIEW_SCHEMA = "wairu.workflow.view.v1"
+
+
+def workflow_graph(store, run_id, *, shared=False):
+    run = store.show(run_id)
+    # Native member state can advance at the same workflow cursor.
+    for step in run["plan"]["steps"]:
+        record = run["steps"][step["id"]]
+        if step["tool"] != REVIEW or record["state"] != "running":
+            continue
+        try:
+            roster = read_swarm(store.journal, store.workspace, record["call_id"])
+        except ValueError:
+            continue
+        if roster.get("workflow") == {"run": run_id, "step": step["id"]}:
+            record["live_roster"] = roster
+    return _shared_graph(run) if shared else run
+
+
+def _members(roster):
+    rows = []
+    for member in roster["members"]:
+        item = {
+            "ordinal": member["ordinal"], "item": member["item"][:512],
+            "state": member.get("state") or ("completed" if member.get("ok") else "incomplete"),
+            "confirmed_reads": len(member.get("read_receipts", [])) or member.get("file_reads", {}).get("confirmed", 0),
+        }
+        if summary := (member.get("result") or member).get("summary"):
+            item["summary"] = summary[:512]
+        rows.append(item)
+    return rows
+
+
+def _shared_graph(run):
+    plan = run["plan"]
+    steps = []
+    records = {}
+    for step in plan["steps"]:
+        sid = step["id"]
+        steps.append({key: step[key] for key in ("id", "tool", "needs")})
+        source = run["steps"][sid]
+        record = {key: source[key] for key in ("state", "call_id", "approval") if key in source}
+        for key in ("reason", "recovery"):
+            if key in source:
+                record[key] = str(source[key])[:512]
+        if artifact := source.get("artifact"):
+            record["artifact"] = {key: artifact[key] for key in (
+                "artifact_id", "label", "media_type", "retained_bytes", "sha256", "source",
+            )}
+        if service := source.get("service"):
+            public = {key: service[key] for key in (
+                "attempt", "batch", "council", "generation", "seal_seq", "status", "votes",
+            ) if key in service}
+            if "members" in service:
+                public["members"] = _members(service)
+            record["service"] = public
+        if roster := source.get("live_roster"):
+            record["live_roster"] = {
+                "batch_id": roster["batch_id"], "generation": roster["generation"], "members": _members(roster),
+            }
+        if outputs := source.get("outputs"):
+            record["export_names"] = list(outputs)
+        records[sid] = record
+    view = {
+        "schema": WORKFLOW_VIEW_SCHEMA, "id": run["id"], "state": run["state"], "through_seq": run["through_seq"],
+        "plan": {"ritual": plan["ritual"], "sha256": plan["sha256"], "jobs": plan.get("jobs", 1), "steps": steps},
+        "steps": records,
+    }
+    if schedule := run.get("schedule"):
+        view["schedule"] = {"revision": schedule["revision"]}
+    if "worker" in run:
+        view["worker"] = True
+    return view
+
+
+def workflow_timeline(store, run_id, step, child, *, captures=()):
+    run = store.show(run_id)
+    spec = next((spec for spec in run["plan"]["steps"] if spec["id"] == step), None)
+    if spec is None or run["steps"][step].get("call_id") != child:
+        raise ValueError("The child does not belong to the selected workflow step")
+    if spec["tool"] == REVIEW:
+        report = inspect_swarm_timeline(store.journal, store.workspace, child, captures=captures)
+        parent = report["parent"] or {}
+        if (parent.get("kind"), parent.get("run_id"), parent.get("step")) != ("workflow", run_id, step):
+            raise ValueError("The review batch belongs to another workflow step")
+        return {"kind": "review", "report": report}
+    if spec["tool"] == COUNCIL:
+        report = inspect_timeline(list(captures), journal=store.journal, workspace=store.workspace, council_id=child)
+        parent = report.get("workflow") or {}
+        if (parent.get("run"), parent.get("step")) != (run_id, step):
+            raise ValueError("The council belongs to another workflow step")
+        return {"kind": "council", "report": report}
+    raise ValueError("The workflow step has no review or council timeline")

@@ -10,7 +10,7 @@ from base64 import b64encode
 from uuid import UUID, uuid4
 
 from wairu.host.artifacts import CATALOG_LIMIT, artifact_catalog, artifact_range
-from wairu.host.protocol import MAX_SWARM_VIEW, HostError, require_fields
+from wairu.host.protocol import MAX_VIEW_BYTES, VIEW_CHUNK, HostError, require_fields
 from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
 from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.background_questions import (
@@ -60,7 +60,8 @@ from wairu.sessions.turn_submissions import queue_submission, submission_status,
 from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
-         "artifact.list", "artifact.open",
+         "artifact.list", "artifact.open", "workflow.view", "workflow.view.page",
+         "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
          "question.pending", "question.read",
@@ -73,10 +74,10 @@ _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "q
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
-            "swarm.peer_authority.apply")
-_VIEW_CHUNK = 128 * 1024
+            "swarm.peer_authority.apply", "workflow.approval.decide")
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_STEP = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 _LIVE_BOUNDARY = """
     SELECT seq,kind,CASE WHEN kind='attempt.started'
         THEN json_extract(body,'$.completion.stream') END AS streaming
@@ -153,7 +154,7 @@ class HostService:
         self.config_path = config_path
         reads = _READ + (("session.live",) if live_response_supported() else ())
         self.capabilities = reads if read_only else reads + _CONTROL
-        self._view: tuple[str, bytes] | None = None
+        self._view: tuple[str, str, bytes] | None = None
 
     def for_connection(self):
         return HostService(self.journal, self.workspace, read_only=self.read_only, config_path=self.config_path)
@@ -428,12 +429,16 @@ class HostService:
                 return inspect_swarm_tree(self.journal, self.workspace, batch)
             case "swarm.view":
                 require_fields(params, ("batch_id",))
-                return self._open_view(_stream_id(params["batch_id"], "batch_id"))
-            case "swarm.view.page":
+                batch = _stream_id(params["batch_id"], "batch_id")
+                self._scope("swarm", batch)
+                return self._open_view("swarm", project_swarm_view(
+                    batch, read_swarm_roster(self.journal, self.workspace, batch),
+                ))
+            case "swarm.view.page" | "workflow.view.page":
                 require_fields(params, ("snapshot_id", "offset"))
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
-                offset = _number(params["offset"], "offset", 0, MAX_SWARM_VIEW)
-                return self._view_page(snapshot, offset)
+                offset = _number(params["offset"], "offset", 0, MAX_VIEW_BYTES)
+                return self._view_page(method.split(".")[0], snapshot, offset)
             case "swarm.stop":
                 require_fields(params, ("batch_id", "member", "generation"))
                 batch = _stream_id(params["batch_id"], "batch_id")
@@ -518,6 +523,8 @@ class HostService:
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
             case "artifact.list" | "artifact.open":
                 return self._artifact(method, params)
+            case "workflow.view" | "workflow.approval.read" | "workflow.approval.status" | "workflow.approval.decide" | "workflow.timeline":
+                return self._workflow(method, params)
         raise HostError("unknown_method", "The negotiated host does not provide that method")
 
     def _scope(self, category, stream):
@@ -573,24 +580,22 @@ class HostService:
                 raise HostError("conflict", "The inspected batch is outside that peer group")
             return parent
 
-    def _open_view(self, batch):
+    def _open_view(self, kind, view):
         self._view = None
-        self._scope("swarm", batch)
-        view = project_swarm_view(batch, read_swarm_roster(self.journal, self.workspace, batch))
         data = json.dumps(view, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        if len(data) > MAX_SWARM_VIEW:
-            raise HostError("response_too_large", "Swarm roster exceeds the view byte limit")
+        if len(data) > MAX_VIEW_BYTES:
+            raise HostError("response_too_large", f"The {kind} view exceeds the snapshot byte limit")
         snapshot = uuid4().hex
-        self._view = snapshot, data
-        return self._view_page(snapshot, 0)
+        self._view = kind, snapshot, data
+        return self._view_page(kind, snapshot, 0)
 
-    def _view_page(self, snapshot, offset):
-        if self._view is None or self._view[0] != snapshot:
-            raise HostError("snapshot_gone", "Open a new swarm view on this connection")
-        data = self._view[1]
-        if offset >= len(data) or offset % _VIEW_CHUNK:
+    def _view_page(self, kind, snapshot, offset):
+        if self._view is None or self._view[:2] != (kind, snapshot):
+            raise HostError("snapshot_gone", f"Open a new {kind} view on this connection")
+        data = self._view[2]
+        if offset >= len(data) or offset % VIEW_CHUNK:
             raise HostError("invalid_params", "Offset is outside the snapshot page boundaries")
-        chunk = data[offset:offset + _VIEW_CHUNK]
+        chunk = data[offset:offset + VIEW_CHUNK]
         after = offset + len(chunk)
         if after == len(data):
             self._view = None
@@ -654,6 +659,44 @@ class HostService:
         if listing:
             return artifact_catalog(kind, stream, directory, tail, records, after=after, through=through, limit=limit)
         return artifact_range(kind, stream, directory, records, artifact, offset=offset, limit=limit, expected=expected)
+
+    def _workflow(self, method, params):
+        from wairu.sessions.workflow_views import workflow_graph, workflow_timeline
+        from wairu.sessions.workflows import WorkflowApprovalError, Workflows
+
+        fields = {
+            "workflow.view": (),
+            "workflow.approval.read": ("step", "approval"),
+            "workflow.approval.status": ("step", "approval"),
+            "workflow.approval.decide": ("step", "approval", "approved"),
+            "workflow.timeline": ("step", "child_id"),
+        }
+        require_fields(params, ("run_id", *fields[method]))
+        run = _stream_id(params["run_id"], "run_id")
+        self._scope("workflow", run)
+        store = Workflows(self.journal, self.workspace)
+        if method == "workflow.view":
+            return self._open_view("workflow", workflow_graph(store, run, shared=True))
+        step = params["step"]
+        if not isinstance(step, str) or not _STEP.fullmatch(step):
+            raise HostError("invalid_params", "Expected a workflow step ID")
+        if method == "workflow.timeline":
+            child = _stream_id(params["child_id"], "child_id")
+            try:
+                timeline = workflow_timeline(store, run, step, child)
+            except ValueError as exc:
+                raise HostError("not_found", "No admitted child timeline for this workflow step") from exc
+            return self._open_view("workflow", {"run_id": run, "step": step, "child_id": child, **timeline})
+        approval = _digest(params["approval"], "approval")
+        try:
+            if method == "workflow.approval.decide":
+                approved = _boolean(params["approved"], "approved")
+                return asyncio.run(store.decide_receipt(run, approval, approved, step=step))
+            review = method == "workflow.approval.read"
+            receipt = store.approval_status(run, approval, step=step, review=review)
+        except WorkflowApprovalError as exc:
+            raise HostError(exc.code, str(exc)) from exc
+        return self._open_view("workflow", receipt) if review else receipt
 
     def _load(self, turn_id):
         turn = self._turn(turn_id)

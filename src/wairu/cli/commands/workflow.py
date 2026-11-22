@@ -70,6 +70,9 @@ CouncilTraceDir = Annotated[
 ]
 WorkflowTraceHttp = Annotated[bool, typer.Option(help="Include native HTTP metadata in selected traces.")]
 WorkflowTraceContext = Annotated[bool, typer.Option(help="Include private prepared inputs in selected traces.")]
+WorkflowSocket = Annotated[
+    Path | None, typer.Option("--socket", help="Use this companion host in the current workspace.")
+]
 
 
 class Decision(str, Enum):
@@ -302,15 +305,37 @@ def run(
 
 
 @app.command()
-def show(workflow: str) -> None:
+def show(workflow: str, socket_path: WorkflowSocket = None) -> None:
     """Inspect the pinned plan, approval offers and saved step outcomes."""
-    _operate(_store().show, workflow)
+    if socket_path is None:
+        _operate(_store().show, workflow)
+    else:
+        _operate(_companion(socket_path, workflow).graph)
+
+
+def _companion(socket_path, workflow):
+    from wairu.host.workflow_access import SocketWorkflowAccess
+
+    return SocketWorkflowAccess(socket_path, str(Path.cwd().resolve()), workflow)
+
+
+@app.command("approval")
+def inspect_approval(
+    workflow: str, step: str, approval: str, socket_path: WorkflowSocket = None,
+    review: Annotated[bool, typer.Option(help="Include the exact request when still pending.")] = False,
+) -> None:
+    """Read an offer or its saved decision receipt."""
+    if socket_path is None:
+        _operate(_store().approval_status, workflow, approval, step=step, review=review)
+    else:
+        _operate(_companion(socket_path, workflow).approval, step, approval, review=review)
 
 
 @app.command("attach")
 def attach(
     workflow: str,
     capture: list[Path] | None = typer.Option(None, "--capture", help="Private captures of the selected review or council."),
+    socket_path: WorkflowSocket = None,
 ) -> None:
     """Inspect a live workflow, review exact approvals and preview deliverables in AVUI."""
     try:
@@ -319,8 +344,12 @@ def attach(
         raise typer.BadParameter(
             "Workflow attach requires AVUI with its Python agent widgets"
         ) from exc
+    if socket_path is not None and capture:
+        raise typer.BadParameter("--capture is available for local journal attachment")
     try:
-        asyncio.run(WorkflowInspector(_store(), workflow, captures=capture or ()).run())
+        asyncio.run(
+            WorkflowInspector(_store(), workflow, captures=capture or (), socket_path=socket_path).run()
+        )
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -370,9 +399,20 @@ def list_workflows(limit: Annotated[int, typer.Option(min=1, max=500)] = 50) -> 
 
 
 @app.command()
-def decide(workflow: str, approval: str, decision: Decision) -> None:
+def decide(
+    workflow: str, approval: str, decision: Decision, socket_path: WorkflowSocket = None,
+    step: Annotated[str | None, typer.Option(help="Step ID from the reviewed companion offer.")] = None,
+) -> None:
     """Approve or deny one exact offer from the workflow's saved state."""
-    _operate(_store().decide, workflow, approval, decision is Decision.approve)
+    approved = decision is Decision.approve
+    if socket_path is not None:
+        if step is None:
+            raise typer.BadParameter("Supply --step from the reviewed offer")
+        _operate(_companion(socket_path, workflow).decide, step, approval, approved)
+    elif step is not None:
+        _operate(_store().decide_receipt, workflow, approval, approved, step=step)
+    else:
+        _operate(_store().decide, workflow, approval, approved)
 
 
 @app.command()

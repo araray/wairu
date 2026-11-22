@@ -15,7 +15,8 @@ from typing import Any
 from uuid import UUID
 
 from wairu.host.artifacts import CATALOG_LIMIT, CATALOG_SCHEMA, RANGE_SCHEMA
-from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_SWARM_VIEW, MINOR, HostError
+from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_VIEW_BYTES, MINOR, VIEW_CHUNK, HostError
+from wairu.sessions.journal import contract_digest
 
 _HANDLE = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -354,14 +355,105 @@ class HostClient:
 
     async def read_swarm_view(self, batch_id: str) -> dict[str, Any]:
         """Read one immutable presentation across bounded frames on this pipe."""
-        async with self._view_lock:
-            return await self._read_swarm_view(batch_id)
+        return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)
 
-    async def _read_swarm_view(self, batch_id):
-        page = await self.call("swarm.view", batch_id=batch_id)
+    async def workflow_view(self, run_id: str) -> dict[str, Any]:
+        """Read the committed graph and current admitted child progress."""
+        run = UUID(run_id).hex
+        report = await self._read_view("workflow.view", "workflow.view.page", run_id=run)
+        plan, records = report.get("plan"), report.get("steps")
+        if (
+            report.get("schema") != "wairu.workflow.view.v1" or report.get("id") != run
+            or type(report.get("through_seq")) is not int or report["through_seq"] < 1
+            or report.get("state") not in ("ready", "awaiting_approval", "completed", "partial", "failed", "cancelled")
+            or not isinstance(plan, dict) or not isinstance(plan.get("ritual"), str)
+            or not isinstance(specs := plan.get("steps"), list) or not isinstance(records, dict)
+            or not all(
+                isinstance(spec, dict) and isinstance(sid := spec.get("id"), str)
+                and isinstance(spec.get("tool"), str) and isinstance(spec.get("needs"), list)
+                and all(isinstance(dependency, str) and dependency in records for dependency in spec["needs"])
+                and isinstance(records.get(sid), dict) and records[sid].get("state") in (
+                    "pending", "awaiting_approval", "approved", "running", "succeeded", "failed",
+                    "unconfirmed", "denied", "skipped",
+                )
+                for spec in specs
+            )
+            or len(specs) != len(records) or {spec["id"] for spec in specs} != set(records)
+        ):
+            raise HostConnectionError("Invalid workflow graph or cursor")
+        return report
+
+    async def workflow_approval(self, run_id, step, approval, *, review=False):
+        scope = self._approval_scope(run_id, step, approval)
+        if review:
+            result = await self._read_view("workflow.approval.read", "workflow.view.page", **scope)
+        else:
+            result = await self.call("workflow.approval.status", **scope)
+        self._check_workflow_approval(result, scope)
+        if review and result["state"] == "pending":
+            expected = {key: result.get(key) for key in ("call_id", "tool", "request")}
+            if (
+                not isinstance(expected["request"], dict) or not isinstance(expected["tool"], str)
+                or not isinstance(expected["call_id"], str) or not _HANDLE.fullmatch(expected["call_id"])
+                or contract_digest(expected) != approval
+            ):
+                raise HostConnectionError("The workflow offer differs from the reviewed digest")
+        return result
+
+    async def decide_workflow(self, run_id, step, approval, *, approved: bool):
+        scope = self._approval_scope(run_id, step, approval)
+        result = await self.call("workflow.approval.decide", **scope, approved=approved)
+        self._check_workflow_approval(result, scope)
+        if result["state"] != ("approved" if approved else "denied"):
+            raise HostConnectionError("Workflow decision does not match the request")
+        return result
+
+    @staticmethod
+    def _approval_scope(run_id, step, approval):
+        return {"run_id": UUID(run_id).hex, "step": step, "approval": approval}
+
+    @staticmethod
+    def _check_workflow_approval(receipt, scope):
+        state, tail, sequence = receipt.get("state"), receipt.get("through_seq"), receipt.get("decision_seq")
+        if (
+            any(receipt.get(key) != value for key, value in scope.items())
+            or type(tail) is not int or tail < 1
+            or state not in ("approved", "denied", "pending", "expired", "withdrawn")
+            or (state in ("approved", "denied") and (type(sequence) is not int or not 1 < sequence <= tail))
+        ):
+            raise HostConnectionError("Invalid workflow approval receipt")
+
+    async def workflow_timeline(self, run_id, step, child_id):
+        scope = {"run_id": UUID(run_id).hex, "step": step, "child_id": UUID(child_id).hex}
+        result = await self._read_view("workflow.timeline", "workflow.view.page", **scope)
+        report = result.get("report")
+        if any(result.get(key) != value for key, value in scope.items()) or not isinstance(report, dict):
+            raise HostConnectionError("Invalid workflow child timeline")
+        if result.get("kind") == "review":
+            parent = report.get("parent") or {}
+            matched = (
+                report.get("batch_id") == scope["child_id"] and isinstance(parent, dict)
+                and (parent.get("kind"), parent.get("run_id"), parent.get("step")) == ("workflow", scope["run_id"], step)
+            )
+        else:
+            parent = report.get("workflow") or {}
+            matched = (
+                result.get("kind") == "council" and report.get("council_id") == scope["child_id"]
+                and isinstance(parent, dict) and (parent.get("run"), parent.get("step")) == (scope["run_id"], step)
+            )
+        if not matched:
+            raise HostConnectionError("The timeline belongs to another workflow step")
+        return result
+
+    async def _read_view(self, method, page_method, **scope):
+        async with self._view_lock:
+            page = await self.call(method, **scope)
+            return await self._read_view_pages(page, page_method)
+
+    async def _read_view_pages(self, page, page_method):
         snapshot, size = page.get("snapshot_id"), page.get("size")
-        if not isinstance(snapshot, str) or type(size) is not int or not 0 < size <= MAX_SWARM_VIEW:
-            raise HostConnectionError("Invalid swarm snapshot envelope")
+        if not isinstance(snapshot, str) or type(size) is not int or not 0 < size <= MAX_VIEW_BYTES:
+            raise HostConnectionError("Invalid snapshot envelope")
         data = bytearray()
         while True:
             try:
@@ -370,21 +462,22 @@ class HostClient:
                 next_offset = page["next_offset"]
                 if (
                     page["snapshot_id"] != snapshot or page["size"] != size or page["offset"] != len(data)
-                    or not chunk or after > size or next_offset != (after if after < size else None)
+                    or len(chunk) != min(VIEW_CHUNK, size - len(data))
+                    or next_offset != (after if after < size else None)
                 ):
-                    raise ValueError("Invalid swarm snapshot page")
+                    raise ValueError("Invalid snapshot page")
                 data.extend(chunk)
             except (KeyError, TypeError, ValueError) as exc:
-                raise HostConnectionError("Invalid swarm snapshot page") from exc
+                raise HostConnectionError("Invalid snapshot page") from exc
             if next_offset is None:
                 break
-            page = await self.call("swarm.view.page", snapshot_id=snapshot, offset=after)
+            page = await self.call(page_method, snapshot_id=snapshot, offset=after)
         try:
             view = json.loads(data.decode("utf-8"))
             if not isinstance(view, dict):
-                raise ValueError("Expected a swarm view object")
+                raise ValueError("Expected a view object")
         except (ValueError, RecursionError) as exc:
-            raise HostConnectionError("Invalid swarm snapshot contents") from exc
+            raise HostConnectionError("Invalid snapshot contents") from exc
         return view
 
 

@@ -27,11 +27,12 @@ from avui.widgets import (
     TextWrap,
 )
 
+from wairu.host.protocol import HostError
+from wairu.host.workflow_access import LocalWorkflowAccess, SocketWorkflowAccess
 from wairu.sessions.schedule_rules import format_due
-from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
+from wairu.sessions.swarm_timeline import format_swarm_timeline
 from wairu.sessions.tool_artifacts import ArtifactExpired
-from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
+from wairu.sessions.trace_timeline import format_timeline
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
 from wairu.sessions.workflows import Workflows
 
@@ -86,9 +87,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append("Press l to preview the review timeline.")
         for member in swarm["members"]:
             member_state = member.get("state") or ("completed" if member["ok"] else "incomplete")
-            reads = len(member.get("read_receipts", [])) or member.get("file_reads", {}).get(
-                "confirmed", 0
-            )
+            reads = member.get("confirmed_reads", len(member.get("read_receipts", []))
+                               or member.get("file_reads", {}).get("confirmed", 0))
             lines.append(
                 f"Member {member['ordinal']} · {member['item']} · {member_state} · {reads} confirmed reads"
             )
@@ -112,6 +112,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             shown.pop("text", None)  # The ordered member findings are above.
         if shown:
             lines.extend(("Exports", json.dumps(shown, ensure_ascii=False, indent=2)[:4096]))
+    elif names := record.get("export_names"):
+        lines.append("Exports · " + ", ".join(names))
     return _visible("\n".join(lines))
 
 
@@ -138,12 +140,15 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
 
 
 class WorkflowInspector(AgentTaskActionService):
-    def __init__(self, store: Workflows, run_id: str, *, backend=None, captures=()):
+    def __init__(self, store: Workflows, run_id: str, *, backend=None, captures=(), socket_path=None):
         if "agent_task_action_service" not in inspect.signature(Application).parameters:
             raise ValueError("Workflow attach requires AVUI with agent task actions")
-        self.store = store
+        self.access = (
+            LocalWorkflowAccess(store, run_id, tuple(captures)) if socket_path is None
+            else SocketWorkflowAccess(socket_path, store.workspace, run_id)
+        )
         self.run_id = run_id
-        self.captures = tuple(captures)
+        self.waiting = "journal" if socket_path is None else "companion host"
         self.run_snapshot: dict | None = None
         self.read_error = False
         self.operation: asyncio.Task | None = None
@@ -175,20 +180,6 @@ class WorkflowInspector(AgentTaskActionService):
         root.set_tracks([Length.cells(1), Length.fill(), *[Length.cells(1)] * 3, Length.cells(0)])
         self.app.set_root(root)
 
-    def _snapshot(self) -> dict:
-        run = self.store.show(self.run_id)
-        # Read an admitted swarm while it is active. Settled steps already carry group results.
-        for step in run["plan"]["steps"]:
-            record = run["steps"][step["id"]]
-            if step["tool"] == REVIEW and record["state"] == "running":
-                try:
-                    roster = read_swarm(self.store.journal, self.store.workspace, record["call_id"])
-                except ValueError:
-                    continue
-                if roster.get("workflow") == {"run": self.run_id, "step": step["id"]}:
-                    record["live_roster"] = roster
-        return run
-
     def _show(self, run: dict) -> None:
         if self.run_snapshot is not None:
             if run["through_seq"] < self.run_snapshot["through_seq"]:
@@ -205,6 +196,8 @@ class WorkflowInspector(AgentTaskActionService):
             progress += " · worker blocked"
         if jobs := run["plan"].get("jobs"):
             progress += f" · {jobs} jobs"
+        if run.get("read_only"):
+            progress += " · read-only"
         self.progress.set_text(progress)
         for step in run["plan"]["steps"]:
             sid = step["id"]
@@ -275,18 +268,24 @@ class WorkflowInspector(AgentTaskActionService):
     def raise_approval(self, node, context):
         if not self.can_raise_approval(node, context):
             return CommandResult.failed("Select one step with an available approval")
-        run = self.run_snapshot
-        step = next(step for step in run["plan"]["steps"] if step["id"] == node.task_id)
-        record = run["steps"][node.task_id]
-        self.offer = (node.task_id, node.approval_id)
-        if self._open_dialog(
-            "Review exact request",
-            _approval_body(node.task_id, step["tool"], record),
-            _APPROVAL_ACTIONS,
-        ):
-            return CommandResult.completed()
-        self.offer = None
-        return CommandResult.failed("Could not open the approval review")
+        self.operation = asyncio.create_task(self._review(node.task_id, node.approval_id))
+        return CommandResult.pending()
+
+    async def _review(self, step, digest):
+        try:
+            receipt = await self.access.approval(step, digest, review=True)
+            if receipt["state"] != "pending":
+                self.feedback.set_text(f"{step} · approval {receipt['state']}")
+                return
+            actions = [_BACK] if self.access.read_only else _APPROVAL_ACTIONS
+            self.offer = (step, digest)
+            if not self._open_dialog("Review exact request", _approval_body(step, receipt["tool"], receipt), actions):
+                self.offer = None
+                self.feedback.set_text("Could not open the approval review")
+        except _LOCAL_ERRORS as exc:
+            self.feedback.set_text(_visible(str(exc)))
+        finally:
+            self.operation = None
 
     def _closed(self, result) -> None:
         offer, self.offer = self.offer, None
@@ -295,20 +294,28 @@ class WorkflowInspector(AgentTaskActionService):
 
     async def _decide(self, step: str, digest: str, approve: bool) -> None:
         try:
-            run = await self.store.decide(self.run_id, digest, approve)
-            self._show(run)
-            decision = "Approved" if approve else "Denied"
-            self.feedback.set_text(f"{decision} {step} · wairu workflow run to advance")
+            try:
+                receipt = await self.access.decide(step, digest, approve)
+            except OSError:
+                # Read the existing receipt after a lost reply. Never send a second write from the UI.
+                try:
+                    receipt = await self.access.approval(step, digest, review=False)
+                except _LOCAL_ERRORS:
+                    self.feedback.set_text(f"Decision unconfirmed for {step} · inspect the approval after reconnect")
+                    return
+            decision = "approved" if approve else "denied"
+            if receipt["state"] == decision:
+                self.feedback.set_text(f"{decision.capitalize()} {step} · wairu workflow run to advance")
+            else:
+                self.feedback.set_text(f"{step} · approval {receipt['state']}")
         except _LOCAL_ERRORS as exc:
             self.feedback.set_text(_visible(str(exc)))
         finally:
             self.operation = None
 
-    async def _open_artifact(self, artifact: str) -> None:
+    async def _open_artifact(self, artifact: str, expected: str) -> None:
         try:
-            record, payload = await asyncio.to_thread(
-                self.store.read_artifact, self.run_id, artifact, 0, _PREVIEW_BYTES
-            )
+            record, payload = await self.access.artifact(artifact, expected, _PREVIEW_BYTES)
             size, media_type = record["retained_bytes"], record["media_type"]
             expiry = datetime.fromtimestamp(record["expires_at"], timezone.utc).isoformat(
                 timespec="seconds"
@@ -330,6 +337,8 @@ class WorkflowInspector(AgentTaskActionService):
             self.feedback.set_text("Deliverable expired")
         except FileNotFoundError:
             self.feedback.set_text("Retained deliverable is missing")
+        except HostError as exc:
+            self.feedback.set_text(_visible(str(exc)))
         except _LOCAL_ERRORS as exc:
             self.feedback.set_text(_visible(f"Cannot verify deliverable · {exc}"))
         finally:
@@ -341,42 +350,23 @@ class WorkflowInspector(AgentTaskActionService):
         self.graph.focus_graph()
         run = self.run_snapshot
         record = run["steps"][node.task_id]
-        tool = next(step["tool"] for step in run["plan"]["steps"] if step["id"] == node.task_id)
-        if record.get("artifact"):
-            preview = self._open_artifact(node.log_link)
-        elif tool == COUNCIL:
-            preview = self._open_council(node.task_id, node.log_link)
+        if artifact := record.get("artifact"):
+            preview = self._open_artifact(node.log_link, artifact["sha256"])
         else:
-            preview = self._open_review(node.task_id, node.log_link)
+            preview = self._open_timeline(node.task_id, node.log_link)
         self.operation = asyncio.create_task(preview)
         return CommandResult.pending()
 
-    async def _open_review(self, step: str, batch: str) -> None:
+    async def _open_timeline(self, step: str, child: str) -> None:
         try:
-            report = await asyncio.to_thread(
-                inspect_swarm_timeline, self.store.journal, self.store.workspace, batch, captures=self.captures,
-            )
-            parent = report["parent"] or {}
-            if (parent.get("kind"), parent.get("run_id"), parent.get("step")) != ("workflow", self.run_id, step):
-                raise ValueError("The review batch belongs to another workflow step")
-            self._open_dialog("Review timeline", _visible(format_swarm_timeline(report)), [_BACK])
+            evidence = await self.access.timeline(step, child)
+            report = evidence["report"]
+            if evidence["kind"] == "council":
+                self._open_dialog("Council timeline", _visible(format_timeline(report)), [_BACK])
+            else:
+                self._open_dialog("Review timeline", _visible(format_swarm_timeline(report)), [_BACK])
         except _LOCAL_ERRORS as exc:
-            self.feedback.set_text(_visible(f"Cannot inspect review · {exc}"))
-        finally:
-            self.operation = None
-
-    async def _open_council(self, step: str, council: str) -> None:
-        try:
-            report = await asyncio.to_thread(
-                inspect_timeline, self.captures, journal=self.store.journal,
-                workspace=self.store.workspace, council_id=council,
-            )
-            parent = report.get("workflow") or {}
-            if (parent.get("run"), parent.get("step")) != (self.run_id, step):
-                raise ValueError("The council belongs to another workflow step")
-            self._open_dialog("Council timeline", _visible(format_timeline(report)), [_BACK])
-        except _LOCAL_ERRORS as exc:
-            self.feedback.set_text(_visible(f"Cannot inspect council · {exc}"))
+            self.feedback.set_text(_visible(f"Cannot inspect step timeline · {exc}"))
         finally:
             self.operation = None
 
@@ -384,16 +374,16 @@ class WorkflowInspector(AgentTaskActionService):
         while True:
             await asyncio.sleep(0.35)
             try:
-                run = await asyncio.to_thread(self._snapshot)
+                run = await self.access.graph()
             except _LOCAL_ERRORS:
                 self.read_error = True
-                self.progress.set_text("Workflow receipts unavailable · waiting for journal")
+                self.progress.set_text(f"Workflow receipts unavailable · waiting for {self.waiting}")
             else:
                 # A completed decision can advance the view while a poll is in flight.
                 self._show(run)
 
     async def run(self) -> None:
-        self._show(await asyncio.to_thread(self._snapshot))
+        self._show(await self.access.graph())
         async with asyncio.TaskGroup() as group:
             refresh = group.create_task(self._refresh())
             try:

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -274,6 +275,14 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         [start] = [event["seq"] for event in events
                    if event["kind"] == "step.started" and event["body"]["step"] == "vote"]
         assert timeline["workflow"] == {"run": run, "step": "vote", "approval_sequence": approval, "started_sequence": start}
+        if not pooled and hasattr(socket, "SO_PEERCRED"):
+            from tests.integration.test_shared_workflow import companion_child
+
+            remote_step, remote = companion_child(workspace, Path(env["HOME"]), run, "vote", council, sibling="record")
+            assert remote_step["state"] == "succeeded" and remote_step["service"]["votes"] == memo["votes"]
+            assert remote["kind"] == "council" and remote["report"]["workflow"] == timeline["workflow"]
+            assert not remote["report"]["captures"]
+            assert any(row["kind"] == "facilitator.started" for row in remote["report"]["events"])
         assert [capture["closed"] for capture in timeline["captures"]] == [False, True]
         assert all(not capture["unavailable_links"] for capture in timeline["captures"])
         [facilitator] = [row for row in timeline["events"] if row["kind"] == "facilitator.started"]

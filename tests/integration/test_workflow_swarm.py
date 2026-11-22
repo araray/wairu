@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import signal
+import socket
 import sys
 import tempfile
 import threading
@@ -223,6 +224,16 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
             "completed",
             "started",
         ]
+        if cut == "saved_reply" and not scheduled and hasattr(socket, "SO_PEERCRED"):
+            from tests.integration.test_shared_workflow import companion_child
+
+            running, remote = companion_child(root, Path(env["HOME"]), run, "review", batch, sibling="save")
+            assert running["state"] == "running"
+            assert [member["state"] for member in running["live_roster"]["members"]] == ["completed", "started"]
+            assert remote["kind"] == "review"
+            assert not remote["report"]["captures"]
+            assert remote["report"]["parent"]["run_id"] == run
+            assert any(entry["kind"] == "tool.result" for entry in remote["report"]["worker_events"])
         assert len(script.requests) == 4 and not script.failures
         attempts = cli("budget", "show", budget, "--attempts")["attempts"]
         assert len(attempts) == 4 and all(row["state"] == "settled" for row in attempts)

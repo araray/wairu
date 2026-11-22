@@ -311,6 +311,14 @@ def _apply(outcomes: dict, body: dict) -> None:
     outcomes[body["step"]].update({key: value for key, value in body.items() if key != "step"})
 
 
+class WorkflowApprovalError(ValueError):
+    """An exact offer could not be inspected or decided."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class Workflows:
     """One private event stream per admitted, workspace-bound workflow."""
 
@@ -402,32 +410,65 @@ class Workflows:
                 return {"step": step, **artifact}, read_artifact(directory, artifact, offset, limit)
         raise ValueError("Unknown artifact in this workflow")
 
-    async def decide(self, run_id: str, approval: str, approved: bool) -> dict:
-        writer = self._writer(run_id)
-        with writer.claim():
-            run = self.show(run_id)
-            _require_owner(run)
-            if run["state"] == "cancelled":
-                raise ValueError("The workflow was cancelled")
-            decision = "approved" if approved else "denied"
-            for step, record in run["steps"].items():
-                if record.get("approval") != approval:
-                    continue
-                if record.get("decision") == decision:
-                    return run
-                if record["state"] != "awaiting_approval":
-                    raise ValueError("The matching approval has already been decided")
-                if _expired(record, int(time.time())):
-                    raise ValueError("This scheduled workflow approval expired")
-                writer.tail = run["through_seq"]
-                await writer.record(
-                    f"decision:{step}",
-                    "step.decided",
-                    {"step": step, "state": decision, "decision": decision, "approval": approval},
-                )
+    def approval_status(self, run_id: str, approval: str, *, step: str | None = None, review=False) -> dict:
+        events = self._events(run_id)
+        run = _project(events)
+        _require_owner(run)
+        for spec in run["plan"]["steps"]:
+            if step is not None and spec["id"] != step:
+                continue
+            sid = spec["id"]
+            record = run["steps"][sid]
+            if record.get("approval") == approval:
                 break
-            else:
-                raise ValueError("No pending workflow step matches that approval")
+        else:
+            raise WorkflowApprovalError("not_found", "No pending workflow step matches that approval")
+        result = {"run_id": run_id, "step": sid, "approval": approval, "through_seq": run["through_seq"]}
+        for event in reversed(events):
+            if event["kind"] == "step.decided" and event["body"]["step"] == sid and event["body"]["approval"] == approval:
+                return {**result, "state": event["body"]["decision"], "decision_seq": event["seq"]}
+        if run["state"] == "cancelled" or record["state"] != "awaiting_approval":
+            return {**result, "state": "withdrawn"}
+        if _expired(record, int(time.time())):
+            return {**result, "state": "expired"}
+        if review:
+            request = record["request"]
+            if contract_digest({"call_id": record["call_id"], "tool": spec["tool"], "request": request}) != approval:
+                raise WorkflowApprovalError("conflict", "The recorded request differs from the reviewed digest")
+            result.update(tool=spec["tool"], request=request, call_id=record["call_id"])
+            if "approval_expires_at" in record:
+                result["approval_expires_at"] = record["approval_expires_at"]
+        return {**result, "state": "pending"}
+
+    async def decide_receipt(self, run_id: str, approval: str, approved: bool, *, step: str | None = None) -> dict:
+        writer = self._writer(run_id)
+        decision = "approved" if approved else "denied"
+        status = self.approval_status(run_id, approval, step=step)
+        if status["state"] == decision:
+            return status
+        with writer.claim():
+            status = self.approval_status(run_id, approval, step=step, review=True)
+            state, sid = status["state"], status["step"]
+            if state == decision:
+                return status
+            if state == "expired":
+                raise WorkflowApprovalError("expired", "This scheduled workflow approval expired")
+            if state == "withdrawn":
+                raise WorkflowApprovalError("conflict", "The workflow approval was withdrawn")
+            if state != "pending":
+                raise WorkflowApprovalError("conflict", "The matching approval has already been decided")
+            writer.tail = status["through_seq"]
+            sequence = await writer.record(
+                f"decision:{sid}", "step.decided",
+                {"step": sid, "state": decision, "decision": decision, "approval": approval},
+            )
+        return {
+            "run_id": run_id, "approval": approval, "step": sid, "state": decision,
+            "through_seq": sequence, "decision_seq": sequence,
+        }
+
+    async def decide(self, run_id: str, approval: str, approved: bool) -> dict:
+        await self.decide_receipt(run_id, approval, approved)
         return self.show(run_id)
 
     async def cancel(self, run_id: str) -> dict:

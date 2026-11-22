@@ -2640,7 +2640,31 @@ order for that prefix. Availability is checked each time a page opens.
 
 ```sh
 wairu workflow attach "$run"
+wairu workflow attach "$run" --socket "$socket"
 ```
+
+Use the socket form from the same workspace as a running `wairu host`.
+The graph follows receipts as the original workflow coordinator advances.
+Press `a` to read the selected step's exact request and `l` to open its
+verified deliverable, review swarm or council timeline. On a read-only
+listener, approval review offers only **Back**. A writable listener also
+offers **Approve once** and **Deny**. The original coordinator executes
+approved steps. The terminal keeps its current graph when the listener
+disconnects and resumes from the shared journal when it returns.
+
+The CLI and AVUI use the same approval receipt.
+
+```sh
+wairu workflow show "$run" --socket "$socket"
+wairu workflow approval "$run" "$step" "$digest" --socket "$socket" --review
+wairu workflow decide "$run" "$digest" approve --step "$step" --socket "$socket"
+```
+
+After a lost reply, use `workflow approval` to read the outcome and its
+original `decision_seq`. Omit `--review` when you only need the status.
+A repeat of the same decision returns the original sequence. A conflicting
+decision is refused. The socket timeline uses journal evidence. For private
+capture files, continue to use the local form with `--capture`.
 
 With AVUI installed, attach from the original workspace to follow the run
 and its step dependencies. Use the arrow keys to select a step and Enter
