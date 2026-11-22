@@ -6,6 +6,7 @@ import json
 import shlex
 import sqlite3
 from collections import defaultdict
+from functools import partial
 from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
@@ -13,7 +14,7 @@ from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
 from wairu.sessions.swarm_roles import manifest_roles
 from wairu.sessions.swarm_routes import manifest_routes
-from wairu.sessions.swarm_streams import RecordedWorker
+from wairu.sessions.swarm_streams import GUARDED_WAKE_INPUTS, RecordedWorker
 from wairu.sessions.swarm_worktrees import member_worktrees
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
@@ -23,7 +24,7 @@ from wairu.sessions.trace_timeline import (
     read_timeline_capture,
     timeline_sequences,
 )
-from wairu.sessions.trace_worker_inputs import worker_input_origin
+from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, worker_input_origin
 
 _BATCH_LABELS = {
     "batch.opened": "Roster admitted",
@@ -129,6 +130,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         worker = RecordedWorker(
             journal, receipt.workspace, receipt.parent, receipt.id, ordinal, origin, origin,
             manifest.get("budget_id"), routes[ordinal - 1], forked=forked,
+            wake_inputs=manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
         )
         worktree = worktrees[ordinal - 1]
         if (
@@ -140,14 +142,15 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         trace_inputs = worker_input_origin(
             manifest, opening, roles[ordinal - 1], sources[ordinal - 1] if ordinal <= len(sources) else None,
         ) if row["id"] in captures else None
-        turns.append((ordinal, origin, iteration, row["id"], trace_inputs))
+        turns.append((ordinal, origin, iteration, row["id"], trace_inputs, worker))
 
     events, summaries = [], []
-    for ordinal, origin, iteration, stream, trace_inputs in sorted(turns):
+    for ordinal, origin, iteration, stream, trace_inputs, worker in sorted(turns, key=lambda turn: turn[:4]):
         selected = captures.pop(stream, ())
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
         entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed)
+        delivery = partial(worker.turn(iteration).trace_input_delivery, db, limit=MAX_FEEDBACK) if selected else None
         for number, report, marks in selected:
             scope = report["worker"]
             start = starts.get((ordinal, scope["generation"]), {})
@@ -156,7 +159,9 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
                 or start.get("origin") != origin or scope["after"] > tail
             ):
                 raise ValueError("Worker capture differs from the admitted turn or generation")
-            summary = project_timeline_capture(number, report, marks, entries, receipts, input_origin=trace_inputs)
+            summary = project_timeline_capture(
+                number, report, marks, entries, receipts, input_origin=trace_inputs, input_delivery=delivery,
+            )
             summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
         events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration}
                       for entry in entries.values())

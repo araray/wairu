@@ -381,6 +381,46 @@ class RecordedWorkerTurn(CodingReceipts):
     def _input_checkpoint(self, step, binding):
         return {"guarded_turn": self.id, "step": step, **binding}
 
+    def trace_input_delivery(self, db, attempt, *, limit):
+        """Verify the original scoped inbox receipt without returning its text or digest."""
+        from wairu.sessions.swarm_continuations import member_ref
+
+        step, generation, binding = attempt["step"], attempt["worker_generation"], attempt["guarded_input"]
+        if not self._valid_input(step, binding):
+            raise ValueError("Invalid worker input receipt")
+        actual, instructions = self._read_input(db, step, binding)
+        if actual != binding:
+            raise ValueError("The bound worker input changed")
+        checkpoint = self._input_checkpoint(step, binding)
+        verified = []
+        for message in instructions[:limit]:
+            sequence = message["sequence"]
+            row = db.execute(
+                "SELECT delivered,checkpoint FROM swarm_deliveries WHERE message=? AND generation=?",
+                (sequence, generation),
+            ).fetchone()
+            if row is None or row["delivered"] not in (0, 1):
+                raise ValueError("The bound worker delivery is unavailable")
+            saved = json.loads(row["checkpoint"])
+            budget_denied = saved.pop("budget_denied", False)
+            if saved != checkpoint or (budget_denied and row["delivered"]):
+                raise ValueError("The bound worker delivery differs from its request")
+            item = {
+                "sequence": sequence, "queued_generation": message["generation"], "attempt_generation": generation,
+                "state": "delivered" if row["delivered"] else "budget_denied" if budget_denied else "unconfirmed",
+            }
+            if source := message.get("source"):
+                sender, sender_generation = source["member"], source["generation"]
+                if type(sender) is not int or not 1 <= sender <= 128 or type(sender_generation) is not int or sender_generation < 1:
+                    raise ValueError("Invalid bound peer sender")
+                item["source"] = {"kind": "peer", "member": sender, "generation": sender_generation}
+                if cross := source.get("batch_id"):
+                    member_ref(f"{cross}/{sender}")
+                    member_ref(source["worker_id"])
+                    item["source"].update(batch_id=cross, worker_id=source["worker_id"])
+            verified.append(item)
+        return {"status": "verified", "entries": verified}
+
     def _reserve_input(self, db, step, binding):
         actual, instructions = self._read_input(db, step, binding)
         checkpoint = self._input_checkpoint(step, binding)
