@@ -53,6 +53,7 @@ class WairuAvui:
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
         self.pending: asyncio.Future[bool] | None = None
+        self.pending_question: tuple[dict, asyncio.Future[dict]] | None = None
         self.decision_id = 0
         self.streaming_block: int | None = None
 
@@ -131,6 +132,21 @@ class WairuAvui:
             self.pending = None
             self.status.set_text("Decision closed")
 
+    async def prompt_question(self, question: dict) -> dict:
+        from wairu.sessions.user_questions import describe_question
+
+        self._settle_stream(TranscriptStatus.COMPLETE)
+        future = asyncio.get_running_loop().create_future()
+        self.pending_question = (question, future)
+        block = self._append(TranscriptRole.SYSTEM, describe_question(question), TranscriptStatus.PENDING)
+        self.status.set_text("Waiting for a question answer")
+        try:
+            return await future
+        finally:
+            self.pending_question = None
+            self.model.set_status(block, TranscriptStatus.COMPLETE)
+            self.status.set_text("Question closed")
+
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
         command = draft.strip()
         if command == "/quit":
@@ -152,6 +168,17 @@ class WairuAvui:
                 done(False, "No matching pending decision")
                 return
             self.pending.set_result(command.startswith("/allow "))
+        elif command.split()[:1] in (["/choose"], ["/answer"]):
+            from wairu.sessions.user_questions import parse_question_command
+
+            try:
+                if self.pending_question is None or self.pending_question[1].done():
+                    raise ValueError("No matching pending question")
+                question, answer = self.pending_question
+                answer.set_result(parse_question_command(question, draft))
+            except ValueError as exc:
+                done(False, str(exc))
+                return
         elif command.split()[:1] == ["/trace"]:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")

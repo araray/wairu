@@ -225,6 +225,8 @@ class CodingReceipts(JournalWriter):
         self.approvals: dict[str, dict[str, Any]] = {}
         self.requests: dict[str, dict[str, Any]] = {}
         self.approval_sequences: dict[str, int] = {}
+        self.questions: dict[str, dict[str, Any]] = {}
+        self.question_resolutions: dict[str, dict[str, Any]] = {}
         self.blocked: dict[str, str] | None = None
         self.effects: dict[str, dict[str, Any]] = {}
         self.effect_sequences: dict[str, int] = {}
@@ -364,6 +366,10 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["attached_steering"] is not True
             ):
                 raise ValueError("Invalid attached steering profile")
+            if "interactive_questions" in body and (
+                version not in _INTERACTIVE_VERSIONS or body["interactive_questions"] is not True
+            ):
+                raise ValueError("Invalid recorded question profile")
             self.opened = body
         elif kind == "turn.pool_admitted":
             from wairu.sessions.coding_pool import CodingPool
@@ -372,6 +378,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unexpected guarded pool admission")
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
         elif kind == "attempt.started":
+            self._check_question_boundary(body)
             if self.attached_steering:
                 from wairu.sessions.turn_steering import MAX_STEERS_PER_TURN, validate_steer_text
 
@@ -641,6 +648,10 @@ class CodingReceipts(JournalWriter):
         elif kind == "approval.requested" and self.interactive:
             key = self.call_key(body["step"], body["call_id"])
             self.requests[key] = {**body, "sequence": sequence}
+        elif kind == "question.requested":
+            self._apply_question(body, sequence)
+        elif kind == "question.resolved":
+            self._apply_question_resolution(body, sequence)
         elif kind == "recovery.blocked":
             self.blocked = body
         elif kind == "effect.started":
@@ -660,6 +671,14 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if key in self.questions:
+                resolution = self.question_resolutions.get(key)
+                if (
+                    not resolution or key in self.results or not body["executed"] or body["pending"] is not None
+                    or result != {"tool_name": "ask_user_question", "call_id": result["call_id"], "success": True,
+                                  "result": {k: resolution[k] for k in ("question_id", "state", "answer") if k in resolution}}
+                ):
+                    raise ValueError("Recorded question feedback lacks its exact resolution")
             if "shell_completion" in body:
                 payload = result.get("result")
                 if (
@@ -706,6 +725,7 @@ class CodingReceipts(JournalWriter):
         elif kind == "turn.closed":
             if self.cancelled:
                 raise ValueError("A cancelled turn cannot settle a final response")
+            self._check_question_boundary(body)
             self.closed = body
         elif kind == "turn.cancelled" and self.interactive:
             if (
@@ -725,6 +745,58 @@ class CodingReceipts(JournalWriter):
             self.session_hook = kind
         else:
             raise ValueError("Unknown required coding turn transition")
+
+    def _check_question_boundary(self, body):
+        if self.interactive_questions:
+            if body.get("interactive_questions") is not True or self.questions.keys() - self.results.keys():
+                raise ValueError("Recorded questions require a settled interaction before advancing")
+        elif "interactive_questions" in body:
+            raise ValueError("Recorded questions are unavailable in this turn profile")
+
+    def _apply_question(self, body, sequence):
+        from wairu.sessions.user_questions import (
+            QUESTION_TOOL_NAME,
+            question_request,
+            question_spec,
+        )
+
+        key = self.call_key(body.get("step"), body.get("call_id"))
+        step = body["step"]
+        calls = self.steps.get(step, {}).get("calls", [])
+        stamp = body.get("opened_at_ms")
+        if (
+            not self.interactive_questions or self.closed or self.cancelled or self.archive_request
+            or step != max(self.steps, default=-1) or self.inflight is not None
+            or len(calls) != 1 or calls[0]["name"] != QUESTION_TOOL_NAME or calls[0]["id"] != body["call_id"]
+            or key in self.questions or key in self.results or key in self.effects
+            or type(stamp) is not int or stamp < 0
+            or body != question_request(self.id, step, calls[0], question_spec(calls[0]["arguments"]), stamp)
+        ):
+            raise ValueError("Invalid recorded question request")
+        self.questions[key] = {**body, "sequence": sequence}
+
+    def _apply_question_resolution(self, body, sequence):
+        from wairu.sessions.user_questions import validate_answer
+
+        key = self.call_key(body.get("step"), body.get("call_id"))
+        request = self.questions.get(key)
+        state, stamp = body.get("state"), body.get("resolved_at_ms")
+        fields = {"question_id", "step", "call_id", "at", "state", "resolved_at_ms"}
+        if state == "answered":
+            fields.update(("answer", "command_id"))
+        if (
+            not request or key in self.question_resolutions or self.closed or self.cancelled or self.archive_request
+            or set(body) != fields or state not in ("answered", "expired")
+            or body["question_id"] != request["question_id"] or body["at"] != request["sequence"]
+            or type(stamp) is not int or stamp < request["opened_at_ms"]
+            or (state == "expired") != (stamp >= request["deadline_ms"])
+        ):
+            raise ValueError("Invalid recorded question resolution")
+        if state == "answered":
+            if not _valid_identifier(body["command_id"]):
+                raise ValueError("Invalid question answer command ID")
+            validate_answer(request, body["answer"])
+        self.question_resolutions[key] = {**body, "sequence": sequence}
 
     def load(self) -> None:
         # Interactive resume first reads the admission, then reloads under the
@@ -780,6 +852,7 @@ class CodingReceipts(JournalWriter):
         from wairu.sessions.coding_handoff import handoff_pin
         from wairu.sessions.turn_steering import install_steering_inbox
         from wairu.sessions.turn_submissions import bind_submission
+        from wairu.sessions.user_questions import protect_question_profile
 
         current = body["llmcore_session_id"]
 
@@ -822,6 +895,8 @@ class CodingReceipts(JournalWriter):
             bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission)
             if body.get("attached_steering") is True:
                 install_steering_inbox(db)
+            if body.get("interactive_questions") is True:
+                protect_question_profile(db)
 
         await self.add(
             "turn.opened", "", version=version,
@@ -841,6 +916,10 @@ class CodingReceipts(JournalWriter):
     @property
     def attached_steering(self) -> bool:
         return self.interactive and self.opened.get("attached_steering") is True
+
+    @property
+    def interactive_questions(self) -> bool:
+        return self.interactive and self.opened.get("interactive_questions") is True
 
     @property
     def step_scoped(self) -> bool:
@@ -1150,6 +1229,13 @@ class CodingReceipts(JournalWriter):
                     {"step": step, "commands": [item["command_id"] for item in messages]}
                     for step, messages in self.steering_steps.items() if messages
                 ]} if self.attached_steering else {}),
+                **({"questions": [
+                    {"question_id": request["question_id"], "sequence": request["sequence"], "step": request["step"],
+                     "state": self.question_resolutions.get(key, {}).get(
+                         "state", "interrupted" if self.archive_request or self.cancelled else "pending",
+                     )}
+                    for key, request in self.questions.items()
+                ]} if self.interactive_questions else {}),
                 "pending_approvals": [
                     {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
                     for key, request in self.requests.items() if key not in self.approvals

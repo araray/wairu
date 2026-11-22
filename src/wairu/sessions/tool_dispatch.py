@@ -115,6 +115,7 @@ from wairu.sessions.turn_steering import (
     with_steering_guidance,
 )
 from wairu.sessions.usage import UsageTally
+from wairu.sessions.user_questions import QUESTION_TOOL, QUESTION_TOOL_NAME, question_spec, wait_for_question
 
 try:
     from llmcore.exceptions import RequiredFeedbackOverflow
@@ -1418,6 +1419,7 @@ class ToolDispatcher:
         worker_inbox: WorkerInbox | None = None,
         iteration: int = 0,
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
+        question_prompt=None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -1513,6 +1515,10 @@ class ToolDispatcher:
         tool_entries = await asyncio.to_thread(
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
         )
+        if receipts and receipts.interactive_questions:
+            if not self.supports_interactive_questions() or any(td.name == QUESTION_TOOL_NAME for td, _ in tool_entries):
+                raise UnsettledTurn("contract_changed", "The admitted question tool requires native feedback and no tool hooks or name collision")
+            tool_entries.append((QUESTION_TOOL, None))
         output_reader = self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
@@ -1918,6 +1924,7 @@ class ToolDispatcher:
                         tool_entries,
                         moderation_reason,
                         swarm_retry=swarm_retry,
+                        question_prompt=question_prompt,
                         **round_options,
                     )
                     round_results.append(result)
@@ -2161,6 +2168,7 @@ class ToolDispatcher:
                     **({"peer_input": peer_input} if peer_input is not None else {}),
                     **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
                     **({"steering": steering} if steering is not None else {}),
+                    **({"interactive_questions": True} if receipts.interactive_questions else {}),
                     **({"before_insert": bind} if bind is not None else {}),
                 )
             except SteeringAdvanced:
@@ -2246,6 +2254,12 @@ class ToolDispatcher:
             and self._supports_chat_field("session_input_pin") and self._supports_chat_field("completion_key")
             and self._retains_tool_requests()
             and callable(getattr(self._llmcore, "get_saved_chat_completion", None))
+        )
+
+    def supports_interactive_questions(self) -> bool:
+        return (
+            self._context_window is None and self._retains_tool_requests() and self._supports_required_feedback()
+            and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
         )
 
     async def _require_coding_settlement(self, spend, receipts):
@@ -2526,6 +2540,7 @@ class ToolDispatcher:
         tools_executed: list,
         pending_approvals: list,
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
+        question_prompt=None,
     ) -> dict[str, Any]:
         call_id = call["id"]
         key = receipts.call_key(step, call_id)
@@ -2546,7 +2561,28 @@ class ToolDispatcher:
         definition, source = self._resolve_tool(call["name"], tool_entries)
         from wairu.plugins.swarm import NestedReviewSource
 
-        if isinstance(receipts, RecordedWorkerTurn) and type(source) is NestedReviewSource:
+        if definition is QUESTION_TOOL and self._is_tool_allowed(call["name"]) and (
+            advertised_names is None or call["name"] in advertised_names
+        ):
+            if moderation_reason is not None:
+                if key in receipts.questions:
+                    raise UnsettledTurn("policy_blocked", "Current moderation blocks the recorded question")
+                (result,) = await self._moderation_blocked_round([call], moderation_reason)
+            else:
+                result = {"tool_name": call["name"], "call_id": call_id}
+                try:
+                    spec = question_spec(call["arguments"])
+                except ValueError as exc:
+                    result.update(success=False, result=None, error=str(exc))
+                else:
+                    if receipts.budget_id:
+                        await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+                    if recorder:
+                        ref = recorder.propose(call["name"])
+                    payload = await wait_for_question(receipts, step, call, spec, question_prompt)
+                    result.update(success=True, result=payload)
+                    executed.append(result)
+        elif isinstance(receipts, RecordedWorkerTurn) and type(source) is NestedReviewSource:
             if (
                 not self._is_tool_allowed(call["name"]) or call["name"] not in (advertised_names or ())
                 or moderation_reason is not None or definition.requires_approval

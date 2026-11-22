@@ -43,13 +43,14 @@ from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.turn_cancellation import cancel_status, cancel_target, queue_cancel
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
+from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
-         "turn.steer.status", "interaction.read",
+         "turn.steer.status", "interaction.read", "question.pending", "question.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
-_CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
+_CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
 _VIEW_CHUNK = 128 * 1024
 _MAX_CURSOR = 2**63 - 1
@@ -231,7 +232,7 @@ class HostService:
                 if result is None:
                     raise HostError("not_found", "Unknown submission in this conversation")
                 return result
-            case "turn.cancel.target":
+            case "turn.cancel.target" | "question.pending":
                 require_fields(params, optional=("turn_id", "anchor_turn_id"))
                 if len(params) != 1:
                     raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
@@ -243,9 +244,14 @@ class HostService:
                     if parent is None:
                         if field == "turn_id":
                             self._scope_in(db, "coding", selected)
+                            if method == "question.pending":
+                                return {"question": None}
                             return cancel_target(db, self.workspace, None)
                         raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
                     turn = pending_interactive_in(db, self.workspace, parent) if field == "anchor_turn_id" else selected
+                    if method == "question.pending":
+                        question = question_status(db, self.workspace, turn)
+                        return {"question": question if question and question["state"] in ("pending", "expiring") else None}
                     return cancel_target(db, self.workspace, turn)
             case "turn.cancel" | "turn.cancel.status":
                 is_write = method == "turn.cancel"
@@ -286,6 +292,27 @@ class HostService:
             case "interaction.decide":
                 require_fields(params, ("turn_id", "request_id", "at", "approved", "arguments_sha256"))
                 return self._decide(params)
+            case "question.read" | "question.answer":
+                write = method == "question.answer"
+                require_fields(params, ("turn_id", "question_id", "at", "command_id", "answer") if write
+                               else ("turn_id", "question_id"))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                question_id = _digest(params["question_id"], "question_id")
+                if write:
+                    parent = self._parent(turn)
+                    at = _number(params["at"], "at", 1)
+                    command_id = _stream_id(params["command_id"], "command_id")
+                    return resolve_question(
+                        self.journal, self.workspace, turn, parent, question_id, at,
+                        command_id=command_id, answer=params["answer"],
+                    )
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    self._scope_in(db, "coding", turn)
+                    question = question_status(db, self.workspace, turn, question_id)
+                if question is None:
+                    raise HostError("not_found", "No such recorded question")
+                return question
             case "swarm.tree":
                 require_fields(params, ("batch_id",))
                 batch = _stream_id(params["batch_id"], "batch_id")

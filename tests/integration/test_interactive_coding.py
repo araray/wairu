@@ -42,6 +42,8 @@ LOCAL_DRAFT = "Finish the local draft."
 FRESH_ATTACHED = "Handle this fresh attached prompt."
 FIRST_STEER = "Include the verification result in your answer."
 SECOND_STEER = "Keep the answer to two sentences."
+QUESTION_PROMPT = "Prepare a release summary. Ask me which format to use."
+QUESTION_TEXT = "Which format should I use?"
 
 
 def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False):
@@ -58,6 +60,28 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     async def reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if any(m.role == "user" and m.content == QUESTION_PROMPT for m in context):
+            assert sum(m.role == "user" and m.content == QUESTION_PROMPT for m in context) == 1
+            feedback = [m for m in context if m.role == "tool"]
+            with (root / "requests").open("a") as log:
+                log.write("answer feedback\n" if feedback else "ask\n")
+            if not feedback:
+                assert any(tool.name == "ask_user_question" for tool in kwargs["tools"])
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "ask-format", "type": "function", "function": {
+                        "name": "ask_user_question", "arguments": json.dumps({
+                            "question": QUESTION_TEXT,
+                            "choices": [{"id": "brief", "label": "Brief"}, {"id": "full", "label": "Full"}],
+                        }),
+                    },
+                }]}}
+            [answer] = feedback
+            source = context[context.index(answer) - 1]
+            assert source.tool_calls[0]["id"] == answer.tool_call_id == "ask-format"
+            payload = json.loads(answer.content)
+            assert payload["state"] == "answered" and payload["answer"] == {"choice_id": "brief"}
+            assert not any(m.role == "user" and m.content == "brief" for m in context)
+            return {"message": {"role": "assistant", "content": "Prepared the brief summary."}}
         if current.content.endswith(CONTINUE_STEERED_TURN):
             assert sum(m.role == "user" and m.content == NEXT_PROMPT for m in prior) == 1
             assert not any(FIRST_STEER in m.content or SECOND_STEER in m.content for m in prior)
@@ -201,6 +225,9 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             self.submitted = not initial
 
         async def prompt_async(self, label):
+            if label.startswith("Question answer"):
+                (root / "question-displayed").touch()
+                await asyncio.Event().wait()
             if label.startswith("Approve patch_file"):
                 (root / "prompted").touch()
                 await asyncio.Event().wait()
@@ -1390,6 +1417,72 @@ def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, 
         assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     finally:
         _stop(owner, output)
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_question_survives_owner_death_and_lost_answer_reply(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.setenv("HOME", str(workspace))
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\ninteractive_questions=true\ntool_loop='coding'\n")
+    profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
+    owner, _, output = _start(workspace, profile, initial=QUESTION_PROMPT)
+    try:
+        _eventually(owner, output, (workspace / "question-displayed").exists)
+        turn = _turn(workspace)
+        [question] = turn.questions.values()
+        assert not turn.question_resolutions and turn.closed is None
+        owner.kill()
+        owner.join(5)
+        assert owner.exitcode < 0
+    finally:
+        _stop(owner, output)
+
+    observer_home = workspace / "observer-home"
+    observer_home.mkdir()
+    with TemporaryDirectory(prefix="wairu-question-") as directory, ExitStack() as stack:
+        endpoint = Path(directory) / "host.sock"
+        drop = _DROP_SUBMISSION_REPLY.replace('"turn.submit"', '"question.answer"')
+        first = stack.enter_context(local_host(
+            workspace, workspace, endpoint, command=(sys.executable, "-c", drop, "host"),
+        ))
+
+        def replace_listener():
+            assert first.wait(timeout=5) == 97
+            turn.load()
+            [resolved] = turn.question_resolutions.values()
+            assert resolved["answer"] == {"choice_id": "brief"} and not turn.results
+            stack.enter_context(local_host(workspace, workspace, endpoint))
+            return b""
+
+        def resume_owner():
+            result = _complete(workspace, [*profile, "--resume-turn", turn.id])
+            assert "Prepared the brief summary." in " ".join(result.split()), result
+            return b""
+
+        command = [
+            sys.executable, "-c", "from wairu.cli.main import main; main()",
+            "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
+        ]
+        answer = f"/choose {question['question_id'][:12]} brief\r".encode()
+        run_terminal_case(
+            command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer_home)},
+            [
+                (QUESTION_TEXT.encode(), answer),
+                (b"reply unavailable", replace_listener),
+                (b"watching conversation", b"\r"),
+                (b"Answer recorded", resume_owner),
+                (b"Prepared the brief summary.", b"\x11"),
+            ],
+            cwd=workspace, dimensions=(24, 80), line_input=False,
+        )
+    turn.load()
+    assert turn.closed["response"] == "Prepared the brief summary."
+    assert len(turn.questions) == len(turn.question_resolutions) == len(turn.results) == 1
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+    assert not (observer_home / ".local/share/wairu/journal").exists()
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):

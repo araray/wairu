@@ -54,6 +54,9 @@ class TurnObserver:
         self.unconfirmed_cancel = None
         self.steering = None
         self.unconfirmed_steer = None
+        self.question = None
+        self.question_block = None
+        self.unconfirmed_answer = None
         self.live_key = None
         self.live_text = ""
         self.live_offset = 0
@@ -201,6 +204,8 @@ class TurnObserver:
                                 ))
                             else:
                                 self._show_live()
+                            if "question.pending" in methods and not self.action:
+                                await self._refresh_question(client)
                             if self.submission and self.submission["state"] == "queued" and not self.action:
                                 current = await client.turn_submission(self.turn_id, self.submission["command_id"])
                                 if current != self.submission:
@@ -256,6 +261,8 @@ class TurnObserver:
                 if not rest:
                     raise ValueError("Enter /steer followed by the correction")
                 await self._steer_turn(draft.split(maxsplit=1)[1])
+            elif command in ("/choose", "/answer"):
+                await self._answer_question(draft)
             elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
                 text = draft.split(maxsplit=1)[1] if command == "/send" else draft
                 await self._send_prompt(text)
@@ -292,6 +299,8 @@ class TurnObserver:
                 raise ValueError("Cancellation unavailable on this host")
             if method == "turn.steer":
                 raise ValueError("Steering unavailable on this host")
+            if method == "question.answer":
+                raise ValueError("This shared host does not accept answers")
             raise ValueError("Review unavailable")
         return self.client
 
@@ -359,6 +368,57 @@ class TurnObserver:
             raise
         self.unconfirmed_steer = None
         self._show_steering(receipt)
+
+    async def _refresh_question(self, client):
+        from wairu.sessions.user_questions import describe_question
+
+        current = await client.pending_question(self.turn_id, conversation=self.conversation)
+        previous = self.question
+        if current == previous:
+            return
+        if previous and (not current or previous["question_id"] != current["question_id"]):
+            receipt = await client.read_question(previous["turn_id"], previous["question_id"])
+            self.model.set_status(self.question_block, TranscriptStatus.COMPLETE)
+            labels = {"answered": "Question answered", "expired": "Question expired", "interrupted": "Question interrupted"}
+            if receipt["state"] in labels:
+                self.model.append_block(
+                    TranscriptRole.SYSTEM, labels[receipt["state"]], int(datetime.now().timestamp() * 1000),
+                )
+        if current and (not previous or previous["question_id"] != current["question_id"]):
+            text = describe_question(current)
+            if "question.answer" not in client.hello["capabilities"]:
+                text = text.rsplit("\n", 1)[0] + "\nWaiting for an answer on a writable client"
+            self.question_block = self.model.append_block(
+                TranscriptRole.SYSTEM, text, int(datetime.now().timestamp() * 1000), TranscriptStatus.PENDING,
+            )
+        self.question = current
+
+    async def _answer_question(self, draft):
+        from wairu.sessions.user_questions import parse_question_command
+
+        client = self._connected("question.answer")
+        if self.unconfirmed_answer is not None:
+            question, command, answer = self.unconfirmed_answer
+            if parse_question_command(question, draft) != answer:
+                raise ValueError("Repeat the unchanged answer to check its receipt first")
+        else:
+            question = self.question
+            if not question or question["state"] != "pending":
+                raise ValueError("No answerable question in this view")
+            command = uuid4().hex
+            answer = parse_question_command(question, draft)
+        try:
+            receipt = await client.answer_question(
+                question["turn_id"], question["question_id"], command, at=question["at"], answer=answer,
+            )
+        except OSError as exc:
+            self.unconfirmed_answer = (question, command, answer)
+            raise ValueError("Answer reply unavailable. Repeat the unchanged answer after reconnecting") from exc
+        except HostError:
+            self.unconfirmed_answer = None
+            raise
+        self.unconfirmed_answer = None
+        self.status.set_text(f"Answer recorded · sequence {receipt['sequence']}")
 
     def _show_submission(self, receipt):
         self.submission = receipt

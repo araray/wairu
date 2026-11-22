@@ -766,6 +766,9 @@ class REPLSession:
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"attached_steering": True} if self.accepts_attached_prompts
                    and self._tool_dispatcher.supports_attached_steering() else {}),
+                **({"interactive_questions": True}
+                   if self._wairu_config_section("protocol").get("interactive_questions") is True
+                   and self._tool_dispatcher.supports_interactive_questions() else {}),
                 **({"compaction": compaction} if compaction else {}),
                 **context_options,
                 **instruction_options,
@@ -869,6 +872,7 @@ class REPLSession:
                 turn = await dispatcher.run_turn(
                     opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
                     **({"swarm_retry": swarm_retry} if swarm_retry else {}),
+                    **({"question_prompt": self._prompt_recorded_question} if receipts.interactive_questions else {}),
                 )
                 if receipts.context_retry:
                     from wairu.sessions.reactive_compaction import publish_recovered_handoff
@@ -879,6 +883,7 @@ class REPLSession:
                     await receipts.add(
                         "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
+                        **({"interactive_questions": True} if receipts.interactive_questions else {}),
                         **({"before_insert": lambda db: require_steering_drained(db, receipts)}
                            if receipts.attached_steering else {}),
                     )
@@ -1496,6 +1501,36 @@ class REPLSession:
         line = format_tool_activity_line(tool_name, arguments, status)
         if line is not None:
             console.print(line)
+
+    async def _prompt_recorded_question(self, question):
+        from wairu.sessions.user_questions import describe_question, parse_question_command
+
+        if self._ui is not None:
+            if prompt := getattr(self._ui, "prompt_question", None):
+                return await prompt(question)
+            from rich.markup import escape
+
+            self._ui.system(escape(describe_question(question)))
+            self._ui.system(f"Answer from an attached terminal for turn {question['turn_id']}")
+            return None
+        renderer = self._stream_renderer
+        if renderer is not None:
+            renderer.pause()
+        console.print(describe_question(question), markup=False, highlight=False)
+        try:
+            while True:
+                draft = await self._prompt_session.prompt_async("Question answer> ")
+                if draft == "/quit":
+                    return None
+                try:
+                    return parse_question_command(question, draft)
+                except ValueError as exc:
+                    console.print(str(exc), markup=False)
+        except (EOFError, KeyboardInterrupt):
+            return None
+        finally:
+            if renderer is not None:
+                renderer.resume()
 
     async def _repl_approve_tool(
         self,
