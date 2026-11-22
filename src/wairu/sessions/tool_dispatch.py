@@ -1634,10 +1634,14 @@ class ToolDispatcher:
 
             old_pin = receipts.active_handoff
             try:
+                pressure_prompt, pressure_guidance = request_text, guidance
+                if worker_turn and worker_turn.worker.wake_inputs:
+                    _, pressure_prompt, wake_guidance = await self._assemble_worker_input(worker_turn, 0, request_text)
+                    pressure_guidance = " ".join(wake_guidance)
                 await record_context_pressure(
                     self._llmcore, receipts, handoff, provider=provider or self._provider,
-                    model=model or self._model, tools=llmcore_tools, prompt=request_text,
-                    guidance=guidance, attachments=attachment_messages,
+                    model=model or self._model, tools=llmcore_tools, prompt=pressure_prompt,
+                    guidance=pressure_guidance, attachments=attachment_messages,
                 )
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None
@@ -1995,6 +1999,26 @@ class ToolDispatcher:
             captures.append(captured)
         return assemble_workspace_guidance(captures)
 
+    async def _assemble_worker_input(
+        self, receipts: RecordedWorkerTurn, step: int, request: str,
+    ) -> tuple[dict, str, list[str]]:
+        binding, instructions = await asyncio.to_thread(receipts.steering_input, step)
+        guidance = []
+        for instruction in instructions:
+            if source := instruction.get("source"):
+                from wairu.integrations.grimoire_runtime import bundled_runtime
+
+                envelope = {**source, "observation": instruction["text"], "sequence": instruction["sequence"]}
+                text = bundled_runtime().render(
+                    "wairu/subagents/peer_observation", envelope=json.dumps(envelope, ensure_ascii=False),
+                )
+                guidance.append(PEER_GUIDANCE)
+            else:
+                text = "Operator instruction:\n" + json.dumps(instruction, ensure_ascii=False)
+                guidance.append(STEERING_GUIDANCE)
+            request = f"{request}\n\n{text}" if request else text
+        return binding, request, list(dict.fromkeys(guidance))
+
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
@@ -2030,26 +2054,15 @@ class ToolDispatcher:
             guarded_input = None
             worker_guidance = []
             if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.steering:
-                guarded_input, instructions = await asyncio.to_thread(receipts.steering_input, step)
-                for instruction in instructions:
-                    if source := instruction.get("source"):
-                        from wairu.integrations.grimoire_runtime import bundled_runtime
-
-                        envelope = {**source, "observation": instruction["text"], "sequence": instruction["sequence"]}
-                        text = bundled_runtime().render(
-                            "wairu/subagents/peer_observation", envelope=json.dumps(envelope, ensure_ascii=False),
-                        )
-                        worker_guidance.append(PEER_GUIDANCE)
-                    else:
-                        text = "Operator instruction:\n" + json.dumps(instruction, ensure_ascii=False)
-                        worker_guidance.append(STEERING_GUIDANCE)
-                    attempt_text = f"{attempt_text}\n\n{text}" if attempt_text else text
+                guarded_input, attempt_text, worker_guidance = await self._assemble_worker_input(
+                    receipts, step, request_text,
+                )
             if peer_input and "send_peer_message" in peer_input["tools"]:
                 worker_guidance.append(f"The addressable generation for same-batch messages is {peer_input['generation']}.")
             if worker_guidance:
                 if options.get("request_guidance"):
                     raise UnsettledTurn("contract_changed", "Guarded steering requires its own request guidance")
-                prepared_options = {**options, "request_guidance": " ".join(dict.fromkeys(worker_guidance))}
+                prepared_options = {**options, "request_guidance": " ".join(worker_guidance)}
             if reactive:
                 request = request_fingerprint(request_text, runtime_digest, options)
                 prepared_options = await recovery_options(self._llmcore, receipts, step, request, options)

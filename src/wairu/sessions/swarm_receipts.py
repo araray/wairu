@@ -158,6 +158,7 @@ class SwarmReceipts(JournalWriter):
                     db, self.journal, self.workspace, self.parent, self.id, body["wake_request"],
                     sources[0], body.get("budget_id"),
                     transport=body.get("worker_transport"),
+                    compaction=body.get("worker_compaction"),
                 )
             if claim:
                 claim(db)

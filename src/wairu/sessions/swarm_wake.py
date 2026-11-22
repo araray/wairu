@@ -38,6 +38,17 @@ def _initialize(db):
           WHERE w.destination=NEW.stream
           AND json_extract(e.body,'$.worker_transport') IS NOT json_extract(NEW.body,'$.worker_transport'))
         BEGIN SELECT RAISE(ABORT,'Wake requires the original worker transport'); END""")
+    _guard_wake_compaction(db)
+
+
+def _guard_wake_compaction(db):
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_wake_source_compaction BEFORE INSERT ON events
+        WHEN NEW.kind='batch.opened' AND EXISTS(
+          SELECT 1 FROM swarm_wakes w JOIN events e ON e.stream=w.source AND e.kind='batch.opened'
+          WHERE w.destination=NEW.stream
+          AND json_extract(e.body,'$.worker_compaction_binding')
+              IS NOT json_extract(NEW.body,'$.worker_compaction_binding'))
+        BEGIN SELECT RAISE(ABORT,'Wake requires the original worker compaction'); END""")
 
 
 def _member_admission(db, batch, member):
@@ -218,7 +229,13 @@ def _source_manifest(db, batch):
     return json.loads(row["body"])
 
 
-def admit_wake(db, journal, workspace, parent, destination, request, source, budget, *, transport):
+def wake_compaction(journal, workspace, parent, request):
+    with journal.transaction() as db:
+        row = _find(db, workspace, parent, request)
+        return _source_manifest(db, row["source"]).get("worker_compaction")
+
+
+def admit_wake(db, journal, workspace, parent, destination, request, source, budget, *, transport, compaction):
     from wairu.sessions.swarm_peer_wakes import (
         activation_cohort,
         record_native_delivery,
@@ -239,6 +256,9 @@ def admit_wake(db, journal, workspace, parent, destination, request, source, bud
         raise ValueError("Wake this reviewer using its original worker transport")
     if opened.get("budget_id") != budget:
         raise ValueError("Wake this reviewer with its original spending budget")
+    if opened.get("worker_compaction") != compaction:
+        raise ValueError("Wake this reviewer using its original worker compaction")
+    _guard_wake_compaction(db)
     pending = db.execute(
         """SELECT * FROM swarm_wakes WHERE workspace=? AND parent=? AND source=? AND member=?
            AND generation=? AND seal=? AND destination IS NULL ORDER BY sequence""",

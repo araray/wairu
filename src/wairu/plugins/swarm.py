@@ -61,7 +61,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WORKER_TRANSPORT,
     RecordedWorker,
 )
-from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake
+from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_compaction
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, WorkerCheckout, member_worktrees
 from wairu.sessions.worktrees import Worktrees
 
@@ -851,7 +851,11 @@ class LocalSwarm:
                     }
                 schedule = self._can_schedule()
                 compaction = None
-                if self.worker_compaction and (_parent_effect or guarded or worker_checkpoint):
+                if _wake_request:
+                    compaction = await asyncio.to_thread(
+                        wake_compaction, self.journal, receipt.workspace, receipt.parent, _wake_request,
+                    )
+                elif self.worker_compaction and (_parent_effect or guarded or worker_checkpoint):
                     from wairu.sessions.swarm_compaction import admit_worker_compaction
 
                     if not (guarded or worker_checkpoint):
