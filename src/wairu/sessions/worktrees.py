@@ -538,13 +538,15 @@ class Worktrees:
             else:
                 if tail != at or len(events) == 1:
                     raise ValueError("Retirement requires the current provisioned worktree sequence")
-                published = {event["body"]["review_seq"] for event in events if event["kind"] == "worktree.prepared"}
-                for event in events:
-                    if (event["kind"] == "worktree.reviewed" and event["body"]["decision"] == "approve"
-                        and event["seq"] not in published
-                        and self._ref(f"refs/wairu/worktrees/{assignment}/prepared/{event['seq']}") is not None):
-                        raise ValueError(f"Recover the interrupted publication with worktree prepare --review {event['seq']}")
                 request_seq = None
+            published = {event["body"]["review_seq"] for event in events if event["kind"] == "worktree.prepared"}
+            for event in events:
+                seq = event["seq"]
+                if (event["kind"] == "worktree.reviewed" and event["body"]["decision"] == "approve"
+                    and seq not in published and self._ref(f"refs/wairu/worktrees/{assignment}/prepared/{seq}") is not None):
+                    if request_seq is not None:
+                        raise ValueError(f"Cancel retirement request {request_seq} before recovering the interrupted publication")
+                    raise ValueError(f"Recover the interrupted publication with wairu worktree prepare {assignment} --review {seq}")
             with self.journal.transaction() as db:
                 owner = worktree_owner(db, assignment)
                 require_idle(db, self.workspace, assignment, owner)
