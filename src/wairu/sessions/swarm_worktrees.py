@@ -92,6 +92,7 @@ def review_progress(journal, bindings):
             reviews[assignment] = {
                 "seq": row["seq"], "decision": body["decision"], "base": body["base"], "head": body["head"],
                 **({"verifications": body["verifications"]} if body.get("verifications") else {}),
+                **({"council": body["council"]} if body.get("council") else {}),
             }
         else:
             published[assignment] = {"review_seq": body["review_seq"], "branch": body["branch"]}

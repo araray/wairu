@@ -44,6 +44,19 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
     import replacement as fixture
     from replacement_interactive import Peer
 
+    complete = fixture.completion
+
+    def completion(body, answer):
+        mime, payload = complete(body, answer)
+        if body.get("stream"):
+            payload = payload.replace(f'"model": {json.dumps(fixture.MODEL)}', f'"model": {json.dumps(body["model"])}')
+        else:
+            result = json.loads(payload)
+            result["model"] = body["model"]
+            payload = json.dumps(result)
+        return mime, payload
+
+    monkeypatch.setattr(fixture, "completion", completion)
     origin = tmp_path / "origin"
     origin.mkdir()
     items = ("left.txt", "right.txt")
@@ -67,11 +80,29 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         failures = []
         assignments = []
         steps = {item: [] for item in items}
+        council_packets = []
 
         def answer(self, body):
             messages = body["messages"]
             users = "\n".join(msg["content"] for msg in messages if msg["role"] == "user")
             names = {tool["function"]["name"] for tool in body.get("tools") or []}
+            if users.startswith("{"):
+                brief = json.loads(users)
+                if (packet := brief.get("review_evidence")):
+                    assert packet["schema"] == "wairu.worktree.review.v1"
+                    assert brief["options"] == ["approve", "changes-requested"] and "previous_round" not in brief
+                    assert not names and "quoted code" in messages[0]["content"]
+                    assert "+worker left.txt" in packet["diff"]
+                    assert "worker right.txt" not in users and "owner staged" not in users
+                    assert "PRIVATE_VERIFIER_MARKER" not in users and packet["paths"] == ["left.txt"]
+                    assert [receipt["state"] for receipt in packet["verifications"]] == ["passed"]
+                    self.council_packets.append(packet)
+                    choice = "changes-requested" if guarded and body["model"] == "deepseek-chat" else "approve"
+                    return json.dumps({
+                        "choice": choice, "rationale": "The candidate edits the assigned line.",
+                        "strongest_objection": "The fixture does not test other callers.",
+                        "verification": "Run the wider test suite before integration.",
+                    })
             if fixture.TITLE in users:
                 return "Worktree assignments"
             if PROMPT in users:
@@ -126,8 +157,13 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
 
         def cli(*args):
             code, expired, output, error = fixture.invoke(host, [*config, *args], env, origin, timeout)
-            assert not expired and code == 0, error.decode(errors="replace")
+            assert not expired and code == 0, (output + error).decode(errors="replace")
             return json.loads(output)
+
+        def refused(*args, reason):
+            code, expired, output, error = fixture.invoke(host, [*config, *args], env, origin, timeout)
+            detail = " ".join((output + error).decode(errors="replace").replace("│", " ").split())
+            assert not expired and code != 0 and reason in detail, detail
 
         worktrees = [tmp_path / "left assignment", tmp_path / "right assignment"]
         created = [cli("worktree", "create", str(path), "--target", "main", "--owns", name, "--require-verification")
@@ -195,17 +231,44 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             "worktree", "verify", script.assignments[0], "--base", created[0]["base"], "--head", head,
             "--", sys.executable, "-c",
             "from pathlib import Path; assert Path('left.txt').read_text().strip() == 'worker left.txt'; "
-            "assert Path('right.txt').read_text().strip() == 'committed right.txt'",
+            "assert Path('right.txt').read_text().strip() == 'committed right.txt'; print('PRIVATE_VERIFIER_MARKER')",
         )
         assert verification["state"] == "passed"
-        reviewed = cli(
+        council = cli(
+            "council", "run", "--worktree", script.assignments[0], "--base", created[0]["base"], "--head", head,
+            "--verification", str(verification["seq"]), "--seat", f"primary=deepseek/{fixture.MODEL}",
+            "--seat", "second=deepseek/deepseek-chat",
+            *(["--budget", budget, "--guarded-stream"] if guarded else []),
+        )
+        assert len(script.council_packets) == 2 and script.council_packets[0] == script.council_packets[1]
+        assert council["review_evidence"]["head"] == head
+        assert council["recommendation"] == (None if guarded else "approve")
+        if guarded:
+            after_review = cli("budget", "show", budget, "--attempts")
+            review_charges = [
+                row for row in after_review["attempts"] if row["owner"].startswith(f"council/{council['council_id']}/")
+            ]
+            assert len(after_review["attempts"]) == 8 and len(review_charges) == 2
+            assert {row["state"] for row in review_charges} == {"settled"} and after_review["held"] == 0
+        assert cli("council", "show", council["council_id"]) == council
+        assert cli("worktree", "show", script.assignments[0])["reviews"] == []
+        review_args = (
             "worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", head,
             "--reviewer", "fixture observer", "--decision", "approve", "--verification", str(verification["seq"]),
+            "--council", council["council_id"],
         )
+        if guarded:
+            refused(*review_args, reason="The council was unresolved")
+            refused(*review_args, "--council-seat", "second", reason="does not match the requested decision")
+        reviewed = cli(*review_args, *(["--council-seat", "primary"] if guarded else []))
+        assert reviewed["council"]["evidence_sha256"] == council["review_evidence"]["sha256"]
+        assert {row["seat"] for row in reviewed["council"]["voters"]} == ({"primary"} if guarded else {"primary", "second"})
         published = cli("worktree", "prepare", script.assignments[0], "--review", str(reviewed["seq"]))
+        assert published["council"] == reviewed["council"]
         projected = cli("swarm", "status", batch_id)["members"][0]["worktree"]["review"]
         assert projected == {"seq": reviewed["seq"], "decision": "approve", "base": created[0]["base"],
-                             "head": head, "published_branch": published["branch"], "verifications": [verification["seq"]]}
+                             "head": head, "published_branch": published["branch"], "verifications": [verification["seq"]],
+                             "council": reviewed["council"]}
         with Peer([str(host), *config, "swarm", "attach", batch_id], env, origin, timeout,
                   tmp_path / "inspector.log") as peer:
             peer.terminal(b"Enter Details")
@@ -213,3 +276,20 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             peer.terminal(f"Review #{reviewed['seq']}".encode())
             peer.terminal(f"Verifier receipts #{verification['seq']}".encode())
             peer.terminal(b"Prepared branch")
+            peer.terminal(b"Council advice")
+        if not guarded:
+            (worktrees[0] / "left.txt").write_text("candidate after council\n")
+            fixture.git(worktrees[0], "add", "left.txt")
+            fixture.git(worktrees[0], "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "new candidate")
+            changed = fixture.git(worktrees[0], "rev-parse", "HEAD").strip()
+            fresh = cli(
+                "worktree", "verify", script.assignments[0], "--base", created[0]["base"], "--head", changed,
+                "--", sys.executable, "-c", "assert open('left.txt').read().strip() == 'candidate after council'",
+            )
+            refused(
+                "worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", changed,
+                "--reviewer", "fixture observer", "--decision", "approve", "--verification", str(fresh["seq"]),
+                "--council", council["council_id"], reason="council did not review this exact worktree evidence",
+            )
+            assert len(script.council_packets) == 2

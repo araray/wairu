@@ -84,9 +84,12 @@ def review(
     verification: Annotated[
         list[int] | None, typer.Option(help="Verifier receipt sequence. Approval requires a passing result."),
     ] = None,
+    council: Annotated[str | None, typer.Option(help="Cite a closed worktree council.")] = None,
+    council_seat: Annotated[str | None, typer.Option(help="Cite this named voter's advice from the council.")] = None,
 ) -> None:
     """Record a verdict against the exact diff, with optional test evidence."""
-    _run("review", assignment, base, head, reviewer, decision, check or [], tuple(verification or ()))
+    _run("review", assignment, base, head, reviewer, decision, check or [], tuple(verification or ()),
+         council, council_seat)
 
 
 @app.command()

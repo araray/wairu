@@ -31,6 +31,7 @@ from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_c
 from wairu.sessions.swarm_routes import pool_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA
 
 
 @dataclass(frozen=True)
@@ -492,6 +493,7 @@ async def deliberate(
         else owner_review
     )
     material = {"question": question, "options": options}
+    worktree_review = bool(evidence and evidence.get("schema") == WORKTREE_REVIEW_SCHEMA)
     if evidence is not None:
         material["review_evidence"] = evidence
     council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
@@ -840,7 +842,7 @@ async def deliberate(
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             brief_digest = hashlib.sha256(brief.encode()).hexdigest()
             if trace or (
-                writer and (facilitator or preset or owner_review or source_packet or guarded_stream)
+                writer and (facilitator or preset or owner_review or source_packet or guarded_stream or worktree_review)
             ):
                 accepted = await publish(
                     f"start:{number}:{seat.name}",
@@ -868,6 +870,10 @@ async def deliberate(
                 {k: source_packet["entries"][k] for k in source_ids} if source_packet else None
             )
             record = {"seat": seat.name, **_vote(reply, options, admitted)}
+            if worktree_review and record["status"] == "voted":
+                record["worktree_delivery"] = {
+                    "evidence_sha256": evidence["sha256"], "brief_sha256": brief_digest,
+                }
             if role:
                 record.update(role_id=role["id"], role_sha256=role["sha256"], system_sha256=role["system_sha256"])
             if source_packet:

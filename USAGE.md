@@ -2007,6 +2007,30 @@ even if the earlier command finishes later. A changed commit pair needs new
 checks. Use `--run-id` to reopen one exact invocation after an interruption.
 An unconfirmed run stays inspectable. Start a new run to obtain a new result.
 
+#### Ask a model council to review a worktree
+
+Send the exact verified candidate to independent model seats. A worktree
+council saves its memo and uses the choices `approve` and
+`changes-requested`.
+
+```sh
+wairu council run --worktree "$assignment" --base "$base" --head "$head" \
+  --verification "$verify_seq" --seat maintainer=PROVIDER_A/MODEL_A \
+  --seat verifier=PROVIDER_B/MODEL_B
+wairu council show "$council"
+wairu worktree review "$assignment" --base "$base" --head "$head" \
+  --verification "$verify_seq" --reviewer maintainer --decision approve --council "$council"
+```
+
+Use the same verifier sequences in the council and the worktree review.
+The seats see the complete textual patch and the selected verifier outcomes.
+The worktree council accepts up to 48 KiB of UTF-8 patch data and a 64 KiB
+total evidence packet. Use the local review command for binary, submodule
+or larger changes. Add `--council-seat NAME` to cite a specific recorded vote,
+including when the council is split. The cited choice must match the
+operator's explicit decision. Preparation keeps the link to the closed
+memo and the serving model identities.
+
 #### Give a swarm worker a writable worktree
 
 Create a clean managed worktree for each writer and grant its ID in the lite

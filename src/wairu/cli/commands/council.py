@@ -35,6 +35,11 @@ from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWrit
 from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.worktree_advice import (
+    WORKTREE_REVIEW_OPTIONS,
+    WORKTREE_REVIEW_QUESTION,
+    WORKTREE_REVIEW_SCHEMA,
+)
 
 if TYPE_CHECKING:
     from wairu.repl.session import REPLSession
@@ -210,11 +215,27 @@ async def consult_options(
     expected_roster: str | None = None,
     seat_role: list[str] | None = None,
     guarded_stream: bool = False,
+    worktree: str | None = None,
+    worktree_base: str | None = None,
+    worktree_head: str | None = None,
+    verification: list[int] | None = None,
 ) -> dict:
     if guarded_stream and not budget:
         raise ValueError("--guarded-stream requires --budget")
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
+    if worktree is not None:
+        if swarm:
+            raise ValueError("Choose either worktree or swarm evidence for the council")
+        if not preview_only and (worktree_base is None or worktree_head is None):
+            raise ValueError("--worktree requires --base and --head")
+        if option and tuple(option) != WORKTREE_REVIEW_OPTIONS:
+            raise ValueError("A worktree council uses the approve and changes-requested options")
+        option = list(WORKTREE_REVIEW_OPTIONS)
+        if question is None and question_file is None:
+            question = WORKTREE_REVIEW_QUESTION
+    elif worktree_base is not None or worktree_head is not None or verification:
+        raise ValueError("--base, --head and --verification require --worktree")
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -271,7 +292,17 @@ async def consult_options(
             if session is None:
                 await client.close()
         return {"roster_preview": result, "question": brief, "options": options}
-    evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
+    if worktree is not None:
+        from wairu.sessions.worktrees import Worktrees
+
+        def freeze_worktree():
+            return Worktrees(default_journal(), Path.cwd()).council_packet(
+                worktree, worktree_base, worktree_head, verification or [],
+            )
+
+        evidence = await asyncio.to_thread(freeze_worktree)
+    else:
+        evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     source_packet = (
         await asyncio.to_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
@@ -285,10 +316,10 @@ async def consult_options(
     )
     writer = (
         JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-        if record or review_between_rounds or source_packet or guarded_stream
+        if record or review_between_rounds or source_packet or guarded_stream or worktree is not None
         else None
     )
-    with writer.claim() if review_between_rounds or guarded_stream else nullcontext():
+    with writer.claim() if review_between_rounds or guarded_stream or worktree is not None else nullcontext():
         return await _drive(
             session,
             config,
@@ -888,7 +919,7 @@ def run(
     expected_roster: str | None = typer.Option(None, "--expect-roster", help="Require the inspected roster digest."),
     seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
     seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL or NAME=pool:NAME for each seat."),
-    option: list[str] = typer.Option(..., "--option", help="Repeat for each alternative."),
+    option: list[str] = typer.Option([], "--option", help="Repeat for each alternative."),
     seat_seconds: int = typer.Option(
         120, "--seat-timeout", min=1, help="Seconds per seat per round."
     ),
@@ -924,6 +955,10 @@ def run(
     member: list[int] = typer.Option(
         [], "--member", help="Include this swarm ordinal. Repeat to select a subset."
     ),
+    worktree: str | None = typer.Option(None, "--worktree", help="Send the selected managed worktree diff to the reviewers."),
+    worktree_base: str | None = typer.Option(None, "--base", help="Exact target base for the worktree review."),
+    worktree_head: str | None = typer.Option(None, "--head", help="Exact worktree candidate to review."),
+    verification: list[int] = typer.Option([], "--verification", help="Include a verifier receipt sequence. Repeat as needed."),
 ) -> None:
     """Consult the selected seats and print the decision memo, including dissent."""
     try:
@@ -1017,6 +1052,13 @@ def format_memo(report: dict) -> str:
             lines.append(shlex.join(command))
         return "\n".join(lines)
     lines = [report["question"]]
+    evidence = report.get("review_evidence") or {}
+    if evidence.get("schema") == WORKTREE_REVIEW_SCHEMA:
+        lines.extend((
+            f"Worktree {evidence['assignment']}",
+            f"Base {evidence['base']} · head {evidence['head']}",
+            "Verifier receipts " + (", ".join(f"#{run['seq']}" for run in evidence["verifications"]) or "none"),
+        ))
     if report.get("transport"):
         lines.append("Transport · guarded text stream")
     if saved := report.get("preset"):
@@ -1162,6 +1204,7 @@ async def council_command(session: REPLSession, args: str) -> str:
             "Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
+            "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0] == "index-register":

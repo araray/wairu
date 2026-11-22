@@ -14,6 +14,7 @@ from typing import Any
 
 from wairu.git_environment import repository_environment
 from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal
+from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch
 
 _CATEGORY = "worktree"
 VERIFIED_WORKTREE_CATEGORY = "worktree-verified"
@@ -22,6 +23,7 @@ _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 _PATH_DIFF = (
     "--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv",
+    "--ignore-submodules=none",
 )
 _VERIFIER_PREVIEW_LIMIT = 16_384
 
@@ -86,22 +88,25 @@ def _verifier_runs(events: list[dict]) -> dict[str, dict]:
 
 def _check_verifiers(events, base, head, sequences, *, required, approving=True):
     if required and not sequences:
-        raise ValueError("Approval requires a passing verification receipt")
+        if approving:
+            raise ValueError("Approval requires a passing verification receipt")
+        raise ValueError("Select a finished worktree verification receipt")
     if any(type(seq) is not int or seq < 1 for seq in sequences) or len(set(sequences)) != len(sequences):
         raise ValueError("Choose distinct verification receipt sequences")
     if not sequences:
-        return
+        return []
     runs = _verifier_runs(events)
     latest = {}
     for run in runs.values():
         if (run["base"], run["head"]) == (base, head):
             latest[tuple(run["argv"])] = run
     eligible = {
-        run["seq"] for run in latest.values() if "seq" in run and (not approving or run["state"] == "passed")
+        run["seq"]: run for run in latest.values() if "seq" in run and (not approving or run["state"] == "passed")
     }
-    if not set(sequences) <= eligible:
+    if not set(sequences) <= eligible.keys():
         requirement = "passing" if approving else "finished"
         raise ValueError(f"Verification is stale or lacks a {requirement} receipt for the exact base and head")
+    return [eligible[seq] for seq in sorted(sequences)]
 
 
 class Worktrees:
@@ -429,6 +434,44 @@ class Worktrees:
                 state = "passed" if preserved else "snapshot_changed"
             return {**result, "state": state}
 
+    def _changed_paths(self, manifest, base, head):
+        changed = _git(self.origin, "diff", *_PATH_DIFF, base, head, "--").stdout
+        paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
+        if not paths:
+            raise ValueError("The selected commits have no net changes")
+        history = _git(
+            self.origin, "log", *_PATH_DIFF, "--format=", "--full-history",
+            "--diff-merges=first-parent", f"{base}..{head}", "--",
+        ).stdout
+        touched = sorted({os.fsdecode(path) for path in history.split(b"\0") if path} | set(paths))
+        owned = [PurePosixPath(path) for path in manifest["owned_paths"]]
+        for path in touched:
+            if not any(PurePosixPath(path).is_relative_to(scope) for scope in owned):
+                raise ValueError(f"Path outside the assignment: {path!r}")
+        return paths, touched
+
+    def council_packet(self, assignment: str, base: str, head: str, verifications: list[int]) -> dict:
+        if not _OID.fullmatch(base) or not _OID.fullmatch(head):
+            raise ValueError("Worktree review requires the exact base and head object IDs")
+        with self.coordinator.claim():
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            if len(events) == 1:
+                raise ValueError("The assignment has not finished provisioning")
+            self._check_revisions(manifest, base, head)
+            self._check_ancestry(manifest, base, head)
+            runs = _check_verifiers(events, base, head, verifications,
+                                   required=bool(manifest.get("require_verification")), approving=False)
+            patch = review_patch(self.origin, base, head)
+            paths, touched = self._changed_paths(manifest, base, head)
+            packet = review_packet(assignment, base, head, patch, paths, touched, runs)
+            pin = f"refs/wairu/worktrees/{assignment}/advice/{packet['sha256']}"
+            self._transaction(
+                f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
+                f"create {pin} {head}" if self._ref(pin) is None else f"verify {pin} {head}",
+            )
+            return packet
+
     def review(
         self,
         assignment: str,
@@ -438,11 +481,15 @@ class Worktrees:
         decision: str,
         checks: list[str],
         verifications: tuple[int, ...] = (),
+        council_id: str | None = None,
+        council_seat: str | None = None,
     ) -> dict[str, Any]:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Review requires the exact base and head object IDs")
         if not reviewer.strip() or decision not in {"approve", "changes-requested"}:
             raise ValueError("Supply a reviewer and choose approve or changes-requested")
+        if council_seat is not None and council_id is None:
+            raise ValueError("A council seat requires a council ID")
         with self.coordinator.claim():
             events = self._events(assignment)
             manifest = events[0]["body"]
@@ -451,25 +498,19 @@ class Worktrees:
             self._check_revisions(manifest, base, head)
             self._check_ancestry(manifest, base, head)
             approving = decision == "approve"
-            _check_verifiers(events, base, head, verifications,
-                             required=bool(manifest.get("require_verification") and approving), approving=approving)
-            changed = _git(self.origin, "diff", *_PATH_DIFF, base, head, "--").stdout
-            paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
-            if not paths:
-                raise ValueError("The selected commits have no net changes")
-            history = _git(
-                self.origin, "log", *_PATH_DIFF, "--format=", "--full-history",
-                "--diff-merges=first-parent", f"{base}..{head}", "--",
-            ).stdout
-            touched = sorted({os.fsdecode(path) for path in history.split(b"\0") if path} | set(paths))
-            owned = [PurePosixPath(path) for path in manifest["owned_paths"]]
-            for path in touched:
-                if not any(PurePosixPath(path).is_relative_to(scope) for scope in owned):
-                    raise ValueError(f"Path outside the assignment: {path!r}")
+            runs = _check_verifiers(events, base, head, verifications,
+                                    required=bool(manifest.get("require_verification") and approving), approving=approving)
+            patch = review_patch(self.origin, base, head) if council_id is not None else None
+            paths, touched = self._changed_paths(manifest, base, head)
+            advice = None
+            if patch is not None:
+                evidence = review_packet(assignment, base, head, patch, paths, touched, runs)
+                advice = council_advice(self.journal, council_id, council_seat, evidence, decision)
             result = {
                 "base": base, "head": head, "reviewer": reviewer.strip(), "decision": decision,
                 "checks": checks, "paths": paths, "touched_paths": touched,
                 **({"verifications": sorted(verifications)} if verifications else {}),
+                **({"council": advice} if advice else {}),
             }
             reviews = [event for event in events if event["kind"] == "worktree.reviewed"]
             if reviews and reviews[-1]["body"] == result:
@@ -515,6 +556,7 @@ class Worktrees:
                 "review_seq": review_seq, "target": manifest["target"], "base": base,
                 "head": head, "branch": branch,
                 **({"verifications": reviewed["body"]["verifications"]} if reviewed["body"].get("verifications") else {}),
+                **({"council": reviewed["body"]["council"]} if "council" in reviewed["body"] else {}),
             }
             seq = self._append(
                 manifest, events[-1]["seq"], f"prepare:{review_seq}", "worktree.prepared", result,

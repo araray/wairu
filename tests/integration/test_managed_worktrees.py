@@ -449,3 +449,53 @@ def test_newer_verifier_admission_wins_even_if_an_older_pass_finishes_last(works
     assert previous["admitted_seq"] < latest["admitted_seq"] < latest["seq"] < previous["seq"]
     denied = call(*approval_args(aid, base, head, previous["seq"]))
     assert denied.exit_code != 0 and "Verification is stale" in denied.output
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        (b"binary\0content\n", "requires a textual diff"),
+        ((b"Large line for review evidence\n" * 3000), "exceeds 48 KiB"),
+    ],
+)
+def test_worktree_council_rejects_a_diff_it_cannot_deliver_in_full(workspace, tmp_path, content, error):
+    origin, journal = workspace
+    path = tmp_path / "checkout"
+    assignment = command("create", path, "--target", "main")
+    (path / "left.txt").write_bytes(content)
+    git(path, "add", "left.txt")
+    git(path, "commit", "-qm", "unsupported review diff")
+    head = git(path, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match=error):
+        Worktrees(journal, origin).council_packet(assignment["assignment"], assignment["base"], head, [])
+    prefix = f"refs/wairu/worktrees/{assignment['assignment']}/advice"
+    assert not git(origin, "for-each-ref", prefix)
+
+
+def test_worktree_council_rejects_hidden_gitlinks(workspace, tmp_path):
+    origin, journal = workspace
+    path = tmp_path / "checkout"
+    assignment = command("create", path, "--target", "main")
+    base = assignment["base"]
+    git(origin, "config", "diff.ignoreSubmodules", "all")
+    git(path, "update-index", "--add", "--cacheinfo", f"160000,{base},module")
+    git(path, "commit", "-qm", "linked repository")
+    (path / "module").mkdir()
+    head = git(path, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="submodule changes"):
+        Worktrees(journal, origin).council_packet(assignment["assignment"], base, head, [])
+
+
+def test_worktree_packet_keeps_full_object_ids_and_stable_diff_across_git_display_changes(workspace, tmp_path):
+    origin, journal = workspace
+    path = tmp_path / "checkout"
+    assignment = command("create", path, "--target", "main")
+    head = write_commit(path, "left.txt", "candidate change\n")
+    repo = Worktrees(journal, origin)
+    inputs = (assignment["assignment"], assignment["base"], head, [])
+    frozen = repo.council_packet(*inputs)
+    blob_ids = next(line.split()[1] for line in frozen["diff"].splitlines() if line.startswith("index "))
+    assert all(len(oid) == len(head) for oid in blob_ids.split(".."))
+    git(origin, "config", "core.abbrev", "4")
+    git(origin, "config", "diff.mnemonicPrefix", "true")
+    assert repo.council_packet(*inputs) == frozen

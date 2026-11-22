@@ -71,6 +71,9 @@ def _summary(record: dict) -> str:
                 lines.append("Verifier receipts " + ", ".join(f"#{seq}" for seq in receipts))
             if branch := review.get("published_branch"):
                 lines.extend(("Prepared branch", branch))
+            if council := review.get("council"):
+                voter = f" · {council['seat']}" if "seat" in council else ""
+                lines.append(f"Council advice {council['id']} · memo #{council['seq']}{voter}")
         else:
             lines.append("Awaiting worktree review")
         lines.extend((
