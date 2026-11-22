@@ -1,7 +1,6 @@
 """Qualify a scheduled worktree handoff through real CLI processes and Git."""
 
 import asyncio
-import importlib.util
 import json
 import os
 import signal
@@ -17,7 +16,10 @@ import pytest
 
 import wairu
 from wairu.daemon.client import DaemonClient
+from wairu.sessions.journal import SessionJournal
 from wairu.sessions.schedule_rules import format_due
+from wairu.sessions.swarm_view import _summary
+from wairu.sessions.swarm_worktrees import worktree_progress
 
 HOST = """
 import os
@@ -227,18 +229,12 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
 
         stale = invoke(*transition, "show", stale_job["id"])
         assert stale["id"] == stale_job["id"] and stale["state"] == "candidate_stale"
-        from wairu.sessions.journal import SessionJournal
-        from wairu.sessions.swarm_worktrees import worktree_progress
-
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         binding = {"assignment": assignment, "common": str(origin / ".git"), "path": str(checkout),
                    "base": base, "owned_paths": ["left.txt"]}
         progress = worktree_progress(journal, [binding])[assignment]
         assert progress["handoff"] == {"id": stale_job["id"], "due_utc": None, "state": "candidate_stale"}
-        if importlib.util.find_spec("avui") is not None:
-            from wairu.tui.swarm_inspector import _summary
-
-            assert f"Handoff {stale_job['id'][:8]} · candidate stale" in _summary({"worktree": {**binding, **progress}})
+        assert f"Handoff {stale_job['id'][:8]} · candidate stale" in _summary({"worktree": {**binding, **progress}})
         assert not script.failures and len(script.requests) == 2 and counter.read_text() == "checked\n"
         assert (fixture.snapshot(origin), fixture.git_state(origin)) == baseline
 
@@ -264,12 +260,24 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
             assert condition["last_handoff"] == last["id"] and condition["next_due_utc"] == due + 600
             occurrence = invoke(*transition, "show", last["id"])
             assert occurrence["due_utc"] == due and occurrence["schedule_revision"] == 1
-            assert invoke(*schedule_cmd, "pause", created["id"], "--revision", "1")["state"] == "paused"
+            observed_tree = invoke("worktree", "show", assignment)
+            retirement = ("worktree", "retire", assignment, "--at", str(observed_tree["through_seq"]),
+                          "--head", recurring_head)
+            invoke(*retirement, status=2)
+            assert checkout.exists()
+            paused = invoke(*schedule_cmd, "pause", created["id"], "--revision", "1")
+            assert paused["state"] == "paused"
             history = invoke(*schedule_cmd, "history", created["id"])
             assert [event["kind"] for event in history] == ["schedule.opened", "schedule.delivered", "schedule.pause"]
             assert asyncio.run(client.stop())
             stdout, stderr = process.communicate(timeout=15)
             assert process.returncode == 0, (stdout + stderr).decode(errors="replace")
         assert len(invoke(*transition, "list")) == len(previous_jobs) + 1
+        retired = invoke(*retirement)
+        assert retired["state"] == "retired" and not checkout.exists()
+        assert retired["verifications"] == observed_tree["verifications"]
+        assert invoke(*transition, "show", last["id"]) == occurrence
+        invoke(*schedule_cmd, "resume", created["id"], "--revision", str(paused["revision"]), status=2)
+        assert invoke(*schedule_cmd, "show", created["id"]) == paused
         assert not script.failures and len(script.requests) == 4 and counter.read_text() == "checked\nchecked\n"
         assert (fixture.snapshot(origin), fixture.git_state(origin)) == baseline

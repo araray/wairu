@@ -232,6 +232,14 @@ def test_reviewed_handoffs_integrate_two_distinct_changes_after_refresh(workspac
 def test_retirement_retains_the_reviewed_commit_and_refuses_stale_or_locked_selection(workspace, tmp_path):
     origin, _ = workspace
     path = tmp_path / "retire candidate"
+    tools = origin / "tools"
+    tools.mkdir()
+    script = tools / "verify.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    (tools / "dangling").symlink_to("../optional.txt")
+    git(origin, "add", "tools")
+    git(origin, "commit", "-qm", "nested executable and symlink")
     (origin / "owner.txt").write_text("keep this unrelated file\n")
     record = command("create", path, "--target", "main", "--owns", "left.txt")
     assignment = record["assignment"]
@@ -255,6 +263,7 @@ def test_retirement_retains_the_reviewed_commit_and_refuses_stale_or_locked_sele
     assert git(origin, "rev-parse", retired["retirement"]["ref"]) == head
     assert git(origin, "rev-parse", retired["branch"]) == git(origin, "rev-parse", prepared["branch"]) == head
     assert git(origin, "show", f"{retired['retirement']['ref']}:left.txt") == "retained review"
+    assert git(origin, "show", f"{retired['retirement']['ref']}:tools/dangling") == "../optional.txt"
     assert git(origin, "status", "--porcelain") == "?? owner.txt"
     assert not path.exists() and str(path) not in git(origin, "worktree", "list", "--porcelain")
     assert command(*options) == retired
@@ -266,10 +275,12 @@ def test_retirement_retains_the_reviewed_commit_and_refuses_stale_or_locked_sele
     assert (path / "new-owner.txt").read_text() == "unrelated checkout location\n"
 
 
-@pytest.mark.parametrize("local_entry", ["ignored", "assume-unchanged", "staged", "empty", "nested-git"])
+@pytest.mark.parametrize("local_entry", ["ignored", "assume-unchanged", "staged", "empty", "nested-git", "filtered"])
 def test_retirement_preserves_data_even_when_git_reports_clean(workspace, tmp_path, local_entry):
     origin, _ = workspace
     path = tmp_path / "protected"
+    if local_entry == "filtered":
+        write_commit(origin, ".gitattributes", "left.txt text eol=crlf\n")
     record = command("create", path, "--target", "main")
     if local_entry == "ignored":
         (origin / ".git/info/exclude").write_text("keep.log\n")
@@ -284,16 +295,20 @@ def test_retirement_preserves_data_even_when_git_reports_clean(workspace, tmp_pa
         extra = path / "left.txt"
     if local_entry == "assume-unchanged":
         git(path, "update-index", "--assume-unchanged", "left.txt")
-    if local_entry != "empty":
-        extra.write_text("checkout only\n")
+    content = b"checkout only\n"
+    if local_entry == "filtered":
+        content = b"base\r\n"
+        assert extra.read_bytes() == content
+    elif local_entry != "empty":
+        extra.write_bytes(content)
     if local_entry == "staged":
         git(path, "add", "left.txt")
-    if local_entry in ("ignored", "assume-unchanged", "empty"):
+    if local_entry in ("ignored", "assume-unchanged", "empty", "filtered"):
         assert git(path, "status", "--porcelain") == ""
     result = call("retire", record["assignment"], "--at", record["through_seq"], "--head", record["head"])
     assert result.exit_code != 0 and any(term in result.output for term in ("entry", "staged changes"))
     assert command("show", record["assignment"])["through_seq"] == record["through_seq"]
-    assert extra.is_dir() if local_entry == "empty" else extra.read_text() == "checkout only\n"
+    assert extra.is_dir() if local_entry == "empty" else extra.read_bytes() == content
 
 
 @pytest.mark.parametrize("cut", ["before-pin", "after-remove"])
@@ -499,6 +514,10 @@ def test_prepare_checks_git_refs_atomically_and_recovers_a_committed_publication
         scoped.setattr(worktrees, "_append", interrupted)
         with pytest.raises(ValueError, match="interrupted before journal"):
             worktrees.prepare(aid, approved["seq"])
+    after_publish = command("show", aid)
+    retirement = call("retire", aid, "--at", after_publish["through_seq"], "--head", head)
+    assert retirement.exit_code != 0 and "Recover the interrupted publication" in retirement.output
+    assert path.is_dir() and command("show", aid) == after_publish
     git(origin, "update-ref", "refs/heads/target", new_target, base)
     monkeypatch.chdir(path)
     restored = command("prepare", aid, "--review", approved["seq"])

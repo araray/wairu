@@ -259,6 +259,12 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
                 binding = cli("swarm", "status", batch)["members"][0]["worktree"]
                 assert binding["retirement"]["state"] == "retired"
                 assert binding["retirement"]["head"] == retained
+            with Peer([str(host), *config, "swarm", "attach", destination_id], env, origin, timeout,
+                      tmp_path / "retired-inspector.log") as peer:
+                peer.terminal(b"Enter Details")
+                peer.send(b"\x1bOB")
+                peer.terminal(b"Retired worktree")
+                peer.terminal(b"Retained commit")
             assert (fixture.snapshot(origin), fixture.git_state(origin)) == before
 
 
