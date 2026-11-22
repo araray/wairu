@@ -881,11 +881,11 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|tree BATCH|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
-        if choice.split()[:1] in (["timeline"], ["lineage"]):
+        if choice.split()[:1] in (["timeline"], ["lineage"], ["tree"]):
             from wairu.sessions.swarm_lineage import (
                 format_swarm_lineage,
                 inspect_swarm_lineage_command,
@@ -894,11 +894,15 @@ class REPLCommandHandler:
                 format_swarm_timeline,
                 inspect_swarm_timeline_command,
             )
+            from wairu.sessions.swarm_tree import format_swarm_tree, inspect_swarm_tree_command
 
             try:
                 action = choice.split()[0]
-                inspect, render = ((inspect_swarm_lineage_command, format_swarm_lineage) if action == "lineage"
-                                   else (inspect_swarm_timeline_command, format_swarm_timeline))
+                inspect, render = {
+                    "lineage": (inspect_swarm_lineage_command, format_swarm_lineage),
+                    "timeline": (inspect_swarm_timeline_command, format_swarm_timeline),
+                    "tree": (inspect_swarm_tree_command, format_swarm_tree),
+                }[action]
                 report = await asyncio.to_thread(inspect, args.strip()[len(action):])
                 console.print(render(report), markup=False, highlight=False)
             except (ValueError, OSError) as exc:

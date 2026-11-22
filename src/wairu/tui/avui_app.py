@@ -163,7 +163,7 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             self.inspection = asyncio.create_task(self._council(command))
-        elif command.split()[:2] in (["/swarm", "timeline"], ["/swarm", "lineage"]):
+        elif command.split()[:2] in (["/swarm", "timeline"], ["/swarm", "lineage"], ["/swarm", "tree"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
@@ -410,9 +410,14 @@ class WairuAvui:
     async def _open_swarm_timeline(self, action: str, args: str) -> None:
         from wairu.sessions.swarm_lineage import inspect_swarm_lineage_command
         from wairu.sessions.swarm_timeline import inspect_swarm_timeline_command
+        from wairu.sessions.swarm_tree import inspect_swarm_tree_command
 
         try:
-            inspect = inspect_swarm_lineage_command if action == "lineage" else inspect_swarm_timeline_command
+            inspect = {
+                "lineage": inspect_swarm_lineage_command,
+                "timeline": inspect_swarm_timeline_command,
+                "tree": inspect_swarm_tree_command,
+            }[action]
             report = await asyncio.to_thread(inspect, args)
         except (OSError, ValueError) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)

@@ -12,6 +12,8 @@ from wairu.sessions.swarm_timeline import (
     swarm_event_count,
     swarm_timeline_title,
 )
+from wairu.sessions.swarm_tree import SCHEMA as SWARM_TREE_SCHEMA
+from wairu.sessions.swarm_tree import format_swarm_tree_row, swarm_tree_title
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
     format_timeline_entry,
@@ -29,8 +31,12 @@ class TraceTimelineView(Stack):
         self.start = 0
         self.swarm = report["schema"] == "wairu.swarm.timeline.v1"
         self.lineage = report["schema"] == "wairu.swarm.lineage.v1"
-        self.count = len(report["captures"])
-        if self.lineage:
+        self.swarm_tree = report["schema"] == SWARM_TREE_SCHEMA
+        self.count = len(report.get("captures", ()))
+        if self.swarm_tree:
+            self.count = len(report["nodes"])
+            title = swarm_tree_title(report)
+        elif self.lineage:
             self.count += sum(1 + swarm_event_count(position) for position in report["positions"])
             title = swarm_lineage_title(report)
         elif self.swarm:
@@ -49,7 +55,11 @@ class TraceTimelineView(Stack):
             self.details, id="trace-timeline",
         )
         self._populate()
-        self.activate(0)
+        selected = 0
+        if self.swarm_tree:
+            selected = next(i for i, node in enumerate(report["nodes"]) if node["batch_id"] == report["selected_batch"])
+            self.selection.move_cursor(selected)
+        self.activate(selected)
 
     def on_mount(self):
         super().on_mount()
@@ -68,6 +78,8 @@ class TraceTimelineView(Stack):
             context.mark_handled()
 
     def _text(self, index):
+        if self.swarm_tree:
+            return format_swarm_tree_row(self.report, self.report["nodes"][index])
         captures = self.report["captures"]
         if index < len(captures):
             return format_timeline_capture(captures[index])

@@ -103,6 +103,21 @@ def lineage(
     typer.echo(format_swarm_lineage(report) if tree else json.dumps(report, indent=2))
 
 
+@app.command("tree")
+def tree(
+    batch_id: str,
+    text: bool = typer.Option(False, "--text", help="Show readable batch states and parent links."),
+) -> None:
+    """Show the verified local review tree from any of its batches."""
+    from wairu.sessions.swarm_tree import format_swarm_tree, inspect_local_swarm_tree
+
+    try:
+        report = inspect_local_swarm_tree(batch_id)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(format_swarm_tree(report) if text else json.dumps(report, indent=2))
+
+
 @app.command("request-retry")
 def request_selected_retry(
     batch_id: str,
