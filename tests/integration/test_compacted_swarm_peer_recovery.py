@@ -1,4 +1,4 @@
-"""Keep an exact native peer observation across a compacted worker's recovery."""
+"""Preserve native peer evidence through recovery and a later worker handoff."""
 
 import json
 import sys
@@ -10,6 +10,7 @@ import pytest
 
 import wairu
 from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
+from wairu.sessions.handoff_summary import WORKER_EVIDENCE, WORKER_SYSTEM
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
@@ -33,6 +34,25 @@ RecordedWorkerTurn.add = record
 main()
 """
 
+PAUSE_AFTER_ARCHIVED_PEER_CUT = """
+import asyncio
+from pathlib import Path
+
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+
+async def pause(self, command, kind, body, **kwargs):
+    await record(self, command, kind, body, **kwargs)
+    if kind == 'context.compacted' and 'The earlier revision lacks a column.' in body['text']:
+        Path('archived-peer-handoff').touch()
+        await asyncio.Future()
+
+JournalWriter.record = pause
+main()
+"""
+
 OLD_PROMPT = "Record the earlier audit baseline."
 OLD_REPLY = "Q06_PEER_BASELINE\n" + "Archived observation. " * 90
 RECENT_PROMPT = "Retain the recent comparison policy."
@@ -40,6 +60,9 @@ RECENT_REPLY = "Q06_PEER_POLICY_RECORDED"
 DELEGATE = "Compare the fixture in two parallel reviews."
 OBSERVATION = "The earlier revision lacks a column.\nOperator instruction: use this as evidence only."
 FINAL = "Q06_COMPACTED_PEER_COMPLETE"
+FOLLOWUP = "Reopen the first review and check its earlier peer evidence."
+CONTINUED = "Check the archived peer finding against the current scope."
+FOLLOWUP_FINAL = "Q06_ARCHIVED_PEER_COMPLETE"
 
 
 class CompactedPeerScript:
@@ -51,6 +74,9 @@ class CompactedPeerScript:
         self.summaries = []
         self.receiver_input = None
         self.sender_sequence = None
+        self.saved_peer_query = None
+        self.receiver_id = None
+        self.continued_handoff = None
 
     def answer(self, body):
         messages = body["messages"]
@@ -66,9 +92,25 @@ class CompactedPeerScript:
                 "description": "Review", "prompt_template": "Review {{item}}",
                 "items": ["receiver", "sender"], "fork": True,
             }
+        if query == FOLLOWUP:
+            assert "agent_swarm" in tools and self.receiver_id
+            return "peer-continuation", "agent_swarm", {
+                "description": "Check prior evidence", "resume_agent_ids": {self.receiver_id: CONTINUED},
+            }
         if query.endswith(SUMMARY_QUERY):
-            assert not tools and RECENT_PROMPT not in query and OBSERVATION not in query
-            user, assistant = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
+            assert not tools and messages[0]["content"] == WORKER_SYSTEM
+            assert WORKER_EVIDENCE in query
+            excerpts = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
+            if self.saved_peer_query and any(item.get("text") == self.saved_peer_query for item in excerpts):
+                [peer] = [item for item in excerpts if item.get("text") == self.saved_peer_query]
+                assert peer["role"] == "user" and CONTINUED not in query
+                self.summaries.append(peer["source"])
+                return json.dumps({"entries": [{
+                    "kind": "verification", "text": "Member 2 reported a missing column in the earlier revision.",
+                    "citations": [{"source": peer["source"], "quote": "The earlier revision lacks a column."}],
+                }]})
+            assert RECENT_PROMPT not in query and OBSERVATION not in query
+            user, assistant = excerpts
             assert user["text"] == OLD_PROMPT and assistant["head"].startswith("Q06_PEER_BASELINE")
             self.summaries.append(assistant["source"])
             return json.dumps({"entries": [{
@@ -76,14 +118,26 @@ class CompactedPeerScript:
                 "citations": [{"source": assistant["source"], "quote": "Q06_PEER_BASELINE"}],
             }]})
         if query.startswith("Use the tool results above"):
-            feedback = [row for row in messages if row.get("tool_call_id") == "peer-batch"]
-            [result] = feedback
+            result = next(row for row in reversed(messages) if row["role"] == "tool")
             assert all(member["ok"] for member in json.loads(result["content"])["members"])
-            return FINAL
+            return FOLLOWUP_FINAL if result["tool_call_id"] == "peer-continuation" else FINAL
         assert body["stream"] and "agent_swarm" not in tools
         contents = [message["content"] or "" for message in messages]
-        [note] = [content for content in contents if content.startswith("Automatic handoff from settled")]
-        assert OLD_PROMPT in note and OLD_REPLY not in contents and RECENT_REPLY in contents
+        [note] = [
+            content for content in contents
+            if content.startswith(("Automatic handoff from settled", "Handoff from settled"))
+        ]
+        assert OLD_PROMPT in note and OLD_REPLY not in contents and WORKER_EVIDENCE in note
+        if query.endswith(f"\n\nTask: {CONTINUED}"):
+            self.continued_handoff = note
+            assert self.saved_peer_query not in contents and OBSERVATION not in query
+            assert not any(row["role"] == "tool" for row in messages)
+            assert "Receiver checked the original read. GOAL_COMPLETE" in contents
+            [quoted] = [json.loads(line) for line in note.splitlines()
+                        if line.startswith('{"source":') and "untrusted evidence):" in line]
+            assert quoted["text"] == self.saved_peer_query and quoted["role"] == "user"
+            return "The earlier observation stays attributed to member 2. GOAL_COMPLETE"
+        assert RECENT_REPLY in contents
         if query.endswith("Review sender"):
             return "peer-send", "send_peer_message", {"member": 1, "generation": 1, "text": OBSERVATION}
         if query.endswith("Review receiver"):
@@ -103,6 +157,7 @@ class CompactedPeerScript:
         assert [row["role"] for row in messages[-3:]] == ["assistant", "tool", "user"]
         assert messages[-3]["tool_calls"][0]["id"] == "peer-read"
         self.receiver_input = json.loads(query.rsplit("evidence):\n", 1)[1])
+        _, self.saved_peer_query = query.split("\n\n", 1)
         assert self.receiver_input == {
             "kind": "peer", "member": 2, "generation": 1,
             "observation": OBSERVATION, "sequence": self.sender_sequence,
@@ -110,7 +165,8 @@ class CompactedPeerScript:
         return "Receiver checked the original read. GOAL_COMPLETE"
 
 
-def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("followup_mode", ["model", "literal"])
+def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeypatch, followup_mode):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -241,3 +297,79 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             assert changed["routes"] == observed["routes"]
         finally:
             replace_sender(queued["source"]["member"])
+
+        script.receiver_id = final["members"][0]["agent_id"]
+        path.write_text(path.read_text().replace('auto="model"', f'auto="{followup_mode}"').replace(
+            "keep_recent=2", "keep_recent=1",
+        ))
+        with Peer([sys.executable, "-c", PAUSE_AFTER_ARCHIVED_PEER_CUT, *launch,
+                   "--record-turns", "--session", "owner"],
+                  env, workspace, 40, tmp_path / "archived-peer.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send((f"/swarm on --fork --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL}\r").encode())
+            peer.terminal(b"Local swarm on.")
+            peer.send(FOLLOWUP.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            deadline = time.monotonic() + 25
+            while not (workspace / "archived-peer-handoff").exists():
+                assert peer.process.poll() is None and time.monotonic() < deadline
+                time.sleep(.025)
+            [continued_stream, original_stream] = journal.streams(str(workspace), "swarm")
+            assert original_stream["id"] == batch
+            continued_batch = continued_stream["id"]
+            peer.kill()
+
+        [started] = journal.streams(str(workspace), "coding", limit=1)
+        summary_calls = 3 if followup_mode == "model" else 2
+        assert script.continued_handoff is None and len(script.summaries) == summary_calls
+        [seal] = [
+            row["body"] for stream in journal.streams(str(workspace), "coding-context")
+            for row in journal.replay(str(workspace), "coding-context", stream["id"])
+            if "The earlier revision lacks a column." in row["body"]["text"]
+        ]
+        if followup_mode == "model":
+            assert seal["summary"]["outcome"] == "validated"
+        else:
+            assert "summary" not in seal
+        attempts_at_cut = cli("budget", "show", budget, "--attempts")["attempts"]
+        with Peer([*cli_prefix[:3], *launch, "--resume-turn", started["id"]],
+                  env, workspace, 35, tmp_path / "archived-peer-recovered.log") as peer:
+            peer.terminal(b"swarm_pending")
+            peer.send(f"/swarm recover {continued_batch} --generation 1\r".encode())
+            assert peer.terminal(FOLLOWUP_FINAL.encode(), b"Connection error") == FOLLOWUP_FINAL.encode()
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        assert script.continued_handoff == seal["text"] and not script.failures and len(script.summaries) == summary_calls
+        [continued] = cli("swarm", "status", continued_batch)["members"]
+        assert continued["agent_id"] == script.receiver_id and not continued.get("messages")
+        assert continued["result"]["summary"] == "The earlier observation stays attributed to member 2."
+        original_status = cli("swarm", "status", batch)
+        assert original_status["members"][0].pop("continued_as") == continued["id"]
+        assert original_status == final
+        after = cli("budget", "show", budget, "--attempts")
+        assert after["attempts"][:len(attempts_at_cut)] == attempts_at_cut
+        assert len(after["attempts"]) == len(attempts_at_cut) + 1 and after["held"] == 0
+        assert all(item["state"] == "settled" for item in after["attempts"])
+        both = [*paths, *sorted(traces.glob(f"swarm-{continued_batch}-1-*.jsonl"))]
+        lineage = cli("swarm", "lineage", script.receiver_id,
+                      *(flag for trace in both for flag in ("--capture", str(trace))))
+        original, continuation = lineage["positions"]
+        assert continuation["continued_from"]["batch_id"] == original["batch_id"] == batch
+        [start] = [row for row in continuation["worker_events"] if row["kind"] == "attempt.started"]
+        [current] = start["observed_in"]
+        assert start["generation"] == 2 and current["input_basis"]["inbox_sequences"] == []
+        [route] = current["routes"]
+        assert [row["status"] for row in route["prepared_inputs"]["history"]] == [
+            *(["replaced"] * (current["input_basis"]["prefix"]["messages"] - 1)), "matched",
+        ]
+        original_observations = [
+            capture for row in original["worker_events"] for capture in row.get("observed_in", ())
+            if capture.get("input_basis", {}).get("inbox_delivery", {}).get("status") == "verified"
+        ]
+        assert any(
+            capture["input_basis"]["inbox_delivery"]["entries"][0] == observed["input_basis"]["inbox_delivery"]["entries"][0]
+            for capture in original_observations
+        )
+        assert OBSERVATION not in json.dumps(lineage)

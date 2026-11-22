@@ -970,6 +970,12 @@ generation. The worker timeline shows the decision and the original request
 boundary. Add `--trace-context` to a private worker capture to inspect the
 prepared replacement positions.
 
+When a continued worker's cut covers a previously delivered peer observation,
+both handoff modes keep its original quoted text and sender. The new
+assignment carries it as historical evidence. To inspect the original delivery
+generation, open the earlier batch in `/swarm lineage WORKER` with that
+batch's private context capture.
+
 ### Inspect swarm retries and retained results
 
 Run this from the workspace that admitted the batch. Get the batch ID from
