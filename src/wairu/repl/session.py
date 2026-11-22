@@ -829,7 +829,10 @@ class REPLSession:
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
             )
             if submission is not None:
-                from wairu.sessions.background_questions import BackgroundFollowup, background_answer_text
+                from wairu.sessions.background_questions import (
+                    BackgroundFollowup,
+                    background_answer_text,
+                )
 
                 self._persona_overlay_pending = False
                 shown = background_answer_text(display_prompt) if isinstance(submission, BackgroundFollowup) else display_prompt
