@@ -3107,6 +3107,17 @@ CURSOR` to authorize one resend, then enter `resume` to continue the same turn.
 The earlier request may have incurred usage charges. Wairu verifies the
 recorded input and reuses settled tool results on recovery.
 
+#### Archive an interrupted turn from the editor
+
+Enter `archive-review` in the original editor session to see the recorded
+pre-turn message count and any unconfirmed operations. Enter the displayed
+`archive TURN_ID CURSOR` command to verify and bind that prefix. The next
+prompt uses the verified conversation. Workspace edits and command effects
+stay in place, and the original interrupted turn stays in the journal.
+
+If the archive is interrupted after reserving its fork, reload the editor
+session and repeat the command with the original review cursor.
+
 #### Run a prompt queued by a companion
 
 Enable `accept_attached_prompts = true` under `[wairu.protocol]` in the editor's
@@ -3337,6 +3348,13 @@ its current journal cursor. On a writable host, enter the displayed
 `/retry-provider CURSOR` to authorize a resend. Resume from the original owner
 client afterward. The Python companion exposes `provider_recovery` and
 `authorize_provider_retry` for the same actions.
+
+Use `/archive-review` to inspect an interrupted turn and `/archive CURSOR`
+to continue from its verified pre-turn messages. Launch the writable companion
+host with the original Wairu profile, for example
+`wairu --config PROFILE host --socket SOCKET`. The attached terminal can
+finish a reserved archive after reconnecting. Use the original cursor shown
+in the review. Python exposes `inspect_archive` and `archive_turn`.
 
 Enable native operator questions for recorded Lite sessions with the following
 settings in the owner's profile.
