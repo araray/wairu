@@ -3,6 +3,7 @@
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
 from wairu.sessions.trace_timeline import inspect_timeline
+from wairu.sessions.workflow_git import git_roster_summary
 from wairu.sessions.workflow_maps import mapped_ids
 from wairu.sessions.workflow_plan import COUNCIL, REVIEW
 
@@ -16,6 +17,8 @@ def workflow_graph(store, run_id, *, shared=False):
     for step in run["plan"]["steps"]:
         steps.append(step)
         record = run["steps"][step["id"]]
+        if collection := record.get("collection"):
+            record["git_roster"] = git_roster_summary(collection)
         if expansion := record.get("expansion"):
             record["map_count"] = len(expansion["items"])
             record["map_source"] = expansion["source"]
@@ -59,7 +62,7 @@ def _shared_graph(run):
         source = run["steps"][sid]
         record = {key: source[key] for key in (
             "state", "call_id", "approval", "map_count", "map_source",
-            "map_step", "ordinal", "path", "bound_revision",
+            "map_step", "ordinal", "path", "bound_revision", "git_roster",
         ) if key in source}
         for key in ("reason", "recovery"):
             if key in source:

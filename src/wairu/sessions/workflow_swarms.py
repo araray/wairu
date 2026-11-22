@@ -8,7 +8,7 @@ from pathlib import Path
 
 from wairu.plugins.builtin.subagents import SubagentsPlugin
 from wairu.plugins.swarm import LocalSwarm, expand_swarm_prompts
-from wairu.plugins.text_edits import file_revision
+from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_effect
@@ -17,6 +17,7 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_dispatch import ToolDispatcher
+from wairu.sessions.workflow_artifacts import read_workflow_source
 from wairu.sessions.workflow_plan import READ
 from wairu.subagents import subagent_system_prompt
 
@@ -34,7 +35,8 @@ def review_policy(raw: dict) -> dict:
 
 
 def prepare_review(
-    host, arguments: dict, authority: dict, *, discovery: dict | None = None
+    host, arguments: dict, authority: dict, *, discovery: dict | None = None,
+    expected_revisions: dict[str, str] | None = None,
 ) -> dict:
     reader = host.tools.get(READ)
     if not reader or reader.requires_approval or not host.swarm_policy["reader_allowed"]:
@@ -48,7 +50,7 @@ def prepare_review(
     wanted = json.dumps(arguments, ensure_ascii=False)
     if len(wanted.encode()) > 16 * 1024:
         raise ValueError("The workflow review description, prompts and files exceed 16 KiB")
-    paths = [Path(host.target(item)) for item in arguments["items"]]
+    paths = [Path(host.target(str(host.root / item) if discovery else item)) for item in arguments["items"]]
     if len(set(paths)) != len(paths):
         raise ValueError("Choose a different file for each workflow reviewer")
     files = []
@@ -57,9 +59,11 @@ def prepare_review(
             raise ValueError("A discovered review file changed its resolved path")
         if not path.is_file() or path.stat().st_size > MAX_REVIEW_FILE_BYTES:
             raise ValueError("A workflow reviewer requires an existing regular file up to 16 MiB")
-        digest = file_revision(path)
+        digest = file_revision(path) if expected_revisions is None else byte_revision(read_workflow_source(path))
         if digest == "absent":
             raise ValueError("A workflow review file disappeared during preparation")
+        if expected_revisions is not None and expected_revisions.get(item) != digest:
+            raise ValueError(f"A workflow review file differs from its committed Git revision: {item!r}")
         files.append({"path": str(path), "revision": digest})
     route = MemberRoute(
         f"{authority['instance']}/{authority['model']}",

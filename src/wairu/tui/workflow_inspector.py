@@ -80,6 +80,13 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             f"{record['map_count']} mapped items · roster from {source['step']}",
             f"Roster SHA-256 {source['sha256']}",
         ))
+    if comparison := record.get("git_roster"):
+        lines.extend((
+            f"Git base {comparison['base']}",
+            f"Git head {comparison['head']}",
+            f"Scope {comparison['scope']} · {sum(comparison['omitted'].values())} omitted",
+            f"Comparison SHA-256 {comparison['sha256']}",
+        ))
     if artifact := record.get("artifact"):
         lines.extend(
             (

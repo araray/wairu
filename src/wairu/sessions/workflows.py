@@ -37,6 +37,13 @@ from wairu.sessions.workflow_discovery import (
     MAX_SCAN_ENTRIES,
     discover_files,
     pattern_parts,
+    roster_revisions,
+)
+from wairu.sessions.workflow_git import (
+    discover_git_files,
+    git_arguments,
+    prepare_git_roster,
+    validate_git_roster,
 )
 from wairu.sessions.workflow_maps import (
     artifact_scope,
@@ -52,6 +59,7 @@ from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model,
 from wairu.sessions.workflow_plan import (
     ASK,
     COUNCIL,
+    GIT_CHANGED,
     GLOB,
     MAX_REVIEW_MEMBERS,
     OUTPUT_TYPES,
@@ -59,6 +67,7 @@ from wairu.sessions.workflow_plan import (
     PRESENT,
     READ,
     REVIEW,
+    ROSTER_TOOLS,
     bound_value,
     condition_matches,
     mapped_call_limit,
@@ -166,18 +175,20 @@ class WorkflowTools:
         relative = self.root / Path(value).expanduser()
         return str(resolve_workspace_path(str(relative), self.files.allowed_dirs))
 
+    def definition(self, tool: str):
+        # Commit-based discovery uses the same file-enumeration grant as a glob.
+        return self.tools[GLOB if tool == GIT_CHANGED else tool]
+
     def validate_static_paths(self, plan: dict) -> None:
         for step in plan["steps"]:
             if step["tool"] in (ASK, COUNCIL) or "for_each" in step:
                 continue
-            if step["tool"] == GLOB:
-                self.prepare(
-                    GLOB,
-                    {
-                        key: bound_value(value, plan["inputs"], {})
-                        for key, value in step["arguments"].items()
-                    },
-                )
+            if step["tool"] in ROSTER_TOOLS:
+                args = {key: bound_value(value, plan["inputs"], {}) for key, value in step["arguments"].items()}
+                if step["tool"] == GIT_CHANGED:
+                    git_arguments(self, args)
+                else:
+                    self.prepare(GLOB, args)
                 continue
             values = (
                 step["arguments"]["items"]
@@ -226,7 +237,7 @@ class WorkflowTools:
         }
 
     async def invoke(self, tool: str, arguments: dict) -> dict:
-        definition = self.tools[tool]
+        definition = self.definition(tool)
         if self.hooks and not await asyncio.to_thread(
             self.hooks.run_pre_tool,
             definition.name,
@@ -238,7 +249,9 @@ class WorkflowTools:
             path = await asyncio.to_thread(self.target, arguments["path"])
             if path != arguments["path"]:
                 return {"success": False, "error": "The authorized file path changed"}
-            if tool == GLOB:
+            if tool == GIT_CHANGED:
+                payload = await discover_git_files(self, **arguments)
+            elif tool == GLOB:
                 payload = await asyncio.to_thread(discover_files, self, **arguments)
             elif await asyncio.to_thread(_source_size, path) > _MAX_SOURCE_BYTES:
                 return {"success": False, "error": "The workflow source file exceeds 16 MiB"}
@@ -246,7 +259,7 @@ class WorkflowTools:
             return {"success": False, "error": str(exc)}
         result = (
             {"success": True, "result": payload}
-            if tool == GLOB
+            if tool in ROSTER_TOOLS
             else await execute_tool(definition, arguments)
         )
         if self.hooks:
@@ -269,7 +282,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         {k: v for k, v in plan.items() if k != "sha256"}
     ):
         raise ValueError("Unknown or inconsistent workflow definition")
-    if version == 8 and plan.get("maximum_mapped_calls") != mapped_call_limit(plan["steps"]):
+    if version >= 8 and plan.get("maximum_mapped_calls", 0) != mapped_call_limit(plan["steps"]):
         raise ValueError("Inconsistent mapped workflow call limit")
     specs = {step["id"]: step for step in plan["steps"]}
     outcomes = {sid: {"state": "pending"} for sid in specs}
@@ -299,6 +312,10 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             raise ValueError("Unknown workflow step in receipt")
         if "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
+        elif kind == "step.finished" and body.get("state") == "succeeded" and specs[body["step"]]["tool"] == GIT_CHANGED:
+            if record["state"] != "running" or set(body.get("outputs", ())) != set(specs[body["step"]]["exports"]):
+                raise ValueError("Git roster settlement lacks its exact request and exports")
+            validate_git_roster(body.get("collection"), body["outputs"], record["request"]["arguments"], workspace)
         _apply(outcomes, body)
     last = events[-1]
     return {
@@ -696,7 +713,7 @@ class Workflows:
     async def _drive_parallel(self, steps, outcomes, drive, jobs, has_tool_hooks):
         parallel = {ASK, COUNCIL}
         if not has_tool_hooks:
-            parallel.update((READ, GLOB, REVIEW))
+            parallel.update((READ, REVIEW, *ROSTER_TOOLS))
         cohort = []
         for step in steps:
             if step["tool"] in parallel and "for_each" not in step:
@@ -791,6 +808,7 @@ class Workflows:
                 request = prepare_council(arguments, plan["council"])
             elif tool == REVIEW:
                 discovery = None
+                pins = None
                 if isinstance(source := step["arguments"]["items"], dict):
                     upstream = source["step"]
                     if not arguments["items"]:
@@ -808,11 +826,19 @@ class Workflows:
                         "call_id": outcomes[upstream]["call_id"],
                         "roster_sha256": contract_digest(arguments["items"]),
                     }
+                    upstream_record = outcomes[upstream]
+                    pins = roster_revisions(upstream_record)
+                    if pins is not None:
+                        discovery["git"] = {
+                            key: upstream_record["collection"][key] for key in ("base", "head", "sha256")
+                        }
                 request = await asyncio.to_thread(
-                    prepare_review, host, arguments, plan["model"], discovery=discovery
+                    prepare_review, host, arguments, plan["model"], discovery=discovery, expected_revisions=pins,
                 )
             elif tool == PRESENT:
                 request = await asyncio.to_thread(prepare_present, host, arguments)
+            elif tool == GIT_CHANGED:
+                request = await prepare_git_roster(host, arguments)
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
             if mapped_target is not None and request["arguments"]["path"] != mapped_target:
@@ -821,7 +847,7 @@ class Workflows:
             await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
             return
         needs_approval = (
-            tool in _SERVICE_STEPS or tool == PATCH or host.tools[tool].requires_approval
+            tool in _SERVICE_STEPS or tool == PATCH or host.definition(tool).requires_approval
         )
         if needs_approval:
             approval = contract_digest({"call_id": call_id, "tool": tool, "request": request})
@@ -923,8 +949,8 @@ class Workflows:
                 reason="hook_outcome_unknown",
             )
             return
-        if tool in {READ, GLOB}:
-            recovery = "read_replayed" if tool == READ else "discovery_replayed"
+        if tool == READ or tool in ROSTER_TOOLS:
+            recovery = {READ: "read_replayed", GLOB: "discovery_replayed", GIT_CHANGED: "git_comparison_replayed"}[tool]
             await self._execute(writer, host, outcomes, step, request, recovery=recovery)
             return
         try:
@@ -956,7 +982,7 @@ class Workflows:
         sid, tool = step["id"], step["tool"]
         result = await host.invoke(tool, request["arguments"])
         payload = result.get("result") or {}
-        success = tool_outcome_ok(host.tools[tool].name, result)
+        success = tool_outcome_ok(host.definition(tool).name, result)
         if success and tool == READ and "map_step" in outcomes[sid] and (
             payload.get("path") != request["arguments"]["path"]
             or payload.get("revision") != request["arguments"]["expected_revision"]
@@ -1013,6 +1039,10 @@ class Workflows:
                 reason="invalid_tool_output",
             )
             return
+        if step["tool"] == GIT_CHANGED:
+            validate_git_roster(
+                payload.get("collection"), outputs, outcomes[step["id"]]["request"]["arguments"], self.workspace,
+            )
         await self._save(
             writer,
             outcomes,
@@ -1020,7 +1050,8 @@ class Workflows:
             "finished",
             state="succeeded",
             outputs=outputs,
-            **({"revision": payload["revision"]} if step["tool"] != GLOB else {}),
+            **({"revision": payload["revision"]} if step["tool"] not in ROSTER_TOOLS else {}),
+            **({"collection": payload["collection"]} if step["tool"] == GIT_CHANGED else {}),
             **({"recovery": recovery} if recovery else {}),
         )
 

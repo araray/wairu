@@ -13,6 +13,7 @@ MAX_DEFINITION_BYTES = 128 * 1024
 MAX_WORKFLOW_JOBS = 4
 READ = "files.read_file_lines"
 GLOB = "files.glob"
+GIT_CHANGED = "git.changed_files"
 PATCH = "files.patch_file"
 ASK = "model.ask"
 REVIEW = "swarm.review"
@@ -23,9 +24,11 @@ MAPPED_TOOLS = frozenset({READ, PATCH, PRESENT})
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
+ROSTER_TOOLS = frozenset({GLOB, GIT_CHANGED})
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
     GLOB: {"files": list, "count": int},
+    GIT_CHANGED: {"files": list, "count": int, "base": str, "head": str, "omitted": int},
     PATCH: {"path": str, "revision": str},
     ASK: {
         "text": str,
@@ -38,6 +41,11 @@ OUTPUT_TYPES = {
     REVIEW: {"batch": str, "count": int, "text": str},
     PRESENT: {"artifact": str, "bytes": int, "revision": str, "media_type": str, "label": str},
     COUNCIL: {"council": str, "rounds": int, "status": str, "recommendation": str, "text": str},
+}
+GIT_ARGUMENTS = {
+    "base": {"type": "string", "required": True},
+    "head": {"type": "string", "required": True},
+    "path": {"type": "string"},
 }
 MODEL_ARGUMENTS = {
     "instruction": {"type": "string", "required": True},
@@ -187,9 +195,9 @@ def _discovery_roster(value, graph, dependencies):
         not isinstance(value, dict) or set(value) != {"step", "output"}
         or not _name(value["step"]) or value["output"] != "files"
         or (source := graph.get(value["step"])) is None
-        or source["tool"] != GLOB or "files" not in source["exports"]
+        or source["tool"] not in ROSTER_TOOLS or "files" not in source["exports"]
     ):
-        raise ValueError("Use an explicitly exported files.glob list as the workflow roster")
+        raise ValueError("Use an explicitly exported files.glob list or git.changed_files list as the workflow roster")
     dependencies.add(value["step"])
 
 
@@ -197,6 +205,8 @@ def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
     tools = {step["tool"] for step in steps}
+    if GIT_CHANGED in tools:
+        return 9
     if any("for_each" in step for step in steps):
         return 8
     if GLOB in tools:
@@ -236,6 +246,8 @@ def compile_workflow(
     ):
         raise ValueError("Workflow inputs must name scalar strings, integers, or booleans")
     schemas = {name: tool.parameters for name, tool in tools.items()}
+    if GLOB in tools:
+        schemas[GIT_CHANGED] = GIT_ARGUMENTS
     if model is not None:
         schemas[ASK] = MODEL_ARGUMENTS
         schemas[REVIEW] = REVIEW_ARGUMENTS
@@ -245,7 +257,7 @@ def compile_workflow(
         schemas[COUNCIL] = COUNCIL_ARGUMENTS
     graph = _graph(ritual, schemas)
     maximum_mapped_calls = mapped_call_limit(graph.values())
-    discovery = any(step["tool"] == GLOB for step in graph.values())
+    discovery = any(step["tool"] in ROSTER_TOOLS for step in graph.values())
     if discovery and not discovery_runtime:
         raise ValueError("File discovery requires a configured workflow search policy")
     review = any(step["tool"] == REVIEW for step in graph.values())
@@ -295,6 +307,8 @@ def compile_workflow(
                 raise ValueError(
                     "Discovery directory and pattern must come from the ritual or inputs"
                 )
+            if step["tool"] == GIT_CHANGED and isinstance(value, dict) and "step" in value:
+                raise ValueError("Git workflow commits and scope must come from the ritual or operator inputs")
             if (
                 step["tool"] == ASK
                 and name == "instruction"

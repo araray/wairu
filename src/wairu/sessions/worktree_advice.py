@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from wairu.git_environment import repository_environment
+from wairu.git_environment import GitOutputLimit, read_git_output
 from wairu.sessions.journal import contract_digest
 
 if TYPE_CHECKING:
@@ -43,33 +43,19 @@ def reviewer_prompts_digest(voter_system: str, facilitator_system: str | None) -
 
 
 async def _diff(origin: Path, base: str, head: str) -> bytes:
-    process = await asyncio.create_subprocess_exec(
-        "git", "--no-replace-objects", "--literal-pathspecs", "-C", str(origin),
-        "-c", "core.quotePath=true", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
-        "--no-color", "--no-relative", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3",
-        "--diff-algorithm=myers", "--no-indent-heuristic", "--submodule=short", "--ignore-submodules=none",
-        base, head, "--", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, env={**repository_environment(), "LC_ALL": "C"},
-    )
-    assert process.stdout is not None
     try:
-        async with asyncio.timeout(30):
-            try:
-                await process.stdout.readexactly(_MAX_DIFF + 1)
-            except asyncio.IncompleteReadError as end:
-                if await process.wait() == 0:
-                    return end.partial
-                raise ValueError("Git could not produce the selected worktree diff") from end
-            raise ValueError("The complete worktree diff exceeds 48 KiB")
-    except TimeoutError as exc:
-        raise ValueError("Git timed out preparing the worktree diff") from exc
-    finally:
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        await process.communicate()
+        return await read_git_output(
+            origin, "-c", "core.quotePath=true", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
+            "--no-color", "--no-relative", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3",
+            "--diff-algorithm=myers", "--no-indent-heuristic", "--submodule=short", "--ignore-submodules=none",
+            base, head, "--", limit=_MAX_DIFF,
+        )
+    except GitOutputLimit as exc:
+        raise ValueError("The complete worktree diff exceeds 48 KiB") from exc
+    except ValueError as exc:
+        if isinstance(exc.__cause__, TimeoutError):
+            raise ValueError("Git timed out preparing the worktree diff") from exc
+        raise ValueError("Git could not produce the selected worktree diff") from exc
 
 
 def review_patch(origin: Path, base: str, head: str) -> str:

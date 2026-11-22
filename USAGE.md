@@ -2518,6 +2518,49 @@ Mapped reads share the `--jobs` limit, and mapped writes run in order.
 The planner reports the maximum mapped calls. A run admits up to 16
 files per map and reserves at most 128 mapped calls across the graph.
 
+#### Use changed files from an exact Git comparison
+
+Use `git.changed_files` when a workflow should process the regular
+files that changed between two commits. Select the commit IDs before
+opening the run.
+
+```sh
+base=$(git merge-base main HEAD)
+head=$(git rev-parse --verify 'HEAD^{commit}')
+printf '{"base":"%s","head":"%s"}\n' "$base" "$head" > revisions.json
+wairu workflow open team/review --inputs revisions.json
+```
+
+```yaml
+steps:
+  - id: changes
+    wairu:
+      tool: git.changed_files
+      arguments: {base: {input: base}, head: {input: head}, path: src}
+      exports: [files, count, omitted]
+  - id: pages
+    wairu:
+      tool: files.read_file_lines
+      for_each: {step: changes, output: files}
+      arguments: {path: {item: true}, max_chars: 1200}
+      exports: [text, revision]
+      collect: [count, items]
+```
+
+`git.changed_files` takes the net difference of the selected trees.
+The optional `path` selects a literal directory within the workspace
+and defaults to the workspace itself. Deleted paths, links, Git
+submodules and names outside UTF-8 are counted in `omitted`. The
+saved workflow report includes the comparison and each surviving blob
+digest. AVUI shows the comparison on the discovery step.
+
+Use the `files` export as the roster for `for_each` or
+`swarm.review.items`. Wairu checks the working files against the
+selected head commit before offering reviews or applying a map. A
+different working version fails that mapped item or prevents a swarm
+offer. Resume the run with the original commit IDs even if the branch
+has advanced.
+
 #### Schedule a typed ritual
 
 Preview the ritual, then enroll its exact plan with a one-shot `--at`,

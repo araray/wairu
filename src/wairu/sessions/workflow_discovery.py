@@ -10,6 +10,19 @@ MAX_SCAN_ENTRIES = 8192
 MAX_ROSTER_BYTES = 8192
 
 
+def roster_revisions(record):
+    if collection := record.get("collection"):
+        return {item["path"]: item["revision"] for item in collection["items"]}
+    return None
+
+
+def is_roster_path(item):
+    if not isinstance(item, str) or "\x00" in item:
+        return False
+    path = Path(item)
+    return bool(path.parts) and not path.is_absolute() and ".." not in path.parts and path.as_posix() == item
+
+
 def pattern_parts(pattern: str) -> tuple[str, ...]:
     parts = tuple(pattern.split("/"))
     if (
