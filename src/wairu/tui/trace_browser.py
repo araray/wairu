@@ -302,6 +302,9 @@ class TraceBrowser(Stack):
         return f"{routes}\n\n{comparison}"
 
     async def _open_effect(self, link):
+        if "worker" in self.report:
+            self._set_detail("Use /swarm timeline BATCH --capture FILE for worker effect receipts.")
+            return
         try:
             detail = await asyncio.to_thread(
                 inspect_effect_link, default_journal(), self.workspace, self.report["turn_id"], link

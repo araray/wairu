@@ -90,6 +90,11 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     timeout = 55 if council else 30
     partial = cut.startswith("partial")
     saved_replies = council or cut == "partial-saved"
+    worker_traces = tmp_path / "worker captures"
+    trace_workers = ()
+    if cut in {"partial-authorized", "partial-saved", "partial-changed"}:
+        worker_traces.mkdir()
+        trace_workers = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-http")
     question = "Which recovered check should govern release?"
     voters = dict(zip((fixture.MODEL, f"{fixture.MODEL}-review"), PENDING, strict=True))
 
@@ -169,7 +174,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     peer.send(b"\x1b[F\x1b[A\r")
                     peer.terminal(b"Saved swarm effect start")
 
-        with tty("original", "--record-turns", "--session", "owner", fault=cut) as peer:
+        with tty("original", "--record-turns", "--session", "owner", *trace_workers, fault=cut) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/swarm on --fork\r" if cut == "fork-slot" else b"/swarm on\r")
             peer.terminal(b"Local swarm on.")
@@ -225,7 +230,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         inline = partial and cut != "partial"
         retry_generation = 1
         if cut == "partial-authorized":
-            with tty("authorize-only", "--resume-turn", turn, fault="retry-authorized") as peer:
+            with tty("authorize-only", "--resume-turn", turn, *trace_workers, fault="retry-authorized") as peer:
                 peer.terminal(b"swarm_pending")
                 peer.send(f"/swarm recover {batch} --generation 1 --member 2 --retry-unknown\r".encode())
                 assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
@@ -237,7 +242,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 changed = workspace / PENDING[-1]
                 changed.write_text(changed.read_text() + "# Changed while the host was down.\n")
                 before = fixture.snapshot(workspace)
-            with tty("operator-inline", "--resume-turn", turn) as peer:
+            with tty("operator-inline", "--resume-turn", turn, *trace_workers) as peer:
                 peer.terminal(b"swarm_pending")
                 peer.send(b"/swarm recover 00000000000000000000000000000000 --generation 1\r")
                 peer.terminal(b"Choose the batch and generation")
@@ -315,6 +320,32 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 [retried] = [row for row in by_member["worker_events"] if row.get("retry_sequence") == retry["sequence"]]
                 assert retried["prior_start_sequence"] == retry["original_attempt_sequence"]
                 assert retried["generation"] == 3
+        if trace_workers:
+            paths = sorted(worker_traces.glob(f"swarm-{batch}-3-*.jsonl"))
+            args = [argument for path in paths for argument in ("--capture", str(path))]
+            joined = cli("swarm", "timeline", batch, "--member", "3", *args)
+            assert {source["worker"]["generation"] for source in joined["captures"]} == (
+                {1, 2, 3} if cut == "partial-changed" else {1, expected_generation}
+            )
+            assert joined["captures"][0]["closed"] is False
+            assert all(not source["unavailable_links"] for source in joined["captures"])
+            by_capture = {source["number"]: source for source in joined["captures"]}
+            routes = []
+            for row in joined["worker_events"]:
+                for observation in row.get("observed_in", ()):
+                    source = by_capture[observation["capture"]]
+                    if row["kind"] == "attempt.started":
+                        assert source["worker"]["generation"] == row["generation"]
+                        assert source["batch_start_sequence"] == row["batch_start_sequence"]
+                        routes.extend(observation["routes"])
+            assert any(exchange["status_code"] == 200 for route in routes for exchange in route["http"]["exchanges"])
+            if saved_replies:
+                [adopted] = [row for row in joined["worker_events"] if row["kind"] == "attempt.reconciled"]
+                [observed] = adopted["observed_in"]
+                assert by_capture[observed["capture"]]["worker"]["generation"] == 2
+                assert "routes" not in observed
+                original = next(row for row in joined["worker_events"] if row["sequence"] == adopted["original_attempt_sequence"])
+                assert original["generation"] == 1 and original["observed_in"][0]["routes"]
         resumed_requests = 1 if saved_replies else 4 if cut == "partial-changed" else 3
         expected = requests_at_death + resumed_requests if partial else 8
         assert len(script.requests) == expected and not script.failures

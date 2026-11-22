@@ -139,8 +139,10 @@ class LocalSwarm:
         *,
         journal: SessionJournal | None = None,
         runtime=None,
+        worker_capture=None,
     ) -> None:
         self.runtime = runtime
+        self.worker_capture = worker_capture
         self.role_grants: tuple[str, ...] = ()
         self.worktree_grants: tuple[str, ...] = ()
         self.dispatcher = dispatcher
@@ -1274,7 +1276,10 @@ class LocalSwarm:
                 if (not self.enabled or self.peer_group != group or self.dispatcher.session_id != parent
                         or str(Path.cwd().resolve()) != workspace):
                     return
-                coordinator = LocalSwarm(self.dispatcher, self.plugin, journal=self.journal, runtime=self.runtime)
+                coordinator = LocalSwarm(
+                    self.dispatcher, self.plugin, journal=self.journal, runtime=self.runtime,
+                    worker_capture=self.worker_capture,
+                )
                 coordinator._wake_parent = self
                 coordinator.set_enabled(
                     True, allow_fork=self.allow_fork, peer_group=group,
@@ -1506,6 +1511,7 @@ class LocalSwarm:
                     steering=guarded_steering or (buffered_checkpoint and inboxes is not None),
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
                     checkout=(checkouts or {}).get(ordinal),
+                    capture=self.worker_capture,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

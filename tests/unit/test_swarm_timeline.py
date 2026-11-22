@@ -7,6 +7,9 @@ import pytest
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
+from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_timeline import inspect_timeline
 
 
 def test_worker_receipts_require_workspace_parent_and_deterministic_identity(tmp_path):
@@ -41,3 +44,70 @@ def test_worker_receipts_require_workspace_parent_and_deterministic_identity(tmp
                    command="open", kind="turn.opened", body=opening)
     with pytest.raises(ValueError, match="differs from its recorded identity"):
         inspect_swarm_timeline(journal, "/local", batch, 1)
+
+
+def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    batch = "b" * 32
+    workspace = str(tmp_path)
+    scope = {"workspace": workspace, "parent": "private-parent"}
+    worker = RecordedWorker(journal, workspace, scope["parent"], batch, 1, 2, 1, None, None)
+    stream = worker.turn_id(0)
+    worker_scope = {"batch": batch, "member": 1, "origin": 1, "iteration": 0, "generation": 2, "after": 2}
+    kept_body = tmp_path / "retained-body.jsonl"
+    with pytest.raises(ValueError, match="metadata-only tracing"):
+        TraceRecorder(kept_body, turn_id=stream, worker=worker_scope, provider_attempts=True, trace_http_bodies=1)
+    assert not kept_body.exists()
+    for sequence, (kind, body) in enumerate([
+        ("batch.opened", {"version": 1, "items": ["private task"]}),
+        ("member.started", {"ordinal": 1, "stream_origin": 1}),
+        ("batch.resumed", {"generation": 2, "ordinals": [1], "retry_unknown": True}),
+        ("member.started", {"generation": 2, "ordinal": 1, "stream_origin": 1}),
+    ]):
+        journal.append(**scope, stream=batch, category="swarm", expected_tail=sequence, command=str(sequence),
+                       kind=kind, body=body)
+    journal.append(**scope, stream=stream, category="swarm-turn", expected_tail=0, command="open", kind="turn.opened",
+                   body={"llmcore_session_id": worker.session, "worker": worker.turn_identity(0, None)})
+    for generation in (1, 2):
+        journal.append(**scope, stream=stream, category="swarm-turn", expected_tail=generation,
+                       command=f"attempt-{generation}", kind="attempt.started",
+                       body={"step": 0, "worker_generation": generation})
+
+    def capture(name, *, after, cursor, ordinal=1):
+        path = tmp_path / name
+        header = {**worker_scope, "member": ordinal, "after": after}
+        recorder = TraceRecorder(path, turn_id=stream, worker=header, provider_attempts=True)
+        try:
+            with recorder.bind_context_sequences(None, None, model_start=(0, cursor)), recorder.attempt(0, 0, 0):
+                recorder._event(
+                    "provider.observation", attempt=1, phase="resolved", provider="fixture",
+                    provider_request="1" * 32, provider_attempt="2" * 32, observation_sequence=1,
+                    route_ordinal=1, observed_ns=1, dropped_before=0, streaming=False,
+                )
+        finally:
+            recorder.close(0)
+        return path
+
+    wrong_generation = capture("old-start.jsonl", after=1, cursor=2)
+    predates_capture = capture("old-cursor.jsonl", after=3, cursor=3)
+    valid = capture("fresh.jsonl", after=2, cursor=3)
+    report = inspect_swarm_timeline(journal, workspace, batch, captures=[wrong_generation, valid, predates_capture])
+    assert [source["number"] for source in report["captures"]] == [1, 2, 3]
+    assert [len(source["unlinked_routes"]) for source in report["captures"]] == [1, 0, 1]
+    assert "observed_in" not in report["worker_events"][1]
+    [observation] = report["worker_events"][2]["observed_in"]
+    assert observation["capture"] == 2 and observation["routes"][0]["instance"] == "fixture"
+    assert report["captures"][1]["batch_start_sequence"] == 4
+    assert "private" not in json.dumps(report)
+    wrong_member = capture("wrong-member.jsonl", after=2, cursor=3, ordinal=2)
+    with pytest.raises(ValueError, match="differs from the admitted turn"):
+        inspect_swarm_timeline(journal, workspace, batch, captures=[wrong_member])
+    with pytest.raises(ValueError, match="each worker capture once"):
+        inspect_swarm_timeline(journal, workspace, batch, captures=[valid, valid])
+    with pytest.raises(ValueError, match="Use swarm timeline"):
+        inspect_timeline([valid], journal=journal, workspace=workspace)
+    portable = tmp_path / "portable.jsonl"
+    export_shareable_trace(valid, portable)
+    assert batch not in portable.read_text() and stream not in portable.read_text()
+    with pytest.raises(ValueError, match="private traces"):
+        inspect_swarm_timeline(journal, workspace, batch, captures=[portable])

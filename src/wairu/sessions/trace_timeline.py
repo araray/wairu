@@ -59,7 +59,7 @@ _OBSERVATIONS = {
 }
 
 
-def _read_capture(path):
+def read_timeline_capture(path):
     def observe(row):
         if "journal_seq" not in row:
             return
@@ -77,8 +77,13 @@ def _read_capture(path):
     with open_capture(path) as (stream, info):
         report = read_trace_report(stream, on_record=observe, extent=info.st_size)
     if "turn_id" not in report and "council_id" not in report:
-        raise ValueError("Timeline requires private traces of a recorded coding turn or council")
+        raise ValueError("Timeline requires private traces of a recorded coding turn, swarm worker or council")
     return report, marks
+
+
+def timeline_sequences(marks):
+    return {mark[field] for mark in marks
+            for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence") if field in mark}
 
 
 def _tool_label(name):
@@ -183,13 +188,14 @@ def _project_tool(entry, body, proposals, effect_starts, decisions):
             entry["timed_out"] = payload.get("timed_out") is True
 
 
-def _project_capture(number, report, marks, entries, receipts):
+def project_timeline_capture(number, report, marks, entries, receipts):
     def event(sequence):
         if sequence not in receipts:
             raise ValueError("Receipt outside the captured journal snapshot")
         return receipts[sequence]
 
     council = "council_id" in report
+    worker = report.get("worker")
     routes = defaultdict(list)
     for index, attempt in enumerate(report.get("provider_attempts", ()), 1):
         key = council_route_scope(attempt) if council else attempt["attempt"]
@@ -200,12 +206,15 @@ def _project_capture(number, report, marks, entries, receipts):
             **({key: attempt[key] for key in ("round", "brief_revision", "participant", "seat", "attempt")
                 if key in attempt} if council else {}),
             **({"status_code": attempt["status_code"]} if "status_code" in attempt else {}),
+            **({"http": _worker_http(attempt["http"])} if worker and "http" in attempt else {}),
         })
     unavailable, model_attempts, model_cursors = [], set(), set()
     for mark in marks:
         kind, sequence = mark["kind"], mark["journal_seq"]
         observation = {"capture": number, "kind": kind, "trace_sequence": mark["trace_sequence"]}
         try:
+            if worker and sequence <= worker["after"]:
+                raise ValueError("Receipt predates this worker capture")
             if council:
                 entry = entries.get(sequence)
                 if entry is None:
@@ -218,7 +227,8 @@ def _project_capture(number, report, marks, entries, receipts):
                     observation["routes"] = routes.pop(scope, [])
             elif kind == "attempt.started":
                 if (mark["attempt"] in model_attempts or sequence in model_cursors
-                    or not _same_model_start(entries, sequence, mark["step"])):
+                    or not _same_model_start(entries, sequence, mark["step"])
+                    or (worker and entries[sequence]["generation"] != worker["generation"])):
                     raise ValueError("Model start link differs from the recorded step")
                 model_attempts.add(mark["attempt"])
                 model_cursors.add(sequence)
@@ -244,13 +254,27 @@ def _project_capture(number, report, marks, entries, receipts):
         "unavailable_provider_calls": len(counts["unavailable_calls"]) if counts is not None else None,
         "unlinked_routes": [route for group in routes.values() for route in group],
         "unavailable_links": unavailable,
+        **({"unlinked_http_attempts": len(report.get("unlinked_http_attempts", ()))} if worker else {}),
+    }
+
+
+def _worker_http(http):
+    return {
+        "status": http["status"], "missing_observations": http["missing_observations"],
+        "exchange_limit": http["exchange_limit"],
+        "exchanges": [
+            {"exchange": row["exchange"], "status_code": row["response"].get("status_code"),
+             "state": row["response"]["state"]} for row in http["exchanges"]
+        ],
     }
 
 
 def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: str) -> dict:
     if not paths:
         raise ValueError("Choose at least one private trace file")
-    captures = [_read_capture(path) for path in paths]
+    captures = [read_timeline_capture(path) for path in paths]
+    if any("worker" in report for report, _ in captures):
+        raise ValueError("Use swarm timeline BATCH --capture FILE for recorded worker captures")
     category = "council" if "council_id" in captures[0][0] else "coding"
     field = "council_id" if category == "council" else "turn_id"
     stream = captures[0][0][field]
@@ -259,12 +283,9 @@ def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: s
         raise ValueError(f"Every trace must identify the same recorded {kind}")
     if len({report["run"] for report, _ in captures}) != len(captures):
         raise ValueError("Choose each trace capture once")
-    needed = {
-        mark[field] for _, marks in captures for mark in marks
-        for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence") if field in mark
-    }
+    needed = set().union(*(timeline_sequences(marks) for _, marks in captures))
     entries, receipts, tail = _journal_timeline(journal, workspace, stream, category, needed)
-    sources = [_project_capture(index, report, marks, entries, receipts)
+    sources = [project_timeline_capture(index, report, marks, entries, receipts)
                for index, (report, marks) in enumerate(captures, 1)]
     return {"schema": "wairu.trace.timeline.v1", field: stream, "journal_tail": tail,
             "captures": sources, "events": list(entries.values())}
@@ -277,7 +298,19 @@ def inspect_local_timeline(paths: list[Path]) -> dict:
 def _format_route(route):
     target = "/".join(part for part in (route["instance"], route["model"]) if part) or "unknown provider"
     status = f" · HTTP {route['status_code']}" if "status_code" in route else ""
-    return f"Route {route['route']} · {target} · {route['outcome']}{status}"
+    text = f"Route {route['route']} · {target} · {route['outcome']}{status}"
+    if http := route.get("http"):
+        if http["exchanges"]:
+            for exchange in http["exchanges"]:
+                code = f" · {exchange['status_code']}" if exchange["status_code"] is not None else ""
+                text += f"\n      HTTP exchange {exchange['exchange']}{code} · {exchange['state']}"
+        else:
+            text += f"\n      HTTP · {http['status'].replace('_', ' ')}"
+        if http["missing_observations"]:
+            text += f"\n      HTTP observations missing · {http['missing_observations']}"
+        if http["exchange_limit"]:
+            text += "\n      HTTP exchange limit reached"
+    return text
 
 
 def timeline_title(report):
@@ -288,6 +321,10 @@ def timeline_title(report):
 def format_timeline_capture(capture):
     state = "closed" if capture["closed"] else "open or interrupted"
     lines = [f"Capture {capture['number']} · {state} · {capture['missing_file_events']} missing file events"]
+    if worker := capture.get("worker"):
+        lines.append(f"  Member {worker['member']} · origin {worker['origin']} · iteration {worker['iteration']}")
+        lines.append(f"  Generation {worker['generation']} · batch start #{capture['batch_start_sequence']} · "
+                     f"worker journal after #{worker['after']}")
     missing = capture["missing_provider_observations"]
     if missing is None:
         lines.append("  Provider observations unavailable in source schema")
@@ -302,6 +339,8 @@ def format_timeline_capture(capture):
                 lines.append(f"    Round {route['round']} · brief {route['brief_revision']} · "
                              f"{participant} · attempt {route['attempt']}")
             lines.append(f"    {_format_route(route)}")
+    if capture.get("unlinked_http_attempts"):
+        lines.append(f"  {capture['unlinked_http_attempts']} HTTP observations without a provider route")
     if capture["unavailable_links"]:
         lines.append(f"  {len(capture['unavailable_links'])} unavailable journal links")
         for link in capture["unavailable_links"]:

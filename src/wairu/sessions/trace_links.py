@@ -210,4 +210,6 @@ def select_effect_link(report: dict, selector: str) -> dict:
 
 def inspect_local_effect(report: dict, selector: str) -> dict:
     link = select_effect_link(report, selector)
+    if "worker" in report:
+        raise ValueError("Use swarm timeline BATCH --capture FILE for worker effect receipts")
     return inspect_effect_link(default_journal(), str(Path.cwd().resolve()), report["turn_id"], link)

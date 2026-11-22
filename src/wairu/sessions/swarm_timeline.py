@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sqlite3
+from collections import defaultdict
 from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
@@ -12,7 +14,14 @@ from wairu.sessions.swarm_parent import coding_parent_start
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.swarm_worktrees import member_worktrees
-from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
+from wairu.sessions.trace_timeline import (
+    format_timeline_capture,
+    format_timeline_entry,
+    project_coding_timeline,
+    project_timeline_capture,
+    read_timeline_capture,
+    timeline_sequences,
+)
 
 _BATCH_LABELS = {
     "batch.opened": "Roster admitted",
@@ -91,7 +100,7 @@ def _batch_timeline(rows, size, batch):
     return entries, starts
 
 
-def _worker_events(journal, db, receipt, manifest, starts, member):
+def _worker_events(journal, db, receipt, manifest, starts, member, captures):
     size = len(manifest["items"])
     routes = manifest_routes(manifest) or [None] * size
     worktrees = member_worktrees(manifest) or [None] * size
@@ -126,13 +135,30 @@ def _worker_events(journal, db, receipt, manifest, starts, member):
             raise ValueError("Worker turn differs from its recorded identity")
         turns.append((ordinal, origin, iteration, row["id"]))
 
+    events, summaries = [], []
     for ordinal, origin, iteration, stream in sorted(turns):
+        selected = captures.pop(stream, ())
+        needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
-        for entry in _project_worker(rows, starts, ordinal, origin):
-            yield {**entry, "member": ordinal, "origin": origin, "iteration": iteration}
+        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed)
+        for number, report, marks in selected:
+            scope = report["worker"]
+            start = starts.get((ordinal, scope["generation"]), {})
+            if (
+                (scope["member"], scope["origin"], scope["iteration"]) != (ordinal, origin, iteration)
+                or start.get("origin") != origin or scope["after"] > tail
+            ):
+                raise ValueError("Worker capture differs from the admitted turn or generation")
+            summary = project_timeline_capture(number, report, marks, entries, receipts)
+            summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
+        events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration}
+                      for entry in entries.values())
+    if captures:
+        raise ValueError("Worker capture has no matching turn in this swarm selection")
+    return events, sorted(summaries, key=lambda summary: summary["number"])
 
 
-def _project_worker(rows, starts, ordinal, origin):
+def _project_worker(rows, starts, ordinal, origin, needed):
     observed = {}
 
     def bound_rows():
@@ -144,14 +170,27 @@ def _project_worker(rows, starts, ordinal, origin):
                 observed[row["seq"]] = starts[ordinal, generation]
             yield row
 
-    entries, _, _ = project_coding_timeline(bound_rows())
+    entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
     for sequence, start in observed.items():
         entries[sequence].update(generation=start["generation"], batch_start_sequence=start["sequence"])
-    return entries.values()
+    return entries, receipts, tail
 
 
-def inspect_swarm_timeline(journal: SessionJournal, workspace: str, batch: str, member: int | None = None) -> dict:
+def inspect_swarm_timeline(
+    journal: SessionJournal, workspace: str, batch: str, member: int | None = None, *, captures=(),
+) -> dict:
     """Return safe metadata ordered within the batch and each admitted worker turn."""
+    selected = defaultdict(list)
+    runs = set()
+    for number, path in enumerate(captures, 1):
+        report, marks = read_timeline_capture(path)
+        worker = report.get("worker")
+        if not worker or worker["batch"] != batch or (member is not None and worker["member"] != member):
+            raise ValueError("Choose private worker captures from this swarm and member selection")
+        if report["run"] in runs:
+            raise ValueError("Choose each worker capture once")
+        runs.add(report["run"])
+        selected[report["turn_id"]].append((number, report, marks))
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -171,7 +210,7 @@ def inspect_swarm_timeline(journal: SessionJournal, workspace: str, batch: str, 
                 raise ValueError("Unknown member in this swarm")
             roster, starts = _batch_timeline(rows, size, batch)
             receipt = JournalWriter(journal, workspace, row["parent"], "swarm", batch)
-            workers = list(_worker_events(journal, db, receipt, manifest, starts, member))
+            workers, summaries = _worker_events(journal, db, receipt, manifest, starts, member, selected)
             parent = None
             if effect := manifest.get("parent_effect"):
                 if "workflow" in effect:
@@ -183,28 +222,36 @@ def inspect_swarm_timeline(journal: SessionJournal, workspace: str, batch: str, 
         raise ValueError("Recorded swarm journal unavailable in this workspace") from exc
     return {
         "schema": "wairu.swarm.timeline.v1", "batch_id": batch, "journal_tail": roster[-1]["sequence"],
-        "member": member, "parent": parent,
+        "member": member, "parent": parent, "captures": summaries,
         "batch_events": [entry for entry in roster if member is None or entry.get("member", member) == member],
         "worker_events": workers,
     }
 
 
-def inspect_local_swarm_timeline(batch: str, member: int | None = None) -> dict:
-    return inspect_swarm_timeline(default_journal(), str(Path.cwd().resolve()), batch, member)
+def inspect_local_swarm_timeline(batch: str, member: int | None = None, *, captures=()) -> dict:
+    return inspect_swarm_timeline(default_journal(), str(Path.cwd().resolve()), batch, member, captures=captures)
 
 
 def inspect_swarm_timeline_command(args: str) -> dict:
-    parts = args.split()
-    if len(parts) == 1:
-        return inspect_local_swarm_timeline(parts[0])
-    if len(parts) == 3 and parts[1] == "--member" and parts[2].isascii() and parts[2].isdecimal():
-        return inspect_local_swarm_timeline(parts[0], int(parts[2]))
-    raise ValueError("Usage: /swarm timeline BATCH [--member N]")
+    usage = "Usage: /swarm timeline BATCH [--member N] [--capture FILE ...]"
+    parts = shlex.split(args)
+    if not parts or len(parts) % 2 != 1:
+        raise ValueError(usage)
+    member, captures = None, []
+    for option, value in zip(parts[1::2], parts[2::2], strict=True):
+        if option == "--capture":
+            captures.append(Path(value))
+        elif option == "--member" and member is None and value.isascii() and value.isdecimal():
+            member = int(value)
+        else:
+            raise ValueError(usage)
+    return inspect_local_swarm_timeline(parts[0], member, captures=captures)
 
 
 def swarm_timeline_title(report):
     selected = f" · member {report['member']}" if report["member"] is not None else ""
-    return f"Swarm timeline{selected} · batch through #{report['journal_tail']}"
+    captures = f" · {len(report['captures'])} captures" if report["captures"] else ""
+    return f"Swarm timeline{selected}{captures} · batch through #{report['journal_tail']}"
 
 
 def format_swarm_batch_entry(entry, parent):
@@ -248,6 +295,7 @@ def format_swarm_worker_entry(entry):
 def format_swarm_timeline(report):
     return "\n".join((
         swarm_timeline_title(report),
+        *(format_timeline_capture(capture) for capture in report["captures"]),
         *(format_swarm_batch_entry(entry, report["parent"]) for entry in report["batch_events"]),
         *(format_swarm_worker_entry(entry) for entry in report["worker_events"]),
         *(("No recorded worker turn receipts for this selection.",) if not report["worker_events"] else ()),

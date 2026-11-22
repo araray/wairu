@@ -130,6 +130,7 @@ def run_command(
     pool: str | None = None,
     trace_dir: Path | None = None,
     trace_context: bool = False,
+    trace_workers: bool = False,
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
 ) -> None:
@@ -199,6 +200,7 @@ def run_command(
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
+                **({"trace_workers": True} if trace_workers else {}),
                 **({"trace_http": True} if trace_http else {}),
                 **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
             )
@@ -228,6 +230,7 @@ async def _run_interactive(
     pool: str | None = None,
     trace_dir: Path | None = None,
     trace_context: bool = False,
+    trace_workers: bool = False,
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
 ) -> None:
@@ -345,6 +348,7 @@ async def _run_interactive(
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool and receipts is None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
+        **({"trace_workers": True} if trace_workers else {}),
         **({"trace_http": True} if trace_http else {}),
         **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
     )

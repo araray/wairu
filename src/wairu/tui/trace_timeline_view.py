@@ -28,7 +28,7 @@ class TraceTimelineView(Stack):
         self.start = 0
         self.swarm = report["schema"] == "wairu.swarm.timeline.v1"
         if self.swarm:
-            self.count = len(report["batch_events"]) + max(1, len(report["worker_events"]))
+            self.count = len(report["captures"]) + len(report["batch_events"]) + max(1, len(report["worker_events"]))
             title = swarm_timeline_title(report)
         else:
             self.count = len(report["captures"]) + len(report["events"])
@@ -62,6 +62,10 @@ class TraceTimelineView(Stack):
             context.mark_handled()
 
     def _text(self, index):
+        captures = self.report["captures"]
+        if index < len(captures):
+            return format_timeline_capture(captures[index])
+        index -= len(captures)
         if self.swarm:
             batch = self.report["batch_events"]
             if index < len(batch):
@@ -70,10 +74,7 @@ class TraceTimelineView(Stack):
             if workers:
                 return format_swarm_worker_entry(workers[index - len(batch)])
             return "No recorded worker turn receipts for this selection."
-        captures = self.report["captures"]
-        if index < len(captures):
-            return format_timeline_capture(captures[index])
-        return format_timeline_entry(self.report["events"][index - len(captures)])
+        return format_timeline_entry(self.report["events"][index])
 
     def _populate(self):
         rows = [{"id": "previous", "label": "Previous entries"}] if self.start else []

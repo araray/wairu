@@ -42,7 +42,7 @@ import inspect
 import logging
 import uuid
 from collections.abc import Awaitable, Iterable
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional
 
@@ -714,14 +714,17 @@ class SubagentRunner:
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
                 }, send_system=pin["digest"] is None)
-            await receipts.admit_pool()
-            if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
-                await receipts.retry_unanswered()
-            result = await dispatcher.run_turn(
-                prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
-            )
-            output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
-            await receipts.add("turn.closed", "", response=result.response_text, output_pin=output)
+            capture = self._recorded_worker.capture
+            async with capture(receipts) if capture else nullcontext() as recorder:
+                with dispatcher.capture(recorder) if recorder else nullcontext():
+                    await receipts.admit_pool()
+                    if receipts.provider_retry_eligible and await dispatcher._lookup_saved_completion(receipts) is None:
+                        await receipts.retry_unanswered()
+                    result = await dispatcher.run_turn(
+                        prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
+                    )
+                output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
+                await receipts.add("turn.closed", "", response=result.response_text, output_pin=output)
             return result, output
 
     async def _ensure_session(self, child_session_id: str) -> None:

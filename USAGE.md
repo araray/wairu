@@ -968,7 +968,24 @@ use the arrow keys and Enter to inspect a receipt, Tab to read the detail and
 Esc to return to your current turn or pending approval. The classic composer
 prints the same detail as `--tree`. The default CLI output is JSON. The view
 reads local journals and displays available batch receipts for older workers.
-Provider HTTP events have their own capture surface.
+
+To capture provider routes for recorded workers, add `--trace-workers` to a
+recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
+to include native exchange metadata. Worker captures contain no retained HTTP
+bodies. Use the same flags when reopening the parent so its resumed workers
+each start a new capture.
+
+```sh
+wairu run --record-turns --trace-dir ./private-traces --trace-workers --trace-http
+wairu swarm timeline BATCH_ID --member 3 --capture ORIGINAL --capture RESUMED --tree
+```
+
+Use the same repeatable `--capture FILE` option in AVUI. Files named
+`swarm-BATCH-MEMBER-gGENERATION-iITERATION-*.jsonl` represent worker turns.
+The timeline verifies each file's worker identity and request cursors against
+the original workspace journal. After a crash, an adopted response still
+points to the original request and its provider observations. Use
+`wairu trace show FILE --tree` for the standalone private capture.
 
 ### Share one spending limit across workers and council seats
 

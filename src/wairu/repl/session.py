@@ -199,6 +199,7 @@ class REPLSession:
         pool: str | None = None,
         trace_dir: Path | None = None,
         trace_context: bool = False,
+        trace_workers: bool = False,
         trace_http: bool = False,
         trace_http_bodies: int | None = None,
     ):
@@ -232,6 +233,7 @@ class REPLSession:
         self._recorded_pool = resume_turn.pool if resume_turn is not None else None
         self._trace_dir = trace_dir
         self._trace_context = trace_context
+        self._trace_workers = trace_workers
         self._trace_http = trace_http
         self._trace_http_bodies = trace_http_bodies
         self.enable_tui = enable_tui
@@ -749,16 +751,21 @@ class REPLSession:
         if self._trace_dir is None:
             yield None
             return
+        from wairu.sessions.swarm_streams import RecordedWorkerTurn
         from wairu.sessions.trace import TraceRecorder
 
-        path = self._trace_dir / f"{receipts.id}-{uuid.uuid4().hex}.jsonl"
+        worker = receipts.trace_scope() if isinstance(receipts, RecordedWorkerTurn) else None
+        stem = (f"swarm-{worker['batch']}-{worker['member']}-g{worker['generation']}-i{worker['iteration']}"
+                if worker else receipts.id)
+        path = self._trace_dir / f"{stem}-{uuid.uuid4().hex}.jsonl"
         try:
             recorder = TraceRecorder(
                 path, turn_id=receipts.id, provider_attempts=True, trace_context=self._trace_context,
                 trace_http=self._trace_http,
-                trace_http_bodies=self._trace_http_bodies,
+                trace_http_bodies=self._trace_http_bodies if worker is None else None,
+                **({"worker": worker} if worker else {}),
             )
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             self._recorded_notice(f"Could not open the private trace in {escape(str(self._trace_dir))} "
                                   f"({type(exc).__name__}).")
             yield None
@@ -1200,6 +1207,7 @@ class REPLSession:
             self._swarm = LocalSwarm(
                 self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal"),
                 runtime=self._require_grimoire_runtime(),
+                worker_capture=self._capture_recorded_turn if self._trace_workers else None,
             )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:

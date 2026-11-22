@@ -122,6 +122,18 @@ _KINDS = frozenset(
 )
 
 
+def _worker_scope(value):
+    if (
+        not isinstance(value, dict) or set(value) != {"batch", "member", "origin", "iteration", "generation", "after"}
+        or not isinstance(value["batch"], str) or not re.fullmatch(r"[0-9a-f]{32}", value["batch"])
+        or any(type(value[key]) is not int or not 0 <= value[key] < 2**63 for key in value if key != "batch")
+        or not 1 <= value["member"] <= 128 or not 1 <= value["origin"] <= value["generation"]
+        or value["after"] < 1
+    ):
+        raise ValueError("Invalid worker trace scope")
+    return value.copy()
+
+
 class TraceRecorder:
     """One ordered producer on the host loop and one private file writer."""
 
@@ -132,6 +144,7 @@ class TraceRecorder:
         *,
         turn_id: str | None = None,
         council_id: str | None = None,
+        worker: dict | None = None,
         provider_attempts: bool = False,
         trace_context: bool = False,
         trace_http: bool = False,
@@ -142,6 +155,10 @@ class TraceRecorder:
             raise ValueError("Choose one trace boundary")
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
         self._turn = turn
+        if worker is not None:
+            if not turn or not provider_attempts or trace_http_bodies is not None:
+                raise ValueError("Worker captures require a recorded worker turn and metadata-only tracing")
+            worker = _worker_scope(worker)
         unix_time_ns = time.time_ns()
         retention = None
         if trace_http_bodies is not None:
@@ -180,6 +197,7 @@ class TraceRecorder:
             **({"writer_liveness": WRITER_LOCK} if hold_writer_lock(self._file) else {}),
             **({"turn": turn} if turn else {}),
             **({"council": self.council_id} if self.council_id else {}),
+            **({"worker": worker} if worker else {}),
             **({"context_comparison": True} if trace_context else {}),
             **({"http_bodies": retention} if retention else {}),
         )
@@ -462,6 +480,7 @@ class TraceProjection:
         self.seq = self.gaps = 0
         self.closed = False
         self.run_id = self.turn_id = self.council_id = None
+        self.worker = None
         self.outcomes: Counter = Counter()
         self.participants: dict[tuple[int, int, int], dict] = {}
         self.provider_projection = ProviderProjection(include_context=include_context)
@@ -514,6 +533,10 @@ class TraceProjection:
                 or not re.fullmatch(r"[0-9a-f]{32}", self.council_id)
             ):
                 raise ValueError("Invalid council trace identity")
+        if "worker" in row:
+            if not self.turn_id or self.schema not in _ATTEMPT_SCHEMAS or self.retention is not None:
+                raise ValueError("Invalid worker trace boundary")
+            self.worker = _worker_scope(row["worker"])
 
     def accept(self, row):
         if self.run_id is None:
@@ -657,6 +680,7 @@ class TraceProjection:
             "schema": self.schema,
             "run": self.run_id,
             **({"turn_id": self.turn_id} if self.turn_id else {}),
+            **({"worker": self.worker.copy()} if self.worker else {}),
             **(
                 {
                     "council_id": self.council_id,
@@ -714,7 +738,11 @@ def format_trace(summary: dict) -> str:
         expiry = datetime.fromtimestamp(retention["expires_at"], UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         lines.append(f"Private HTTP body retention requested · expires {expiry}")
     if turn_id := summary.get("turn_id"):
-        lines.append(f"Recorded turn {turn_id}")
+        if worker := summary.get("worker"):
+            lines.append(f"Swarm {worker['batch']} · member {worker['member']} · origin {worker['origin']} · "
+                         f"iteration {worker['iteration']} · generation {worker['generation']}")
+        else:
+            lines.append(f"Recorded turn {turn_id}")
         if summary["counts"].get("turn.replayed"):
             lines.append("Reopened the saved answer.")
         if summary["counts"].get("turn.suspended"):

@@ -599,6 +599,7 @@ def run(
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence in these traces.",
     ),
+    trace_workers: bool = typer.Option(False, "--trace-workers", help="Capture each recorded swarm worker turn."),
     trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
@@ -627,6 +628,8 @@ def run(
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
     if trace_context and trace_dir is None:
         raise typer.BadParameter("--trace-context requires --trace-dir")
+    if trace_workers and trace_dir is None:
+        raise typer.BadParameter("--trace-workers requires --trace-dir")
     if trace_http and trace_dir is None:
         raise typer.BadParameter("--trace-http requires --trace-dir")
     if trace_http_bodies is not None and trace_dir is None:
@@ -650,6 +653,7 @@ def run(
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool is not None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
+        **({"trace_workers": True} if trace_workers else {}),
         **({"trace_http": True} if trace_http else {}),
         **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
     )

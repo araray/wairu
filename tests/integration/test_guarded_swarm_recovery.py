@@ -352,6 +352,10 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             spending = pooled_spend_attempt(spending, "review", "kimi", "moonshot-v1-8k")
 
         resume = [*base, *launch, "--tui-backend", "avui"]
+        worker_traces = tmp_path / "guarded worker traces"
+        if pool and cut == "before-dispatch":
+            worker_traces.mkdir()
+            resume.extend(("--record-turns", "--trace-dir", str(worker_traces), "--trace-workers", "--trace-http"))
         enable = "/swarm on --route deepseek/deepseek-chat"
         if pool:
             enable += f" --budget {budget} --guarded-stream --route pool:review"
@@ -452,6 +456,18 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             assert original["step"] == cause["step"]
             assert batch_events[original["batch_start_sequence"]]["generation"] == original["generation"]
         assert all(secret not in json.dumps(timeline) for secret in (first_instruction, late_instruction, "verified café"))
+        if worker_traces.is_dir():
+            captures = [argument for path in sorted(worker_traces.glob("swarm-*.jsonl"))
+                        for argument in ("--capture", str(path))]
+            joined = cli("swarm", "timeline", ident, "--member", "2", *captures)
+            assert joined["captures"] and all(capture["closed"] for capture in joined["captures"])
+            routes = [observation["routes"] for entry in joined["worker_events"]
+                      for observation in entry.get("observed_in", ()) if len(observation.get("routes", [])) > 1]
+            [fallback] = routes
+            assert [candidate["instance"] for candidate in fallback] == ["deepseek-primary", "kimi"]
+            assert [{exchange["status_code"] for exchange in candidate["http"]["exchanges"]} for candidate in fallback] == [
+                {429}, {200},
+            ]
         resumed = final["members"][1]
         assert resumed["result"]["summary"] == "Latest instruction applied."
         assert resumed["result"]["tools_used"] == ["read_file_lines"]

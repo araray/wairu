@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_pool import CodingPool
@@ -24,6 +27,9 @@ from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
+
+if TYPE_CHECKING:
+    from wairu.sessions.trace import TraceRecorder
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
 BUFFERED_WORKER_CHECKPOINT = 1
@@ -51,6 +57,7 @@ class RecordedWorker:
     peer_effects: bool = False
     wake_inputs: bool = False
     checkout: WorkerCheckout | None = None
+    capture: Callable[[RecordedWorkerTurn], AbstractAsyncContextManager[TraceRecorder | None]] | None = None
 
     @property
     def guarded(self) -> bool:
@@ -204,6 +211,12 @@ class RecordedWorkerTurn(CodingReceipts):
     def _identity(self) -> dict:
         checkout = self.worker.checkout
         return self.worker.turn_identity(self.iteration, checkout.binding if checkout else None)
+
+    def trace_scope(self) -> dict:
+        return {
+            "batch": self.worker.batch, "member": self.worker.member, "origin": self.worker.origin,
+            "iteration": self.iteration, "generation": self.worker.generation, "after": self.tail,
+        }
 
     def _wake_step(self, step):
         return self.worker.wake_inputs and self.iteration == 0 and step == 0
