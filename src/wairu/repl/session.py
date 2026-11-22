@@ -545,6 +545,7 @@ class REPLSession:
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.editor_buffer_check = getattr(ui, "check_editor_buffer", None)
             self._tool_dispatcher.editor_handoff = getattr(ui, "confirm_editor_edit", None)
+            self._tool_dispatcher.program_editor = ui if getattr(ui, "approve_program", None) else None
 
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
@@ -808,7 +809,7 @@ class REPLSession:
                 questions = {"interactive_questions": True,
                              "question_version": BACKGROUND_QUESTION_VERSION if background else QUESTION_FORM_VERSION}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
-            program_profile = None if editor_guard else await self._tool_dispatcher.program_admission(receipts.workspace)
+            program_profile = await self._tool_dispatcher.program_admission(receipts.workspace)
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,

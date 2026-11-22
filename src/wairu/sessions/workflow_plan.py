@@ -7,6 +7,8 @@ import re
 from graphlib import CycleError, TopologicalSorter
 
 from wairu.sessions.coding_program_contract import (
+    ACP_PROGRAM_WORKFLOW_VERSION,
+    PROGRAM_EDITOR_MODES,
     PROGRAM_TOOLS,
     PROGRAM_WORKFLOW_VERSION,
     valid_owner,
@@ -241,14 +243,19 @@ def _discovery_roster(value, graph, dependencies):
     dependencies.add(value["step"])
 
 
-def plan_version(steps: list[dict], *, model: bool, jobs: int = 1, program_owner: dict | None = None) -> int:
+def plan_version(
+    steps: list[dict], *, model: bool, jobs: int = 1,
+    program_owner: dict | None = None, program_editor: str | None = None,
+) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
     tools = {step["tool"] for step in steps}
+    if program_editor is not None and (program_owner is None or program_editor not in PROGRAM_EDITOR_MODES):
+        raise ValueError("An editor program requires an exact coding owner and editor mode")
     if program_owner is not None:
         if not valid_owner(program_owner) or len(steps) != 1 or tools != {PROGRAM} or model or jobs != 1:
             raise ValueError("A coding program needs an exact owner and one isolated step")
-        return PROGRAM_WORKFLOW_VERSION
+        return ACP_PROGRAM_WORKFLOW_VERSION if program_editor else PROGRAM_WORKFLOW_VERSION
     if PROGRAM in tools:
         return 12
     if any("for_each" in step and step["tool"] in MAPPED_MODEL_TOOLS for step in steps):
@@ -327,6 +334,7 @@ def compile_workflow(
     discovery_runtime: str | None = None,
     program_runtime: dict | None = None,
     program_owner: dict | None = None,
+    program_editor: str | None = None,
 ) -> dict:
     if not isinstance(inputs, dict) or any(
         not _name(key) or type(value) not in _TYPES.values() for key, value in inputs.items()
@@ -441,7 +449,9 @@ def compile_workflow(
         sorter.done(*ready)
     maximum_program_calls = program_call_limit(ordered)
     plan = {
-        "version": plan_version(ordered, model=model is not None, jobs=jobs, program_owner=program_owner),
+        "version": plan_version(
+            ordered, model=model is not None, jobs=jobs, program_owner=program_owner, program_editor=program_editor,
+        ),
         "ritual": ritual.id,
         "ritual_version": ritual.version,
         "layer": layer,
@@ -456,6 +466,7 @@ def compile_workflow(
         **({"program_runtime": program_runtime, "maximum_program_calls": maximum_program_calls}
            if maximum_program_calls else {}),
         **({"program_owner": program_owner} if program_owner is not None else {}),
+        **({"program_editor": program_editor} if program_editor is not None else {}),
     }
     if _size(plan) > MAX_DEFINITION_BYTES:
         raise ValueError("Workflow definition or inputs are too large")

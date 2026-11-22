@@ -13,10 +13,12 @@ from typing import Any
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.text_edits import file_revision
 from wairu.sessions.coding_program_contract import (
+    ACP_PROGRAM_TURN_VERSION,
     HEADLESS_PROGRAM_TURN_VERSION,
     PROGRAM_TOOL,
     PROGRAM_TURN_VERSION,
     owner_scope,
+    program_editor_mode,
     valid_effect,
     valid_profile,
 )
@@ -321,12 +323,13 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
-            if version == PROGRAM_TURN_VERSION:
+            if version in (PROGRAM_TURN_VERSION, ACP_PROGRAM_TURN_VERSION):
+                acp_program = version == ACP_PROGRAM_TURN_VERSION
                 version = body.get("program_profile_version")
                 if (
                     self.stream_category != "coding"
                     or version not in (*_INTERACTIVE_VERSIONS, SWARM_INTERACTIVE_RECEIPT_VERSION)
-                    or body.get("editor_buffer_guard") or "editor_edit_handoff" in body
+                    or (body.get("editor_buffer_guard") is True) != acp_program
                     or not valid_profile(body.get("program_profile"))
                 ):
                     raise ValueError("Invalid recorded coding program profile")
@@ -1136,10 +1139,10 @@ class CodingReceipts(JournalWriter):
             body["swarm_profile"] = version
             version = SWARM_INTERACTIVE_RECEIPT_VERSION
         if "program_profile" in body:
-            if not valid_profile(body["program_profile"]) or body.get("editor_buffer_guard"):
+            if not valid_profile(body["program_profile"]):
                 raise ValueError("Invalid coding program admission")
             body["program_profile_version"] = version
-            version = PROGRAM_TURN_VERSION
+            version = ACP_PROGRAM_TURN_VERSION if body.get("editor_buffer_guard") else PROGRAM_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         if followup is not None:
@@ -1205,6 +1208,10 @@ class CodingReceipts(JournalWriter):
         if self.headless_program:
             return self.program_admission["profile"] if self.program_admission else None
         return self.opened.get("program_profile")
+
+    @property
+    def program_editor_mode(self) -> str | None:
+        return program_editor_mode(self.opened)
 
     @property
     def attached_steering(self) -> bool:

@@ -21,7 +21,7 @@ from wairu.sessions.coding_receipts import ProgramApprovalRequired, UnsettledTur
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
 from wairu.sessions.mutation_preview import MutationPreview
 from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES, ProgramFailure, program_runtime
-from wairu.sessions.workflow_plan import MAX_PROGRAM_CALLS, PROGRAM, compile_workflow
+from wairu.sessions.workflow_plan import MAX_PROGRAM_CALLS, PATCH, PROGRAM, compile_workflow
 from wairu.sessions.workflows import ACTIVE_STATES, WorkflowApprovalError, Workflows, WorkflowTools
 
 _STEP = "program"
@@ -31,6 +31,7 @@ _MODEL_RESULT_BYTES = 16 * 1024
 @dataclass(frozen=True)
 class CodingProgram:
     host: WorkflowTools
+    editor: object | None = None
 
 
 async def _requires_recorded_turn(**_arguments):
@@ -67,13 +68,15 @@ def _covers_roots(allowed, roots):
     )
 
 
-async def prepare_program_host(config, workspace, entries, allowed, hooks):
+async def prepare_program_host(config, workspace, entries, allowed, hooks, *, editor_mode=None):
     if not allowed(PROGRAM_TOOL) or any(td.name == PROGRAM_TOOL for td, _ in entries):
         return None
     root = Path(workspace)
     host = await WorkflowTools.load(root, config)
     selected = {}
     for tool in sorted(PROGRAM_TOOLS):
+        if editor_mode == "handoff" and tool == PATCH and host.has_tool_hooks:
+            continue
         name = tool.rsplit(".", 1)[1]
         definition = host.tools.get(tool)
         pair = next(((td, source) for td, source in entries if td.name == name), None)
@@ -99,7 +102,7 @@ async def prepare_program_host(config, workspace, entries, allowed, hooks):
     return WorkflowTools(root, config.get("wairu", {}), host.files, selected)
 
 
-def _plan(host, profile, owner, arguments):
+def _plan(host, profile, owner, arguments, editor_mode):
     scope = arguments.get("path")
     if type(scope) is not str or not scope or scope.startswith(("/", "~")) or ".." in scope.split("/"):
         raise ProgramFailure("Choose a program directory relative to the recorded workspace")
@@ -116,6 +119,7 @@ def _plan(host, profile, owner, arguments):
     return compile_workflow(
         ritual, {}, host.tools, layer="recorded-coding", runtime=host.digest,
         program_runtime=profile["runtime"], program_owner=owner,
+        program_editor=editor_mode,
     )
 
 
@@ -155,7 +159,9 @@ async def _decide(store, workflow, sid, record, prompt):
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def execute_coding_program(receipts, step, call, host, definition, approve, allowed):
+async def execute_coding_program(receipts, step, call, program, definition, approve, allowed):
+    host, editor = program.host, program.editor
+    editor_mode = receipts.program_editor_mode
     profile = receipts.program_profile
     owner = owner_scope(receipts.id, step, call)
     store = Workflows(receipts.journal, host.root)
@@ -163,7 +169,7 @@ async def execute_coding_program(receipts, step, call, host, definition, approve
     original = (receipts.effects.get(key, {}).get("proof") or {}).get("program")
     if original is None:
         try:
-            plan = await asyncio.to_thread(_plan, host, profile, owner, call["arguments"])
+            plan = await asyncio.to_thread(_plan, host, profile, owner, call["arguments"], editor_mode)
         except (ValueError, OSError) as exc:
             return False, None, str(exc)[:512]
         effect = program_effect(owner, plan["sha256"])
@@ -184,11 +190,15 @@ async def execute_coding_program(receipts, step, call, host, definition, approve
         preview, details = None, {**request["arguments"], "workflow": workflow, "workflow_step": sid}
         if sid == _STEP:
             details["runtime"] = request["runtime"]["profile"]
+            if editor_mode:
+                details["editor"] = editor_mode
         if proof := request.get("proof"):
             preview = MutationPreview(
                 proof["path"], is_creation=proof["before"] == "absent", diff=request["diff"],
                 revision=proof["before"], proposed_revision=proof["after"],
             )
+        if editor is not None:
+            return await editor.approve_program(tool, details, preview, owner, workflow, sid, record)
         return await approve(tool, details, preview)
 
     def require_grants():
@@ -205,7 +215,7 @@ async def execute_coding_program(receipts, step, call, host, definition, approve
                 raise ProgramApprovalRequired(workflow, sid, record["approval"], tool)
             await _decide(store, workflow, sid, record, prompt)
             require_grants()
-        after = await store.run(workflow, host, program_owner=owner)
+        after = await store.run(workflow, host, program_owner=owner, program_editor=editor)
         if after["through_seq"] == report["through_seq"]:
             raise UnsettledTurn("program_outcome_unknown", "The native program did not advance")
         report = after

@@ -2720,6 +2720,19 @@ The resumed turn reuses the saved model proposal, program result and
 native effect receipts where available. A cancelled or archived turn
 withdraws its remaining program offers.
 
+#### Review a coding program in the editor
+
+Enable `program_tools` in the same profile and launch `wairu acp` from an
+editor with ACP file-read support. The editor shows one approval for the
+program and another for each patch. Wairu compares the editor buffer and
+workspace file with the approved input revision before applying a patch.
+
+With `wairu acp --edit-handoff` and pre-tool and post-tool hooks disabled,
+apply and save each approved patch in the editor, then choose **Verify saved
+edit**. Wairu checks the exact reviewed output in the buffer and on disk.
+After disconnecting, load the original session and send `resume` to reopen
+the same pending edit. The recorded turn keeps its original edit mode.
+
 #### Review headless program proposals
 
 With the same `program_tools` setting, a recorded headless lite turn can

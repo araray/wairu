@@ -31,7 +31,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.mutation_preview import compute_mutation_preview
+from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.program_sandbox import ProgramFailure, run_program
 from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.spending import BudgetLedger
@@ -320,7 +320,10 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
     schedule = opening.get("schedule")
     jobs = plan.get("jobs", 1)
     owner = plan.get("program_owner")
-    version = plan_version(plan["steps"], model="model" in plan, jobs=jobs, program_owner=owner)
+    editor_mode = plan.get("program_editor")
+    version = plan_version(
+        plan["steps"], model="model" in plan, jobs=jobs, program_owner=owner, program_editor=editor_mode,
+    )
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
     ):
@@ -368,7 +371,7 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         if "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
         elif "program_step" in record and kind != "step.evidence_started":
-            verify_binding_event(run_id, kind, body, record)
+            verify_binding_event(run_id, kind, body, record, editor_mode)
         elif kind == "step.evidence_started":
             raise ValueError("Evidence admission requires a mapped child")
         elif kind == "step.finished" and body.get("state") == "succeeded":
@@ -435,6 +438,7 @@ class _ProgramPaused(Exception):
 
 class _WorkflowWriter(JournalWriter):
     program_plan = None
+    program_editor = None
 
     async def record(self, command, kind, body, *, before_insert=None):
         hook = before_insert
@@ -640,6 +644,7 @@ class Workflows:
         worker_capture=None,
         council_capture=None,
         program_owner=None,
+        program_editor=None,
     ) -> dict:
         writer = self._writer(run_id)
         with writer.claim():
@@ -648,8 +653,11 @@ class Workflows:
             plan = run["plan"]
             if plan.get("program_owner") != program_owner:
                 raise ValueError("Resume this program from its owning coding turn")
+            if plan.get("program_editor") != getattr(program_editor, "program_editor_mode", None):
+                raise UnsettledTurn("editor_handoff_pending", "Resume with the original editor program mode and file access")
             if program_owner is not None:
                 writer.program_plan = plan
+                writer.program_editor = program_editor
             writer.tail = run["through_seq"]
             if worker_cursor is not None and worker_cursor != writer.tail:
                 return run
@@ -896,6 +904,7 @@ class Workflows:
         inputs = plan["inputs"]
         record = outcomes[sid]
         state = record["state"]
+        editor_mode = plan.get("program_editor") if tool == PATCH and "program_step" in record else None
         if state in _COMPLETE or state == "awaiting_approval":
             return
         if any(outcomes[dep]["state"] not in _COMPLETE for dep in step["needs"]):
@@ -1003,8 +1012,12 @@ class Workflows:
                 args = await asyncio.to_thread(index_arguments, host, arguments)
                 search_grant = args["search_id"]
                 request = {"arguments": args}
+            elif editor_mode == "handoff" and state == "approved":
+                request = record["request"]
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
+            if editor_mode:
+                request = {**request, "editor": editor_mode}
             if mapped_target is not None and item is None and request["arguments"]["path"] != mapped_target:
                 raise ValueError("A mapped file changed its resolved path")
             if "program_step" in record and request["arguments"]["path"] != record["program_arguments"]["path"]:
@@ -1045,6 +1058,13 @@ class Workflows:
                     reason="approved_request_changed",
                 )
                 return
+        if editor_mode == "buffer":
+            proof = request["proof"]
+            if problem := await writer.program_editor.check_editor_buffer(
+                MutationPreview(proof["path"], revision=proof["before"], proposed_revision=proof["after"]),
+            ):
+                await self._save(writer, outcomes, sid, "finished", state="failed", reason=problem)
+                return
         started = await self._save(
             writer,
             outcomes,
@@ -1062,8 +1082,33 @@ class Workflows:
             await self._drive_program(writer, host, plan, outcomes, step, service_step, approval_ttl)
         elif tool in _SERVICE_STEPS:
             await self._execute_service(writer, outcomes, step, service_step, recovering=False)
+        elif editor_mode == "handoff":
+            await self._confirm_program_edit(writer, host, outcomes, step, outcomes[sid])
         else:
             await self._execute(writer, host, outcomes, step, request)
+
+    async def _confirm_program_edit(self, writer, host, outcomes, step, record):
+        sid, native = step["id"], record["request"]
+        proof = native["proof"]
+        try:
+            target = await asyncio.to_thread(host.target, proof["path"])
+        except (OSError, ValueError, RuntimeError):
+            target = None
+        if target != proof["path"]:
+            raise UnsettledTurn("editor_handoff_changed", "The reviewed program edit left its scope")
+        owner = writer.program_plan["program_owner"]
+        request = {
+            "turn_id": owner["turn"], "step": owner["step"], "call_id": record["call_id"],
+            "request_id": record["approval"], "file": proof, "diff": native["diff"],
+            "workflow_id": writer.id, "workflow_step": sid, "parent_call_id": owner["call_id"],
+        }
+        if await writer.program_editor.confirm_editor_edit(request):
+            await self._settle(
+                writer, outcomes, step, {"path": proof["path"], "revision": proof["after"]},
+                recovery="editor_acknowledged",
+            )
+        else:
+            await self._save(writer, outcomes, sid, "finished", state="failed", reason="editor_edit_skipped")
 
     async def _drive_program(self, writer, host, plan, outcomes, step, service_step, approval_ttl):
         sid = step["id"]
@@ -1076,7 +1121,11 @@ class Workflows:
             if child["state"] == "awaiting_approval":
                 return
             if child["state"] == "running":
-                await self._recover(writer, host, outcomes, binding_step(calls[-1], child), child)
+                pending_step = binding_step(calls[-1], child)
+                if child["request"].get("editor") == "handoff":
+                    await self._confirm_program_edit(writer, host, outcomes, pending_step, child)
+                else:
+                    await self._recover(writer, host, outcomes, pending_step, child)
 
         async def call(tool, raw):
             nonlocal ordinal
@@ -1104,7 +1153,8 @@ class Workflows:
             if child["state"] == "awaiting_approval":
                 raise _ProgramPaused
             if child["state"] != "succeeded":
-                raise ProgramFailure(f"Program binding {identifier} settled as {child['state']}")
+                detail = child.get("reason", child["state"])
+                raise ProgramFailure(f"Program binding {identifier} settled as {detail}")
             return child["outputs"]
 
         try:
@@ -1114,7 +1164,7 @@ class Workflows:
             exported = program_exports(value, ordinal)
         except _ProgramPaused:
             return
-        except JournalConflict:
+        except (JournalConflict, UnsettledTurn):
             raise
         except (OSError, ValueError) as exc:
             children = [outcomes[child] for child in record.get("program_calls", [])]

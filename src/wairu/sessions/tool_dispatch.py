@@ -1146,6 +1146,7 @@ class ToolDispatcher:
         self._on_tool_activity = on_tool_activity
         self.editor_buffer_check = None
         self.editor_handoff = None
+        self.program_editor = None
         # F3: pre-image snapshots for mutating file tools (None = disabled).
         self._undo_manager = undo_manager
         # F3: user-configured [wairu.hooks] pre/post-tool commands.
@@ -1424,15 +1425,18 @@ class ToolDispatcher:
         return RecordedOutputReader(receipts, allowed) if allowed() else None
 
     async def _program_host(self, workspace, entries):
+        mode = getattr(self.program_editor, "program_editor_mode", None)
         if (
             self._program_config is None or not self.coding_loop
-            or self.editor_buffer_check is not None or self.editor_handoff is not None
+            or ((self.editor_buffer_check is not None or self.editor_handoff is not None) and mode is None)
             or not self._retains_tool_requests()
         ):
             return None
         from wairu.sessions.coding_program import prepare_program_host
 
-        return await prepare_program_host(self._program_config, workspace, entries, self._is_tool_allowed, self._hooks)
+        return await prepare_program_host(
+            self._program_config, workspace, entries, self._is_tool_allowed, self._hooks, editor_mode=mode,
+        )
 
     async def program_admission(self, workspace):
         if self._program_config is None:
@@ -1581,10 +1585,12 @@ class ToolDispatcher:
                 program_definition,
             )
 
+            if receipts.program_editor_mode != getattr(self.program_editor, "program_editor_mode", None):
+                raise UnsettledTurn("editor_handoff_pending", "Resume with the recorded program's editor mode and file access")
             host = await self._program_host(receipts.workspace, tool_entries)
             if host is None or await enroll_program_profile(host) != profile:
                 raise UnsettledTurn("contract_changed", "The recorded program sandbox or native binding policy changed")
-            tool_entries.append((program_definition(profile["bindings"]), CodingProgram(host)))
+            tool_entries.append((program_definition(profile["bindings"]), CodingProgram(host, self.program_editor)))
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         # F7: hide tools the active persona disallows from the advertised list
@@ -2692,7 +2698,7 @@ class ToolDispatcher:
                     )
 
                 ok, payload, error = await execute_coding_program(
-                    receipts, step, call, program.host, definition,
+                    receipts, step, call, program, definition,
                     None if receipts.headless_program else approve, self._is_tool_allowed,
                 )
                 result = {"tool_name": call["name"], "call_id": call_id, "success": ok, "result": payload}

@@ -133,6 +133,12 @@ class EditorTurn:
 
     requires_editor_buffer_check = True
 
+    @property
+    def program_editor_mode(self):
+        if self.read_buffer:
+            return "handoff" if self.requires_editor_edit_handoff else "buffer"
+        return None
+
     def __init__(self, connection, session_id, workspace, read_buffer, *, elicit_form=False, edit_handoff=False):
         self.connection = connection
         self.session_id = session_id
@@ -218,18 +224,50 @@ class EditorTurn:
                     status = "in_progress"
                 else:
                     status = "pending"
-                previous = self.tools.get(identifier)
-                if previous == status:
-                    continue
-                self.tools[identifier] = status
-                if previous is None:
-                    update = ToolCallStart(tool_call_id=identifier, title=name, name=name, kind=_tool_kind(name), status=status)
-                else:
-                    update = ToolCallProgress(tool_call_id=identifier, status=status)
-                if result and status == "failed":
-                    detail = str(result["result"].get("error") or "Tool failed")[:4096]
-                    update.content = _text_content(detail)
-                await self.connection.session_update(self.session_id, update)
+                prior = self.tools.get(identifier)
+                detail = str(result["result"].get("error") or "Tool failed") if result and status == "failed" else None
+                await self._publish_tool(identifier, name, status, detail)
+                if (proof := (receipts.effects.get(key, {}).get("proof") or {}).get("program")) and (
+                    prior != status or status == "in_progress"
+                ):
+                    await self._sync_program_tools(proof, identifier)
+
+    async def _publish_tool(self, identifier, name, status, detail=None, *, meta=None):
+        previous = self.tools.get(identifier)
+        if previous == status:
+            return
+        self.tools[identifier] = status
+        if previous is None:
+            update = ToolCallStart(tool_call_id=identifier, title=name, name=name, kind=_tool_kind(name), status=status)
+        else:
+            update = ToolCallProgress(tool_call_id=identifier, status=status)
+        if detail:
+            update.content = _text_content(detail[:4096])
+        if meta:
+            update.field_meta = meta
+        await self.connection.session_update(self.session_id, update)
+
+    async def _sync_program_tools(self, effect, parent):
+        from wairu.sessions.workflows import Workflows
+
+        owner = effect["owner"]
+        store = Workflows(self.receipts.journal, Path(self.workspace))
+        run = await asyncio.to_thread(store.show, effect["workflow"])
+        if run["plan"]["sha256"] != effect["plan_sha256"] or run["plan"].get("program_owner") != owner:
+            raise ValueError("The editor program differs from its recorded coding turn")
+        for sid, child in run["steps"].items():
+            if "program_step" not in child or not child.get("call_id"):
+                continue
+            state = child["state"]
+            status = {
+                "succeeded": "completed", "running": "in_progress", "failed": "failed",
+                "denied": "failed", "unconfirmed": "failed", "skipped": "failed",
+            }.get(state, "pending")
+            await self._publish_tool(
+                _tool_id(owner["turn"], owner["step"], child["call_id"]),
+                child["program_tool"].rsplit(".", 1)[1], status, child.get("reason"),
+                meta={"wairu.dev/programCall": {"workflowId": run["id"], "step": sid, "parentToolCallId": parent}},
+            )
 
     async def approve(self, definition, arguments, context=None):
         receipts = self.receipts
@@ -240,12 +278,26 @@ class EditorTurn:
         if candidate is None:
             raise UnsettledTurn("approval_changed", "The editor request lacks an exact published proposal")
         identifier = _tool_id(receipts.id, candidate["step"], candidate["call_id"])
+        return await self._permission(identifier, definition, arguments, getattr(context, "preview", None))
+
+    async def approve_program(self, definition, arguments, preview, owner, workflow, sid, offer):
+        if self.receipts.id != owner["turn"]:
+            raise UnsettledTurn("approval_changed", "The program approval belongs to a different editor turn")
+        parent = _tool_id(owner["turn"], owner["step"], owner["call_id"])
+        identifier = parent if sid == "program" else _tool_id(owner["turn"], owner["step"], offer["call_id"])
+        return await self._permission(
+            identifier, definition, arguments, preview,
+            meta={"wairu.dev/programApproval": {
+                "workflowId": workflow, "step": sid, "digest": offer["approval"], "parentToolCallId": parent,
+            }},
+        )
+
+    async def _permission(self, identifier, definition, arguments, preview, *, meta=None):
         await self.sync_tools()
-        preview = getattr(context, "preview", None)
         details = json.dumps(arguments, ensure_ascii=False, indent=2)
         if preview and preview.diff:
             details += "\n" + preview.diff
-        if preview and receipts.opened.get("editor_edit_handoff"):
+        if preview and self.receipts.opened.get("editor_edit_handoff"):
             details += "\n\nReview the proposed change. Wairu will ask you to apply and save it after approval."
         if len(details.encode()) > _REVIEW_BYTES:
             return False
@@ -253,7 +305,7 @@ class EditorTurn:
             self.session_id,
             ToolCallUpdate(tool_call_id=identifier, title=definition.name, kind=_tool_kind(definition.name),
                            content=_text_content(details),
-                           locations=[ToolCallLocation(path=preview.path)] if preview else None),
+                           locations=[ToolCallLocation(path=preview.path)] if preview else None, field_meta=meta),
             [PermissionOption(option_id="allow-once", kind="allow_once", name="Allow once"),
              PermissionOption(option_id="reject-once", kind="reject_once", name="Reject once")],
         )
@@ -344,12 +396,17 @@ class EditorTurn:
         if len(details.encode()) > _REVIEW_BYTES:
             raise UnsettledTurn("editor_handoff_pending", "The reviewed diff exceeds the editor handoff limit.")
         await self.sync_tools()
+        meta = {"requestId": request["request_id"], "before": file["before"], "after": file["after"]}
+        if "workflow_id" in request:
+            meta.update(
+                workflowId=request["workflow_id"], step=request["workflow_step"],
+                parentToolCallId=_tool_id(request["turn_id"], request["step"], request["parent_call_id"]),
+            )
         decision = await self.connection.request_permission(
             self.session_id,
             ToolCallUpdate(tool_call_id=identifier, title="Verify the saved edit", kind="edit",
                            content=_text_content(details), locations=[ToolCallLocation(path=file["path"])],
-                           field_meta={"wairu.dev/editorHandoff": {"requestId": request["request_id"],
-                                                                 "before": file["before"], "after": file["after"]}}),
+                           field_meta={"wairu.dev/editorHandoff": meta}),
             [PermissionOption(option_id="verify-saved", kind="allow_once", name="Verify saved edit"),
              PermissionOption(option_id="skip-edit", kind="reject_once", name="Skip this edit")],
         )
@@ -890,6 +947,8 @@ class WairuAcp:
                 await asyncio.to_thread(receipt.load)
                 bridge.receipts = receipt
             opening = receipt.opened if receipt else {}
+            if receipt and receipt.program_editor_mode:
+                bridge.requires_editor_edit_handoff = receipt.program_editor_mode == "handoff"
             session = REPLSession(config_path=self.config, session_id=session_id, engine="lite", record_turns=True,
                                   resume_turn=receipt, provider=opening.get("provider"), model=opening.get("model"),
                                   persona=opening.get("persona"), router_enabled=False if receipt and receipt.pool else None,

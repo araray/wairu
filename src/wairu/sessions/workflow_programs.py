@@ -7,7 +7,7 @@ from pathlib import Path
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.program_sandbox import ProgramFailure, frame_bytes
 from wairu.sessions.workflow_maps import workflow_call_id
-from wairu.sessions.workflow_plan import OUTPUT_TYPES, PROGRAM_TOOLS, bound_value
+from wairu.sessions.workflow_plan import OUTPUT_TYPES, PATCH, PROGRAM_TOOLS, bound_value
 
 _ARG_TYPES = {"string": str, "integer": int, "boolean": bool}
 _IMMUTABLE = {"program_step", "program_tool", "program_arguments", "program_sha256", "program_path", "ordinal"}
@@ -84,14 +84,16 @@ def binding_step(sid, record):
     }
 
 
-def verify_binding_event(run_id, kind, body, record):
+def verify_binding_event(run_id, kind, body, record, editor_mode=None):
     if _IMMUTABLE.intersection(body):
         raise ValueError("A program call receipt cannot change its binding")
     if kind in {"step.approval_requested", "step.started"}:
-        args = body.get("request", {}).get("arguments", {})
+        request = body.get("request", {})
+        args = request.get("arguments", {})
         if (
             body.get("call_id") != workflow_call_id(run_id, body["step"])
             or args.get("path") != record["program_arguments"]["path"]
+            or request.get("editor") != (editor_mode if record["program_tool"] == PATCH else None)
             or (record["state"] == "approved" and record.get("request") != body.get("request"))
         ):
             raise ValueError("A program call differs from its bound path or approved request")
@@ -108,6 +110,17 @@ def verify_binding_event(run_id, kind, body, record):
         or body.get("state") != body.get("decision") or body.get("decision") not in {"approved", "denied"}
     ):
         raise ValueError("A program binding decision differs from its native offer")
+    if (
+        kind == "step.finished" and body.get("state") == "succeeded"
+        and editor_mode == "handoff" and record["program_tool"] == PATCH
+    ):
+        proof = record.get("request", {}).get("proof") or {}
+        if (
+            record["state"] != "running" or not proof
+            or body.get("outputs") != {"path": proof["path"], "revision": proof["after"]}
+            or body.get("recovery") != "editor_acknowledged"
+        ):
+            raise ValueError("The program edit lacks its exact editor acknowledgment")
 
 
 def binding_digest(tool, arguments):

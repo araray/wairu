@@ -10,7 +10,10 @@ from wairu.sessions.turn_cancellation import cancellation_requested_in
 PROGRAM_TOOL = "run_program"
 PROGRAM_TURN_VERSION = 18
 HEADLESS_PROGRAM_TURN_VERSION = 19
+ACP_PROGRAM_TURN_VERSION = 20
 PROGRAM_WORKFLOW_VERSION = 13
+ACP_PROGRAM_WORKFLOW_VERSION = 14
+PROGRAM_EDITOR_MODES = ("buffer", "handoff")
 EXIT_PROGRAM_APPROVAL_REQUIRED = 5
 _ID = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -60,6 +63,12 @@ def program_effect(owner, plan_sha256):
     return {"workflow": program_id(owner), "owner": owner, "plan_sha256": plan_sha256}
 
 
+def program_editor_mode(opening):
+    if opening.get("version") == ACP_PROGRAM_TURN_VERSION:
+        return "handoff" if opening.get("editor_edit_handoff") else "buffer"
+    return None
+
+
 def valid_effect(effect, owner):
     return (
         isinstance(effect, dict) and _valid(_DIGEST, effect.get("plan_sha256"))
@@ -74,8 +83,9 @@ def require_live_program(db, workspace, workflow, plan):
     effect = program_effect(owner, plan["sha256"])
     key = f"{owner['step']}/{owner['call_id']}"
     row = db.execute(
-        """SELECT e.body
+        """SELECT e.body, opened.body AS opening
            FROM streams s JOIN events e ON e.stream=s.id
+           JOIN events opened ON opened.stream=s.id AND opened.seq=1 AND opened.kind='turn.opened'
            WHERE s.workspace=? AND s.category='coding' AND s.id=?
              AND e.kind='effect.started' AND e.command=?
              AND NOT EXISTS (
@@ -88,6 +98,7 @@ def require_live_program(db, workspace, workflow, plan):
     if (
         workflow != effect["workflow"] or row is None
         or json.loads(row["body"]).get("proof") != {"program": effect}
+        or program_editor_mode(json.loads(row["opening"])) != plan.get("program_editor")
         or cancellation_requested_in(db, workspace, turn)
     ):
         raise JournalConflict("The owning coding turn can no longer admit program calls")
