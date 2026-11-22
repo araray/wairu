@@ -1,13 +1,27 @@
 """Scope checks for the private worker preparation evidence."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from wairu.sessions.trace_worker_inputs import (
     validate_worker_input_basis,
     validate_worker_input_matches,
     verify_worker_input_basis,
+    worker_input_probe,
     worker_route_inputs,
 )
+
+
+def test_query_probe_includes_guidance_without_persisting_its_text():
+    receipts = SimpleNamespace(steps={}, compact_sequences={})
+    probe = worker_input_probe(receipts, 0, "private system", "private query", {
+        "request_guidance": "private steering",
+    })
+
+    assert probe.query == "private steering\n\nprivate query"
+    assert probe.basis["query"] is True
+    assert "private" not in repr(probe)
 
 
 def test_feedback_receipts_keep_the_previous_step_order_after_compaction():

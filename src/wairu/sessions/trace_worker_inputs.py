@@ -21,6 +21,13 @@ class WorkerInputProbe:
 
 
 def worker_input_probe(receipts, step, system, query, options):
+    if guidance := options.get("request_guidance"):
+        try:
+            from llmcore.context.guidance import prepend_request_guidance
+        except ImportError:
+            query = f"{guidance}\n\n{query}"
+        else:
+            query = prepend_request_guidance(query, guidance)
     messages = options.get("extra_messages") or ()
     feedback = messages[1:]
     proposal = receipts.steps.get(step - 1, {})
