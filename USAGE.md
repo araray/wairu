@@ -2957,6 +2957,43 @@ send `swarm.stop` with the exact `batch_id`, original one-based `member`
 ordinal and observed `generation`. Follow the settlement with
 `swarm.read` using the last observed cursor for that batch.
 
+### Run Wairu in an ACP editor
+
+Install Wairu with its `acp` extra, then register `wairu acp` as a local stdio
+agent. `wairu --config /path/to/wairu.toml acp --workspace /path/to/project`
+binds the agent process to one workspace. The same process can open several
+sessions for that workspace. Wairu selects the model, tool catalog and hooks
+from its own config.
+
+For example, add this entry to Zed's `agent_servers` settings and select
+**Wairu** in the new-thread menu.
+
+```json
+{
+  "agent_servers": {
+    "Wairu": {
+      "type": "custom",
+      "command": "/absolute/path/to/wairu",
+      "args": ["acp", "--workspace", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+The ACP v1 profile accepts text prompts in recorded Lite. It streams visible
+text, presents tool status and asks for one-time permission with the native
+proposal. For targeted file edits, Wairu compares the editor's current text
+with the approved disk revision before starting the effect. Save or
+reconcile an unsaved conflicting buffer before retrying. This check requires
+the editor's `fs.readTextFile` capability. Wairu uses its local revision-checked
+file tools for writes.
+
+Reopening an existing recorded session replays its committed history. If the
+old process left a turn pending, use `/resume` in that session. Cancel uses
+the same durable stop and archive as the attached terminal. A pending editor
+edit that still needs a buffer check can resume from an ACP client that can
+read it. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
+
 ### Share a companion host between local clients
 
 On Linux, run this from the original workspace and keep the process running
