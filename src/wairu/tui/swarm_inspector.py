@@ -64,10 +64,23 @@ def _summary(record: dict) -> str:
         lines.append(f"Role SHA256 {role['sha256']}")
         lines.append(f"System SHA256 {role['system_sha256']}")
     if worktree := record.get("worktree"):
+        verification = worktree.get("verification_round")
+        if verification:
+            round_label = f"Verifier round {verification['round'][:8]} · {verification['state']}"
+            checks = verification["checks"]
+            if len(checks) == 1:
+                check = checks[0]
+                receipt = f" · #{check['seq']}" if "seq" in check else ""
+                round_label += f" · {check['name']}{receipt}"
+            lines.append(round_label)
         review = worktree.get("review")
         if review:
             lines.append(f"Review #{review['seq']} · {review['decision']}")
-            if receipts := review.get("verifications"):
+            shown_receipts = (
+                [check["seq"] for check in checks if "seq" in check]
+                if verification and review.get("verification_round") == verification["round"] else []
+            )
+            if (receipts := review.get("verifications")) and receipts != shown_receipts:
                 lines.append("Verifier receipts " + ", ".join(f"#{seq}" for seq in receipts))
             if branch := review.get("published_branch"):
                 lines.extend(("Prepared branch", branch))
@@ -76,6 +89,10 @@ def _summary(record: dict) -> str:
                 lines.append(f"Council advice {council['id']} · memo #{council['seq']}{voter}")
         else:
             lines.append("Awaiting worktree review")
+        if verification and len(checks) > 1:
+            for check in checks:
+                receipt = f" · #{check['seq']}" if "seq" in check else ""
+                lines.append(f"{check['name']} · {check['state']}{receipt}")
         lines.extend((
             f"Worktree {worktree['assignment']} · {worktree['path']}",
             f"Pinned base {worktree['base']}",

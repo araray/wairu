@@ -8,7 +8,16 @@ from pathlib import Path
 
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.worktrees import VERIFIED_WORKTREE_CATEGORY
+from wairu.sessions.worktree_verifiers import (
+    PROFILED_WORKTREE_CATEGORY,
+    ROUND_STARTED,
+    VERIFIER_FINISHED,
+    VERIFIER_STARTED,
+    profile_rounds,
+    round_summary,
+    verifier_runs,
+)
+from wairu.sessions.worktrees import WORKTREE_CATEGORIES
 
 ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 WORKTREE_READS = frozenset({"read_file_lines"})
@@ -70,36 +79,48 @@ def reserve_worktrees(db, batch, bindings):
         BEGIN SELECT RAISE(ABORT,'This batch requires its original worktree binding'); END""")
 
 
-def review_progress(journal, bindings):
-    """Summarize the latest worktree verdict and its publication from one journal snapshot."""
+def worktree_progress(journal, bindings):
+    """Summarize a worktree's checks, latest verdict and publication from one snapshot."""
     scopes = {binding["assignment"]: binding["common"] for binding in bindings if binding}
     placeholders = ",".join("?" for _ in scopes)
     with journal.transaction() as db:
-        rows = db.execute(f"""SELECT e.stream, s.workspace, e.kind, e.seq, e.body FROM events e
+        rows = db.execute(f"""SELECT e.stream, s.workspace, e.kind, e.seq,
+                   CASE WHEN e.kind=? THEN json_remove(e.body, '$.stdout', '$.stderr') ELSE e.body END AS body
+            FROM events e
             JOIN streams s ON s.id=e.stream
-            WHERE s.category IN ('worktree', ?) AND e.stream IN ({placeholders})
-              AND e.kind IN ('worktree.reviewed','worktree.prepared')
-              AND e.seq=(SELECT max(latest.seq) FROM events latest
-                         WHERE latest.stream=e.stream AND latest.kind=e.kind)""",
-                          (VERIFIED_WORKTREE_CATEGORY, *scopes)).fetchall()
-    reviews, published = {}, {}
+            WHERE s.category IN (?, ?, ?) AND e.stream IN ({placeholders}) AND (
+              (e.kind IN ('worktree.reviewed','worktree.prepared')
+                AND e.seq=(SELECT max(latest.seq) FROM events latest
+                           WHERE latest.stream=e.stream AND latest.kind=e.kind))
+              OR (s.category=? AND e.kind IN ('worktree.reserved', ?, ?, ?)))
+            ORDER BY e.seq""", (VERIFIER_FINISHED, *WORKTREE_CATEGORIES, *scopes, PROFILED_WORKTREE_CATEGORY,
+                               ROUND_STARTED, VERIFIER_STARTED, VERIFIER_FINISHED)).fetchall()
+    progress, published, verification_events = {}, {}, {}
     for row in rows:
         assignment = row["stream"]
         if row["workspace"] != scopes[assignment]:
             continue
         body = json.loads(row["body"])
         if row["kind"] == "worktree.reviewed":
-            reviews[assignment] = {
+            progress.setdefault(assignment, {})["review"] = {
                 "seq": row["seq"], "decision": body["decision"], "base": body["base"], "head": body["head"],
-                **({"verifications": body["verifications"]} if body.get("verifications") else {}),
-                **({"council": body["council"]} if body.get("council") else {}),
+                **{key: body[key] for key in ("verifications", "council", "verification_round") if key in body},
             }
-        else:
+        elif row["kind"] == "worktree.prepared":
             published[assignment] = {"review_seq": body["review_seq"], "branch": body["branch"]}
-    for assignment, review in reviews.items():
-        if (branch := published.get(assignment)) and branch["review_seq"] == review["seq"]:
+        else:
+            verification_events.setdefault(assignment, []).append({"kind": row["kind"], "seq": row["seq"], "body": body})
+    for assignment, events in verification_events.items():
+        if rounds := profile_rounds(events):
+            profile = events[0]["body"]["verification_profile"]
+            progress.setdefault(assignment, {})["verification_round"] = round_summary(
+                profile, rounds[-1], verifier_runs(events),
+            )
+    for assignment, record in progress.items():
+        review = record.get("review")
+        if review and (branch := published.get(assignment)) and branch["review_seq"] == review["seq"]:
             review["published_branch"] = branch["branch"]
-    return reviews
+    return progress
 
 
 class WorkerCheckout:

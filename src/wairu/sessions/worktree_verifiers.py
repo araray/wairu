@@ -1,0 +1,114 @@
+"""Frozen worktree verifier profiles and their journal projections."""
+
+import re
+import tomllib
+from pathlib import Path
+
+from wairu.sessions.journal import contract_digest
+
+PROFILED_WORKTREE_CATEGORY = "worktree-profiled"
+ROUND_STARTED = "worktree.verification_round_started"
+VERIFIER_STARTED = "worktree.verification_started"
+VERIFIER_FINISHED = "worktree.verification_finished"
+_PROFILE_FILE_LIMIT = 32_768
+_CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+
+
+def _profile_payload(document):
+    if set(document) != {"version", "checks"} or type(document["version"]) is not int or document["version"] != 1:
+        raise ValueError("A verifier profile requires version = 1 and an ordered checks array")
+    checks = document["checks"]
+    if not isinstance(checks, list) or not 1 <= len(checks) <= 8:
+        raise ValueError("A verifier profile requires 1 to 8 checks")
+    seen = set()
+    for check in checks:
+        if not isinstance(check, dict) or set(check) != {"name", "argv", "timeout_seconds"}:
+            raise ValueError("Each verifier check requires name, argv and timeout_seconds")
+        name, argv, timeout = check["name"], check["argv"], check["timeout_seconds"]
+        if not isinstance(name, str) or not _CHECK_NAME.fullmatch(name) or name in seen:
+            raise ValueError("Verifier check names must be unique lowercase identifiers")
+        seen.add(name)
+        if (not isinstance(argv, list) or not 1 <= len(argv) <= 64
+            or not all(isinstance(arg, str) and "\x00" not in arg and len(arg.encode()) <= 4096 for arg in argv)
+            or not Path(argv[0]).is_absolute()):
+            raise ValueError("Verifier checks require literal argv and an absolute executable path")
+        if type(timeout) is not int or not 1 <= timeout <= 3600:
+            raise ValueError("Verifier check timeout must be 1 to 3600 seconds")
+    if sum(check["timeout_seconds"] for check in checks) > 3600:
+        raise ValueError("The total verifier profile timeout cannot exceed 3600 seconds")
+    return document
+
+
+def read_profile(path: Path) -> dict:
+    with path.open("rb") as stream:
+        raw = stream.read(_PROFILE_FILE_LIMIT + 1)
+    if len(raw) > _PROFILE_FILE_LIMIT:
+        raise ValueError("Verifier profile exceeds 32 KiB")
+    try:
+        document = tomllib.loads(raw.decode())
+    except ValueError as exc:
+        raise ValueError(f"Invalid verifier profile: {exc}") from exc
+    payload = _profile_payload(document)
+    return {**payload, "sha256": contract_digest(payload)}
+
+
+def validate_profile(profile: dict) -> None:
+    if not isinstance(profile, dict):
+        raise ValueError("Invalid recorded verifier profile")
+    payload = _profile_payload({key: value for key, value in profile.items() if key != "sha256"})
+    if profile.get("sha256") != contract_digest(payload):
+        raise ValueError("Recorded verifier profile digest changed")
+
+
+def verifier_runs(events: list[dict]) -> dict[str, dict]:
+    runs = {}
+    for event in events:
+        body = event["body"]
+        if event["kind"] == VERIFIER_STARTED:
+            runs[body["run"]] = {**body, "admitted_seq": event["seq"], "state": "unconfirmed"}
+        elif event["kind"] == VERIFIER_FINISHED:
+            runs[body["run"]].update(body, seq=event["seq"])
+    return runs
+
+
+def profile_rounds(events):
+    return [{"admitted_seq": event["seq"], **event["body"]} for event in events if event["kind"] == ROUND_STARTED]
+
+
+def round_summary(profile, admission, runs, *, superseded=False):
+    """Expose ordered check states and receipt IDs without command arguments or output."""
+    by_name = {run["check"]: run for run in runs.values() if run.get("round") == admission["round"]}
+    checks = []
+    for check in profile["checks"]:
+        name = check["name"]
+        run = by_name.get(name, {})
+        checks.append({"name": name, "state": run.get("state", "pending"),
+                       **{key: run[key] for key in ("run", "seq") if key in run}})
+    states = {check["state"] for check in checks}
+    if superseded:
+        state = "superseded"
+    elif "unconfirmed" in states:
+        state = "unconfirmed"
+    elif "pending" in states:
+        state = "pending"
+    else:
+        state = "passed" if states == {"passed"} else "failed"
+    return {**admission, "state": state, "checks": checks}
+
+
+def check_profile_receipts(events, profile, base, head, sequences, *, approving, required):
+    rounds = [row for row in profile_rounds(events) if (row["base"], row["head"]) == (base, head)]
+    latest = rounds[-1]["round"] if rounds else None
+    eligible = {
+        run["seq"]: run for run in verifier_runs(events).values()
+        if latest and run.get("round") == latest and run.get("profile_sha256") == profile["sha256"]
+        and (run["base"], run["head"]) == (base, head) and "seq" in run
+        and (not approving or run["state"] == "passed")
+    }
+    if required and {run["check"] for run in eligible.values()} != {check["name"] for check in profile["checks"]}:
+        raise ValueError("The latest verifier profile round lacks the required exact-revision receipts")
+    if required and sequences and set(sequences) != eligible.keys():
+        raise ValueError("Select all receipts from the latest verifier profile round")
+    if not set(sequences) <= eligible.keys():
+        raise ValueError("Verification is stale for the latest verifier profile round")
+    return [eligible[seq] for seq in sorted(sequences or (eligible if required else ()))]

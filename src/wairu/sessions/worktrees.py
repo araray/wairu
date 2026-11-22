@@ -15,9 +15,21 @@ from typing import Any
 from wairu.git_environment import repository_environment
 from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal
 from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch
+from wairu.sessions.worktree_verifiers import (
+    PROFILED_WORKTREE_CATEGORY,
+    ROUND_STARTED,
+    VERIFIER_FINISHED,
+    VERIFIER_STARTED,
+    check_profile_receipts,
+    profile_rounds,
+    round_summary,
+    validate_profile,
+    verifier_runs,
+)
 
 _CATEGORY = "worktree"
 VERIFIED_WORKTREE_CATEGORY = "worktree-verified"
+WORKTREE_CATEGORIES = (_CATEGORY, VERIFIED_WORKTREE_CATEGORY, PROFILED_WORKTREE_CATEGORY)
 _ASSIGNMENT_BRANCHES = "refs/heads/wairu/assignments/"
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
@@ -75,27 +87,18 @@ def _owned_path(raw: str) -> str:
     return path.as_posix()
 
 
-def _verifier_runs(events: list[dict]) -> dict[str, dict]:
-    runs = {}
-    for event in events:
-        body = event["body"]
-        if event["kind"] == "worktree.verification_started":
-            runs[body["run"]] = {**body, "admitted_seq": event["seq"], "state": "unconfirmed"}
-        elif event["kind"] == "worktree.verification_finished":
-            runs[body["run"]].update(body, seq=event["seq"])
-    return runs
-
-
 def _check_verifiers(events, base, head, sequences, *, required, approving=True):
+    if any(type(seq) is not int or seq < 1 for seq in sequences) or len(set(sequences)) != len(sequences):
+        raise ValueError("Choose distinct verification receipt sequences")
+    if profile := events[0]["body"].get("verification_profile"):
+        return check_profile_receipts(events, profile, base, head, sequences, approving=approving, required=required)
     if required and not sequences:
         if approving:
             raise ValueError("Approval requires a passing verification receipt")
         raise ValueError("Select a finished worktree verification receipt")
-    if any(type(seq) is not int or seq < 1 for seq in sequences) or len(set(sequences)) != len(sequences):
-        raise ValueError("Choose distinct verification receipt sequences")
     if not sequences:
         return []
-    runs = _verifier_runs(events)
+    runs = verifier_runs(events)
     latest = {}
     for run in runs.values():
         if (run["base"], run["head"]) == (base, head):
@@ -126,8 +129,8 @@ class Worktrees:
         try:
             with self.journal.transaction() as db:
                 row = db.execute(
-                    "SELECT category FROM streams WHERE id=? AND workspace=? AND category IN (?, ?)",
-                    (assignment, self.workspace, _CATEGORY, VERIFIED_WORKTREE_CATEGORY),
+                    "SELECT category FROM streams WHERE id=? AND workspace=? AND category IN (?, ?, ?)",
+                    (assignment, self.workspace, *WORKTREE_CATEGORIES),
                 ).fetchone()
             if not row:
                 raise ValueError("Unknown stream in this workspace")
@@ -137,9 +140,15 @@ class Worktrees:
         if not events or events[0]["kind"] != "worktree.reserved":
             raise ValueError("Missing worktree assignment manifest")
         manifest = events[0]["body"]
-        gated = row["category"] == VERIFIED_WORKTREE_CATEGORY
-        if bool(manifest.get("require_verification")) != gated or manifest["version"] != (2 if gated else 1):
+        version = WORKTREE_CATEGORIES.index(row["category"]) + 1
+        if (
+            manifest["version"] != version
+            or bool(manifest.get("require_verification")) != (version >= 2)
+            or ("verification_profile" in manifest) != (version == 3)
+        ):
             raise ValueError("Unsupported worktree assignment policy")
+        if version == 3:
+            validate_profile(manifest["verification_profile"])
         return events
 
     def _append(
@@ -147,7 +156,7 @@ class Worktrees:
     ) -> int:
         return self.journal.append(
             stream=manifest["assignment"], workspace=self.workspace, parent=manifest["target"],
-            category=VERIFIED_WORKTREE_CATEGORY if manifest.get("require_verification") else _CATEGORY,
+            category=WORKTREE_CATEGORIES[manifest["version"] - 1],
             expected_tail=tail, command=command, kind=kind, body=body,
         )
 
@@ -240,7 +249,11 @@ class Worktrees:
 
     def create(
         self, path: Path, target: str, owned_paths: list[str], require_verification: bool = False,
+        verification_profile: dict | None = None,
     ) -> dict[str, Any]:
+        if verification_profile is not None:
+            validate_profile(verification_profile)
+            require_verification = True
         target = target if target.startswith("refs/heads/") else f"refs/heads/{target}"
         _git(self.origin, "check-ref-format", target)
         owned = sorted({_owned_path(raw) for raw in owned_paths}) or ["."]
@@ -256,8 +269,9 @@ class Worktrees:
             assignment = uuid.uuid4().hex
             baseline = _tree_status(self.origin)
             manifest = {
-                "version": 2 if require_verification else 1,
+                "version": 3 if verification_profile is not None else 2 if require_verification else 1,
                 **({"require_verification": True} if require_verification else {}),
+                **({"verification_profile": verification_profile} if verification_profile is not None else {}),
                 "assignment": assignment,
                 "origin": str(self.origin),
                 "path": str(path),
@@ -287,7 +301,9 @@ class Worktrees:
         events = self._events(assignment)
         manifest = events[0]["body"]
         state, head, dirty = self._live_tree(manifest)
-        verifications = _verifier_runs(events)
+        verifications = verifier_runs(events)
+        rounds = profile_rounds(events)
+        current_rounds = {(entry["base"], entry["head"]): entry["round"] for entry in rounds}
         return {
             **manifest,
             "provisioned": len(events) > 1,
@@ -307,13 +323,18 @@ class Worktrees:
                 {key: value for key, value in run.items() if key not in {"stdout", "stderr"}}
                 for run in verifications.values()
             ]} if verifications else {}),
+            **({"verification_rounds": [
+                round_summary(manifest["verification_profile"], entry, verifications,
+                              superseded=current_rounds[entry["base"], entry["head"]] != entry["round"])
+                for entry in rounds
+            ]} if rounds else {}),
             "through_seq": events[-1]["seq"],
         }
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
         try:
             rows = [
-                row for category in (_CATEGORY, VERIFIED_WORKTREE_CATEGORY)
+                row for category in WORKTREE_CATEGORIES
                 for row in self.journal.streams(self.workspace, category, limit=limit)
             ]
         except (FileNotFoundError, UninitializedJournal):
@@ -350,7 +371,7 @@ class Worktrees:
                 raise ValueError("The assignment must descend from the current target and original base")
 
     def verification(self, assignment: str, run: str) -> dict[str, Any]:
-        runs = _verifier_runs(self._events(assignment))
+        runs = verifier_runs(self._events(assignment))
         if run not in runs:
             raise ValueError("Unknown verifier run for this assignment")
         return runs[run]
@@ -359,20 +380,68 @@ class Worktrees:
         self, assignment: str, base: str, head: str, argv: list[str], timeout: int, run: str | None = None,
     ) -> dict[str, Any]:
         run = uuid.uuid4().hex if run is None else run
+        return self._verify(assignment, base, head, argv, timeout, run)
+
+    def verify_profile(self, assignment, base, head, round_id=None):
+        """Run or reopen one ordered round of the operator's pinned verifier."""
+        if not _OID.fullmatch(base) or not _OID.fullmatch(head):
+            raise ValueError("Verification requires the exact base and head object IDs")
+        lease_id = uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:verify-profile:{self.workspace}:{assignment}")
+        lease = JournalWriter(self.journal, self.workspace, "", _CATEGORY, lease_id.hex)
+        with lease.claim():
+            with self.coordinator.claim(wait_seconds=10):
+                events = self._events(assignment)
+                manifest = events[0]["body"]
+                if not (profile := manifest.get("verification_profile")):
+                    raise ValueError("The assignment has no pinned verifier profile")
+                digest = profile["sha256"]
+                if round_id is None:
+                    round_id = uuid.uuid5(lease_id, f"{base}:{head}:{digest}").hex
+                if not _ASSIGNMENT_ID.fullmatch(round_id):
+                    raise ValueError("A verifier round ID must be 32 lowercase hexadecimal characters")
+                round_request = {"round": round_id, "base": base, "head": head, "profile_sha256": digest}
+                rounds = profile_rounds(events)
+                if previous := next((entry for entry in rounds if entry["round"] == round_id), None):
+                    if any(previous[key] != value for key, value in round_request.items()):
+                        raise ValueError("Verifier round ID already belongs to different inputs")
+                    latest = next(entry for entry in reversed(rounds) if (entry["base"], entry["head"]) == (base, head))
+                    if latest["round"] != round_id:
+                        return round_summary(profile, previous, verifier_runs(events), superseded=True)
+                    admission = previous
+                else:
+                    self._check_revisions(manifest, base, head)
+                    self._check_ancestry(manifest, base, head)
+                    self._changed_paths(manifest, base, head)
+                    seq = self._append(manifest, events[-1]["seq"], f"verify-round:{round_id}", ROUND_STARTED,
+                                       round_request)
+                    admission = {**round_request, "admitted_seq": seq}
+            for check in profile["checks"]:
+                name = check["name"]
+                run = uuid.uuid5(uuid.UUID(round_id), name).hex
+                self._verify(
+                    assignment, base, head, check["argv"], check["timeout_seconds"], run,
+                    profile_fields={"round": round_id, "profile_sha256": digest, "check": name},
+                )
+            return round_summary(profile, admission, verifier_runs(self._events(assignment)))
+
+    def _verify(self, assignment, base, head, argv, timeout, run, *, profile_fields=None):
         if not _ASSIGNMENT_ID.fullmatch(run):
             raise ValueError("A verifier run ID must be 32 lowercase hexadecimal characters")
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Verification requires the exact base and head object IDs")
         if not argv or not argv[0] or any("\x00" in arg for arg in argv) or not 1 <= timeout <= 3600:
             raise ValueError("Choose verifier arguments and a timeout of 1 to 3600 seconds")
-        request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout}
+        request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout,
+                   **(profile_fields or {})}
         lease_id = uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:verify:{self.workspace}:{assignment}:{run}")
         lease = JournalWriter(self.journal, self.workspace, "", _CATEGORY, lease_id.hex)
         with lease.claim():
             with self.coordinator.claim(wait_seconds=10):
                 events = self._events(assignment)
                 manifest = events[0]["body"]
-                if previous := _verifier_runs(events).get(run):
+                if manifest.get("verification_profile") and profile_fields is None:
+                    raise ValueError("Use verify-profile for an assignment with a pinned profile")
+                if previous := verifier_runs(events).get(run):
                     if any(previous[key] != value for key, value in request.items()):
                         raise ValueError("Verifier run ID already belongs to different inputs")
                     return previous
@@ -385,13 +454,13 @@ class Worktrees:
                     f"create {pin} {head}" if pin_head is None else f"verify {pin} {head}",
                 )
                 admitted = self._append(
-                    manifest, events[-1]["seq"], f"verify:{run}", "worktree.verification_started", request,
+                    manifest, events[-1]["seq"], f"verify:{run}", VERIFIER_STARTED, request,
                 )
             result = self._execute_verifier(head, argv, timeout)
             with self.coordinator.claim(wait_seconds=10):
                 tail = self._events(assignment)[-1]["seq"]
                 seq = self._append(
-                    manifest, tail, f"verify:{run}:result", "worktree.verification_finished", {"run": run, **result},
+                    manifest, tail, f"verify:{run}:result", VERIFIER_FINISHED, {"run": run, **result},
                 )
         return {**request, "admitted_seq": admitted, "seq": seq, **result}
 
@@ -498,8 +567,11 @@ class Worktrees:
             self._check_revisions(manifest, base, head)
             self._check_ancestry(manifest, base, head)
             approving = decision == "approve"
-            runs = _check_verifiers(events, base, head, verifications,
-                                    required=bool(manifest.get("require_verification") and approving), approving=approving)
+            require_receipts = manifest.get("require_verification") and (
+                approving or (council_id is not None and manifest.get("verification_profile"))
+            )
+            runs = _check_verifiers(events, base, head, verifications, required=bool(require_receipts),
+                                    approving=approving)
             patch = review_patch(self.origin, base, head) if council_id is not None else None
             paths, touched = self._changed_paths(manifest, base, head)
             advice = None
@@ -509,7 +581,9 @@ class Worktrees:
             result = {
                 "base": base, "head": head, "reviewer": reviewer.strip(), "decision": decision,
                 "checks": checks, "paths": paths, "touched_paths": touched,
-                **({"verifications": sorted(verifications)} if verifications else {}),
+                **({"verifications": [run["seq"] for run in runs]} if runs else {}),
+                **({"verification_round": runs[0]["round"], "profile_sha256": runs[0]["profile_sha256"]}
+                   if runs and "round" in runs[0] else {}),
                 **({"council": advice} if advice else {}),
             }
             reviews = [event for event in events if event["kind"] == "worktree.reviewed"]
@@ -556,6 +630,8 @@ class Worktrees:
                 "review_seq": review_seq, "target": manifest["target"], "base": base,
                 "head": head, "branch": branch,
                 **({"verifications": reviewed["body"]["verifications"]} if reviewed["body"].get("verifications") else {}),
+                **{key: reviewed["body"][key] for key in ("verification_round", "profile_sha256")
+                   if key in reviewed["body"]},
                 **({"council": reviewed["body"]["council"]} if "council" in reviewed["body"] else {}),
             }
             seq = self._append(

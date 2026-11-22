@@ -369,20 +369,7 @@ def test_unqualified_verifier_outcomes_remain_inspectable(workspace, tmp_path, s
     assert (path / "left.txt").read_text() == "new file contents\n"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="exercises a real SIGKILL cut")
-def test_interrupted_verifier_keeps_its_identity_and_never_runs_twice(workspace, tmp_path):
-    origin, journal = workspace
-    path = tmp_path / "checkout"
-    assignment = command("create", path, "--target", "main", "--require-verification")
-    aid, base = assignment["assignment"], assignment["base"]
-    head = write_commit(path, "left.txt", "new candidate\n")
-    counter = tmp_path / "invocations"
-    run = "a" * 32
-    argv = (sys.executable, "-c", "import sys; from pathlib import Path; "
-            "with_log = Path(sys.argv[1]); "
-            "with_log.write_text((with_log.read_text() if with_log.exists() else '') + 'ran' + chr(10))",
-            str(counter))
-    args = verification_args(aid, base, head, *argv, options=("--run-id", run))
+def kill_before_verifier_receipt(origin, journal, args):
     cut = """
 import os
 import signal
@@ -408,6 +395,23 @@ main()
         [sys.executable, "-c", cut, "worktree", *args], cwd=origin, env=env, capture_output=True, timeout=20,
     )
     assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr.decode()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises a real SIGKILL cut")
+def test_interrupted_verifier_keeps_its_identity_and_never_runs_twice(workspace, tmp_path):
+    origin, journal = workspace
+    path = tmp_path / "checkout"
+    assignment = command("create", path, "--target", "main", "--require-verification")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "new candidate\n")
+    counter = tmp_path / "invocations"
+    run = "a" * 32
+    argv = (sys.executable, "-c", "import sys; from pathlib import Path; "
+            "with_log = Path(sys.argv[1]); "
+            "with_log.write_text((with_log.read_text() if with_log.exists() else '') + 'ran' + chr(10))",
+            str(counter))
+    args = verification_args(aid, base, head, *argv, options=("--run-id", run))
+    kill_before_verifier_receipt(origin, journal, args)
     unapplied = command("verification", aid, run)
     assert unapplied["state"] == "unconfirmed" and "seq" not in unapplied
     reopened = call(*args)
@@ -417,6 +421,116 @@ main()
     recorded = command(*verification_args(aid, base, head, *argv))
     assert recorded["state"] == "passed" and counter.read_text() == "ran\nran\n"
     assert command(*approval_args(aid, base, head, recorded["seq"]))["verifications"] == [recorded["seq"]]
+
+
+def two_check_profile(tmp_path):
+    counter = tmp_path / "check-order"
+    path = tmp_path / "checks.toml"
+    entries = []
+    for name in ("first", "second"):
+        argv = [sys.executable, "-c",
+                "import os, sys; assert open('left.txt').read() == 'candidate\\n'; "
+                "with_log = open(sys.argv[1], 'a'); with_log.write(sys.argv[2] + chr(10)); "
+                "raise SystemExit(int(os.getenv('WAIRU_FAIL_SECOND', '0')) if sys.argv[2] == 'second' else 0)",
+                str(counter), name]
+        entries.append(f"[[checks]]\nname = {json.dumps(name)}\nargv = {json.dumps(argv)}\ntimeout_seconds = 5")
+    path.write_text("version = 1\n" + "\n".join(entries))
+    return path, counter
+
+
+def test_frozen_verifier_profile_requires_one_complete_latest_round(workspace, tmp_path, monkeypatch):
+    origin, journal = workspace
+    profile, counter = two_check_profile(tmp_path)
+    path = tmp_path / "candidate"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
+    aid, base = assignment["assignment"], assignment["base"]
+    assert assignment["version"] == 3 and assignment["require_verification"]
+    profile.unlink()
+    head = write_commit(path, "left.txt", "candidate\n")
+    args = ("verify-profile", aid, "--base", base, "--head", head)
+    manual = call(*verification_args(aid, base, head, sys.executable, "-c", "raise SystemExit(0)"))
+    assert manual.exit_code != 0 and "Use verify-profile" in manual.output
+    assert call(*approval_args(aid, base, head)).exit_code != 0
+    first = command(*args)
+    assert command(*args) == first
+    assert counter.read_text().splitlines() == ["first", "second"]
+    assert [check["name"] for check in first["checks"]] == ["first", "second"]
+    seqs = [check["seq"] for check in first["checks"]]
+    assert call(*approval_args(aid, base, head, seqs[0])).exit_code != 0
+    reviewed = command(*approval_args(aid, base, head))
+    assert reviewed["verifications"] == seqs
+    assert reviewed["verification_round"] == first["round"]
+    assert reviewed["profile_sha256"] == assignment["verification_profile"]["sha256"]
+
+    monkeypatch.setenv("WAIRU_FAIL_SECOND", "9")
+    admitted = threading.Event()
+    release = threading.Event()
+    worktrees = Worktrees(journal, origin)
+    execute = worktrees._execute_verifier
+
+    def pause_first(check_head, argv, timeout):
+        if argv[-1] == "first":
+            admitted.set()
+            assert release.wait(timeout=10)
+        return execute(check_head, argv, timeout)
+
+    monkeypatch.setattr(worktrees, "_execute_verifier", pause_first)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        active = executor.submit(worktrees.verify_profile, aid, base, head, "b" * 32)
+        try:
+            assert admitted.wait(timeout=10)
+            assert call("prepare", aid, "--review", reviewed["seq"]).exit_code != 0
+            busy = call(*args, "--round-id", "d" * 32)
+            assert busy.exit_code != 0 and "Another coordinator owns" in busy.output
+        finally:
+            release.set()
+        failed_round = active.result(timeout=15)
+    assert failed_round["state"] == "failed"
+    assert [check["state"] for check in failed_round["checks"]] == ["passed", "failed"]
+    assert call("prepare", aid, "--review", reviewed["seq"]).exit_code != 0
+    assert not git(origin, "branch", "--list", "wairu/reviewed/*")
+    superseded = call(*args)
+    assert superseded.exit_code == 1 and json.loads(superseded.output)["state"] == "superseded"
+    assert counter.read_text().splitlines() == ["first", "second"] * 2
+
+    monkeypatch.delenv("WAIRU_FAIL_SECOND")
+    final = command(*args, "--round-id", "c" * 32)
+    history = command("show", aid)["verification_rounds"]
+    assert [row["state"] for row in history] == ["superseded", "superseded", "passed"]
+    assert history[-1] == final
+    renewed = command(*approval_args(aid, base, head))
+    prepared = command("prepare", aid, "--review", renewed["seq"])
+    assert prepared["verification_round"] == final["round"]
+    assert git(origin, "rev-parse", prepared["branch"]) == head
+    outside = write_commit(path, "right.txt", "changed outside\n")
+    rejected = call("verify-profile", aid, "--base", base, "--head", outside)
+    assert rejected.exit_code != 0 and "Path outside the assignment" in rejected.output
+    assert counter.read_text().splitlines() == ["first", "second"] * 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises a real SIGKILL cut")
+def test_frozen_verifier_round_resumes_without_repeating_unknown_check(workspace, tmp_path):
+    origin, journal = workspace
+    profile, counter = two_check_profile(tmp_path)
+    path = tmp_path / "candidate"
+    assignment = command("create", path, "--target", "main", "--verifier-profile", profile)
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "candidate\n")
+    args = ("verify-profile", aid, "--base", base, "--head", head)
+    kill_before_verifier_receipt(origin, journal, args)
+    [interrupted] = command("show", aid)["verification_rounds"]
+    assert [check["state"] for check in interrupted["checks"]] == ["unconfirmed", "pending"]
+    resumed = call(*args)
+    assert resumed.exit_code == 1
+    resumed_round = json.loads(resumed.output)
+    assert resumed_round["round"] == interrupted["round"]
+    assert [check["state"] for check in resumed_round["checks"]] == ["unconfirmed", "passed"]
+    assert call(*args).output == resumed.output
+    assert counter.read_text().splitlines() == ["first", "second"]
+    assert call(*approval_args(aid, base, head)).exit_code != 0
+    new_round = command(*args, "--round-id", "a" * 32)
+    assert new_round["state"] == "passed"
+    assert counter.read_text().splitlines() == ["first", "second"] * 2
 
 
 def test_newer_verifier_admission_wins_even_if_an_older_pass_finishes_last(workspace, tmp_path, monkeypatch):

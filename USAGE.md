@@ -2007,6 +2007,51 @@ even if the earlier command finishes later. A changed commit pair needs new
 checks. Use `--run-id` to reopen one exact invocation after an interruption.
 An unconfirmed run stays inspectable. Start a new run to obtain a new result.
 
+#### Pin the verifier for an assignment
+
+To run the same checks on each candidate, create the assignment with
+`--verifier-profile checks.toml`. Use your project's absolute executable
+paths. The assignment keeps a copy of the ordered commands and timeouts.
+
+```toml
+version = 1
+
+[[checks]]
+name = "unit"
+argv = ["/usr/bin/python3", "-m", "pytest", "-q"]
+timeout_seconds = 120
+
+[[checks]]
+name = "build"
+argv = ["/usr/bin/make", "build"]
+timeout_seconds = 180
+```
+
+```sh
+wairu worktree create "$checkout" --target main --owns src --verifier-profile checks.toml
+wairu worktree verify-profile "$assignment" --base "$base" --head "$head"
+wairu worktree review "$assignment" --base "$base" --head "$head" \
+  --reviewer maintainer --decision approve
+```
+
+Commit the candidate first and use the exact revision pair from
+`worktree show`. Approval selects all passing receipts from the latest round.
+The worktree council also selects the full latest round when you omit
+`--verification`. The council receives the check names and outcomes.
+
+Reissuing `verify-profile` with the same inputs reopens the default round
+and starts any checks that have yet to be admitted. A check interrupted
+without a result remains unconfirmed. Supply a fresh 32-digit lowercase
+hexadecimal `--round-id` to authorize a new round. Admission of that round
+supersedes the earlier evidence for the same revision pair. Use its ID
+again when reopening it. `worktree show` and the AVUI swarm inspector
+display check state and receipt sequences.
+
+The commands run from separate detached checkouts of the candidate under
+your account. A configured build or test command can execute the
+candidate's code with your environment and OS permissions. Use a profile
+whose executables and candidate code you trust.
+
 #### Ask a model council to review a worktree
 
 Send the exact verified candidate to independent model seats. A worktree

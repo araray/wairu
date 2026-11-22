@@ -13,7 +13,7 @@ from wairu.sessions.swarm_continuations import claim_sources, continuation_recor
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_parent import require_parent_effect
-from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, review_progress
+from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, worktree_progress
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peer_wakes import (
     BUFFERED_WAKE_TOOLS,
@@ -283,7 +283,7 @@ def read_swarm(
         raise ValueError("Worker pools require guarded streaming")
     packets = manifest_roles(opened)
     worktrees = member_worktrees(opened)
-    worktree_reviews = review_progress(journal, worktrees) if worktrees else {}
+    worktree_evidence = worktree_progress(journal, worktrees) if worktrees else {}
     members = [
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
         for i, item in enumerate(opened["items"], 1)
@@ -296,8 +296,7 @@ def read_swarm(
             member["role"] = public_role(packets[pos - 1])
         if worktrees and worktrees[pos - 1]:
             member["worktree"] = {key: value for key, value in worktrees[pos - 1].items() if key != "common"}
-            if review := worktree_reviews.get(member["worktree"]["assignment"]):
-                member["worktree"]["review"] = review
+            member["worktree"].update(worktree_evidence.get(member["worktree"]["assignment"], {}))
         member["agent_id"] = member["id"]
         if pos in links:
             member["continued_as"] = links[pos]

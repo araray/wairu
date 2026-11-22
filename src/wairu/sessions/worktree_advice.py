@@ -81,9 +81,12 @@ def review_packet(assignment, base, head, diff, paths, touched, runs) -> dict:
                 "timeout_seconds": run["timeout_seconds"],
                 "executable": Path(run["argv"][0]).name,
                 "argv_sha256": contract_digest({"argv": run["argv"]}),
+                **({"check": run["check"]} if "check" in run else {}),
             }
             for run in runs
         ],
+        **({"verification_round": runs[0]["round"], "profile_sha256": runs[0]["profile_sha256"]}
+           if runs and "round" in runs[0] else {}),
     }
     if len(json.dumps(evidence, ensure_ascii=True).encode()) > _MAX_PACKET:
         raise ValueError("The complete worktree review packet exceeds 64 KiB")

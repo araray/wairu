@@ -83,6 +83,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                     assert "worker right.txt" not in users and "owner staged" not in users
                     assert "PRIVATE_VERIFIER_MARKER" not in users and packet["paths"] == ["left.txt"]
                     assert [receipt["state"] for receipt in packet["verifications"]] == ["passed"]
+                    if guarded:
+                        assert packet["verifications"][0]["check"] == "left-only"
+                        assert len(packet["verification_round"]) == 32 and len(packet["profile_sha256"]) == 64
                     self.council_packets.append(packet)
                     choice = "changes-requested" if guarded and body["model"] == "deepseek-chat" else "approve"
                     return json.dumps({
@@ -153,8 +156,18 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert not expired and code != 0 and reason in detail, detail
 
         worktrees = [tmp_path / "left assignment", tmp_path / "right assignment"]
-        created = [cli("worktree", "create", str(path), "--target", "main", "--owns", name, "--require-verification")
-                   for path, name in zip(worktrees, items, strict=True)]
+        verifier = [sys.executable, "-c",
+                    "from pathlib import Path; assert Path('left.txt').read_text().strip() == 'worker left.txt'; "
+                    "assert Path('right.txt').read_text().strip() == 'committed right.txt'; print('PRIVATE_VERIFIER_MARKER')"]
+        profile = tmp_path / "verifier.toml"
+        profile.write_text(
+            f'version = 1\n[[checks]]\nname = "left-only"\nargv = {json.dumps(verifier)}\ntimeout_seconds = 10\n',
+        )
+        created = [
+            cli("worktree", "create", str(path), "--target", "main", "--owns", name,
+                *(["--verifier-profile", str(profile)] if guarded and name == "left.txt" else ["--require-verification"]))
+            for path, name in zip(worktrees, items, strict=True)
+        ]
         script.assignments = [entry["assignment"] for entry in created]
         grant = "/swarm on " + " ".join("--worktree " + aid for aid in script.assignments)
         budget = None
@@ -214,16 +227,22 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         fixture.git(worktrees[0], "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", "reviewed left")
         head = fixture.git(worktrees[0], "rev-parse", "HEAD").strip()
-        verification = cli(
-            "worktree", "verify", script.assignments[0], "--base", created[0]["base"], "--head", head,
-            "--", sys.executable, "-c",
-            "from pathlib import Path; assert Path('left.txt').read_text().strip() == 'worker left.txt'; "
-            "assert Path('right.txt').read_text().strip() == 'committed right.txt'; print('PRIVATE_VERIFIER_MARKER')",
-        )
+        verification_round = None
+        if guarded:
+            profile.unlink()
+            verification_round = cli(
+                "worktree", "verify-profile", script.assignments[0], "--base", created[0]["base"], "--head", head,
+            )
+            [verification] = verification_round["checks"]
+            assert cli("swarm", "status", batch_id)["members"][0]["worktree"]["verification_round"] == verification_round
+        else:
+            verification = cli(
+                "worktree", "verify", script.assignments[0], "--base", created[0]["base"], "--head", head, "--", *verifier,
+            )
         assert verification["state"] == "passed"
         council = cli(
             "council", "run", "--worktree", script.assignments[0], "--base", created[0]["base"], "--head", head,
-            "--verification", str(verification["seq"]), "--seat", f"primary=deepseek/{fixture.MODEL}",
+            *([] if guarded else ["--verification", str(verification["seq"])]), "--seat", f"primary=deepseek/{fixture.MODEL}",
             "--seat", "second=deepseek/deepseek-chat",
             *(["--budget", budget, "--guarded-stream"] if guarded else []),
         )
@@ -255,13 +274,19 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         projected = cli("swarm", "status", batch_id)["members"][0]["worktree"]["review"]
         assert projected == {"seq": reviewed["seq"], "decision": "approve", "base": created[0]["base"],
                              "head": head, "published_branch": published["branch"], "verifications": [verification["seq"]],
-                             "council": reviewed["council"]}
+                             "council": reviewed["council"],
+                             **({"verification_round": verification_round["round"]} if verification_round else {})}
         with Peer([str(host), *config, "swarm", "attach", batch_id], env, origin, timeout,
                   tmp_path / "inspector.log") as peer:
             peer.terminal(b"Enter Details")
             peer.send(b"\x1bOB")
+            if verification_round:
+                peer.terminal(b"Verifier round")
+                peer.terminal(verification_round["round"][:8].encode())
+                peer.terminal(b"left-only")
             peer.terminal(f"Review #{reviewed['seq']}".encode())
-            peer.terminal(f"Verifier receipts #{verification['seq']}".encode())
+            if not verification_round:
+                peer.terminal(f"Verifier receipts #{verification['seq']}".encode())
             peer.terminal(b"Prepared branch")
             peer.terminal(b"Council advice")
         if not guarded:

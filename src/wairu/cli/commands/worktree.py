@@ -8,6 +8,7 @@ from typing import Annotated
 import typer
 
 from wairu.sessions.journal import default_journal
+from wairu.sessions.worktree_verifiers import read_profile
 from wairu.sessions.worktrees import Worktrees
 
 app = typer.Typer(help="Manage Git worktree assignments and prepare reviewed changes.")
@@ -29,9 +30,14 @@ def create(
     target: Annotated[str, typer.Option(help="Local target branch to pin.")],
     owns: Annotated[list[str] | None, typer.Option(help="Owned repository-relative path.")] = None,
     require_verification: Annotated[bool, typer.Option(help="Require a passing verifier receipt for approval.")] = False,
+    verifier_profile: Annotated[Path | None, typer.Option(help="Pin required verifier checks from this TOML file.")] = None,
 ) -> None:
     """Reserve and check out a private branch in an unused directory."""
-    _run("create", path, target, owns or [], require_verification)
+    try:
+        profile = read_profile(verifier_profile) if verifier_profile is not None else None
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="--verifier-profile") from exc
+    _run("create", path, target, owns or [], require_verification, profile)
 
 
 @app.command()
@@ -63,6 +69,19 @@ def verify(
 ) -> None:
     """Run a verifier in a temporary checkout and record the outcome."""
     result = _run("verify", assignment, base, head, argv, timeout, run)
+    if result["state"] != "passed":
+        raise typer.Exit(1)
+
+
+@app.command()
+def verify_profile(
+    assignment: str,
+    base: Annotated[str, typer.Option(help="Current target commit.")],
+    head: Annotated[str, typer.Option(help="Exact assignment commit to verify.")],
+    round_id: Annotated[str | None, typer.Option(help="Use a fresh ID to authorize another round.")] = None,
+) -> None:
+    """Run the pinned checks, or reopen their receipts for this revision pair."""
+    result = _run("verify_profile", assignment, base, head, round_id)
     if result["state"] != "passed":
         raise typer.Exit(1)
 
