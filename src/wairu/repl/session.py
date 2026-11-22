@@ -824,10 +824,30 @@ class REPLSession:
         if receipts is not None:
             await self._resume_recorded_turn(receipts)
 
-    async def recover_recorded_swarm(self, batch: str, **options: Any) -> None:
+    async def accept_swarm_retry(self, request_id: str) -> dict:
+        from wairu.sessions.swarm_retry import read_retry
+
+        if self._swarm is None:
+            raise ValueError("The swarm dispatcher is unavailable")
+        journal = default_journal()
+        workspace = str(Path.cwd().resolve())
+        request = await asyncio.to_thread(read_retry, journal, workspace, self.llmcore_session_id, request_id)
+        if not (turn_id := request.get("coding_turn")):
+            return await self._swarm.accept_retry(request_id)
+        if request["state"] == "queued":
+            await self.recover_recorded_swarm(
+                request["batch"], expected_turn=turn_id, generation=request["generation"],
+                members=request["members"], retry_unknown=request["retry_unknown"], retry_request=request,
+            )
+            request = await asyncio.to_thread(read_retry, journal, workspace, self.llmcore_session_id, request_id)
+        return {"ok": request["state"] == "admitted", "request": request}
+
+    async def recover_recorded_swarm(self, batch: str, *, expected_turn=None, **options: Any) -> None:
         turn = await self._pending_recorded_turn() if self._record_coding_turns else None
         if turn is None:
             raise ValueError("Reopen the pending recorded turn with wairu run --resume-turn TURN_ID")
+        if expected_turn is not None and expected_turn != turn:
+            raise ValueError("Retry belongs to a different recorded coding turn")
         receipts = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn, parent=self.session_id)
         await self._resume_recorded_turn(receipts, swarm_retry=(batch, options))
 

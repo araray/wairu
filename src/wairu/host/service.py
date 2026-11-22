@@ -15,12 +15,22 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.swarm_addresses import (
+    inspect_worker_address,
+    read_worker_message,
+    submit_worker_message,
+)
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop
+from wairu.sessions.swarm_inbox import validate_message_id, validate_message_text
+from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.swarm_tree import inspect_swarm_tree
+from wairu.sessions.swarm_wake import read_wake, request_wake
 
 _READ = ("session.list", "session.load", "session.read", "interaction.read",
-         "swarm.list", "swarm.tree", "swarm.read")
-_CONTROL = ("interaction.decide", "swarm.stop")
+         "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
+         "swarm.address", "swarm.steer.status", "swarm.wake.status")
+_CONTROL = ("interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake")
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -64,6 +74,19 @@ def _digest(value, name):
     if not isinstance(value, str) or not _DIGEST.fullmatch(value):
         raise HostError("invalid_params", f"{name} must be a lowercase SHA-256 digest")
     return value
+
+
+def _boolean(value, name):
+    if type(value) is not bool:
+        raise HostError("invalid_params", f"{name} must be a boolean")
+    return value
+
+
+def _member_batch(value):
+    try:
+        return member_ref(value)[0]
+    except ValueError as exc:
+        raise HostError("invalid_params", str(exc)) from exc
 
 
 class HostService:
@@ -131,6 +154,42 @@ class HostService:
                 generation = _number(params["generation"], "generation", 1)
                 self._scope("swarm", batch)
                 return request_member_stop(self.journal, self.workspace, batch, member, generation)
+            case "swarm.retry":
+                require_fields(params, ("batch_id", "generation", "at", "members", "retry_unknown", "request_id"),
+                               ("turn_id",))
+                return self._retry(params)
+            case "swarm.retry.status":
+                require_fields(params, ("batch_id", "request_id"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                request_id = _stream_id(params["request_id"], "request_id")
+                parent = self._scope("swarm", batch)["parent"]
+                receipt = read_retry(self.journal, self.workspace, parent, request_id)
+                if receipt["batch"] != batch:
+                    raise HostError("not_found", "Unknown retry for this swarm")
+                return receipt
+            case "swarm.address":
+                require_fields(params, ("worker_id",))
+                worker = params["worker_id"]
+                parent = self._scope("swarm", _member_batch(worker))["parent"]
+                return inspect_worker_address(self.journal, self.workspace, parent, worker)
+            case "swarm.steer" | "swarm.wake":
+                require_fields(params, ("worker_id", "target", "generation", "message_id", "text"))
+                return self._message(params, wake=method == "swarm.wake")
+            case "swarm.steer.status":
+                require_fields(params, ("worker_id", "message_id"))
+                worker, message = params["worker_id"], params["message_id"]
+                parent = self._scope("swarm", _member_batch(worker))["parent"]
+                receipt = read_worker_message(self.journal, self.workspace, parent, worker, message)
+                return {key: value for key, value in receipt.items() if key != "text"}
+            case "swarm.wake.status":
+                require_fields(params, ("worker_id", "request_id"))
+                worker = params["worker_id"]
+                request_id = _stream_id(params["request_id"], "request_id")
+                parent = self._scope("swarm", _member_batch(worker))["parent"]
+                receipt = read_wake(self.journal, self.workspace, parent, request_id)
+                if receipt["worker_id"] != worker:
+                    raise HostError("not_found", "Unknown wake for this worker")
+                return receipt
         raise HostError("unknown_method", "The negotiated host does not provide that method")
 
     def _scope(self, category, stream):
@@ -213,12 +272,47 @@ class HostService:
         request_id = _digest(params["request_id"], "request_id")
         fingerprint = _digest(params["arguments_sha256"], "arguments_sha256")
         cursor = _number(params["at"], "at", 1)
-        approved = params["approved"]
-        if type(approved) is not bool:
-            raise HostError("invalid_params", "approved must be a boolean")
+        approved = _boolean(params["approved"], "approved")
         parent = self._scope("coding", turn_id)["parent"]
         result = decide_interactive_approval(
             self.journal, self.workspace, turn_id, parent, request_id, cursor, approved,
             arguments_sha256=fingerprint,
         )
         return {field: result[field] for field in ("turn_id", "request_id", "sequence", "approved")}
+
+    def _retry(self, params):
+        batch = _stream_id(params["batch_id"], "batch_id")
+        request_id = _stream_id(params["request_id"], "request_id")
+        turn = _stream_id(params["turn_id"], "turn_id") if "turn_id" in params else None
+        generation = _number(params["generation"], "generation", 1)
+        cursor = _number(params["at"], "at", 1)
+        unknown = _boolean(params["retry_unknown"], "retry_unknown")
+        members = params["members"]
+        if (
+            not isinstance(members, list) or not 1 <= len(members) <= 128
+            or any(type(member) is not int or not 1 <= member <= 128 for member in members)
+            or len(set(members)) != len(members)
+        ):
+            raise HostError("invalid_params", "Select each original member ordinal at most once")
+        parent = self._scope("swarm", batch)["parent"]
+        return request_retry(
+            self.journal, self.workspace, parent, batch, generation, cursor, members, unknown, request_id,
+            turn_id=turn,
+        )
+
+    def _message(self, params, *, wake):
+        worker, target = params["worker_id"], params["target"]
+        origin = _member_batch(worker)
+        _member_batch(target)
+        generation = _number(params["generation"], "generation", 1)
+        message, text = params["message_id"], params["text"]
+        try:
+            validate_message_id(message)
+            validate_message_text(text)
+        except UnicodeError as exc:
+            raise HostError("invalid_params", "Message text must be valid UTF-8") from exc
+        except ValueError as exc:
+            raise HostError("invalid_params", str(exc)) from exc
+        parent = self._scope("swarm", origin)["parent"]
+        operation = request_wake if wake else submit_worker_message
+        return operation(self.journal, self.workspace, parent, worker, target, generation, message, text)

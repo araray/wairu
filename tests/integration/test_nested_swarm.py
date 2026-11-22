@@ -2,16 +2,21 @@
 
 import asyncio
 import json
+import socket
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from itertools import pairwise
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import pytest
 
 import wairu
-from wairu.host.client import connect_host
+from tests.integration.test_companion_socket import local_host, ready_socket
+from wairu.host.client import attach_host, connect_host
 from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
@@ -88,6 +93,39 @@ async def _read_stopped_tree(command, env, workspace, root, leaf, cursor):
         [cancelled] = [event for event in events["events"] if event["kind"] == "member.result"]
         assert cancelled["member"] == 1 and cancelled["generation"] == 1 and cancelled["state"] == "cancelled"
         assert ORIGINAL not in json.dumps(events)
+
+
+async def _queue_attached_retry(host, endpoint, workspace, root, leaf, turn):
+    async with ready_socket(host, endpoint, workspace) as first, attach_host(endpoint, workspace=workspace) as second:
+        tree = await first.call("swarm.tree", batch_id=leaf)
+        assert tree["root_batch"] == root and tree["selected_batch"] == leaf
+        parent = tree["nodes"][0]
+        args = {
+            "batch_id": root, "turn_id": turn, "generation": parent["generation"], "at": parent["through_sequence"],
+            "members": [1], "retry_unknown": True, "request_id": uuid4().hex,
+        }
+        for mismatch, code in (({"batch_id": leaf}, "rejected"),
+                               ({"turn_id": uuid4().hex}, "conflict"),
+                               ({"at": 1}, "conflict")):
+            with pytest.raises(HostError) as refused:
+                await first.call("swarm.retry", **{**args, **mismatch})
+            assert refused.value.error["code"] == code
+        receipt = await first.call("swarm.retry", **args)
+        assert receipt["state"] == "queued" and receipt["coding_turn"] == turn
+        assert await second.call("swarm.retry", **args) == receipt
+        with pytest.raises(HostError) as refused:
+            await second.call("swarm.retry", **{**args, "retry_unknown": False})
+        assert refused.value.error["code"] == "conflict"
+        return args
+
+
+async def _attached_retry_status(endpoint, workspace, args, state):
+    async with attach_host(endpoint, workspace=workspace) as client:
+        receipt = await client.call("swarm.retry.status", batch_id=args["batch_id"], request_id=args["request_id"])
+        assert receipt["state"] == state
+        assert receipt == await client.call("swarm.retry", **args)
+        if state == "admitted":
+            assert receipt["admitted_generation"] == args["generation"] + 1
 
 
 class NestedScript:
@@ -323,13 +361,29 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             assert parked["generation"] == 2
             assert parked["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
             generation, retry = 2, " --retry-unknown"
-        with Peer([*command[:3], *launch, "--resume-turn", turn["id"]],
-                  env, workspace, 35, tmp_path / "recovered.log") as peer:
-            peer.terminal(b"swarm_pending")
-            peer.send(f"/swarm recover {root['id']} --generation {generation} --member 1{retry}\r".encode())
-            peer.terminal(FINAL.encode())
-            peer.send(b"/quit\r")
-            assert peer.process.wait(timeout=10) == 0
+        resume = [*command[:3], *launch, "--resume-turn", turn["id"]]
+        accept = f"/swarm recover {root['id']} --generation {generation} --member 1{retry}"
+        with ExitStack() as companion:
+            attached = cut == "sent" and depth == 3 and hasattr(socket, "SO_PEERCRED")
+            if attached:
+                directory = companion.enter_context(TemporaryDirectory(prefix="wairu-sock-"))
+                endpoint = Path(directory) / "host.sock"
+                host = companion.enter_context(local_host(workspace, env["HOME"], endpoint))
+                args = asyncio.run(_queue_attached_retry(host, endpoint, workspace, root["id"], nested["id"], turn["id"]))
+                accept = f"/swarm accept {args['request_id']}"
+                with Peer(resume, env, workspace, 25, tmp_path / "before-admission.log") as peer:
+                    peer.terminal(b"swarm_pending")
+                    peer.kill()
+                asyncio.run(_attached_retry_status(endpoint, workspace, args, "queued"))
+                assert script.child_sends == 1
+            with Peer(resume, env, workspace, 45, tmp_path / "recovered.log") as peer:
+                peer.terminal(b"swarm_pending")
+                peer.send(accept.encode() + b"\r")
+                peer.terminal(FINAL.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            if attached:
+                asyncio.run(_attached_retry_status(endpoint, workspace, args, "admitted"))
 
         assert script.child_sends == 2 + int(cut == "sent") and script.cap_refusals == 1 and not script.failures
         child = cli("swarm", "status", nested["id"])

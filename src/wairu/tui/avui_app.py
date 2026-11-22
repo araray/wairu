@@ -545,8 +545,11 @@ class WairuAvui:
 
     async def _accept_attached_retry(self, swarm, request) -> None:
         try:
-            result = await swarm.accept_retry(request["id"])
-            if result.get("retry_pending"):
+            if request.get("coding_turn"):
+                result = await self.session.accept_swarm_retry(request["id"])
+            else:
+                result = await swarm.accept_retry(request["id"])
+            if result.get("retry_pending") or result.get("request", {}).get("state") == "queued":
                 return
             receipt = result.get("request", {})
             if receipt.get("state") == "admitted":

@@ -2957,6 +2957,39 @@ send `swarm.stop` with the exact `batch_id`, original one-based `member`
 ordinal and observed `generation`. Follow the settlement with
 `swarm.read` using the last observed cursor for that batch.
 
+### Share a companion host between local clients
+
+On Linux, run this from the original workspace and keep the process running
+while other local clients attach. Use the same socket path to restart the
+host after a crash.
+
+```sh
+wairu_host_dir=$(mktemp -d /tmp/wairu-host-XXXXXXXX)
+wairu host --socket "$wairu_host_dir/host.sock"
+```
+
+In the Python example above, replace `connect_host(Path.cwd(), read_only=True)`
+with `attach_host(socket_path, workspace=Path.cwd())` and import `attach_host`
+from the same module. Set `socket_path` to the running host's path.
+`--read-only` on the listener applies to every connected client.
+
+For an interrupted recorded review, call `swarm.tree` from any batch to find
+the original root. Call `swarm.retry` with the root `batch_id`, optional
+`turn_id`, observed `generation`, root `through_sequence` as `at`,
+one or more original `members`, a fresh UUID `request_id`, and the boolean
+`retry_unknown`. Reopen the original coding turn in AVUI and use
+`/swarm accept REQUEST_ID`. Read `swarm.retry.status` with the root batch and
+request ID to see which generation admitted it.
+
+Use `swarm.address` with the original `worker_id` to find a continued worker.
+Use `swarm.steer` for a running worker or `swarm.wake` for a parked reviewer.
+Both accept the original `worker_id`, the inspected `target`, observed
+`generation`, your `message_id` and `text`. Use `wake_generation` from
+the address when queuing a wake. The original owner accepts the wake with
+`/swarm activate REQUEST_ID` or an enabled `--accept-wakes` coordinator.
+`swarm.steer.status` takes the worker and message IDs.
+`swarm.wake.status` takes the worker and returned request IDs.
+
 ### Tool approval policy
 
 There is no human to approve tools, so approval-gated tools

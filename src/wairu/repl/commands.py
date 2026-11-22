@@ -994,7 +994,7 @@ class REPLCommandHandler:
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
-                    handler = swarm.accept_wake if operation == "activate" else swarm.accept_retry
+                    handler = swarm.accept_wake if operation == "activate" else self.session.accept_swarm_retry
                     result = await handler(tokens[1])
                     console.print(json.dumps(result, ensure_ascii=True), markup=False, highlight=False)
                 except (ValueError, OSError, sqlite3.Error) as exc:

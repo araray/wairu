@@ -1433,6 +1433,8 @@ class LocalSwarm:
         request = await asyncio.to_thread(read_retry, self.journal, workspace, parent, request_id)
         if request["state"] != "queued":
             return {"ok": True, "request": request}
+        if request.get("coding_turn"):
+            return {"ok": False, "error": "Accept this retry from its recorded coding turn", "request": request}
         result = await self.resume(
             request["batch"], generation=request["generation"], members=request["members"],
             retry_unknown=request["retry_unknown"], retry_request=request,

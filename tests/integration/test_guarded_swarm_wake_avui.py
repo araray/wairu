@@ -1,15 +1,23 @@
 """Activate a parked guarded reviewer from a new AVUI process."""
 
+import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
+from tests.integration.test_companion_socket import local_host, ready_socket
+from wairu.host.client import attach_host
+from wairu.host.protocol import HostError
 
 PARK = """
 import os
@@ -33,6 +41,31 @@ class Prompts:
 session.PromptSession = Prompts
 main()
 """
+
+
+async def _queue_wakes(host, endpoint, workspace, worker_id, first, second):
+    async with ready_socket(host, endpoint, workspace) as client:
+        address = await client.call("swarm.address", worker_id=worker_id)
+        assert address["target"] == worker_id and address["can_wake"]
+        base = {"worker_id": worker_id, "target": address["target"], "generation": address["wake_generation"]}
+        with pytest.raises(HostError) as conflict:
+            await client.call("swarm.wake", **{**base, "generation": base["generation"] + 1},
+                              message_id="stale", text=first)
+        assert conflict.value.error["code"] == "conflict"
+        first_args = {**base, "message_id": "first", "text": first}
+        receipts = [
+            await client.call("swarm.wake", **first_args),
+            await client.call("swarm.wake", **base, message_id="second", text=second),
+        ]
+    async with attach_host(endpoint, workspace=workspace) as client:
+        assert await client.call("swarm.wake", **first_args) == receipts[0]
+    return receipts
+
+
+async def _wake_status(endpoint, workspace, worker, receipts):
+    async with attach_host(endpoint, workspace=workspace) as client:
+        return [await client.call("swarm.wake.status", worker_id=worker, request_id=receipt["id"])
+                for receipt in receipts]
 
 
 @pytest.mark.parametrize("stop", [False, True], ids=["delivered", "selected-stop"])
@@ -98,7 +131,7 @@ def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(t
             self.end_headers()
             self.wfile.write(body)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server, ExitStack() as companion:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -139,9 +172,16 @@ def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(t
             worker, sibling = before["members"]
             assert worker["state"] == sibling["state"] == "completed"
             address = worker["agent_id"]
-            receipts = [cli("swarm", "wake-worker", address, text, "--target", address,
-                            "--generation", "1", "--parent", "owner", "--message-id", label)
-                        for label, text in (("first", first), ("second", second))]
+            attached = not stop and hasattr(socket, "SO_PEERCRED")
+            if attached:
+                directory = companion.enter_context(TemporaryDirectory(prefix="wairu-sock-"))
+                endpoint = Path(directory) / "host.sock"
+                host = companion.enter_context(local_host(tmp_path, tmp_path, endpoint))
+                receipts = asyncio.run(_queue_wakes(host, endpoint, tmp_path, address, first, second))
+            else:
+                receipts = [cli("swarm", "wake-worker", address, text, "--target", address,
+                                "--generation", "1", "--parent", "owner", "--message-id", label)
+                            for label, text in (("first", first), ("second", second))]
             assert all(receipt["state"] == "queued" for receipt in receipts)
 
             enable = f"/swarm on --budget {budget} --guarded-stream --accept-wakes --route deepseek/deepseek-chat\r"
@@ -165,6 +205,8 @@ def test_idle_avui_activates_both_queued_guarded_wakes_after_the_creator_exits(t
                     release_provider.set()
 
             settled = [cli("swarm", "wake-status", receipt["id"], "--parent", "owner") for receipt in receipts]
+            if attached:
+                assert asyncio.run(_wake_status(endpoint, tmp_path, address, receipts)) == settled
             assert settled[0]["destination"] == settled[1]["destination"]
             assert all(receipt["delivery"] == delivery and receipt["worker_transport"] == "guarded-native-v1"
                        for receipt in settled)

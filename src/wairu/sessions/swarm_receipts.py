@@ -22,7 +22,7 @@ from wairu.sessions.swarm_peer_wakes import (
 )
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_reads import read_counts
-from wairu.sessions.swarm_retry import admit_retry, select_retry_members
+from wairu.sessions.swarm_retry import admit_retry, select_retry_members, supersede_queued_retries
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, manifest_routes, pinned_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -98,6 +98,12 @@ class SwarmReceipts(JournalWriter):
                     nested_parent_start(
                         db, self, effect, manifest, current=True, retry_unknown=body.get("retry_unknown", False),
                     )
+                elif effect and retry_request is not None:
+                    if retry_request.get("coding_turn") != effect["turn"]:
+                        raise ValueError("Retry belongs to a different recorded coding turn")
+                    require_parent_effect(db, self, effect, opened=manifest)
+                if kind == "batch.closed":
+                    supersede_queued_retries(db, self.id)
             if worktrees:
                 reserve_worktrees(db, self.id, worktrees)
             if kind == "batch.opened" and "worker_transport" in body:
@@ -210,6 +216,10 @@ class SwarmReceipts(JournalWriter):
 
     async def seal_recovered_parent(self, effect, result) -> None:
         # A previous coordinator can have closed the generation without a parent result.
+        def verify(db):
+            require_parent_effect(db, self, effect)
+            supersede_queued_retries(db, self.id)
+
         await super().record(
             f"{self.generation}:parent-seal", "batch.closed",
             {
@@ -217,7 +227,7 @@ class SwarmReceipts(JournalWriter):
                 "state": "completed" if result["ok"] else "partial",
                 "coding_result": result,
             },
-            before_insert=partial(require_parent_effect, receipt=self, effect=effect),
+            before_insert=verify,
         )
 
 

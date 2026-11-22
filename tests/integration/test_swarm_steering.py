@@ -9,7 +9,10 @@ import sys
 
 import pytest
 
+from tests.integration.test_companion_socket import COMMAND
 from tests.integration.test_swarm_continuation_recovery import open_swarm
+from wairu.host.client import connect_host
+from wairu.host.protocol import HostError
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_receipts import read_swarm
 
@@ -157,7 +160,16 @@ async def test_operator_steers_stable_worker_after_transfer_and_reopens_original
         await cli(*tell, "--target", previous["target"], "--generation", "1", error="Stale worker address")
         await cli("address", worker, "--parent", "other", error="Unknown worker")
         args = (*tell, "--target", address["target"], "--generation", "1")
-        receipt = await cli(*args)
+        message = {
+            "worker_id": worker, "target": address["target"], "generation": 1,
+            "message_id": "check", "text": "Use the new reading",
+        }
+        async with connect_host(tmp_path, command=COMMAND) as companion:
+            assert await companion.call("swarm.address", worker_id=worker) == address
+            with pytest.raises(HostError) as conflict:
+                await companion.call("swarm.steer", **{**message, "target": previous["target"]})
+            assert conflict.value.error["code"] == "conflict"
+            receipt = await companion.call("swarm.steer", **message)
         assert receipt == await cli(*args)
         queued = await cli("worker-message", worker, "check", "--parent", "parent")
         assert queued["state"] == "queued" and queued["target"] == address["target"]
@@ -178,6 +190,9 @@ async def test_operator_steers_stable_worker_after_transfer_and_reopens_original
         assert receipt == await cli(*args)
         found = await cli("worker-message", worker, "check", "--parent", "parent")
         assert found["state"] == "delivered" and found["target"] == address["target"]
+        async with connect_host(tmp_path, command=COMMAND, read_only=True) as companion:
+            status = await companion.call("swarm.steer.status", worker_id=worker, message_id="check")
+            assert status == {key: value for key, value in found.items() if key != "text"}
         roster = read_swarm(journal, workspace, address["batch_id"])
         [message] = roster["members"][0]["messages"]
         assert message["client_message_id"] == "check" and message["worker_id"] == worker

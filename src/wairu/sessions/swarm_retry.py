@@ -83,18 +83,30 @@ def _initialize(db):
         ON swarm_retry_requests(workspace,parent,state,requested_at,id)""")
 
 
-def _receipt(row):
+def _parent_effect(db, batch):
+    opening = db.execute(
+        "SELECT json_extract(body, '$.parent_effect') AS effect FROM events "
+        "WHERE stream=? AND seq=1 AND kind='batch.opened'",
+        (batch,),
+    ).fetchone()
+    return json.loads(opening["effect"]) if opening and opening["effect"] is not None else {}
+
+
+def _receipt(db, row):
+    effect = _parent_effect(db, row["batch"])
+    coding_turn = effect.get("turn") if "root_batch" not in effect else None
     return {
         **dict(row),
         "members": json.loads(row["members"]),
         "retry_unknown": bool(row["retry_unknown"]),
+        **({"coding_turn": coding_turn} if coding_turn is not None else {}),
     }
 
 
 def _read(journal, sql, parameters):
     try:
         with journal.transaction() as db:
-            return [_receipt(row) for row in db.execute(sql, parameters)] if _exists(db) else []
+            return [_receipt(db, row) for row in db.execute(sql, parameters)] if _exists(db) else []
     except (FileNotFoundError, UninitializedJournal):
         return []
 
@@ -137,7 +149,10 @@ def coordinator_available(journal, workspace, batch):
         return False
 
 
-def request_retry(journal, workspace, parent, batch, generation, cursor, members, retry_unknown, request_id):
+def request_retry(
+    journal, workspace, parent, batch, generation, cursor, members, retry_unknown, request_id, *, turn_id=None,
+):
+    from wairu.sessions.swarm_parent import require_parent_effect
     from wairu.sessions.swarm_receipts import read_swarm
 
     writer = JournalWriter(journal, workspace, parent, "swarm", batch)
@@ -148,12 +163,13 @@ def request_retry(journal, workspace, parent, batch, generation, cursor, members
         row = db.execute("SELECT * FROM swarm_retry_requests WHERE id=?", (request_id,)).fetchone()
         if row is None:
             return None
-        receipt = _receipt(row)
+        receipt = _receipt(db, row)
         if (
             (row["workspace"], row["parent"], row["batch"], row["generation"], row["reviewed_at"])
             != (workspace, parent, batch, generation, cursor)
             or receipt["members"] != sorted(members)
             or receipt["retry_unknown"] != retry_unknown
+            or (turn_id is not None and receipt.get("coding_turn") != turn_id)
         ):
             raise JournalConflict("Retry request ID already has a different meaning")
         return receipt
@@ -169,10 +185,23 @@ def request_retry(journal, workspace, parent, batch, generation, cursor, members
         roster = read_swarm(journal, workspace, batch)
         if "workflow" in roster:
             raise ValueError("Resume this review through its original workflow")
+        effect = _parent_effect(db, batch)
+        if "root_batch" in effect:
+            raise ValueError("Request recovery through the original root swarm")
+        if turn_id is not None and effect.get("turn") != turn_id:
+            raise JournalConflict("The batch belongs to a different recorded turn")
         if roster["session_id"] != parent:
             raise ValueError("Retry belongs to a different parent session")
         if (roster["generation"], roster["through_seq"]) != (generation, cursor):
             raise JournalConflict("Stale swarm cursor. Inspect the current roster before retrying.")
+        if effect:
+            require_parent_effect(db, writer, effect)
+            if db.execute(
+                "SELECT 1 FROM events WHERE stream=? AND kind='batch.closed' "
+                "AND json_type(body, '$.coding_result') IS NOT NULL",
+                (batch,),
+            ).fetchone():
+                raise JournalConflict("The swarm has already sealed its parent result")
         selected = select_retry_members(roster, members, retry_unknown)
         if db.execute(
             "SELECT 1 FROM swarm_retry_requests WHERE batch=? AND generation=? AND state='queued'",
@@ -215,4 +244,12 @@ def decline_retry(journal, request, detail):
             """UPDATE swarm_retry_requests SET state='declined',detail=?
                WHERE id=? AND state='queued'""",
             (detail, request["id"]),
+        )
+
+
+def supersede_queued_retries(db, batch):
+    """The original parent has a sealed result, so no queued retry can run."""
+    if _exists(db):
+        db.execute(
+            "UPDATE swarm_retry_requests SET state='superseded' WHERE batch=? AND state='queued'", (batch,),
         )
