@@ -1983,6 +1983,30 @@ record a fresh review for the new base and head. A `changes-requested` review
 supersedes the previous verdict. The journal retains earlier reviews and
 publication receipts for inspection.
 
+#### Require passing verification before handoff
+
+Create the assignment with `--require-verification`. After committing the
+candidate, take the exact target and assignment commit IDs from
+`wairu worktree show` and run your checks.
+
+```sh
+wairu worktree verify "$assignment" --base "$base" --head "$head" -- python -m pytest -q
+wairu worktree review "$assignment" --base "$base" --head "$head" \
+  --reviewer maintainer --decision approve --verification "$verify_seq"
+```
+
+Use the verifier's returned `seq` and repeat `--verification` for multiple
+checks. The check runs with your environment in a detached scratch checkout
+of the candidate. A passing receipt needs exit zero and unchanged tracked
+files. `wairu worktree verification "$assignment" "$run_id"` shows bounded
+output, exact arguments and the recorded outcome.
+
+Approval and preparation recheck the cited receipts. A new run of the same
+command against the same commit pair supersedes the earlier run when admitted,
+even if the earlier command finishes later. A changed commit pair needs new
+checks. Use `--run-id` to reopen one exact invocation after an interruption.
+An unconfirmed run stays inspectable. Start a new run to obtain a new result.
+
 #### Give a swarm worker a writable worktree
 
 Create a clean managed worktree for each writer and grant its ID in the lite

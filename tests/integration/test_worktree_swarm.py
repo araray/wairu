@@ -130,7 +130,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             return json.loads(output)
 
         worktrees = [tmp_path / "left assignment", tmp_path / "right assignment"]
-        created = [cli("worktree", "create", str(path), "--target", "main", "--owns", name)
+        created = [cli("worktree", "create", str(path), "--target", "main", "--owns", name, "--require-verification")
                    for path, name in zip(worktrees, items, strict=True)]
         script.assignments = [entry["assignment"] for entry in created]
         grant = "/swarm on " + " ".join("--worktree " + aid for aid in script.assignments)
@@ -191,17 +191,25 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         fixture.git(worktrees[0], "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "-qm", "reviewed left")
         head = fixture.git(worktrees[0], "rev-parse", "HEAD").strip()
+        verification = cli(
+            "worktree", "verify", script.assignments[0], "--base", created[0]["base"], "--head", head,
+            "--", sys.executable, "-c",
+            "from pathlib import Path; assert Path('left.txt').read_text().strip() == 'worker left.txt'; "
+            "assert Path('right.txt').read_text().strip() == 'committed right.txt'",
+        )
+        assert verification["state"] == "passed"
         reviewed = cli(
             "worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", head,
-            "--reviewer", "fixture observer", "--decision", "approve",
+            "--reviewer", "fixture observer", "--decision", "approve", "--verification", str(verification["seq"]),
         )
         published = cli("worktree", "prepare", script.assignments[0], "--review", str(reviewed["seq"]))
         projected = cli("swarm", "status", batch_id)["members"][0]["worktree"]["review"]
         assert projected == {"seq": reviewed["seq"], "decision": "approve", "base": created[0]["base"],
-                             "head": head, "published_branch": published["branch"]}
+                             "head": head, "published_branch": published["branch"], "verifications": [verification["seq"]]}
         with Peer([str(host), *config, "swarm", "attach", batch_id], env, origin, timeout,
                   tmp_path / "inspector.log") as peer:
             peer.terminal(b"Enter Details")
             peer.send(b"\x1bOB")
             peer.terminal(f"Review #{reviewed['seq']}".encode())
+            peer.terminal(f"Verifier receipts #{verification['seq']}".encode())
             peer.terminal(b"Prepared branch")
