@@ -7,7 +7,7 @@ import socket
 import stat
 import subprocess
 import sys
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -96,7 +96,8 @@ async def test_socket_reconnect_preserves_scope_and_survives_host_death(tmp_path
                     assert await asyncio.wait_for(reader.read(), 3) == b""
                 finally:
                     writer.close()
-                    await writer.wait_closed()
+                    with suppress(ConnectionResetError):
+                        await writer.wait_closed()
                 assert (await second.call("session.list"))["streams"][0]["tail"] == 2
                 inode = endpoint.stat().st_ino
                 with local_host(workspace, home, endpoint) as competing:

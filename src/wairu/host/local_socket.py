@@ -136,6 +136,13 @@ async def _serve_client(reader, writer, connection: HostConnection) -> None:
         writer.write(reply)
         await asyncio.wait_for(writer.drain(), _WRITE_TIMEOUT)
         if invalid:
+            # Deliver the error before closing a socket with unread input.
+            writer.write_eof()
+            with suppress(OSError):
+                async with asyncio.timeout(0.25):
+                    remaining = 4 * MAX_FRAME
+                    while remaining and (chunk := await reader.read(min(remaining, 65_536))):
+                        remaining -= len(chunk)
             return
 
 
