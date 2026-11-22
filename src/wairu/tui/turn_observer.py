@@ -1,4 +1,4 @@
-"""Watch and review a recorded turn through the workspace companion socket."""
+"""Watch and review recorded turns through the workspace companion socket."""
 
 import asyncio
 import json
@@ -31,10 +31,11 @@ _APPROVAL_BYTES = 128 * 1024
 
 
 class TurnObserver:
-    def __init__(self, endpoint, workspace, turn_id, *, backend=None):
+    def __init__(self, endpoint, workspace, turn_id, *, conversation=False, backend=None):
         self.endpoint = endpoint
         self.workspace = workspace
         self.turn_id = turn_id
+        self.conversation = conversation
         self.cursor = 0
         self.pending = {}
         self.review = None
@@ -50,31 +51,35 @@ class TurnObserver:
         )
         self.composer.set_submission_handler(self._submit)
         self.status = Label("Connecting to shared host…")
-        root = Stack(
-            self.transcript, self.status, Label("/review [sequence] · /allow sequence · /deny sequence · Ctrl+Q"),
-            self.composer,
-        )
+        number = "position" if conversation else "sequence"
+        help_text = f"/review [{number}] · /allow {number} · /deny {number} · Ctrl+Q"
+        root = Stack(self.transcript, self.status, Label(help_text), self.composer)
         root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(3)])
-        self.app = Application(id="wairu-turn", title="Wairu recorded turn", backend=backend)
+        title = "Wairu conversation" if conversation else "Wairu recorded turn"
+        self.app = Application(id="wairu-turn", title=title, backend=backend)
         self.app.set_root(root)
 
     def _record(self, row):
-        kind, seq = row["kind"], row["seq"]
+        kind, position = row["kind"], row.get("position", row["seq"])
+        turn_id = row.get("turn_id", self.turn_id)
+        if kind in ("turn.closed", "archive.requested", "turn.archived"):
+            self.pending = {key: request for key, request in self.pending.items()
+                            if request.get("turn_id", self.turn_id) != turn_id}
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
         if kind in ("turn.opened", "turn.closed"):
             role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
             text = row["text"]
             if len(text.encode("utf-8")) < row["text_bytes"]:
-                text += f"\n[Preview · {row['text_bytes']} bytes · sequence {seq}]"
+                text += f"\n[Preview · {row['text_bytes']} bytes · turn {turn_id[:8]} · sequence {row['seq']}]"
         elif kind == "approval.requested":
-            self.pending[seq] = row
-            text = f"{row['tool']} requires approval · /review {seq}"
+            self.pending[position] = row
+            text = f"{row['tool']} requires approval · /review {position}"
             status = TranscriptStatus.PENDING
         elif kind == "approval.decided":
-            for request_seq, request in list(self.pending.items()):
-                if request["request_id"] == row["request_id"]:
-                    del self.pending[request_seq]
-                    text = f"Approval {request_seq} {'allowed' if row['approved'] else 'denied'}."
+            for request_position, request in list(self.pending.items()):
+                if request.get("turn_id", self.turn_id) == turn_id and request["request_id"] == row["request_id"]:
+                    del self.pending[request_position]
+                    text = f"Approval {request_position} {'allowed' if row['approved'] else 'denied'}."
                     break
             else:
                 text = f"Approval {'allowed' if row['approved'] else 'denied'}."
@@ -87,27 +92,33 @@ class TurnObserver:
         timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
         self.model.append_block(role, text, timestamp, status)
 
+    def _pages(self, client):
+        if self.conversation:
+            return client.conversation_pages(self.turn_id, after_position=self.cursor, follow=True)
+        return client.transcript_pages(self.turn_id, after_seq=self.cursor, follow=True)
+
     async def _follow(self):
+        method = "conversation.transcript" if self.conversation else "session.transcript"
         while True:
             try:
                 async with attach_host(self.endpoint, workspace=self.workspace, request_timeout=3) as client:
-                    if "session.transcript" not in client.hello["capabilities"]:
-                        self.status.set_text("Shared host does not offer recorded turn transcripts")
+                    if method not in client.hello["capabilities"]:
+                        self.status.set_text("Shared host does not offer the requested transcript")
                         return
                     while True:
-                        async for page in client.transcript_pages(self.turn_id, after_seq=self.cursor, follow=True):
+                        async for page in self._pages(client):
                             for row in page["records"]:
                                 self._record(row)
                             self.cursor = page["next_after"]
                             if page["has_more"]:
                                 continue
-                            if page["turn_state"] != "open":
-                                self.pending.clear()
-                            changed = self.client is None or self.latest_state != page["turn_state"]
+                            state = page.get("turn_state")
+                            changed = self.client is None or self.latest_state != state
                             self.client = client
-                            self.latest_state = page["turn_state"]
+                            self.latest_state = state
                             if changed and not self.action:
-                                self.status.set_text(f"Shared host connected · turn {self.latest_state}")
+                                scope = f"turn {state}" if state else "watching conversation"
+                                self.status.set_text(f"Shared host connected · {scope}")
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
                         await asyncio.sleep(0.5)
@@ -143,7 +154,8 @@ class TurnObserver:
                 else:
                     raise ValueError("Enter /review, /allow, or /deny")
             else:
-                raise ValueError("Use /review [sequence], /allow sequence, or /deny sequence")
+                coordinate = "position" if self.conversation else "sequence"
+                raise ValueError(f"Use /review [{coordinate}], /allow {coordinate}, or /deny {coordinate}")
         except (OSError, ValueError) as exc:
             self.status.set_text(str(exc))
             done(False, str(exc))
@@ -164,11 +176,15 @@ class TurnObserver:
             raise ValueError("Repeat the unconfirmed decision to check its receipt first")
         client = self._connected("interaction.read")
         if seq not in self.pending:
-            raise ValueError("Select a pending approval sequence")
-        request_id = self.pending[seq]["request_id"]
+            raise ValueError("Select a pending approval")
+        request = self.pending[seq]
+        turn_id, request_id = request.get("turn_id", self.turn_id), request["request_id"]
         self.review = None
-        record = await client.call("interaction.read", turn_id=self.turn_id, request_id=request_id)
-        if record.get("state") != "pending" or record["sequence"] != seq or record["request_id"] != request_id:
+        record = await client.call("interaction.read", turn_id=turn_id, request_id=request_id)
+        if (
+            record.get("state") != "pending" or record["sequence"] != request["seq"]
+            or record["request_id"] != request_id or record["turn_id"] != turn_id
+        ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
         arguments = json.dumps(record["arguments"], indent=2)
         text = f"{record['tool']} review {seq}\n{arguments}"
@@ -179,7 +195,7 @@ class TurnObserver:
         if len(text.encode("utf-8")) > _APPROVAL_BYTES or text.count("\n") > 4096:
             raise ValueError("Approval details exceed the terminal review limit")
         self.model.append_block(TranscriptRole.SYSTEM, text, int(datetime.now().timestamp() * 1000))
-        self.review = (seq, request_id, record["arguments_sha256"], record["through_seq"])
+        self.review = (seq, turn_id, request_id, record["arguments_sha256"], record["through_seq"])
         if "interaction.decide" in client.hello["capabilities"]:
             self.status.set_text(f"Reviewed {seq} · /allow {seq} or /deny {seq}")
         else:
@@ -191,10 +207,10 @@ class TurnObserver:
             raise ValueError(f"Use /review {seq} before deciding")
         if self.unconfirmed is not None and approved != self.unconfirmed:
             raise ValueError("Repeat the same decision to confirm its receipt")
-        _, request_id, digest, at = self.review
+        _, turn_id, request_id, digest, at = self.review
         try:
             receipt = await client.call(
-                "interaction.decide", turn_id=self.turn_id, request_id=request_id,
+                "interaction.decide", turn_id=turn_id, request_id=request_id,
                 arguments_sha256=digest, at=at, approved=approved,
             )
         except OSError as exc:

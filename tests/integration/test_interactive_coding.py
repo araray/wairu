@@ -23,10 +23,14 @@ from tests.integration.test_coding_recovery import (
 from tests.integration.test_coding_recovery import (
     workspace as coding_workspace,
 )
-from tests.integration.test_companion_socket import local_host
+from tests.integration.test_companion_socket import local_host, ready_socket
 from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
-from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
+from wairu.sessions.coding_receipts import (
+    CodingReceipts,
+    decide_interactive_approval,
+    pending_interactive,
+)
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 workspace = coding_workspace
@@ -387,6 +391,103 @@ def test_avui_turn_attachment_approves_then_follows_a_recovered_turn(workspace, 
     assert not (observer / ".local/share/wairu/journal").exists()
     assert _turn(workspace).closed["response"] == "Verified the edit."
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_avui_conversation_follows_archive_and_approves_the_successor_turn(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.setenv("HOME", str(workspace))
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    profile = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    original, marker, output = _start(workspace, profile, crash="model", initial=NEXT_PROMPT)
+    successor_output = None
+    try:
+        _eventually(original, output, marker.is_set)
+        anchor = _turn(workspace)
+        original.kill()
+        original.join(5)
+        assert original.exitcode < 0
+        with TemporaryDirectory(prefix="wairu-conv-") as directory, ExitStack() as stack:
+            endpoint = Path(directory) / "host.sock"
+            first_host = stack.enter_context(local_host(workspace, workspace, endpoint))
+
+            async def transcript(host, *, after=0):
+                async with ready_socket(host, endpoint, workspace) as client:
+                    pages = [part async for part in client.conversation_pages(anchor.id, limit=2, after_position=after)]
+                    return pages[-1]["next_after"], [record for part in pages for record in part["records"]]
+
+            cursor, records = asyncio.run(transcript(first_host))
+            assert [row["text"] for row in records if row["kind"] == "turn.opened"] == [NEXT_PROMPT]
+
+            def disconnect():
+                first_host.kill()
+                assert first_host.wait(timeout=5) < 0
+                return b""
+
+            def continue_conversation():
+                nonlocal approval_position, second_host, successor_output
+                archive = json.loads(_complete(workspace, [
+                    "turn", "archive", anchor.id, "--session", "owner", "--at", str(anchor.tail),
+                ]))
+                assert archive["destination_session"] != anchor.opened["llmcore_session_id"]
+                second_host = stack.enter_context(local_host(workspace, workspace, endpoint))
+                process, _, successor_output = _start(workspace, profile, initial=True)
+                stack.callback(_stop, process, successor_output)
+
+                def requested():
+                    turn_id = pending_interactive(anchor.journal, str(workspace), "owner")
+                    if turn_id == anchor.id or turn_id is None:
+                        return None
+                    turn = CodingReceipts(anchor.journal, str(workspace), turn_id, parent="owner")
+                    turn.load()
+                    return turn if turn.requests and (workspace / "prompted").exists() else None
+
+                turn = _eventually(process, successor_output, requested)
+                assert turn.opened["llmcore_session_id"] == archive["destination_session"]
+                [request] = turn.requests.values()
+                _, suffix = asyncio.run(transcript(second_host, after=cursor))
+                assert [(row["kind"], row["turn_id"]) for row in suffix[:3]] == [
+                    ("archive.requested", anchor.id), ("turn.archived", anchor.id), ("turn.opened", turn.id),
+                ]
+                [pending] = [row for row in suffix if row["kind"] == "approval.requested"]
+                assert (pending["turn_id"], pending["seq"], pending["request_id"]) == (
+                    turn.id, request["sequence"], request["request_id"],
+                )
+                approval_position = pending["position"]
+                assert approval_position > pending["seq"]
+                return b""
+
+            approval_position = None
+            second_host = None
+            command = [
+                sys.executable, "-c", "from wairu.cli.main import main; main()",
+                "turn", "attach", anchor.id, "--socket", str(endpoint), "--conversation",
+            ]
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [
+                    (NEXT_PROMPT.encode(), disconnect),
+                    (b"unavailable", continue_conversation),
+                    (b"patch_file requires approval", b"/review\r"),
+                    (b"+value = 2", lambda: f"/allow {approval_position}\r".encode()),
+                    (b"Verified the edit.", b"\x11"),
+                ],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+            result, text, error = successor_output.get(timeout=10)
+            assert result == 0 and "Verified the edit." in text, (text, error)
+            _, suffix = asyncio.run(transcript(second_host, after=cursor))
+            assert [row["text"] for row in suffix if row["kind"] == "turn.closed"] == ["Verified the edit."]
+            assert len({row["position"] for row in suffix}) == len(suffix)
+    finally:
+        _stop(original, output)
+    assert not (observer / ".local/share/wairu/journal").exists()
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 

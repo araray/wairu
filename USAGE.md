@@ -2998,6 +2998,19 @@ command after reconnecting to check its receipt. The original coordinator
 executes approved work. If it exits, resume it from the original environment
 with `wairu run --resume-turn TURN_ID`. Press Ctrl+Q to close the observer.
 
+To keep watching later recorded turns in the same conversation, add
+`--conversation`. Use any of that conversation's recorded interactive turn
+IDs, including one that has been archived.
+
+```sh
+wairu turn attach TURN_ID --socket /path/to/host.sock --conversation
+```
+
+In this view, `/review`, `/allow` and `/deny` use the position shown next to
+the pending approval. A position spans the conversation even when individual
+turn sequences start again at one. The observer keeps following after the
+current turn settles. Prompts are entered in the original Wairu session.
+
 In the Python example above, replace `connect_host(Path.cwd(), read_only=True)`
 with `attach_host(socket_path, workspace=Path.cwd())` and import `attach_host`
 from the same module. Set `socket_path` to the running host's path.
@@ -3008,6 +3021,10 @@ is archived. Store each consumed page's `next_after` for reconnect. Read
 truncated prompt and response previews with `session.transcript.text`, passing
 `turn_id`, the record's `seq`, and a byte `offset`. Decode and concatenate
 the Base64 ranges before decoding the resulting text as UTF-8.
+`HostClient.conversation_pages(anchor_turn_id, after_position=cursor,
+follow=True)` continues across turns until cancelled. Save the latest
+`next_after` as a conversation cursor. Each record also carries its source
+`turn_id` and `seq` for exact text or approval requests.
 
 For an interrupted recorded review, call `swarm.tree` from any batch to find
 the original root. Call `swarm.retry` with the root `batch_id`, optional
