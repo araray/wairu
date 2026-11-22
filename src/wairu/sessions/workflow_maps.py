@@ -1,5 +1,6 @@
 """Freeze a discovered roster and project native per-file workflow calls."""
 
+import asyncio
 import json
 import os
 import re
@@ -8,6 +9,7 @@ from uuid import UUID, uuid5
 
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.workflow_artifacts import read_workflow_source
 from wairu.sessions.workflow_discovery import (
     MAX_ROSTER_BYTES,
@@ -15,7 +17,7 @@ from wairu.sessions.workflow_discovery import (
     roster_provenance,
     roster_revisions,
 )
-from wairu.sessions.workflow_plan import MAX_MAPPED_ITEMS
+from wairu.sessions.workflow_plan import MAX_MAPPED_ITEMS, READ
 
 MAX_COLLECTION_BYTES = 256 * 1024
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
@@ -97,6 +99,7 @@ def expand_map(run_id, step, outcomes, body):
         binding = {"bound_revision": item["revision"]} if "revision" in item else {"map_error": item["error"]}
         outcomes[f"{sid}:{ordinal}"] = {
             "state": "pending", "map_step": sid, "ordinal": ordinal, "path": item["path"], **binding,
+            **({"item_budget_nusd": step["item_budget_nusd"]} if "item_budget_nusd" in step else {}),
         }
 
 
@@ -105,25 +108,82 @@ def mapped_ids(step, record):
 
 
 def child_plan(step, identifier, record):
+    arguments = dict(step["arguments"])
+    if "item_budget_nusd" in step:
+        del arguments["evidence"]
+    else:
+        arguments.update(path=record["path"], expected_revision=record.get("bound_revision", ""))
     return {
         "id": identifier, "tool": step["tool"], "needs": [], "when": True,
-        "arguments": {
-            **step["arguments"], "path": record["path"], "expected_revision": record.get("bound_revision", ""),
-        },
+        "arguments": arguments,
         "exports": step["exports"],
     }
 
 
+def model_item(path, revision, cap):
+    return {"path": path, "revision": revision, "max_spend_nusd": cap}
+
+
+def require_item_revision(host, target, revision):
+    if host.target(target) != target or byte_revision(read_workflow_source(Path(target))) != revision:
+        raise ValueError("The mapped evidence revision changed")
+
+
+async def quote_model_item(host, target, item):
+    if host.definition(READ).requires_approval:
+        raise ValueError("Mapped evidence requires the native file reader")
+    await asyncio.to_thread(require_item_revision, host, target, item["revision"])
+    # A complete nonempty line requires at least one character of the read cap.
+    read = host.prepare(READ, {
+        "path": target, "expected_revision": item["revision"], "limit": host.files.max_read_size,
+    })
+    result = await host.invoke(READ, read["arguments"])
+    payload = result.get("result") or {}
+    if not tool_outcome_ok(host.definition(READ).name, result):
+        raise ValueError(result.get("error") or payload.get("error") or "mapped_evidence_read_failed")
+    if (
+        payload.get("path") != target or payload.get("revision") != item["revision"]
+        or payload.get("truncated") is not False or payload.get("total_lines") != len(payload["lines"])
+    ):
+        raise ValueError("Mapped evidence requires a complete bounded read of the frozen revision")
+    return json.dumps(
+        {"path": item["path"], "revision": item["revision"],
+         "text": "\n".join(row.partition("|")[2] for row in payload["lines"])},
+        ensure_ascii=False, separators=(",", ":"),
+    )
+
+
 def validate_child_event(run_id, workspace, kind, body, record):
-    if {"map_step", "ordinal", "path", "bound_revision", "map_error"}.intersection(body):
+    if {"map_step", "ordinal", "path", "bound_revision", "map_error", "item_budget_nusd"}.intersection(body):
         raise ValueError("A mapped child receipt cannot change its item binding")
+    cap = record.get("item_budget_nusd")
+    if kind == "step.evidence_started":
+        if (
+            cap is None or record["state"] != "pending" or not record.get("bound_revision")
+            or record.get("evidence_started") or body.get("evidence_started") is not True
+            or body.keys() - {"step", "evidence_started", "search_grant"}
+        ):
+            raise ValueError("Invalid mapped evidence admission")
+        return
+    if "evidence_started" in body:
+        raise ValueError("A mapped child receipt cannot change its evidence admission")
     if kind in ("step.approval_requested", "step.started"):
         request = body.get("request")
         args = request.get("arguments") if isinstance(request, dict) else None
         if (
             body.get("call_id") != workflow_call_id(run_id, body["step"])
             or not isinstance(args, dict) or not record.get("bound_revision")
-            or args.get("expected_revision") != record["bound_revision"]
+        ):
+            raise ValueError("Mapped child request differs from its frozen file and revision")
+        if cap is not None:
+            if (
+                not record.get("evidence_started")
+                or request.get("item") != model_item(record["path"], record["bound_revision"], cap)
+                or (kind == "step.started" and (record["state"], record.get("request")) != ("approved", request))
+            ):
+                raise ValueError("Mapped model request differs from its frozen item or approval")
+        elif (
+            args.get("expected_revision") != record["bound_revision"]
             or args.get("path") != str(Path(workspace) / record["path"])
         ):
             raise ValueError("Mapped child request differs from its frozen file and revision")

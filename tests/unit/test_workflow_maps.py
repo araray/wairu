@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,7 +8,8 @@ import pytest
 from tests.unit.test_workflows import plan, step
 from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.schedule_rules import ScheduleRule
-from wairu.sessions.workflow_plan import GLOB, PATCH, READ
+from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.workflow_plan import ASK, GLOB, PATCH, READ
 from wairu.sessions.workflow_schedules import WorkflowSchedules
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
@@ -46,6 +48,78 @@ async def test_map_requires_a_typed_path_roster_and_explicit_aggregate(tmp_path)
     report = await store.run(store.open(definition)["id"], host)
     assert report["state"] == "completed"
     assert report["steps"]["pages"]["outputs"] == {"count": 0, "items": [], "text": "[]"}
+
+
+async def test_mapped_model_evidence_requires_complete_reads_and_replays_no_hooks(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_text("example\n")
+    host = await WorkflowTools.load(tmp_path, {})
+    arguments = {"instruction": "Inspect the file.", "evidence": {"item": True}}
+
+    def ask(**spec):
+        return step("ask", ASK, arguments, for_each=SOURCE, **spec)
+
+    with pytest.raises(ValueError, match="positive item_budget_nusd"):
+        plan(host, [FIND, ask()], model={})
+    with pytest.raises(ValueError, match="positive item_budget_nusd"):
+        plan(host, [FIND, ask(item_budget_nusd=True)], model={})
+    with pytest.raises(ValueError, match="roster-bound evidence"):
+        plan(host, [FIND, step("ask", ASK, {**arguments, "evidence": "literal"},
+                              for_each=SOURCE, item_budget_nusd=100)], model={})
+
+    async def unexpected_model(*args):
+        pytest.fail("Incomplete evidence reached a model")
+
+    model = {"budget": "fixture"}
+    store = Workflows(SessionJournal(tmp_path / "journal"), tmp_path)
+    definition = plan(host, [FIND, ask(item_budget_nusd=100)], model=model)
+    (tmp_path / "a.txt").write_text("a" * (host.files.max_read_size + 1))
+    result = await store.run(store.open(definition)["id"], host, model_client=unexpected_model)
+    assert "complete bounded read" in result["steps"]["ask:1"]["reason"]
+    (tmp_path / "a.txt").write_text("example\n")
+
+    hook = {"wairu": {"hooks": {"pre_tool": [sys.executable, "-c", "pass"]}}}
+    hosted = await WorkflowTools.load(tmp_path, hook)
+    definition = plan(hosted, [FIND, ask(item_budget_nusd=100)], model=model)
+    run = store.open(definition)["id"]
+    record = JournalWriter.record
+
+    async def interrupted(writer, command, kind, body, **kwargs):
+        seq = await record(writer, command, kind, body, **kwargs)
+        if kind == "step.evidence_started":
+            raise asyncio.CancelledError("cut at evidence admission")
+        return seq
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JournalWriter, "record", interrupted)
+        with pytest.raises(asyncio.CancelledError, match="cut at evidence admission"):
+            await store.run(run, hosted, model_client=unexpected_model)
+
+    resumed = (await store.run(run, hosted, model_client=unexpected_model))["steps"]["ask:1"]
+    assert resumed["state"] == "unconfirmed" and resumed["reason"] == "mapped_evidence_hook_outcome_unknown"
+
+
+async def test_item_budget_limits_all_concurrent_seats_but_keeps_shared_budget_authoritative(tmp_path):
+    quote_type = pytest.importorskip("llmcore.routing.reservations").SpendQuote
+    quote = quote_type("fixture", "review", "rev", 9, 1, 1, 1)
+    ledger = BudgetLedger(SessionJournal(tmp_path / "journal"), str(tmp_path))
+    budget = ledger.create(quote.ceiling_nusd * 2, 9)
+    cap = quote.ceiling_nusd
+    item_a = BudgetLedger(ledger.journal, ledger.workspace, owner_limit=("council/a/", cap))
+    item_b = BudgetLedger(ledger.journal, ledger.workspace, owner_limit=("council/b/", cap))
+    item_c = BudgetLedger(ledger.journal, ledger.workspace, owner_limit=("council/c/", cap))
+
+    def admit(scope, owner):
+        return asyncio.to_thread(scope.reserve, budget, owner, owner, quote, dispatch=True)
+
+    outcomes = await asyncio.gather(
+        admit(item_a, "council/a/first"), admit(item_a, "council/a/second"), return_exceptions=True,
+    )
+    assert outcomes.count(None) == 1
+    assert "item budget" in str(next(outcome for outcome in outcomes if outcome))
+    await admit(item_b, "council/b/first")
+    with pytest.raises(ValueError, match="Shared budget"):
+        await admit(item_c, "council/c/first")
+    assert ledger.status(budget)["held"] == cap * 2
 
 
 async def test_map_reads_refill_a_slot_under_the_workflow_job_limit(tmp_path, monkeypatch):

@@ -500,6 +500,7 @@ async def deliberate(
     guarded_stream: bool = False,
     reviewer_prompts_sha256: str | None = None,
     workflow_effect: dict | None = None,
+    item_budget_nusd: int | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or (not previous and rounds < 2)):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -510,6 +511,8 @@ async def deliberate(
         raise ValueError("Council pools require --budget, --guarded-stream and a journal")
     profiled = bool(evidence and evidence.get("reviewer_profile_sha256"))
     workflow_owned = workflow_effect is not None
+    if item_budget_nusd is not None and not (workflow_owned and writer and budget_id):
+        raise ValueError("Item spending limits require a recorded workflow council and shared budget")
     if workflow_owned and (
         not guarded_stream or writer is None or expected_roster is None
         or review_between_rounds or intent or source_packet
@@ -568,7 +571,9 @@ async def deliberate(
     output_limit = None
     if budget_id:
         ledger = BudgetLedger(
-            writer.journal if writer else default_journal(), writer.workspace if writer else str(Path.cwd().resolve())
+            writer.journal if writer else default_journal(),
+            writer.workspace if writer else str(Path.cwd().resolve()),
+            owner_limit=(f"council/{council_id}/", item_budget_nusd) if item_budget_nusd is not None else None,
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])

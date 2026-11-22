@@ -21,7 +21,8 @@ REVIEW = "swarm.review"
 PRESENT = "artifacts.present"
 COUNCIL = "council.review"
 MAX_REVIEW_MEMBERS = 16
-MAPPED_TOOLS = frozenset({READ, PATCH, PRESENT})
+MAPPED_FILE_TOOLS = frozenset({READ, PATCH, PRESENT})
+MAPPED_MODEL_TOOLS = frozenset({ASK, COUNCIL})
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
@@ -93,6 +94,10 @@ def _size(value: dict) -> int:
     return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
 
 
+def map_argument(tool: str) -> str:
+    return "evidence" if tool in MAPPED_MODEL_TOOLS else "path"
+
+
 def _graph(ritual, schemas: dict) -> dict[str, dict]:
     if not 1 <= len(ritual.steps) <= MAX_STEPS:
         raise ValueError(f"A workflow needs between 1 and {MAX_STEPS} steps")
@@ -118,6 +123,7 @@ def _graph(ritual, schemas: dict) -> dict[str, dict]:
             "when",
             "for_each",
             "collect",
+            "item_budget_nusd",
         }:
             raise ValueError(f"Step {step.id} has an invalid wairu block")
         tool = spec.get("tool")
@@ -142,16 +148,24 @@ def _graph(ritual, schemas: dict) -> dict[str, dict]:
         ):
             raise ValueError(f"Step {step.id} has invalid dependencies or exports")
         mapped = "for_each" in spec
+        mapped_model = mapped and tool in MAPPED_MODEL_TOOLS
         collect = spec.get("collect", [])
+        budget = spec.get("item_budget_nusd")
+        if mapped_model:
+            if type(budget) is not int or not 0 < budget <= 2**63 - 1:
+                raise ValueError(f"Step {step.id} needs a positive item_budget_nusd")
+        elif "item_budget_nusd" in spec:
+            raise ValueError(f"Step {step.id} can set item_budget_nusd only for mapped model calls or councils")
         if mapped:
-            path = arguments.get("path")
+            binding = arguments.get(map_argument(tool))
             if (
-                tool not in MAPPED_TOOLS or not isinstance(path, dict) or set(path) != {"item"}
-                or path["item"] is not True
+                tool not in MAPPED_FILE_TOOLS | MAPPED_MODEL_TOOLS
+                or not isinstance(binding, dict) or set(binding) != {"item"}
+                or binding["item"] is not True
                 or "expected_revision" in arguments or not _names(collect)
                 or not set(collect) <= COLLECTION_OUTPUTS.keys()
             ):
-                raise ValueError(f"Step {step.id} needs a mapped read, patch or artifact with a roster-bound path")
+                raise ValueError(f"Step {step.id} needs a supported mapped tool and a roster-bound {map_argument(tool)}")
         elif "collect" in spec:
             raise ValueError(f"Step {step.id} can collect results only from a mapped roster")
         graph[step.id] = {
@@ -162,6 +176,7 @@ def _graph(ritual, schemas: dict) -> dict[str, dict]:
             "needs": needs,
             "when": spec.get("when", True),
             **({"for_each": spec["for_each"], "collect": collect} if mapped else {}),
+            **({"item_budget_nusd": budget} if mapped_model else {}),
         }
     return graph
 
@@ -212,6 +227,8 @@ def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
     tools = {step["tool"] for step in steps}
+    if any("for_each" in step and step["tool"] in MAPPED_MODEL_TOOLS for step in steps):
+        return 11
     if INDEX_RANKED in tools:
         return 10
     if GIT_CHANGED in tools:
@@ -273,7 +290,8 @@ def compile_workflow(
     review = any(step["tool"] == REVIEW for step in graph.values())
     if model is not None and not (review or any(step["tool"] == ASK for step in graph.values())):
         raise ValueError("Model authority requires a model.ask or swarm.review workflow step")
-    if review and (READ not in tools or tools[READ].requires_approval):
+    mapped_model = any("item_budget_nusd" in step for step in graph.values())
+    if (review or mapped_model) and (READ not in tools or tools[READ].requires_approval):
         raise ValueError("Workflow reviews require the native file reader")
     if council is not None and not any(step["tool"] == COUNCIL for step in graph.values()):
         raise ValueError("Council authority requires a council.review workflow step")
@@ -284,7 +302,7 @@ def compile_workflow(
         if "for_each" in step:
             _discovery_roster(step["for_each"], graph, dependencies)
         for name, value in step["arguments"].items():
-            if "for_each" in step and name == "path":
+            if "for_each" in step and name == map_argument(step["tool"]):
                 continue
             if step["tool"] == REVIEW and name == "items":
                 if isinstance(value, list):

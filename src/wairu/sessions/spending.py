@@ -73,9 +73,16 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
 
 
 class BudgetLedger:
-    def __init__(self, journal: SessionJournal, workspace: str) -> None:
+    def __init__(
+        self, journal: SessionJournal, workspace: str, *, owner_limit: tuple[str, int] | None = None,
+    ) -> None:
+        if owner_limit is not None:
+            prefix, cap = owner_limit
+            if not prefix or type(cap) is not int or not 0 < cap <= _MAX:
+                raise ValueError("Invalid spending limit for this operation")
         self.journal = journal
         self.workspace = workspace
+        self.owner_limit = owner_limit
 
     def create(self, cap: int, output_limit: int) -> str:
         if (
@@ -111,12 +118,15 @@ class BudgetLedger:
         raise ValueError("Unknown budget in this workspace")
 
     @staticmethod
-    def _totals(db, budget):
+    def _totals(db, budget, owner_prefix=None):
         held = spent = 0
         breached = False
-        for state, ceiling, amount in db.execute(
-            "SELECT state, ceiling, amount FROM spend_attempts WHERE budget=?", (budget,)
-        ):
+        query = "SELECT state, ceiling, amount FROM spend_attempts WHERE budget=?"
+        params = (budget,)
+        if owner_prefix is not None:
+            query += " AND substr(owner,1,?)=?"
+            params += (len(owner_prefix), owner_prefix)
+        for state, ceiling, amount in db.execute(query, params):
             if state in {"reserved", "started", "unknown"}:
                 held += ceiling
             elif state in {"settled", "overrun"}:
@@ -181,6 +191,8 @@ class BudgetLedger:
         if fields.get("configured_instance") is None:
             fields.pop("configured_instance", None)
         encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+        if self.owner_limit is not None and not owner.startswith(self.owner_limit[0]):
+            raise ValueError("Spending attempt falls outside this operation")
         with self.journal.transaction(write=True) as db:
             row = self._budget(db, budget)
             previous = db.execute(
@@ -197,6 +209,11 @@ class BudgetLedger:
             held, spent, breached = self._totals(db, budget)
             if breached or ceiling + held + spent > row["cap"]:
                 raise ValueError("Shared budget has insufficient unreserved funds")
+            if self.owner_limit is not None:
+                prefix, cap = self.owner_limit
+                held, spent, breached = self._totals(db, budget, prefix)
+                if breached or ceiling + held + spent > cap:
+                    raise ValueError("Workflow item budget has insufficient unreserved funds")
             if quote.output_limit > row["output_limit"]:
                 raise ValueError("Attempt exceeds the budget's output-token cap")
             state = "started" if dispatch else "reserved"

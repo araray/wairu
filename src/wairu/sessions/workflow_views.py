@@ -66,7 +66,7 @@ def _shared_graph(run):
         source = run["steps"][sid]
         record = {key: source[key] for key in (
             "state", "call_id", "approval", "map_count", "map_source",
-            "map_step", "ordinal", "path", "bound_revision", "git_roster", "index_roster",
+            "map_step", "ordinal", "path", "bound_revision", "git_roster", "index_roster", "item_budget_nusd",
         ) if key in source}
         for key in ("reason", "recovery"):
             if key in source:
@@ -103,8 +103,10 @@ def _shared_graph(run):
 
 def workflow_timeline(store, run_id, step, child, *, captures=()):
     run = store.show(run_id)
-    spec = next((spec for spec in run["plan"]["steps"] if spec["id"] == step), None)
-    if spec is None or run["steps"][step].get("call_id") != child:
+    record = run["steps"].get(step, {})
+    parent_step = record.get("map_step", step)
+    spec = next((spec for spec in run["plan"]["steps"] if spec["id"] == parent_step), None)
+    if spec is None or record.get("call_id") != child:
         raise ValueError("The child does not belong to the selected workflow step")
     if spec["tool"] == REVIEW:
         report = inspect_swarm_timeline(store.journal, store.workspace, child, captures=captures)

@@ -64,6 +64,9 @@ from wairu.sessions.workflow_maps import (
     expand_map,
     freeze_items,
     mapped_ids,
+    model_item,
+    quote_model_item,
+    require_item_revision,
     validate_child_event,
     workflow_call_id,
 )
@@ -74,7 +77,10 @@ from wairu.sessions.workflow_plan import (
     GIT_CHANGED,
     GLOB,
     INDEX_RANKED,
+    MAPPED_MODEL_TOOLS,
+    MAX_MAPPED_ITEMS,
     MAX_REVIEW_MEMBERS,
+    MAX_STEPS,
     OUTPUT_TYPES,
     PATCH,
     PRESENT,
@@ -329,12 +335,14 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 raise ValueError("Unknown mapped workflow step")
             expand_map(run_id, spec, outcomes, body)
             continue
-        if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished"}:
+        if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished", "step.evidence_started"}:
             raise ValueError("Unknown workflow receipt")
         if (record := outcomes.get(body.get("step"))) is None:
             raise ValueError("Unknown workflow step in receipt")
         if "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
+        elif kind == "step.evidence_started":
+            raise ValueError("Evidence admission requires a mapped child")
         elif kind == "step.finished" and body.get("state") == "succeeded":
             spec = specs[body["step"]]
             if validate := _ROSTER_RECEIPTS.get(spec["tool"]):
@@ -627,9 +635,12 @@ class Workflows:
                         await self._save(writer, outcomes, sid, "finished", state="failed", reason=_SEARCH_REVOKED)
 
             scheduler = None
+            model_steps = {step["id"]: step for step in plan["steps"] if step["tool"] == ASK}
             if jobs > 1 and any(
-                step["tool"] == ASK and outcomes[step["id"]]["state"] in {"approved", "running"}
-                for step in plan["steps"]
+                record["state"] in {"approved", "running"}
+                and (spec := model_steps.get(record.get("map_step", sid))) is not None
+                and ("map_step" in record or "for_each" not in spec)
+                for sid, record in outcomes.items()
             ):
                 await writer.record(
                     f"dispatch:{writer.tail + 1}", "workflow.dispatched", {"jobs": jobs}
@@ -673,6 +684,12 @@ class Workflows:
                         request,
                         worker_capture=worker_capture,
                     )
+                ordinal = None
+                if scheduler:
+                    if parent := record.get("map_step"):
+                        ordinal = MAX_STEPS + (ordinals[parent] - 1) * MAX_MAPPED_ITEMS + record["ordinal"]
+                    else:
+                        ordinal = ordinals[step["id"]]
                 return await run_model(
                     model_client,
                     BudgetLedger(self.journal, self.workspace),
@@ -682,7 +699,7 @@ class Workflows:
                     schedule=scheduler.bind(
                         run_id,
                         generation,
-                        ordinals[step["id"]],
+                        ordinal,
                         time.time() + MODEL_TIMEOUT_SECONDS,
                     )
                     if scheduler
@@ -831,6 +848,9 @@ class Workflows:
             return
         call_id = workflow_call_id(writer.id, sid)
         mapped_target = str(host.root / record["path"]) if "map_step" in record else None
+        item = None
+        if cap := record.get("item_budget_nusd"):
+            item = model_item(record["path"], record["bound_revision"], cap)
         search_grant = None
         if mapped_target is not None:
             origin = outcomes[record["map_step"]]["expansion"]["source"]
@@ -843,8 +863,31 @@ class Workflows:
             if mapped_target is not None:
                 if host.target(mapped_target) != mapped_target:
                     raise ValueError("A mapped file changed its resolved path")
-                arguments["path"] = mapped_target
-            if tool == ASK:
+                if item is None:
+                    arguments["path"] = mapped_target
+            if item is not None:
+                if state == "approved":
+                    await asyncio.to_thread(require_item_revision, host, mapped_target, item["revision"])
+                    request = record["request"]
+                else:
+                    if record.get("evidence_started") and host.has_tool_hooks:
+                        await self._save(
+                            writer, outcomes, sid, "finished", state="unconfirmed",
+                            reason="mapped_evidence_hook_outcome_unknown",
+                        )
+                        return
+                    if not record.get("evidence_started") and not await self._save(
+                        writer, outcomes, sid, "evidence_started",
+                        search_grant=search_grant, evidence_started=True,
+                    ):
+                        return
+                    arguments["evidence"] = await quote_model_item(host, mapped_target, item)
+                    request = (
+                        prepare_model(arguments, plan["model"], call_id) if tool == ASK
+                        else prepare_council(arguments, plan["council"])
+                    )
+                    request["item"] = item
+            elif tool == ASK:
                 request = prepare_model(arguments, plan["model"], call_id)
             elif tool == COUNCIL:
                 request = prepare_council(arguments, plan["council"])
@@ -885,7 +928,7 @@ class Workflows:
                 request = {"arguments": args}
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
-            if mapped_target is not None and request["arguments"]["path"] != mapped_target:
+            if mapped_target is not None and item is None and request["arguments"]["path"] != mapped_target:
                 raise ValueError("A mapped file changed its resolved path")
         except (OSError, ValueError, RuntimeError) as exc:
             await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
@@ -975,7 +1018,7 @@ class Workflows:
             )
 
         specs = [child_plan(step, child, outcome) for child, outcome in children]
-        if step["tool"] == READ and not host.has_tool_hooks and plan.get("jobs", 1) > 1:
+        if step["tool"] in MAPPED_MODEL_TOOLS | {READ} and not host.has_tool_hooks and plan.get("jobs", 1) > 1:
             await self._drive_cohort(specs, outcomes, drive, plan["jobs"])
         else:
             for child in specs:

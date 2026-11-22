@@ -227,6 +227,8 @@ async def run_model(
 
     model, key = request["model"], request["completion_key"]
     owner = f"workflow/{run_id}/{key}"
+    if item := request.get("item"):
+        ledger = BudgetLedger(ledger.journal, ledger.workspace, owner_limit=(owner, item["max_spend_nusd"]))
     guard = await asyncio.to_thread(ledger.bind, model["budget"], owner, attempt_limit=1)
 
     async def attempt_state():

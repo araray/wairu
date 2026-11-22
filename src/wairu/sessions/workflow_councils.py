@@ -153,6 +153,7 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         guarded_stream=True,
                         previous=previous,
                         workflow_effect=effect,
+                        item_budget_nusd=request.get("item", {}).get("max_spend_nusd"),
                         trace=trace,
                         **request["arguments"],
                     )

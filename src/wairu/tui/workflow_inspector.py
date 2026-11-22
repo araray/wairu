@@ -75,6 +75,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append(f"Item {record['ordinal']} of {parent} · {record['path']}")
         if revision := record.get("bound_revision"):
             lines.append(f"Pinned revision {revision}")
+        if cap := record.get("item_budget_nusd"):
+            lines.append(f"Item spending limit {cap:,} nanoUSD")
     if source := record.get("map_source"):
         lines.extend((
             f"{record['map_count']} mapped items · roster from {source['step']}",

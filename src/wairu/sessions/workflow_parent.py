@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.workflow_maps import model_item, workflow_call_id
 
 
 def workflow_effect(run, step, call_id, request):
@@ -52,7 +53,7 @@ def _workflow_effect_receipts(db, child, effect, *, tool, live):
     )
     request = started["request"]
     if (
-        not any(node["id"] == step and node["tool"] == tool for node in opening["plan"]["steps"])
+        not _matches_plan(db, opening["plan"], run, step, tool, started, row["decision_seq"])
         or row["decision_seq"] >= row["started_seq"]
         or started["call_id"] != call_id or started["step"] != step or decision["step"] != step
         or decision["state"] != "approved"
@@ -62,3 +63,31 @@ def _workflow_effect_receipts(db, child, effect, *, tool, live):
     ):
         raise ValueError("Native child differs from the approved workflow request")
     return request, row["started_seq"], row["decision_seq"]
+
+
+def _matches_plan(db, plan, run, step, tool, started, approval_sequence):
+    parent, separator, index = step.partition(":")
+    node = next((node for node in plan["steps"] if node["id"] == parent and node["tool"] == tool), None)
+    if node is None:
+        return False
+    if not separator:
+        return "for_each" not in node
+    if "item_budget_nusd" not in node or not index.isascii() or not index.isdecimal():
+        return False
+    expansion = db.execute(
+        """SELECT body FROM events
+           WHERE stream=? AND command=? AND kind='step.expanded' AND seq<?""",
+        (run, f"expanded:{parent}", approval_sequence),
+    ).fetchone()
+    if expansion is None:
+        return False
+    body = json.loads(expansion["body"])
+    for ordinal, entry in enumerate(body["expansion"]["items"], 1):
+        if index == str(ordinal):
+            return (
+                body["step"] == parent and body["call_id"] == workflow_call_id(run, parent)
+                and "revision" in entry and started["call_id"] == workflow_call_id(run, step)
+                and started["request"].get("item")
+                == model_item(entry["path"], entry["revision"], node["item_budget_nusd"])
+            )
+    return False

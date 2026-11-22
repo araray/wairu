@@ -2518,6 +2518,45 @@ Mapped reads share the `--jobs` limit, and mapped writes run in order.
 The planner reports the maximum mapped calls. A run admits up to 16
 files per map and reserves at most 128 mapped calls across the graph.
 
+#### Ask a model or convene a council for each file
+
+Use the same `for_each` roster with `evidence: {item: true}`. The
+workflow reads each pinned file through its native reader. Each approval
+then shows the exact quoted text, file revision, selected route or
+council roster, and the item's spending ceiling in nanoUSD.
+
+```yaml
+  - id: summaries
+    wairu:
+      tool: model.ask
+      for_each: {step: discover, output: files}
+      item_budget_nusd: 400000000
+      arguments:
+        instruction: Summarize this file and identify one unresolved question.
+        evidence: {item: true}
+      exports: [text, model]
+      collect: [count, items]
+```
+
+Open the ritual with `--model-route INSTANCE/MODEL --budget ID`. For
+`council.review`, supply `question` and `options` alongside `evidence`
+and enroll with `--council-preset NAME --budget ID`. Use
+`workflow approval "$run" summaries:1 "$approval" --review` or select the child
+in AVUI to review the offer. Run again after deciding the offers.
+
+The item ceiling is a positive integer. The example is $0.40 per
+file. Choose a cap that can cover the pinned route's conservative quote
+or the council's planned seats, rounds and facilitator. Each admitted
+attempt consumes room in both the item ceiling and the shared budget.
+Both limits include open or uncertain reservations. The shared budget
+still governs the entire run.
+
+An incomplete or oversized native read fails the item before an offer.
+A file changed before start fails the item before dispatch. Models and
+councils receive the approved text as data and have no tools. A resumed
+workflow can adopt a saved completion or council memo and shows its
+original receipt under the same child ID.
+
 #### Use changed files from an exact Git comparison
 
 Use `git.changed_files` when a workflow should process the regular
