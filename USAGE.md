@@ -3097,6 +3097,16 @@ the same durable stop and archive as the attached terminal. A pending editor
 edit that still needs a buffer check can resume from an ACP client that can
 read it. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
 
+#### Recover an unanswered model request
+
+Reopen the original editor session and enter `resume` to check for a saved
+reply. If the model request remains unsettled, the editor displays its step,
+journal sequence and, when the input is pinned, an exact resend command. Enter
+`recovery` to refresh the available coordinates. Use `retry-provider TURN_ID
+CURSOR` to authorize one resend, then enter `resume` to continue the same turn.
+The earlier request may have incurred usage charges. Wairu verifies the
+recorded input and reuses settled tool results on recovery.
+
 #### Run a prompt queued by a companion
 
 Enable `accept_attached_prompts = true` under `[wairu.protocol]` in the editor's
@@ -3321,6 +3331,12 @@ Repeat the exact `/steer` command if its reply is lost. Each turn accepts up
 to eight corrections of up to 4,096 UTF-8 bytes each. From Python, get the
 exact turn ID and sequence with `cancellation_target`, submit with `steer_turn`,
 and read the receipt with `turn_steering`.
+
+Use `/recovery` in an attached terminal to inspect the original model step and
+its current journal cursor. On a writable host, enter the displayed
+`/retry-provider CURSOR` to authorize a resend. Resume from the original owner
+client afterward. The Python companion exposes `provider_recovery` and
+`authorize_provider_retry` for the same actions.
 
 Enable native operator questions for recorded Lite sessions with the following
 settings in the owner's profile.
