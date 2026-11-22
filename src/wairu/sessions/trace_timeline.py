@@ -321,6 +321,8 @@ def timeline_title(report):
 def format_timeline_capture(capture):
     state = "closed" if capture["closed"] else "open or interrupted"
     lines = [f"Capture {capture['number']} · {state} · {capture['missing_file_events']} missing file events"]
+    if "batch_number" in capture:
+        lines[0] = f"Batch {capture['batch_number']} · {lines[0]}"
     if worker := capture.get("worker"):
         lines.append(f"  Member {worker['member']} · origin {worker['origin']} · iteration {worker['iteration']}")
         lines.append(f"  Generation {worker['generation']} · batch start #{capture['batch_start_sequence']} · "

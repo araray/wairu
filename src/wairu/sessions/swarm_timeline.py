@@ -176,56 +176,76 @@ def _project_worker(rows, starts, ordinal, origin, needed):
     return entries, receipts, tail
 
 
-def inspect_swarm_timeline(
-    journal: SessionJournal, workspace: str, batch: str, member: int | None = None, *, captures=(),
-) -> dict:
-    """Return safe metadata ordered within the batch and each admitted worker turn."""
-    selected = defaultdict(list)
+def read_swarm_captures(captures):
+    selected = defaultdict(lambda: defaultdict(list))
     runs = set()
     for number, path in enumerate(captures, 1):
         report, marks = read_timeline_capture(path)
         worker = report.get("worker")
-        if not worker or worker["batch"] != batch or (member is not None and worker["member"] != member):
-            raise ValueError("Choose private worker captures from this swarm and member selection")
+        if not worker:
+            raise ValueError("Choose private worker captures")
         if report["run"] in runs:
             raise ValueError("Choose each worker capture once")
         runs.add(report["run"])
-        selected[report["turn_id"]].append((number, report, marks))
-    try:
-        with journal.transaction() as db:
-            db.execute("BEGIN")
-            row = db.execute(
-                "SELECT parent FROM streams WHERE id=? AND workspace=? AND category='swarm'", (batch, workspace),
-            ).fetchone()
-            if row is None:
-                raise ValueError("Unknown swarm in this workspace")
-            rows = list(journal.replay_in(db, workspace, "swarm", batch))
-            if not rows or rows[0]["kind"] != "batch.opened":
-                raise ValueError("Missing swarm admission record")
-            manifest = rows[0]["body"]
-            if not isinstance(manifest.get("items"), list) or not manifest["items"]:
-                raise ValueError("Invalid swarm admission roster")
-            size = len(manifest["items"])
-            if member is not None and (type(member) is not int or not 1 <= member <= size):
-                raise ValueError("Unknown member in this swarm")
-            roster, starts = _batch_timeline(rows, size, batch)
-            receipt = JournalWriter(journal, workspace, row["parent"], "swarm", batch)
-            workers, summaries = _worker_events(journal, db, receipt, manifest, starts, member, selected)
-            parent = None
-            if effect := manifest.get("parent_effect"):
-                if "workflow" in effect:
-                    parent = {"kind": "workflow", "status": "admission_only"}
-                else:
-                    parent = {"kind": "coding", "turn_id": effect["turn"], "step": effect["step"],
-                              "start_sequence": coding_parent_start(db, receipt, effect)}
-    except (FileNotFoundError, sqlite3.Error) as exc:
-        raise ValueError("Recorded swarm journal unavailable in this workspace") from exc
+        selected[worker["batch"], worker["member"]][report["turn_id"]].append((number, report, marks))
+    return selected
+
+
+def swarm_reader(journal, db, workspace, batch):
+    row = db.execute(
+        "SELECT parent FROM streams WHERE id=? AND workspace=? AND category='swarm'", (batch, workspace),
+    ).fetchone()
+    if row is None:
+        raise ValueError("Unknown swarm in this workspace")
+    return JournalWriter(journal, workspace, row["parent"], "swarm", batch)
+
+
+def swarm_timeline_in(db, receipt, member, selected):
+    """Project an admitted roster and worker turns in the caller's read transaction."""
+    batch, workspace, journal = receipt.id, receipt.workspace, receipt.journal
+    rows = list(journal.replay_in(db, workspace, "swarm", batch))
+    if not rows or rows[0]["kind"] != "batch.opened":
+        raise ValueError("Missing swarm admission record")
+    manifest = rows[0]["body"]
+    if not isinstance(manifest.get("items"), list) or not manifest["items"]:
+        raise ValueError("Invalid swarm admission roster")
+    size = len(manifest["items"])
+    if member is not None and (type(member) is not int or not 1 <= member <= size):
+        raise ValueError("Unknown member in this swarm")
+    roster, starts = _batch_timeline(rows, size, batch)
+    workers, summaries = _worker_events(journal, db, receipt, manifest, starts, member, selected)
+    parent = None
+    if effect := manifest.get("parent_effect"):
+        if "workflow" in effect:
+            parent = {"kind": "workflow", "status": "admission_only"}
+        else:
+            parent = {"kind": "coding", "turn_id": effect["turn"], "step": effect["step"],
+                      "start_sequence": coding_parent_start(db, receipt, effect)}
     return {
         "schema": "wairu.swarm.timeline.v1", "batch_id": batch, "journal_tail": roster[-1]["sequence"],
         "member": member, "parent": parent, "captures": summaries,
         "batch_events": [entry for entry in roster if member is None or entry.get("member", member) == member],
         "worker_events": workers,
     }
+
+
+def inspect_swarm_timeline(
+    journal: SessionJournal, workspace: str, batch: str, member: int | None = None, *, captures=(),
+) -> dict:
+    """Return safe metadata ordered within the batch and each admitted worker turn."""
+    selected = defaultdict(list)
+    for (captured_batch, ordinal), turns in read_swarm_captures(captures).items():
+        if captured_batch != batch or (member is not None and ordinal != member):
+            raise ValueError("Choose private worker captures from this swarm and member selection")
+        for stream, observations in turns.items():
+            selected[stream].extend(observations)
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            receipt = swarm_reader(journal, db, workspace, batch)
+            return swarm_timeline_in(db, receipt, member, selected)
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        raise ValueError("Recorded swarm journal unavailable in this workspace") from exc
 
 
 def inspect_local_swarm_timeline(batch: str, member: int | None = None, *, captures=()) -> dict:
@@ -292,11 +312,22 @@ def format_swarm_worker_entry(entry):
     return f"{prefix} · {heading}" + ((sep or "\n") + details if details else "")
 
 
+def swarm_event_count(report):
+    return len(report["batch_events"]) + max(1, len(report["worker_events"]))
+
+
+def format_swarm_event(report, index):
+    batch, workers = report["batch_events"], report["worker_events"]
+    if index < len(batch):
+        return format_swarm_batch_entry(batch[index], report["parent"])
+    if workers:
+        return format_swarm_worker_entry(workers[index - len(batch)])
+    return "No recorded worker turn receipts for this selection."
+
+
 def format_swarm_timeline(report):
     return "\n".join((
         swarm_timeline_title(report),
         *(format_timeline_capture(capture) for capture in report["captures"]),
-        *(format_swarm_batch_entry(entry, report["parent"]) for entry in report["batch_events"]),
-        *(format_swarm_worker_entry(entry) for entry in report["worker_events"]),
-        *(("No recorded worker turn receipts for this selection.",) if not report["worker_events"] else ()),
+        *(format_swarm_event(report, index) for index in range(swarm_event_count(report))),
     ))

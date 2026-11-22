@@ -12,6 +12,7 @@ from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.subagents import SubagentsPlugin
 from wairu.plugins.swarm import LocalSwarm
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_lineage import inspect_swarm_lineage
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
@@ -149,6 +150,11 @@ async def test_hard_kill_recovers_continued_and_new_workers_without_crossing_con
             origin["id"] + "/1",
             mixed["id"] + "/3",
         ]
+        stable_beta = before["members"][0]["agent_id"]
+        paused = inspect_swarm_lineage(swarm.journal, str(tmp_path), stable_beta)
+        assert [position["member"] for position in paused["positions"]] == [2, 1]
+        assert paused["head"] == mixed["id"] + "/1"
+        assert paused["positions"][-1]["batch_events"][-1]["kind"] == "member.started"
         recovered = await swarm.resume(mixed["id"])
         assert recovered["unresolved_attempts"] and [
             m["ordinal"] for m in recovered["members"]
@@ -177,6 +183,20 @@ async def test_hard_kill_recovers_continued_and_new_workers_without_crossing_con
             for m in final["members"]:
                 assert m["role"]["system_sha256"] == hashlib.sha256(instruction.encode()).hexdigest()
                 assert m["role"]["id"] == "reviews/crash" and m["role"]["layer"] == "user"
+        else:
+            third = await swarm.run(
+                "third", "Review {{item}}", [],
+                resume_agent_ids={before["members"][1]["agent_id"]: "Check alpha third",
+                                  stable_beta: "Check beta third"},
+            )
+            assert third["ok"], third
+            plan = (tmp_path / "sends.jsonl").read_bytes()
+            report = inspect_swarm_lineage(swarm.journal, str(tmp_path), stable_beta)
+            assert [position["member"] for position in report["positions"]] == [2, 1, 2]
+            assert report["head"] == third["members"][1]["id"]
+            assert report["positions"][2]["continued_from"]["through_seq"] == final["through_seq"]
+            assert report["positions"][2]["continued_from"]["generation"] == 3
+            assert (tmp_path / "sends.jsonl").read_bytes() == plan
     finally:
         await client.close()
 

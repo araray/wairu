@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
@@ -58,7 +59,22 @@ def successors(journal: SessionJournal, batch: str, workspace: str) -> dict[int,
         }
 
 
+@dataclass(frozen=True)
+class WorkerPosition:
+    batch: str
+    member: int
+    source: dict | None = None
+
+    @property
+    def id(self) -> str:
+        return f"{self.batch}/{self.member}"
+
+
 def stable_worker_head(db, workspace: str, parent: str, worker: str) -> str:
+    return stable_worker_chain(db, workspace, parent, worker)[-1].id
+
+
+def stable_worker_chain(db, workspace: str, parent: str, worker: str) -> list[WorkerPosition]:
     """Follow verified continuation claims from an original worker in this root."""
     batch, ordinal = member_ref(worker)
     origin = db.execute(
@@ -74,8 +90,9 @@ def stable_worker_head(db, workspace: str, parent: str, worker: str) -> str:
         raise ValueError("Unknown worker in this swarm")
     if ordinal <= len(continuation_records(opened)):
         raise ValueError("Use the original stable worker ID from the roster")
+    chain = [WorkerPosition(batch, ordinal)]
     if not _has_links(db):
-        return worker
+        return chain
 
     head = batch, ordinal
     seen = {head}
@@ -105,11 +122,12 @@ def stable_worker_head(db, workspace: str, parent: str, worker: str) -> str:
             raise ValueError("Invalid worker continuation claim")
         seen.add(successor)
         head = successor
+        chain.append(WorkerPosition(*successor, sources[position - 1]))
     if db.execute(
         "SELECT 1 FROM swarm_continuations WHERE source=? AND member=?", head,
     ).fetchone():
         raise ValueError("Invalid worker continuation identity")
-    return f"{head[0]}/{head[1]}"
+    return chain
 
 
 def claim_sources(db, destination: str, workspace: str, parent: str, sources: list[dict]) -> None:

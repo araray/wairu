@@ -163,12 +163,12 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             self.inspection = asyncio.create_task(self._council(command))
-        elif command.split()[:2] == ["/swarm", "timeline"]:
+        elif command.split()[:2] in (["/swarm", "timeline"], ["/swarm", "lineage"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
-            _, _, *args = command.split(maxsplit=2)
-            self.inspection = asyncio.create_task(self._open_swarm_timeline(args[0] if args else ""))
+            _, action, *args = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._open_swarm_timeline(action, args[0] if args else ""))
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
@@ -407,11 +407,13 @@ class WairuAvui:
         report = await asyncio.to_thread(inspect_local_timeline, paths)
         self._mount_timeline(report)
 
-    async def _open_swarm_timeline(self, args: str) -> None:
+    async def _open_swarm_timeline(self, action: str, args: str) -> None:
+        from wairu.sessions.swarm_lineage import inspect_swarm_lineage_command
         from wairu.sessions.swarm_timeline import inspect_swarm_timeline_command
 
         try:
-            report = await asyncio.to_thread(inspect_swarm_timeline_command, args)
+            inspect = inspect_swarm_lineage_command if action == "lineage" else inspect_swarm_timeline_command
+            report = await asyncio.to_thread(inspect, args)
         except (OSError, ValueError) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
         else:

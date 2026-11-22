@@ -87,6 +87,22 @@ def timeline(
     typer.echo(format_swarm_timeline(report) if tree else json.dumps(report, indent=2))
 
 
+@app.command("lineage")
+def lineage(
+    worker: str = typer.Argument(..., help="Original stable agent ID from swarm status."),
+    capture: list[Path] | None = typer.Option(None, "--capture", help="Attach a private worker capture. Repeat for more."),
+    tree: bool = typer.Option(False, "--tree", help="Show the continuation timeline as text."),
+) -> None:
+    """Follow one stable worker across its admitted continuation batches."""
+    from wairu.sessions.swarm_lineage import format_swarm_lineage, inspect_local_swarm_lineage
+
+    try:
+        report = inspect_local_swarm_lineage(worker, captures=capture or ())
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(format_swarm_lineage(report) if tree else json.dumps(report, indent=2))
+
+
 @app.command("request-retry")
 def request_selected_retry(
     batch_id: str,

@@ -6,9 +6,10 @@ from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextBuffer, TextView, TextWrap
 
+from wairu.sessions.swarm_lineage import format_lineage_row, swarm_lineage_title
 from wairu.sessions.swarm_timeline import (
-    format_swarm_batch_entry,
-    format_swarm_worker_entry,
+    format_swarm_event,
+    swarm_event_count,
     swarm_timeline_title,
 )
 from wairu.sessions.trace_timeline import (
@@ -27,11 +28,16 @@ class TraceTimelineView(Stack):
         self.close = close
         self.start = 0
         self.swarm = report["schema"] == "wairu.swarm.timeline.v1"
-        if self.swarm:
-            self.count = len(report["captures"]) + len(report["batch_events"]) + max(1, len(report["worker_events"]))
+        self.lineage = report["schema"] == "wairu.swarm.lineage.v1"
+        self.count = len(report["captures"])
+        if self.lineage:
+            self.count += sum(1 + swarm_event_count(position) for position in report["positions"])
+            title = swarm_lineage_title(report)
+        elif self.swarm:
+            self.count += swarm_event_count(report)
             title = swarm_timeline_title(report)
         else:
-            self.count = len(report["captures"]) + len(report["events"])
+            self.count += len(report["events"])
             title = timeline_title(report)
         self.router = self.key_handler = None
         self.selection = TraceEntryList(self.activate)
@@ -66,14 +72,15 @@ class TraceTimelineView(Stack):
         if index < len(captures):
             return format_timeline_capture(captures[index])
         index -= len(captures)
+        if self.lineage:
+            for position in self.report["positions"]:
+                count = 1 + swarm_event_count(position)
+                if index < count:
+                    return format_lineage_row(position, index)
+                index -= count
+            raise IndexError("Lineage row outside the report")
         if self.swarm:
-            batch = self.report["batch_events"]
-            if index < len(batch):
-                return format_swarm_batch_entry(batch[index], self.report["parent"])
-            workers = self.report["worker_events"]
-            if workers:
-                return format_swarm_worker_entry(workers[index - len(batch)])
-            return "No recorded worker turn receipts for this selection."
+            return format_swarm_event(self.report, index)
         return format_timeline_entry(self.report["events"][index])
 
     def _populate(self):

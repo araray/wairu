@@ -282,7 +282,8 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     )
 
 
-def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path):
+@pytest.mark.parametrize("action", ["timeline", "lineage"])
+def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, action):
     import os
     import sys
 
@@ -300,10 +301,12 @@ from wairu.tui.avui_app import WairuAvui
 
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
+    selector = f"{batch}/1" if action == "lineage" else f"{batch} --member 1"
+    heading = b"Original assignment" if action == "lineage" else b"Roster admitted"
     actions = [
         (b"Enter sends", b"review edit\r"),
-        (b"/allow 1", f"/swarm timeline {batch} --member 1\r".encode()),
-        (b"Roster admitted", b"\x1b[B\r"),
+        (b"/allow 1", f"/swarm {action} {selector}\r".encode()),
+        (heading, b"\x1b[F\x1b[A\r"),
         (b"No recorded worker turn receipts", b"\x1b"),
         (b"/allow 1", b"/allow 1\r"),
         (b"Approved.", b"/quit\r"),

@@ -987,6 +987,23 @@ the original workspace journal. After a crash, an adopted response still
 points to the original request and its provider observations. Use
 `wairu trace show FILE --tree` for the standalone private capture.
 
+### Follow one worker across batches
+
+Copy the worker's stable `agent_id` from `wairu swarm status BATCH_ID`. This
+keeps its original batch and ordinal even when the worker moves to another
+position in a later roster. Use that ID from the original workspace.
+
+```sh
+wairu swarm lineage AGENT_ID --tree
+wairu swarm lineage AGENT_ID --capture FIRST_BATCH.jsonl --capture NEXT_BATCH.jsonl
+```
+
+In AVUI, enter `/swarm lineage AGENT_ID` with the same optional `--capture FILE`
+arguments. Each batch has its own member ordinal and journal cursors. A
+continuation shows the source generation, reviewed batch cursor, exact
+result cursor and destination admission. The current head is the last
+position. Esc returns to your composer or pending approval.
+
 ### Share one spending limit across workers and council seats
 
 From the working directory where you intend to run the review, create a budget
