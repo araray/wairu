@@ -21,6 +21,7 @@ Output formats:
           "tokens_used", "tool_calls": [{"name", "approved", "ok"}]}.
           Darwin turns add {"engine", "iterations", "terminal_mode",
           "termination_reason"}.
+    jsonl Versioned progress records and one terminal result on stdout.
 
 Exit codes:
     0  success
@@ -38,7 +39,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
@@ -63,6 +64,9 @@ from wairu.sessions.tool_dispatch import (
 )
 from wairu.sessions.trace import TraceRecorder
 
+if TYPE_CHECKING:
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+
 logger = logging.getLogger(__name__)
 
 EXIT_OK = 0
@@ -70,7 +74,7 @@ EXIT_FATAL = 1
 EXIT_PROVIDER_UNAVAILABLE = 3
 
 #: Valid values for ``--output-format``.
-OUTPUT_FORMATS: tuple[str, ...] = ("text", "json")
+OUTPUT_FORMATS: tuple[str, ...] = ("text", "json", "jsonl")
 
 #: Valid values for ``--engine`` in headless mode.
 ENGINES: tuple[str, ...] = ("lite", "darwin", "auto")
@@ -95,6 +99,7 @@ def print_command(
     pool: str | None = None,
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
+    stream: HeadlessJsonl | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -104,7 +109,7 @@ def print_command(
         config: Path to configuration file (same chain as ``wairu run``).
         provider: LLM provider override.
         model: Model override.
-        output_format: ``"text"`` or ``"json"``.
+        output_format: ``"text"``, ``"json"`` or ``"jsonl"``.
         allowed_tools: Comma-separated tool names auto-approved by policy.
         permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
         image: Optional local image path (F12) attached to the prompt via the
@@ -124,6 +129,9 @@ def print_command(
             f"(choose from: {', '.join(OUTPUT_FORMATS)})",
             file=sys.stderr,
         )
+        return EXIT_FATAL
+    if output_format == "jsonl" and stream is None:
+        print("Error: JSONL requires a headless stream writer", file=sys.stderr)
         return EXIT_FATAL
 
     if engine is not None and engine not in ENGINES:
@@ -268,10 +276,14 @@ def print_command(
         print("Error: --trace-http-bodies requires --trace-file.", file=sys.stderr)
         return EXIT_FATAL
     recorder = None
+    receipts = None
     exit_code = EXIT_FATAL
     try:
         receipts = (
-            CodingReceipts(default_journal(), str(Path.cwd().resolve()), resume_turn)
+            CodingReceipts(
+                default_journal(), str(Path.cwd().resolve()), resume_turn,
+                **({"on_receipt": stream.receipt} if stream else {}),
+            )
             if journaled
             else None
         )
@@ -304,10 +316,15 @@ def print_command(
                     receipts.load()
                     if receipts.interactive:
                         raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                    if stream:
+                        for event in receipts.journal.replay(receipts.workspace, receipts.category, receipts.id):
+                            stream.receipt(receipts.id, event["kind"], event["body"], event["seq"], replayed=True)
                     if receipts.closed is not None:
                         if recorder:
                             recorder.receipt("turn.replayed", receipts.tail)
-                        _emit_headless(receipts.closed, output_format)
+                        if stream:
+                            stream.replayed = True
+                        _emit_headless(receipts.closed, output_format, stream)
                         exit_code = EXIT_OK
                         return exit_code
                     if receipts.opened["binding"] != binding:
@@ -347,6 +364,7 @@ def print_command(
                     provider=effective_provider,
                     model=effective_model,
                     output_format=output_format,
+                    **({"stream": stream} if stream else {}),
                     approval_callback=approval_callback,
                     tool_role=tool_role,
                     coding_loop=journaled or coding_loop_from_config(protocol_section),
@@ -365,8 +383,10 @@ def print_command(
             )
         return exit_code
     except UnsettledTurn as exc:
-        if recorder and receipts.tail:
+        if recorder and receipts and receipts.tail:
             recorder.receipt("turn.suspended", receipts.tail)
+        if stream:
+            stream.state = exc.state
         if output_format == "json":
             print(json.dumps({"turn_id": receipts.id, "state": exc.state, "detail": str(exc)}))
         else:
@@ -405,6 +425,7 @@ async def _run_headless(
     coding_loop: bool = False,
     recorder: Optional[TraceRecorder] = None,
     receipts: CodingReceipts | None = None,
+    stream: HeadlessJsonl | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -477,6 +498,7 @@ async def _run_headless(
                 attachments=attachments,
                 rune_catalog=rune_catalog,
                 persona_tool_allow=persona_tool_allow,
+                stream=stream,
             )
             if handled:
                 return exit_code
@@ -497,6 +519,9 @@ async def _run_headless(
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
             coding_loop=coding_loop,
+            **({"on_stream_preview": stream.token} if stream and receipts and not moderation else {}),
+            **({"on_token": stream.token} if stream and not receipts and not moderation else {}),
+            **({"on_tool_activity": stream.tool_activity} if stream and not receipts else {}),
             recorder=recorder,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=moderation,
@@ -534,7 +559,7 @@ async def _run_headless(
         from wairu.repl.session import clean_assistant_text
 
         response = clean_assistant_text(turn.response_text)
-        if output_format == "json" or receipts:
+        if output_format in ("json", "jsonl") or receipts:
             payload = {
                 "response": response,
                 "session_id": session_id,
@@ -550,7 +575,7 @@ async def _run_headless(
                 if receipts.pool_name:
                     payload["pool"] = receipts.pool_name
                 await receipts.add("turn.closed", "", **payload)
-            _emit_headless(payload, output_format)
+            _emit_headless(payload, output_format, stream)
         else:
             print(response)
         return EXIT_OK
@@ -567,8 +592,11 @@ async def _run_headless(
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
 
 
-def _emit_headless(payload: dict[str, Any], output_format: str) -> None:
-    print(json.dumps(payload, ensure_ascii=False) if output_format == "json" else payload["response"])
+def _emit_headless(payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None) -> None:
+    if stream:
+        stream.payload = payload
+    else:
+        print(json.dumps(payload, ensure_ascii=False) if output_format == "json" else payload["response"])
 
 
 def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:
@@ -664,6 +692,7 @@ async def _run_headless_darwin(
     attachments: Optional[list[dict[str, Any]]],
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
+    stream: HeadlessJsonl | None = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -735,7 +764,7 @@ async def _run_headless_darwin(
         return False, EXIT_OK
 
     response = clean_assistant_text(result.response)
-    if output_format == "json":
+    if output_format in ("json", "jsonl"):
         payload = {
             "response": response,
             "session_id": session_id,
@@ -749,7 +778,7 @@ async def _run_headless_darwin(
             "tokens_used": await _tokens_used(llmcore, session_id),
             "tool_calls": result.tool_calls,
         }
-        print(json.dumps(payload, ensure_ascii=False))
+        _emit_headless(payload, output_format, stream)
     else:
         print(response)
     return True, EXIT_OK

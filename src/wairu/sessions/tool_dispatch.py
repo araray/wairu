@@ -1057,6 +1057,7 @@ class ToolDispatcher:
         retry_policy: Optional[RetryPolicy] = None,
         context_window: Optional[ContextWindowPolicy] = None,
         on_token: Optional[TokenCallback] = None,
+        on_stream_preview: Callable[[str], None] | None = None,
         on_tool_activity: Optional[ToolActivityCallback] = None,
         undo_manager: Optional["UndoManager"] = None,
         hooks: Optional["HookRunner"] = None,
@@ -1135,6 +1136,7 @@ class ToolDispatcher:
         self._collision_warned: set[str] = set()
         # F2: streaming + tool-activity callbacks.
         self._on_token = on_token
+        self._on_stream_preview = on_stream_preview
         self._on_tool_activity = on_tool_activity
         self.editor_buffer_check = None
         # F3: pre-image snapshots for mutating file tools (None = disabled).
@@ -3943,6 +3945,8 @@ class ToolDispatcher:
                 continue
             parts.append(text)
             record_live_text(text)
+            if self._on_stream_preview is not None:
+                self._on_stream_preview(text)
             await self._emit_token(text)
         self._last_response_streamed = True
         return "".join(parts)

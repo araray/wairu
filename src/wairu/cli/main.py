@@ -21,6 +21,7 @@ Commands:
 import logging
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
 
@@ -328,7 +329,7 @@ def main_callback(
     output_format: str = typer.Option(
         "text",
         "--output-format",
-        help="Headless output format: text or json.",
+        help="Headless output format: text, json, or versioned jsonl.",
     ),
     allowed_tools: Optional[str] = typer.Option(
         None,
@@ -408,13 +409,17 @@ def main_callback(
         raise typer.BadParameter("--trace-http-bodies requires --trace-file.")
     if print_prompt is not None or resume_turn is not None:
         if ctx.invoked_subcommand is not None:
-            console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
+            if output_format == "jsonl":
+                print("Error: --print/-p cannot be combined with a subcommand", file=sys.stderr)
+            else:
+                console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
             raise typer.Exit(1)
 
         from wairu.cli.commands.print_cmd import print_command
+        from wairu.cli.headless_jsonl import jsonl_stdout
 
-        raise typer.Exit(
-            print_command(
+        with jsonl_stdout() if output_format == "jsonl" else nullcontext() as stream:
+            options = dict(
                 prompt=print_prompt or "",
                 **({"record_turn": True} if record_turn else {}),
                 **({"resume_turn": resume_turn} if resume_turn is not None else {}),
@@ -434,7 +439,11 @@ def main_callback(
                 **({"trace_http": True} if trace_http else {}),
                 **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
             )
-        )
+            if stream:
+                code = stream.run(print_command, resume=resume_turn is not None, **options)
+            else:
+                code = print_command(**options)
+            raise typer.Exit(code)
 
     # If no command specified, default to 'run'
     if ctx.invoked_subcommand is None:

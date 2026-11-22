@@ -2,6 +2,7 @@
 
 import json
 import os
+import selectors
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ import pytest
 
 
 @contextmanager
-def guarded_coding(tmp_path, provider, model, *, pool=False):
+def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
@@ -76,11 +77,23 @@ def guarded_coding(tmp_path, provider, model, *, pool=False):
             frames.append({**header, "choices": [], "usage": {
                 "prompt_tokens": 16, "completion_tokens": 5, "total_tokens": 21,
             }})
+            if preview_release is not None and not feedback:
+                frames[:1] = [
+                    chunk({"content": "<Thi"}),
+                    chunk({"content": "NK>fixture-private-reasoning</th"}),
+                    chunk({"content": "ink>Preparing the edit."}),
+                ]
             body = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            if preview_release is not None and not feedback:
+                third = body.split(b"\n\n", 3)
+                self.wfile.write(b"\n\n".join(third[:3]) + b"\n\n")
+                self.wfile.flush()
+                assert preview_release.wait(25)
+                body = third[3]
             self.wfile.write(body)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
@@ -135,6 +148,84 @@ def guarded_coding(tmp_path, provider, model, *, pool=False):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_jsonl_projects_live_guarded_text_and_replays_the_committed_turn(tmp_path):
+    from wairu.sessions.journal import SessionJournal
+
+    release = threading.Event()
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", preview_release=release) as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        args = [
+            "--engine", "lite", "--provider", "deepseek", "--model", "deepseek-chat",
+            "--allowed-tools", "edit_file", "--output-format", "jsonl",
+        ]
+        # Exercise both Python-level and original file-descriptor writes after admission.
+        entry = """
+import os
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import main
+create = print_cmd._create_llmcore
+async def noisy(*args, **kwargs):
+    print("python plugin chatter")
+    os.write(1, b"native plugin chatter\\n")
+    return await create(*args, **kwargs)
+print_cmd._create_llmcore = noisy
+main()
+"""
+        exe = [*harness.exe[:2], entry, *harness.exe[3:]]
+        command = [*exe, *args, "--record-turn", "--budget", budget, "-p", "Set the fixture answer to one."]
+        with subprocess.Popen(command, cwd=tmp_path, env=harness.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            prefix = bytearray()
+            try:
+                with selectors.DefaultSelector() as ready:
+                    ready.register(child.stdout, selectors.EVENT_READ)
+                    deadline = time.monotonic() + 20
+                    while b"Preparing the edit." not in prefix:
+                        assert ready.select(max(0, deadline - time.monotonic())), bytes(prefix)
+                        fragment = os.read(child.stdout.fileno(), 8192)
+                        if not fragment:
+                            break
+                        prefix.extend(fragment)
+                observed_calls = len(harness.calls)
+                observed_file = harness.source.read_text()
+            finally:
+                release.set()
+                rest, stderr = child.communicate(timeout=30)
+        assert child.returncode == 0, (prefix, rest, stderr)
+        assert b"Preparing the edit." in prefix
+        assert observed_calls == 1 and observed_file == harness.original
+        assert b"python plugin chatter" in stderr and b"native plugin chatter" in stderr
+        output = bytes(prefix) + rest
+        assert b"fixture-private-reasoning" not in output
+        frames = [json.loads(line) for line in output.splitlines()]
+        assert [frame["seq"] for frame in frames] == list(range(1, len(frames) + 1))
+        assert [frame for frame in frames if frame["type"] == "result"] == [frames[-1]]
+        terminal = frames[-1]
+        assert terminal["result"]["response"] == "Updated the fixture."
+        assert terminal["exit_code"] == 0 and terminal["replayed"] is False
+        turn = terminal["turn_id"]
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        saved = {event["seq"]: event for event in journal.replay(str(tmp_path), "coding", turn)}
+        [proposed] = [frame for frame in frames if frame["type"] == "tool.proposed"]
+        [settled] = [frame for frame in frames if frame["type"] == "tool.settled"]
+        assert proposed["call_id"] == settled["call_id"] == "edit"
+        assert proposed["step"] == settled["step"] == 0
+        assert saved[proposed["at"]]["body"]["calls"][0]["id"] == proposed["call_id"]
+        assert saved[settled["at"]]["kind"] == "tool.result"
+        assert all(frame.get("attempt_at") in saved for frame in frames if frame["type"] == "response.delta")
+
+        replay = subprocess.run([*harness.exe, *args, "--resume-turn", turn], cwd=tmp_path, env=harness.env,
+                                capture_output=True, check=True, timeout=30)
+        loaded = [json.loads(line) for line in replay.stdout.splitlines()]
+        assert all(frame["replayed"] for frame in loaded[1:])
+        assert all(frame["type"] != "response.delta" for frame in loaded)
+        assert loaded[-1]["result"] == terminal["result"]
+        assert [(frame["type"], frame["at"]) for frame in loaded[1:-1]] == [
+            (frame["type"], frame["at"]) for frame in frames if "at" in frame
+        ]
+        assert len(harness.calls) == 2 and harness.source.read_text() == harness.updated
 
 
 CUT_SCRIPT = """

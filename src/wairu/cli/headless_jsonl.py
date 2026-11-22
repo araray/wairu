@@ -1,0 +1,133 @@
+"""Versioned, one-way output for a single headless CLI invocation."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+from contextlib import contextmanager, redirect_stdout, suppress
+
+from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.tool_outcomes import tool_outcome_ok
+
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def jsonl_stdout():
+    """Keep stdout frames intact even when a plugin or hook writes to fd 1."""
+    stdout = sys.stdout
+    try:
+        fd = stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd != 1:
+        with redirect_stdout(sys.stderr):
+            yield HeadlessJsonl(stdout)
+        return
+
+    stdout.flush()
+    output = os.fdopen(os.dup(fd), "w", encoding="utf-8", newline="\n")
+    try:
+        os.dup2(2, fd)
+        try:
+            with redirect_stdout(sys.stderr):
+                yield HeadlessJsonl(output)
+        finally:
+            stdout.flush()
+            os.dup2(output.fileno(), fd)
+    finally:
+        with suppress(BrokenPipeError):
+            output.close()
+
+
+class HeadlessJsonl:
+    def __init__(self, output):
+        self.output = output
+        self.seq = 0
+        self.turn_id = None
+        self.payload = None
+        self.state = None
+        self.replayed = False
+        self.broken = False
+        self.attempt = None
+        self.visible = VisibleResponse()
+        self._legacy_steps = {}
+
+    def emit(self, kind, **fields):
+        if self.broken:
+            return
+        self.seq += 1
+        frame = {"version": 1, "seq": self.seq, "type": kind, **fields}
+        if self.turn_id is not None:
+            frame["turn_id"] = self.turn_id
+        try:
+            self.output.write(json.dumps(frame, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n")
+            self.output.flush()
+        except OSError:
+            self.broken = True
+            print("Error: could not write the headless JSONL stream", file=sys.stderr)
+
+    def finish(self, exit_code):
+        statuses = {0: "ok", 3: "provider_unavailable", 130: "interrupted"}
+        fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
+        if exit_code == 1 and self.state is not None:
+            fields.update(status="unsettled", state=self.state)
+        if exit_code == 0 and self.payload is not None:
+            fields.update(result=self.payload, replayed=self.replayed)
+        self.emit("result", **fields)
+        return 1 if self.broken and exit_code == 0 else exit_code
+
+    def run(self, command, *, resume, **options):
+        self.emit("start", mode="resume" if resume else "print")
+        try:
+            code = command(**options, stream=self)
+        except KeyboardInterrupt:
+            print("Interrupted", file=sys.stderr)
+            code = 130
+        except Exception:
+            logger.exception("Headless run could not finish")
+            print("Error: headless run could not finish", file=sys.stderr)
+            code = 1
+        return self.finish(code)
+
+    def token(self, delta):
+        if visible := self.visible.feed(delta):
+            for offset in range(0, len(visible), 4096):
+                self.emit("response.delta", attempt_at=self.attempt, text=visible[offset:offset + 4096])
+
+    def tool_activity(self, name, _arguments, status):
+        if status == "start":
+            self.visible = VisibleResponse()
+        self.emit("tool.activity", name=name, status=status)
+
+    def receipt(self, turn_id, kind, body, at, *, replayed=False):
+        self.turn_id = turn_id
+        origin = {"at": at, "replayed": replayed}
+        if kind == "turn.opened":
+            self.emit("turn.opened", **origin)
+        elif kind == "attempt.started":
+            if not replayed:
+                self.attempt = at
+                self.visible = VisibleResponse()
+            self.emit("model.started", step=body["step"], **origin)
+        elif kind in {"attempt.settled", "attempt.reconciled"}:
+            step = body["step"]
+            self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled", **origin)
+            for call in body["calls"]:
+                self._legacy_steps[call["id"]] = step
+                self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"], **origin)
+        elif kind == "approval.decided":
+            self.emit("tool.approval", step=self._step(body, body["call_id"]), call_id=body["call_id"],
+                      approved=body["approved"], **origin)
+        elif kind == "effect.started":
+            self.emit("tool.started", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin)
+        elif kind == "tool.result":
+            result = body["result"]
+            self.emit("tool.settled", step=self._step(body, result["call_id"]), call_id=result["call_id"],
+                      name=result["tool_name"], executed=body["executed"],
+                      ok=tool_outcome_ok(result["tool_name"], result), **origin)
+
+    def _step(self, body, call_id):
+        return body.get("step", self._legacy_steps.get(call_id))

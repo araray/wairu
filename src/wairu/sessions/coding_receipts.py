@@ -215,8 +215,10 @@ class CodingReceipts(JournalWriter):
 
     def __init__(
         self, journal: SessionJournal, workspace: str, stream: str | None = None, *, parent: str = "",
+        on_receipt: Callable[[str, str, dict[str, Any], int], None] | None = None,
     ) -> None:
         super().__init__(journal, workspace, parent, self.stream_category, stream)
+        self._on_receipt = on_receipt
         self._reset_projection()
 
     def _reset_projection(self) -> None:
@@ -888,6 +890,8 @@ class CodingReceipts(JournalWriter):
         else:
             await self.record(f"{kind}/{key}", kind, body, before_insert=before_insert)
         self._apply(kind, body, self.tail)
+        if self._on_receipt is not None:
+            self._on_receipt(self.id, kind, body, self.tail)
 
     @contextmanager
     def coordinate(self) -> Iterator[None]:

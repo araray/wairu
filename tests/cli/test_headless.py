@@ -12,6 +12,7 @@ import contextlib
 import json
 from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
 from wairu.cli.main import app
@@ -84,6 +85,38 @@ class TestHeadlessOutput:
         assert payload["turns"] == 1
         assert payload["tokens_used"] == 0
         assert payload["tool_calls"] == [{"name": "run_command", "approved": False, "ok": False}]
+
+    def test_jsonl_unrecorded_turn_keeps_incidental_output_out_of_the_stream(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore(final_text="All done.")
+        tool, calls = make_tool()
+        chat = llm.chat
+
+        async def noisy_provider(*args, **kwargs):
+            print("plugin startup chatter")
+            return await chat(*args, **kwargs)
+
+        monkeypatch.setattr(llm, "chat", noisy_provider)
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["-p", "full prompt", "--output-format", "jsonl"])
+        assert result.exit_code == 0, (result.stdout, result.stderr)
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        assert [frame["seq"] for frame in frames] == list(range(1, len(frames) + 1))
+        assert {frame["version"] for frame in frames} == {1}
+        assert frames[0]["type"] == "start"
+        assert [frame for frame in frames if frame["type"] == "result"] == [frames[-1]]
+        assert frames[-1]["result"]["response"] == "All done."
+        assert any(frame["type"] == "tool.activity" and frame["status"] == "denied" for frame in frames)
+        assert "full prompt" not in result.stdout
+        assert "plugin startup chatter" in result.stderr
+        assert calls == []
+
+    def test_jsonl_terminates_on_empty_prompt(self):
+        result = runner.invoke(app, ["-p", "-", "--output-format", "jsonl"], input="")
+        assert result.exit_code == 1
+        start, terminal = map(json.loads, result.stdout.splitlines())
+        assert start == {"version": 1, "seq": 1, "type": "start", "mode": "print"}
+        assert terminal == {"version": 1, "seq": 2, "type": "result", "status": "error", "exit_code": 1}
+        assert "empty prompt" in result.stderr
 
     def test_stdin_prompt_via_dash(self, monkeypatch, make_mock_llmcore):
         llm = make_mock_llmcore()
@@ -306,7 +339,8 @@ class TestHeadlessEngine:
         assert print_cmd._resolve_headless_engine("lite", object(), "hi") == "lite"
         assert print_cmd._resolve_headless_engine("darwin", object(), "hi") == "darwin"
 
-    def test_darwin_json_shape(self, monkeypatch, make_mock_llmcore):
+    @pytest.mark.parametrize("output_format", ["json", "jsonl"])
+    def test_darwin_json_shape(self, monkeypatch, make_mock_llmcore, output_format):
         """--engine darwin routes to the cognitive-cycle runner and reports
         darwin diagnostics (iterations, terminal_mode) in the JSON."""
         from wairu.sessions.darwin_headless import DarwinHeadlessResult
@@ -325,10 +359,15 @@ class TestHeadlessEngine:
         )
         with headless_env(monkeypatch, make_mock_llmcore(), []):
             result = runner.invoke(
-                app, ["-p", "17*23?", "--engine", "darwin", "--output-format", "json"]
+                app, ["-p", "17*23?", "--engine", "darwin", "--output-format", output_format]
             )
         assert result.exit_code == 0
-        payload = json.loads(result.stdout)
+        if output_format == "jsonl":
+            start, terminal = map(json.loads, result.stdout.splitlines())
+            assert (start["type"], terminal["type"], terminal["exit_code"]) == ("start", "result", 0)
+            payload = terminal["result"]
+        else:
+            payload = json.loads(result.stdout)
         assert payload["engine"] == "darwin"
         assert payload["iterations"] == 2
         assert payload["terminal_mode"] == "converged"

@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import re
 import shlex
+import subprocess
 import sys
 from base64 import b64decode
 from pathlib import Path
@@ -384,6 +385,38 @@ def interrupted(workspace, name, *, legacy_feedback=False):
     turn.load()
     assert turn.closed is None
     return turn
+
+
+def test_jsonl_resumes_an_edit_started_in_legacy_output_mode(workspace):
+    (workspace / "reuse-ids").touch()
+    turn = interrupted(workspace, "patch_file")
+    previous_tail = turn.tail
+    initial_effects = turn.effect_sequences.copy()
+    entry = """
+from pathlib import Path
+from tests.integration.test_coding_recovery import install_coding_provider
+from wairu.cli.main import main
+install_coding_provider(Path.cwd(), None, None)
+main()
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", entry,
+         "--config", "fixture.toml", "--allowed-tools", "run_command,patch_file",
+         "--resume-turn", turn.id, "--output-format", "jsonl"],
+        cwd=workspace, capture_output=True, check=True, timeout=30,
+    )
+    frames = [json.loads(line) for line in completed.stdout.splitlines()]
+    assert all(frame["replayed"] is (frame["at"] <= previous_tail) for frame in frames if "at" in frame)
+    assert frames[-1]["result"]["response"] == "Verified the edit."
+    assert frames[-1]["replayed"] is False
+    turn.load()
+    assert [(frame["step"], frame["call_id"], frame["at"]) for frame in frames if frame["type"] == "tool.started"] == [
+        (0, "wire/id", initial_effects["0/wire/id"]),
+        (1, "wire/id", initial_effects["1/wire/id"]),
+        (2, "wire/id", turn.effect_sequences["2/wire/id"]),
+    ]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
 @pytest.mark.parametrize("denied", [False, True])
