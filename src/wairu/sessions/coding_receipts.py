@@ -241,6 +241,7 @@ class CodingReceipts(JournalWriter):
         self.last_preflight: dict[str, Any] | None = None
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
+        self.cancelled: dict[str, Any] | None = None
         self.pool = None
         self.archive_request: dict[str, Any] | None = None
         self.archived: dict[str, Any] | None = None
@@ -681,7 +682,18 @@ class CodingReceipts(JournalWriter):
             self.instruction_activations[key] = {**body, "sequence": sequence}
             self.instruction_sequence = sequence
         elif kind == "turn.closed":
+            if self.cancelled:
+                raise ValueError("A cancelled turn cannot settle a final response")
             self.closed = body
+        elif kind == "turn.cancelled" and self.interactive:
+            if (
+                self.closed or self.cancelled or self.archive_request
+                or set(body) != {"command_id", "at"}
+                or not _valid_identifier(body["command_id"])
+                or type(body["at"]) is not int or not 0 < body["at"] < sequence
+            ):
+                raise ValueError("Invalid turn cancellation receipt")
+            self.cancelled = {**body, "sequence": sequence}
         elif kind == "archive.requested" and self.interactive:
             self.archive_request = body
             self.pending_provider_retry = None
@@ -703,6 +715,16 @@ class CodingReceipts(JournalWriter):
             raise ValueError("Missing coding turn admission")
 
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
+        from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
+
+        if self.interactive and kind in PROTECTED_ADMISSIONS:
+            prior = before_insert
+
+            def before_insert(db):
+                require_no_cancel(db, self.workspace, self.id, kind)
+                if prior is not None:
+                    prior(db)
+
         if before_insert is None:
             await self.record(f"{kind}/{key}", kind, body)
         else:
@@ -914,6 +936,8 @@ class CodingReceipts(JournalWriter):
             await asyncio.gather(task, return_exceptions=True)
 
     def check_pending(self, *, allow_saved_completion: bool = False) -> None:
+        if self.cancelled:
+            raise UnsettledTurn("turn_cancelled", "Complete cancellation recovery before starting another turn")
         if self.context_retry_stop:
             raise UnsettledTurn("context_recovery_stopped", self.context_retry_stop["reason"])
         if self.inflight is not None and not (allow_saved_completion and self.recoverable_provider_attempt):
@@ -937,7 +961,7 @@ class CodingReceipts(JournalWriter):
     @property
     def provider_retry_eligible(self) -> bool:
         if (
-            self.inflight is None or self.closed or self.archive_request or self.archived
+            self.inflight is None or self.closed or self.cancelled or self.archive_request or self.archived
             or self.context_retry_stop or not (self.provider_attempt or {}).get("replay_pin")
         ):
             return False
@@ -1087,10 +1111,11 @@ class CodingReceipts(JournalWriter):
                 "parent_session": self.opened["parent_session"],
                 "archive_pending": self.archive_request is not None and self.archived is None,
                 "archived": self.archived,
+                **({"cancelled": self.cancelled} if self.cancelled else {}),
                 "pending_approvals": [
                     {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
                     for key, request in self.requests.items() if key not in self.approvals
-                ] if not self.archive_request else [],
+                ] if not (self.archive_request or self.cancelled) else [],
             } if self.interactive else {}),
         }
 
@@ -1181,13 +1206,21 @@ def decide_interactive_approval(
     else:
         if (
             turn.closed
+            or turn.cancelled
             or turn.archive_request
             or turn.tail != cursor
             or key in turn.effects
             or key in turn.results
         ):
             raise JournalConflict("Stale approval cursor")
-        spending = {}
+        def before_decision(db):
+            from wairu.sessions.turn_cancellation import require_no_cancel
+
+            require_no_cancel(db, workspace, turn.id, "approval.decided")
+            if verify_budget is not None:
+                verify_budget(db)
+
+        verify_budget = None
         if approved and turn.budget_id:
             from wairu.sessions.spending import BudgetLedger
 
@@ -1201,10 +1234,9 @@ def decide_interactive_approval(
                     quote=turn.pool.quote(receipt) if turn.pool else None,
                 )
 
-            spending["before_insert"] = verify_budget
         committed = journal.append(
             stream=turn.id, workspace=workspace, parent=parent, category=turn.category,
             expected_tail=cursor, command=f"approval.decided/{key}", kind="approval.decided", body=body,
-            **spending,
+            before_insert=before_decision,
         )
     return {**body, "turn_id": turn.id, "sequence": committed}

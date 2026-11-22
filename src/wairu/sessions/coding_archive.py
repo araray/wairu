@@ -146,6 +146,16 @@ async def _archive(turn, cursor, client):
     return turn.archived
 
 
+async def complete_archive(turn, cursor, client):
+    """Finish the storage operation while its caller holds the recorded turn lease."""
+    operation = asyncio.create_task(_archive(turn, cursor, client))
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        await operation
+        raise
+
+
 async def archive_turn(turn, cursor, config_path):
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
@@ -171,13 +181,7 @@ async def archive_turn(turn, cursor, config_path):
                 } or None,
             )
             try:
-                # Keep the lease until any started storage write settles on interrupt.
-                operation = asyncio.create_task(_archive(turn, cursor, client))
-                try:
-                    return await asyncio.shield(operation)
-                except asyncio.CancelledError:
-                    await operation
-                    raise
+                return await complete_archive(turn, cursor, client)
             finally:
                 await client.close()
         except LLMCoreError as exc:

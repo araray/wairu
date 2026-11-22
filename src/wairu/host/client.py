@@ -144,6 +144,19 @@ class HostClient:
         reply = await self.call("turn.submit.status", anchor_turn_id=anchor_turn_id, command_id=command_id)
         return _submission_reply(reply, command_id)
 
+    async def cancellation_target(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
+        """Read the active turn and exact reviewed sequence for cancellation."""
+        key = "anchor_turn_id" if conversation else "turn_id"
+        return await self.call("turn.cancel.target", **{key: turn_id})
+
+    async def cancel_turn(self, turn_id: str, command_id: str, *, at: int) -> dict[str, Any]:
+        """Queue cancellation of the reviewed recorded turn."""
+        return await self.call("turn.cancel", turn_id=turn_id, command_id=command_id, at=at)
+
+    async def turn_cancellation(self, turn_id: str, command_id: str) -> dict[str, Any]:
+        """Read the committed disposition of a cancellation command."""
+        return await self.call("turn.cancel.status", turn_id=turn_id, command_id=command_id)
+
     async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"
@@ -163,7 +176,7 @@ class HostClient:
                 or not after <= cursor <= tail or (cursor == after and cursor < tail)
                 or (through is not None and tail != through)
                 or page.get("has_more") is not (cursor < tail)
-                or (not conversation and state not in ("open", "archiving", "archived", "closed"))
+                or (not conversation and state not in ("open", "cancelled", "archiving", "archived", "closed"))
                 or not isinstance(records, list)
             ):
                 raise HostConnectionError("Invalid transcript page")

@@ -1,0 +1,123 @@
+"""Durable stop requests for exact recorded interactive turns."""
+
+import asyncio
+
+from wairu.sessions.conversation_index import conversation_parent
+from wairu.sessions.journal import JournalConflict
+
+_BOUNDARIES = """
+    SELECT kind,seq FROM events WHERE stream=? AND kind IN
+    ('turn.closed','turn.cancelled','archive.requested','turn.archived') ORDER BY seq
+"""
+PROTECTED_ADMISSIONS = frozenset({
+    "attempt.started", "attempt.owner_retry", "effect.started", "session_hook.started",
+    "approval.requested", "approval.decided", "turn.closed",
+})
+
+
+def _installed(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_turn_cancels'").fetchone()
+
+
+def _request(db, workspace, turn):
+    if _installed(db):
+        return db.execute(
+            "SELECT command_id,at FROM coding_turn_cancels WHERE workspace=? AND turn_id=?",
+            (workspace, turn),
+        ).fetchone()
+    return None
+
+
+def _boundaries(db, turn):
+    return {row["kind"]: row["seq"] for row in db.execute(_BOUNDARIES, (turn,))}
+
+
+def _receipt(turn, request, boundaries):
+    stopped = boundaries.get("turn.cancelled")
+    if stopped is not None:
+        state = "archived" if "turn.archived" in boundaries else "stopped"
+    elif boundaries:
+        state = "superseded"
+    else:
+        state = "queued"
+    return {"turn_id": turn, "command_id": request["command_id"], "at": request["at"],
+            "state": state, "stop_seq": stopped}
+
+
+def cancel_target(db, workspace, turn):
+    if turn is None or _boundaries(db, turn):
+        return {"turn_id": None, "at": None, "state": "idle"}
+    tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn,)).fetchone()[0]
+    request = _request(db, workspace, turn)
+    return {"turn_id": turn, "at": tail, "state": "queued" if request else "ready"}
+
+
+def queue_cancel(journal, workspace, turn, command_id, at):
+    with journal.transaction(write=True) as db:
+        if conversation_parent(db, workspace, turn) is None:
+            raise ValueError("Unknown recorded interactive turn")
+        boundaries = _boundaries(db, turn)
+        if existing := _request(db, workspace, turn):
+            if (existing["command_id"], existing["at"]) != (command_id, at):
+                raise JournalConflict("A different cancellation is already recorded for this turn")
+            return _receipt(turn, existing, boundaries)
+        tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn,)).fetchone()[0]
+        if boundaries or tail != at:
+            raise JournalConflict("Turn changed. Refresh before cancelling")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS coding_turn_cancels (
+                workspace TEXT NOT NULL, turn_id TEXT NOT NULL, command_id TEXT NOT NULL, at INTEGER NOT NULL,
+                PRIMARY KEY (workspace,turn_id)
+            ) WITHOUT ROWID
+        """)
+        db.execute(
+            "INSERT INTO coding_turn_cancels VALUES (?,?,?,?)", (workspace, turn, command_id, at),
+        )
+        return _receipt(turn, {"command_id": command_id, "at": at}, {})
+
+
+def cancel_status(db, workspace, turn, command_id):
+    if (request := _request(db, workspace, turn)) and request["command_id"] == command_id:
+        return _receipt(turn, request, _boundaries(db, turn))
+    return None
+
+
+def require_no_cancel(db, workspace, turn, kind):
+    if kind in PROTECTED_ADMISSIONS and _request(db, workspace, turn):
+        raise JournalConflict("Cancellation is queued for this turn")
+
+
+def confirm_cancel(db, workspace, turn, request):
+    saved = _request(db, workspace, turn)
+    if saved is None or dict(saved) != request:
+        raise JournalConflict("The queued cancellation changed")
+
+
+def _pending(receipts):
+    with receipts.journal.transaction() as db:
+        db.execute("BEGIN")
+        if (request := _request(db, receipts.workspace, receipts.id)) and not (
+            {"turn.closed", "turn.archived"} & _boundaries(db, receipts.id).keys()
+        ):
+            return dict(request)
+    return None
+
+
+async def run_cancellable(receipts, work):
+    """Complete the normal worker or drain it before handing off to archive."""
+    if request := await asyncio.to_thread(_pending, receipts):
+        return request, ""
+    task = asyncio.create_task(work())
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=0.15)
+            # A guarded admission can see the request before the polling loop.
+            # Only the durable request authorizes cancellation and recovery.
+            if request := await asyncio.to_thread(_pending, receipts):
+                return request, ""
+            if done:
+                return None, task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

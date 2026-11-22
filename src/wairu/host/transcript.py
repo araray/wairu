@@ -15,7 +15,10 @@ TEXT_RANGE_LIMIT = 64 * 1024
 _PREVIEW_LIMIT = 8 * 1024
 _PAGE_BUDGET = MAX_FRAME - 4096
 
-_TURN_STATES = {"archive.requested": "archiving", "turn.archived": "archived", "turn.closed": "closed"}
+_TURN_STATES = {
+    "turn.cancelled": "cancelled", "archive.requested": "archiving", "turn.archived": "archived",
+    "turn.closed": "closed",
+}
 _TEXT_COLUMN = """
     CASE kind WHEN 'turn.opened' THEN
         COALESCE(json_extract(body,'$.display_prompt'), json_extract(body,'$.prompt'))
@@ -78,7 +81,7 @@ def read_page(db, turn, after, through, limit):
     """Project a contiguous journal interval inside the host's read transaction."""
     state = db.execute(
         "SELECT kind FROM events WHERE stream=? AND seq<=? "
-        "AND kind IN ('archive.requested','turn.archived','turn.closed') ORDER BY seq DESC LIMIT 1",
+        "AND kind IN ('turn.cancelled','archive.requested','turn.archived','turn.closed') ORDER BY seq DESC LIMIT 1",
         (turn, through),
     ).fetchone()
     end = min(through, after + limit)

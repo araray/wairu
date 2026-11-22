@@ -799,6 +799,39 @@ class REPLSession:
     async def _drive_recorded_turn(
         self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
     ) -> str:
+        from wairu.sessions.turn_cancellation import run_cancellable
+
+        request, response = await run_cancellable(
+            receipts, lambda: self._execute_recorded_turn(receipts, recorder, spending=spending, swarm_retry=swarm_retry),
+        )
+        if request is not None:
+            await self._finish_attached_cancel(receipts, request)
+        return response
+
+    async def _finish_attached_cancel(self, receipts, request):
+        from wairu.sessions.coding_archive import complete_archive
+        from wairu.sessions.turn_cancellation import confirm_cancel
+
+        # Cancellation may have landed during a shielded journal append or
+        # just after an approval from another connection. Reload under the
+        # existing lease after the worker and its child processes unwind.
+        await asyncio.to_thread(receipts.load)
+        if receipts.closed or receipts.archived:
+            return
+        if not receipts.cancelled:
+            def bind(db):
+                confirm_cancel(db, receipts.workspace, receipts.id, request)
+
+            await receipts.add("turn.cancelled", "", before_insert=bind, **request)
+        if (show_cancelled := getattr(self._ui, "recorded_turn_cancelled", None)) is not None:
+            show_cancelled()
+        reviewed = receipts.archive_request["reviewed_at"] if receipts.archive_request else receipts.tail
+        await complete_archive(receipts, reviewed, self._llmcore)
+        self._recorded_notice("Turn cancelled and archived. The conversation is ready for another prompt.")
+
+    async def _execute_recorded_turn(
+        self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
+    ) -> str:
         opened = receipts.opened
         dispatcher = self._tool_dispatcher
         if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
@@ -893,7 +926,7 @@ class REPLSession:
                         f"Inspect its effects with wairu turn show {receipts.id}."
                     )
                     return
-                if receipts.archive_request:
+                if receipts.archive_request and not receipts.cancelled:
                     self._recorded_notice(
                         f"Archive pending. Retry wairu turn archive {receipts.id} "
                         f"--session {shlex.quote(receipts.parent)} "

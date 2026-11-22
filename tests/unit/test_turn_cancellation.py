@@ -1,0 +1,102 @@
+"""Cancellation is scoped to one reviewed turn and fences later admission."""
+
+import asyncio
+from uuid import uuid4
+
+import pytest
+
+from wairu.host.protocol import HostError
+from wairu.host.service import HostService
+from wairu.sessions.coding_receipts import (
+    CodingReceipts,
+    UnsettledTurn,
+    decide_interactive_approval,
+)
+from wairu.sessions.journal import JournalConflict, SessionJournal
+from wairu.sessions.turn_cancellation import run_cancellable
+
+
+async def test_cancel_fences_approvals_and_drains_the_exact_worker(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner", display_prompt="Check the patch")
+    review = "b" * 64
+    await turn.add(
+        "approval.requested", "test", request_id=review, arguments_sha256="a" * 64,
+        tool="patch_file", step=0, call_id="call", file=None,
+    )
+    host = HostService(journal, workspace)
+    read_only = HostService(journal, workspace, read_only=True)
+    selected = {"turn_id": turn.id}
+    target = {"command_id": uuid4().hex, **selected}
+    request = {**target, "at": turn.tail}
+
+    assert read_only.call("turn.cancel.target", {"anchor_turn_id": turn.id}) == {
+        **selected, "at": turn.tail, "state": "ready",
+    }
+    with pytest.raises(HostError) as denied:
+        read_only.call("turn.cancel", request)
+    assert denied.value.error["code"] == "forbidden"
+    with pytest.raises(HostError) as stale:
+        host.call("turn.cancel", {**request, "at": 1})
+    assert stale.value.error["code"] == "conflict"
+    with pytest.raises(HostError) as outside:
+        HostService(journal, workspace + "/other").call("turn.cancel", request)
+    assert outside.value.error["code"] == "not_found"
+
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def work():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    task = asyncio.create_task(run_cancellable(turn, work))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        queued = host.call("turn.cancel", request)
+        assert queued == {**request, "state": "queued", "stop_seq": None}
+        assert read_only.call("turn.cancel.status", target) == queued
+        with pytest.raises(JournalConflict, match="Cancellation is queued"):
+            decide_interactive_approval(journal, workspace, turn.id, "owner", review, turn.tail, True)
+        for kind in ("attempt.started", "effect.started", "session_hook.started", "turn.closed"):
+            with pytest.raises(JournalConflict, match="Cancellation is queued"):
+                await turn.add(kind, "next")
+        assert await asyncio.wait_for(task, 5) == ({"command_id": target["command_id"], "at": turn.tail}, "")
+        assert stopped.is_set()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    await turn.add("turn.cancelled", "", command_id=target["command_id"], at=request["at"])
+    assert host.call("turn.cancel", request) == {**queued, "state": "stopped", "stop_seq": turn.tail}
+    assert host.call("session.load", selected)["pending_approvals"] == []
+    assert host.call("session.transcript", selected)["turn_state"] == "cancelled"
+    with pytest.raises(UnsettledTurn, match="Complete cancellation"):
+        turn.check_pending()
+    await turn.add("archive.requested", "", reviewed_at=turn.tail)
+    await turn.add("turn.archived", "")
+    assert host.call("turn.cancel.status", target)["state"] == "archived"
+    assert host.call("turn.cancel.target", selected)["state"] == "idle"
+
+
+async def test_cancellation_is_never_retargeted_and_records_a_competing_archive(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    owner = CodingReceipts(journal, workspace, parent="owner")
+    await owner.open_interactive(llmcore_session_id="owner", display_prompt="Original")
+    host = HostService(journal, workspace)
+    original = {"turn_id": owner.id, "command_id": uuid4().hex, "at": 1}
+    queued = host.call("turn.cancel", original)
+    with pytest.raises(HostError) as changed:
+        host.call("turn.cancel", {**original, "command_id": uuid4().hex})
+    assert changed.value.error["code"] == "conflict"
+    await owner.add("archive.requested", "", reviewed_at=1)
+    await owner.add("turn.archived", "", source_session="owner", destination_session="new")
+    successor = CodingReceipts(journal, workspace, parent="owner")
+    await successor.open_interactive(llmcore_session_id="new", display_prompt="Next")
+    assert host.call("turn.cancel", original) == {**queued, "state": "superseded"}
+    assert host.call("turn.cancel.target", {"anchor_turn_id": owner.id})["turn_id"] == successor.id
+    assert host.call("session.transcript", {"turn_id": successor.id})["turn_state"] == "open"
