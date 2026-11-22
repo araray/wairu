@@ -1,0 +1,494 @@
+"""Dispatch typed ritual steps through the local tool host and durable receipts."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import uuid
+from pathlib import Path
+
+from wairu.personas import default_persona_name, resolve_persona
+from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.registry import workspace_plugin_config
+from wairu.plugins.rune_catalog import RuneCatalog
+from wairu.plugins.text_edits import file_revision
+from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.coding_receipts import UnsettledTurn, reconcile_edit
+from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_hook_runner, build_post_tool_summary
+from wairu.sessions.journal import (
+    JournalWriter,
+    SessionJournal,
+    UninitializedJournal,
+    contract_digest,
+)
+from wairu.sessions.mutation_preview import compute_mutation_preview
+from wairu.sessions.tool_dispatch import execute_tool, tool_outcome_ok
+from wairu.sessions.workflow_plan import OUTPUT_TYPES, PATCH, READ, bound_value, condition_matches
+
+CATEGORY = "workflow"
+_OWNER = "local-operator"
+_COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
+_FAILED = frozenset({"failed", "denied", "unconfirmed"})
+_MAX_READ_CHARS = 8192
+_MAX_DIFF_BYTES = 64 * 1024
+_MAX_SOURCE_BYTES = 16 * 1024 * 1024
+
+
+class WorkflowTools:
+    """Use the built-in file handlers under the effective local tool policy."""
+
+    def __init__(self, root: Path, config: dict, files: FilesPlugin, tools: dict) -> None:
+        self.root = root
+        self.files = files
+        self.tools = tools
+        hooks = config.get("hooks", {})
+        self.hooks = build_hook_runner(hooks)
+        self.has_tool_hooks = bool(
+            self.hooks and (self.hooks.has_pre_tool or self.hooks.has_post_tool)
+        )
+        self.digest = contract_digest(
+            {
+                "version": 1,
+                "file_plugin_version": files.version,
+                "roots": files.allowed_dirs,
+                "owner_uid": os.geteuid() if hasattr(os, "geteuid") else None,
+                "max_read_chars": files.max_read_size,
+                "hooks": hooks,
+                "tools": {
+                    name: [td.parameters, td.requires_approval, td.risk_level]
+                    for name, td in tools.items()
+                },
+            }
+        )
+
+    @classmethod
+    async def load(cls, root: Path, config: dict) -> WorkflowTools:
+        section = config.get("wairu", {})
+        settings = workspace_plugin_config(section.get("plugins")).get("files", {})
+        directories = await asyncio.to_thread(
+            _workflow_roots, root, settings.get("allowed_dirs", [])
+        )
+        files = FilesPlugin({**settings, "allowed_dirs": directories})
+        await files.initialize()
+        files.max_read_size = min(files.max_read_size, _MAX_READ_CHARS)
+        if files.max_read_size <= 0:
+            raise ValueError("Workflow file reads require a positive configured size limit")
+        persona = default_persona_name(config)
+        allowed = resolve_persona(persona, config).tool_allow if persona else None
+        tools = (
+            {
+                f"files.{td.name}": td
+                for td in files.get_tools()
+                if f"files.{td.name}" in OUTPUT_TYPES and (allowed is None or td.name in allowed)
+            }
+            if directories and settings.get("enabled", True)
+            else {}
+        )
+        catalog = RuneCatalog(
+            None, tool_policy=section.get("grimoire", {}).get("tool_policy"), register_runes=False
+        )
+        catalog.register_plugin("wairu", tools.values())
+        return cls(root, section, files, tools)
+
+    def target(self, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Choose a workflow target within this workspace")
+        relative = self.root / Path(value).expanduser()
+        return str(resolve_workspace_path(str(relative), self.files.allowed_dirs))
+
+    def validate_static_paths(self, plan: dict) -> None:
+        for step in plan["steps"]:
+            value = step["arguments"]["path"]
+            if not isinstance(value, dict) or "input" in value:
+                self.target(bound_value(value, plan["inputs"], {}))
+
+    def prepare(self, tool: str, arguments: dict) -> dict:
+        arguments = {**arguments, "path": self.target(arguments["path"])}
+        if tool == READ:
+            cap = arguments.get("max_chars", 0)
+            if cap < 0:
+                raise ValueError("max_chars must be a nonnegative integer")
+            arguments["max_chars"] = min(cap or self.files.max_read_size, self.files.max_read_size)
+            return {"arguments": arguments}
+        preview = compute_mutation_preview("patch_file", arguments, definition=self.tools[tool])
+        if (
+            preview is None
+            or preview.error
+            or preview.proposed_revision is None
+            or preview.revision is None
+        ):
+            raise ValueError("The exact patch preview could not be prepared")
+        if arguments.get("expected_revision") not in (None, "", preview.revision):
+            raise ValueError("The pinned file revision changed before preview")
+        if preview.path != arguments["path"] or len(preview.diff.encode()) > _MAX_DIFF_BYTES:
+            raise ValueError("The patch preview exceeds the workflow scope or size limit")
+        if preview.proposed_revision == preview.revision:
+            raise ValueError("The patch would leave the file bytes unchanged")
+        return {
+            "arguments": {**arguments, "expected_revision": preview.revision},
+            "diff": preview.diff,
+            "proof": {
+                "path": preview.path,
+                "before": preview.revision,
+                "after": preview.proposed_revision,
+            },
+        }
+
+    async def invoke(self, tool: str, arguments: dict) -> dict:
+        definition = self.tools[tool]
+        if self.hooks and not await asyncio.to_thread(
+            self.hooks.run_pre_tool,
+            definition.name,
+            definition.risk_level,
+            arguments,
+        ):
+            return {"success": False, "error": PRE_TOOL_BLOCKED_ERROR}
+        try:
+            path = await asyncio.to_thread(self.target, arguments["path"])
+            if path != arguments["path"]:
+                return {"success": False, "error": "The authorized file path changed"}
+            if await asyncio.to_thread(_source_size, path) > _MAX_SOURCE_BYTES:
+                return {"success": False, "error": "The workflow source file exceeds 16 MiB"}
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"success": False, "error": str(exc)}
+        result = await execute_tool(definition, arguments)
+        if self.hooks:
+            await asyncio.to_thread(
+                self.hooks.run_post_tool,
+                definition.name,
+                definition.risk_level,
+                build_post_tool_summary(definition.name, result),
+            )
+        return result
+
+
+def _project(events: list[dict]) -> dict:
+    plan = events[0]["body"]["plan"]
+    if plan.get("version") != 1 or plan.get("sha256") != contract_digest(
+        {k: v for k, v in plan.items() if k != "sha256"}
+    ):
+        raise ValueError("Unknown or inconsistent workflow definition")
+    outcomes = {step["id"]: {"state": "pending"} for step in plan["steps"]}
+    cancelled = False
+    for event in events[1:]:
+        kind, body = event["kind"], event["body"]
+        if kind == "workflow.cancelled":
+            cancelled = True
+            continue
+        if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished"}:
+            raise ValueError("Unknown workflow receipt")
+        _apply(outcomes, body)
+    states = {step["state"] for step in outcomes.values()}
+    if cancelled:
+        state = "cancelled"
+    elif states <= _COMPLETE:
+        state = (
+            ("partial" if "succeeded" in states else "failed") if states & _FAILED else "completed"
+        )
+    else:
+        state = "awaiting_approval" if "awaiting_approval" in states else "ready"
+    return {"plan": plan, "state": state, "steps": outcomes, "through_seq": events[-1]["seq"]}
+
+
+def _apply(outcomes: dict, body: dict) -> None:
+    outcomes[body["step"]].update({key: value for key, value in body.items() if key != "step"})
+
+
+class Workflows:
+    """One private event stream per admitted, workspace-bound workflow."""
+
+    def __init__(self, journal: SessionJournal, workspace: Path) -> None:
+        self.journal = journal
+        self.workspace = str(workspace)
+
+    def _writer(self, run_id: str | None = None) -> JournalWriter:
+        return JournalWriter(self.journal, self.workspace, _OWNER, CATEGORY, run_id)
+
+    def open(self, plan: dict) -> dict:
+        writer = self._writer()
+        self.journal.append(
+            stream=writer.id,
+            workspace=self.workspace,
+            parent=_OWNER,
+            category=CATEGORY,
+            expected_tail=0,
+            command="open",
+            kind="workflow.opened",
+            body={"plan": plan},
+        )
+        return self.show(writer.id)
+
+    def show(self, run_id: str) -> dict:
+        if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise ValueError("Expected a workflow run ID")
+        try:
+            events = list(self.journal.replay(self.workspace, CATEGORY, run_id))
+        except (OSError, UninitializedJournal) as exc:
+            raise ValueError("Unknown workflow in this workspace") from exc
+        if not events or events[0]["kind"] != "workflow.opened":
+            raise ValueError("Unknown workflow protocol")
+        return {"id": run_id, **_project(events)}
+
+    def list(self, limit: int) -> list[dict]:
+        try:
+            rows = self.journal.streams(self.workspace, CATEGORY, limit=limit)
+        except (FileNotFoundError, UninitializedJournal):
+            return []
+        return [self.show(row["id"]) for row in rows]
+
+    async def decide(self, run_id: str, approval: str, approved: bool) -> dict:
+        writer = self._writer(run_id)
+        with writer.claim():
+            run = self.show(run_id)
+            if run["state"] == "cancelled":
+                raise ValueError("The workflow was cancelled")
+            decision = "approved" if approved else "denied"
+            for step, record in run["steps"].items():
+                if record.get("approval") != approval:
+                    continue
+                if record.get("decision") == decision:
+                    return run
+                if record["state"] != "awaiting_approval":
+                    raise ValueError("The matching approval has already been decided")
+                writer.tail = run["through_seq"]
+                await writer.record(
+                    f"decision:{step}",
+                    "step.decided",
+                    {"step": step, "state": decision, "decision": decision, "approval": approval},
+                )
+                break
+            else:
+                raise ValueError("No pending workflow step matches that approval")
+        return self.show(run_id)
+
+    async def cancel(self, run_id: str) -> dict:
+        writer = self._writer(run_id)
+        with writer.claim():
+            run = self.show(run_id)
+            if run["state"] in ("ready", "awaiting_approval"):
+                writer.tail = run["through_seq"]
+                await writer.record("cancel", "workflow.cancelled", {})
+            elif run["state"] != "cancelled":
+                raise ValueError("This workflow has already settled")
+        return self.show(run_id)
+
+    async def run(self, run_id: str, host: WorkflowTools) -> dict:
+        writer = self._writer(run_id)
+        with writer.claim():
+            run = self.show(run_id)
+            if run["state"] not in ("ready", "awaiting_approval"):
+                return run
+            plan = run["plan"]
+            if plan["runtime"] != host.digest:
+                raise ValueError("Workflow tool policy changed since admission")
+            writer.tail = run["through_seq"]
+            for step in plan["steps"]:
+                await self._drive_step(writer, host, plan["inputs"], run["steps"], step)
+        return self.show(run_id)
+
+    async def _drive_step(self, writer, host, inputs, outcomes, step):
+        sid, tool = step["id"], step["tool"]
+        record = outcomes[sid]
+        state = record["state"]
+        if state in _COMPLETE or state == "awaiting_approval":
+            return
+        if any(outcomes[dep]["state"] not in _COMPLETE for dep in step["needs"]):
+            return
+        if any(outcomes[dep]["state"] != "succeeded" for dep in step["needs"]):
+            await self._save(
+                writer, outcomes, sid, "finished", state="skipped", reason="dependency_unsatisfied"
+            )
+            return
+        if state == "running":
+            await self._recover(writer, host, outcomes, step, record)
+            return
+        if not condition_matches(step["when"], inputs, outcomes):
+            await self._save(
+                writer, outcomes, sid, "finished", state="skipped", reason="condition_false"
+            )
+            return
+        try:
+            arguments = {
+                key: bound_value(value, inputs, outcomes)
+                for key, value in step["arguments"].items()
+            }
+            request = await asyncio.to_thread(host.prepare, tool, arguments)
+        except (OSError, ValueError, RuntimeError) as exc:
+            await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
+            return
+        call_id = uuid.uuid5(uuid.UUID(writer.id), sid).hex
+        needs_approval = tool == PATCH or host.tools[tool].requires_approval
+        if needs_approval:
+            approval = contract_digest({"call_id": call_id, "tool": tool, "request": request})
+            if state != "approved":
+                await self._save(
+                    writer,
+                    outcomes,
+                    sid,
+                    "approval_requested",
+                    state="awaiting_approval",
+                    call_id=call_id,
+                    approval=approval,
+                    request=request,
+                )
+                return
+            if approval != record["approval"]:
+                await self._save(
+                    writer,
+                    outcomes,
+                    sid,
+                    "finished",
+                    state="failed",
+                    reason="approved_request_changed",
+                )
+                return
+        await self._save(
+            writer, outcomes, sid, "started", state="running", call_id=call_id, request=request
+        )
+        await self._execute(writer, host, outcomes, step, request)
+
+    async def _recover(self, writer, host, outcomes, step, record):
+        request, sid, tool = record["request"], step["id"], step["tool"]
+        if host.has_tool_hooks:
+            await self._save(
+                writer,
+                outcomes,
+                sid,
+                "finished",
+                state="unconfirmed",
+                reason="hook_outcome_unknown",
+            )
+            return
+        if tool == READ:
+            await self._execute(writer, host, outcomes, step, request, recovery="read_replayed")
+            return
+        try:
+            recovered = await asyncio.to_thread(
+                reconcile_edit,
+                {
+                    "id": record["call_id"],
+                    "name": host.tools[tool].name,
+                    "arguments": request["arguments"],
+                },
+                host.tools[tool],
+                request["proof"],
+            )
+        except UnsettledTurn:
+            await self._save(
+                writer,
+                outcomes,
+                sid,
+                "finished",
+                state="unconfirmed",
+                reason="post_image_unconfirmed",
+            )
+        else:
+            await self._settle(
+                writer, outcomes, step, recovered["result"], recovery="post_image_observed"
+            )
+
+    async def _execute(self, writer, host, outcomes, step, request, *, recovery=None):
+        sid, tool = step["id"], step["tool"]
+        result = await host.invoke(tool, request["arguments"])
+        payload = result.get("result") or {}
+        success = tool_outcome_ok(host.tools[tool].name, result)
+        if proof := request.get("proof"):
+            revision = await asyncio.to_thread(_observed_revision, proof["path"])
+            if (
+                success
+                and (
+                    payload.get("path") != proof["path"]
+                    or payload.get("revision") != proof["after"]
+                    or revision != proof["after"]
+                )
+            ) or (not success and revision != proof["before"]):
+                await self._save(
+                    writer,
+                    outcomes,
+                    sid,
+                    "finished",
+                    state="unconfirmed",
+                    reason="post_image_unconfirmed",
+                )
+                return
+        if not success:
+            await self._save(
+                writer,
+                outcomes,
+                sid,
+                "finished",
+                state="failed",
+                reason=(result.get("error") or payload.get("error") or "tool_failed")[:1024],
+            )
+            return
+        await self._settle(writer, outcomes, step, payload, recovery=recovery)
+
+    async def _settle(self, writer, outcomes, step, payload, *, recovery):
+        if step["tool"] == READ and "text" in step["exports"]:
+            payload = {
+                **payload,
+                "text": "\n".join(row.partition("|")[2] for row in payload["lines"]),
+            }
+        outputs = {key: payload.get(key) for key in step["exports"]}
+        if any(
+            type(value) is not OUTPUT_TYPES[step["tool"]][key] for key, value in outputs.items()
+        ):
+            await self._save(
+                writer,
+                outcomes,
+                step["id"],
+                "finished",
+                state="failed",
+                reason="invalid_tool_output",
+            )
+            return
+        await self._save(
+            writer,
+            outcomes,
+            step["id"],
+            "finished",
+            state="succeeded",
+            outputs=outputs,
+            revision=payload["revision"],
+            **({"recovery": recovery} if recovery else {}),
+        )
+
+    @staticmethod
+    async def _save(writer, outcomes, sid, kind, **fields):
+        body = {"step": sid, **fields}
+        await writer.record(f"{kind}:{sid}", f"step.{kind}", body)
+        _apply(outcomes, body)
+
+
+def _observed_revision(path: str) -> str | None:
+    try:
+        candidate = Path(path)
+        if str(candidate.resolve()) == path:
+            if candidate.is_file():
+                return file_revision(candidate)
+            if not candidate.exists():
+                return "absent"
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _source_size(path: str) -> int:
+    try:
+        return Path(path).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _workflow_roots(root: Path, configured: list[str]) -> list[str]:
+    if not configured:
+        return [str(root)]
+    roots = set()
+    for raw in configured:
+        path = Path(raw).expanduser().resolve()
+        if path.is_relative_to(root):
+            roots.add(str(path))
+        elif root.is_relative_to(path):
+            roots.add(str(root))
+    return sorted(roots)

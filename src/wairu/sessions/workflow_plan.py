@@ -1,0 +1,182 @@
+"""Compile an explicitly typed Grimoire ritual into an immutable workflow graph."""
+
+from __future__ import annotations
+
+import json
+import re
+from graphlib import CycleError, TopologicalSorter
+
+from wairu.sessions.journal import contract_digest
+
+MAX_STEPS = 32
+MAX_DEFINITION_BYTES = 128 * 1024
+READ = "files.read_file_lines"
+PATCH = "files.patch_file"
+OUTPUT_TYPES = {
+    READ: {"path": str, "revision": str, "text": str, "truncated": bool},
+    PATCH: {"path": str, "revision": str},
+}
+_TYPES = {"string": str, "integer": int, "boolean": bool}
+_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+
+
+def _name(value: object) -> bool:
+    return isinstance(value, str) and _NAME.fullmatch(value) is not None
+
+
+def _names(values: object) -> bool:
+    return (
+        isinstance(values, list)
+        and all(_name(value) for value in values)
+        and len(set(values)) == len(values)
+    )
+
+
+def _size(value: dict) -> int:
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
+
+
+def _graph(ritual, tools: dict) -> dict[str, dict]:
+    if not 1 <= len(ritual.steps) <= MAX_STEPS:
+        raise ValueError(f"A workflow needs between 1 and {MAX_STEPS} steps")
+    graph = {}
+    for step in ritual.steps:
+        extra = step.model_extra or {}
+        if not _name(step.id) or step.id in graph:
+            raise ValueError("Workflow step IDs must be unique identifiers")
+        if (
+            set(extra) != {"wairu"}
+            or step.spell is not None
+            or step.when is not None
+            or step.conjure
+            or step.output
+        ):
+            raise ValueError(f"Step {step.id} needs a typed wairu block")
+        spec = extra["wairu"]
+        if not isinstance(spec, dict) or set(spec) - {
+            "tool",
+            "arguments",
+            "needs",
+            "exports",
+            "when",
+        }:
+            raise ValueError(f"Step {step.id} has an invalid wairu block")
+        tool = spec.get("tool")
+        if not isinstance(tool, str) or tool not in tools:
+            raise ValueError(f"Step {step.id} uses an unavailable workflow tool")
+        arguments, exports, needs = (
+            spec.get("arguments"),
+            spec.get("exports", []),
+            spec.get("needs", []),
+        )
+        schema = tools[tool].parameters
+        if (
+            not isinstance(arguments, dict)
+            or not arguments.keys() <= schema.keys()
+            or any(arg.get("required") and name not in arguments for name, arg in schema.items())
+        ):
+            raise ValueError(f"Step {step.id} has missing or unsupported arguments")
+        if (
+            not _names(exports)
+            or not set(exports) <= OUTPUT_TYPES[tool].keys()
+            or not _names(needs)
+        ):
+            raise ValueError(f"Step {step.id} has invalid dependencies or exports")
+        graph[step.id] = {
+            "id": step.id,
+            "tool": tool,
+            "arguments": arguments,
+            "exports": exports,
+            "needs": needs,
+            "when": spec.get("when", True),
+        }
+    return graph
+
+
+def _value_type(value, inputs: dict, graph: dict, dependencies: set[str]) -> type:
+    if not isinstance(value, dict):
+        return type(value)
+    if set(value) == {"input"} and _name(value["input"]) and value["input"] in inputs:
+        return type(inputs[value["input"]])
+    if set(value) == {"step", "output"} and _name(value["step"]) and _name(value["output"]):
+        source = graph.get(value["step"])
+        if source is not None and value["output"] in source["exports"]:
+            dependencies.add(value["step"])
+            return OUTPUT_TYPES[source["tool"]][value["output"]]
+    raise ValueError(
+        "Workflow reference must select an input or an explicitly exported step output"
+    )
+
+
+def _condition(condition, inputs: dict, graph: dict, dependencies: set[str]) -> None:
+    if type(condition) is bool:
+        return
+    if isinstance(condition, dict) and set(condition) in (
+        {"value", "equals"},
+        {"value", "contains"},
+    ):
+        kind = _value_type(condition["value"], inputs, graph, dependencies)
+        if "contains" in condition and kind is str and isinstance(condition["contains"], str):
+            return
+        if "equals" in condition and kind in _TYPES.values() and type(condition["equals"]) is kind:
+            return
+    raise ValueError("A condition needs a boolean, typed equality, or text containment")
+
+
+def compile_workflow(ritual, inputs: dict, tools: dict, *, layer: str, runtime: str) -> dict:
+    if not isinstance(inputs, dict) or any(
+        not _name(key) or type(value) not in _TYPES.values() for key, value in inputs.items()
+    ):
+        raise ValueError("Workflow inputs must name scalar strings, integers, or booleans")
+    graph = _graph(ritual, tools)
+    ranks = {name: index for index, name in enumerate(graph)}
+    for step in graph.values():
+        dependencies = set(step["needs"])
+        schema = tools[step["tool"]].parameters
+        for name, value in step["arguments"].items():
+            if _value_type(value, inputs, graph, dependencies) is not _TYPES.get(
+                schema[name].get("type")
+            ):
+                raise ValueError(f"Step {step['id']} has an invalid type for {name}")
+        _condition(step["when"], inputs, graph, dependencies)
+        if not dependencies <= graph.keys():
+            raise ValueError(f"Step {step['id']} has an unknown dependency")
+        step["needs"] = sorted(dependencies, key=ranks.__getitem__)
+
+    ordered = []
+    sorter = TopologicalSorter({name: step["needs"] for name, step in graph.items()})
+    try:
+        sorter.prepare()
+    except CycleError as exc:
+        raise ValueError("Workflow dependencies contain a cycle") from exc
+    while sorter.is_active():
+        ready = sorted(sorter.get_ready(), key=ranks.__getitem__)
+        ordered.extend(graph[name] for name in ready)
+        sorter.done(*ready)
+    plan = {
+        "version": 1,
+        "ritual": ritual.id,
+        "ritual_version": ritual.version,
+        "layer": layer,
+        "inputs": inputs,
+        "runtime": runtime,
+        "steps": ordered,
+    }
+    if _size(plan) > MAX_DEFINITION_BYTES:
+        raise ValueError("Workflow definition or inputs are too large")
+    return {**plan, "sha256": contract_digest(plan)}
+
+
+def bound_value(value, inputs: dict, outcomes: dict):
+    if not isinstance(value, dict):
+        return value
+    if "input" in value:
+        return inputs[value["input"]]
+    return outcomes[value["step"]]["outputs"][value["output"]]
+
+
+def condition_matches(condition, inputs: dict, outcomes: dict) -> bool:
+    if type(condition) is bool:
+        return condition
+    value = bound_value(condition["value"], inputs, outcomes)
+    return value == condition["equals"] if "equals" in condition else condition["contains"] in value

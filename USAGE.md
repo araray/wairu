@@ -11,6 +11,7 @@ mode, execution engines, and configuration.
    - [run — interactive REPL](#run--interactive-repl)
    - [fly — autonomous mode](#fly--autonomous-mode)
    - [research — deep research](#research--deep-research)
+   - [workflow — typed Grimoire rituals](#workflow)
    - [worktree — isolated Git assignments](#worktree--isolated-git-assignments)
    - [goal](#goal) · [status](#status) · [config](#config) ·
      [plugin](#plugin) · [mcp](#mcp) · [daemon](#daemon) · [init](#init)
@@ -1927,6 +1928,61 @@ wairu daemon logs --lines 100
 wairu daemon stop
 wairu daemon systemd --goal "Monitor codebase" --output wairu.service
 ```
+
+### workflow
+
+Use a Grimoire ritual in the configured overlay to define a reusable graph
+of local file reads and exact patches. Here is a recipe to update one line
+after reading its current revision.
+
+```yaml
+id: team/update-note
+steps:
+  - id: inspect
+    wairu:
+      tool: files.read_file_lines
+      arguments: {path: note.txt}
+      exports: [path, revision, text]
+  - id: update
+    wairu:
+      tool: files.patch_file
+      arguments:
+        path: {step: inspect, output: path}
+        expected_revision: {step: inspect, output: revision}
+        old_string: Draft
+        new_string: {input: replacement}
+      exports: [revision]
+      when:
+        value: {step: inspect, output: text}
+        contains: Draft
+```
+
+Save it as `update-note.ritual.yaml` in an overlay ritual path. Use a JSON
+file such as `{"replacement":"Reviewed"}` for scalar input bindings.
+
+```sh
+wairu workflow plan team/update-note --inputs inputs.json
+wairu workflow open team/update-note --inputs inputs.json --expect "$plan_sha256"
+wairu workflow run "$run"
+wairu workflow show "$run"
+wairu workflow decide "$run" "$approval" approve
+wairu workflow run "$run"
+```
+
+`plan` validates the graph, and `open` saves the exact inputs, rule and
+tool policy before running anything. Review the patch diff and revision in
+`show` before copying its approval digest to `decide`. Pass `deny` to stop
+that branch. `workflow run` advances ready steps, reuses settled results and
+returns a nonzero status for failed, partial or cancelled runs.
+
+Steps can declare dependencies with `needs`. References to an exported
+output also create a dependency. `when` accepts a boolean or a comparison
+using `value` with `contains` or `equals`. The next reader can bind an
+exported file revision as `expected_revision`. A refused step leaves
+independent results available and skips dependent work. Use `workflow
+list`, `show` or `cancel` from the original workspace. After interruption,
+use `workflow run` with the same ID. A started patch without a matching
+approved post-image is reported as unconfirmed.
 
 ### init
 
