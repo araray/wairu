@@ -3092,7 +3092,7 @@ the editor's `fs.readTextFile` capability. Wairu uses its local revision-checked
 file tools for writes.
 
 Reopening an existing recorded session replays its committed history. If the
-old process left a turn pending, use `/resume` in that session. Cancel uses
+old process left a turn pending, send `resume` in that session. Cancel uses
 the same durable stop and archive as the attached terminal. A pending editor
 edit that still needs a buffer check can resume from an ACP client that can
 read it. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
@@ -3109,7 +3109,7 @@ tool_loop = "coding"
 
 An editor that advertises ACP form elicitation can show choices, multiple
 selections and free text. After reconnecting, load the same session and send
-`/resume` to reopen the pending form.
+`resume` to reopen the pending form.
 
 When the editor falls back to text, Wairu displays the question and the
 exact answer command in the conversation. Use its displayed ID and choice
@@ -3117,12 +3117,12 @@ IDs. For example, if the editor showed `58a2f746a96e` and the choice `brief`,
 enter this as one prompt.
 
 ```text
-/answer 58a2f746a96e {"choice_id":"brief"}
+answer 58a2f746a96e {"choice_id":"brief"}
 ```
 
 The displayed command for a grouped question includes one entry per item.
 Wairu sends the answer through the original tool call and continues the
-recorded turn. Send `/cancel` followed by the displayed ID to stop that turn.
+recorded turn. Send `cancel` followed by the displayed ID to stop that turn.
 A second client can also answer through the shared workspace host.
 
 ### Share a companion host between local clients
