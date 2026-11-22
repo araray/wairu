@@ -1,9 +1,12 @@
 """Exercise bounded framing and scoped cursor validation."""
 
 import json
+import sqlite3
 from base64 import b64decode
 from io import BytesIO
 from uuid import uuid4
+
+import pytest
 
 from wairu.host.protocol import MAX_FRAME, serve_stdio
 from wairu.host.service import HostService
@@ -201,3 +204,77 @@ def test_transcript_page_stops_at_the_wire_budget_and_advances(tmp_path):
         seqs.extend(record["seq"] for record in page["records"])
         cursor = page["next_after"]
     assert seqs == list(range(1, 101))
+
+
+def test_conversation_positions_survive_legacy_upgrade_and_keep_scope(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, one, two, foreign, sibling, headless = (str(tmp_path), *(uuid4().hex for _ in range(5)))
+    service = HostService(journal, workspace, read_only=True)
+
+    def add(turn, seq, kind, body, *, parent="owner", root=workspace):
+        journal.append(
+            stream=turn, workspace=root, parent=parent, category="coding", expected_tail=seq - 1,
+            command=str(seq), kind=kind, body=body,
+        )
+
+    add(one, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "First prompt"})
+    add(foreign, 1, "turn.opened", {"parent_session": "owner", "prompt": "Foreign prompt"}, root=workspace + "/other")
+    add(sibling, 1, "turn.opened", {"parent_session": "other", "prompt": "Sibling prompt"}, parent="other")
+    add(headless, 1, "turn.opened", {"prompt": "Headless prompt"}, parent="")
+    add(one, 2, "attempt.started", {"system": "Hidden provider data"})
+    add(one, 3, "turn.closed", {"response": "First answer"})
+    # The original schema and its raw insert statement still work. Start a
+    # reader before the additive index exists, then keep its old fence.
+    with sqlite3.connect(journal.path) as db:
+        db.execute("DROP TRIGGER index_coding_conversation_event")
+        db.execute("DROP TABLE coding_conversation_events")
+
+    def page(anchor=one, **params):
+        return _responses(service, HELLO, _request(
+            "conversation", "conversation.transcript", anchor_turn_id=anchor, **params,
+        ))[1]
+
+    first = page(limit=1)["result"]
+    assert first["through_position"] == 3 and first["next_after"] == 1
+    assert first["records"][0]["text"] == "First prompt"
+    for anchor in (foreign, headless):
+        assert page(anchor)["error"]["code"] == "not_found"
+    with sqlite3.connect(journal.path) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='coding_conversation_events'").fetchone()
+
+    add(two, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "Second prompt"})
+    add(two, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "Second prompt"})
+    with pytest.raises(RuntimeError, match="rollback"):
+        with journal.transaction(write=True) as db:
+            journal.append_in_transaction(
+                db, stream=two, workspace=workspace, parent="owner", category="coding", expected_tail=1,
+                command="rolled-back", kind="turn.closed", body={"response": "Discarded"},
+            )
+            raise RuntimeError("rollback")
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        db.execute(
+            "INSERT INTO events VALUES (?,2,'old-command','old-digest','turn.closed','early',?)",
+            (two, json.dumps({"response": "Second answer"})),
+        )
+        db.execute("UPDATE streams SET tail=2 WHERE id=?", (two,))
+    with sqlite3.connect(journal.path) as db:
+        db.execute("VACUUM")
+
+    old = page(after_position=1, through_position=3)["result"]
+    assert [(row["position"], row["turn_id"], row["seq"], row["text"]) for row in old["records"]] == [
+        (3, one, 3, "First answer"),
+    ]
+    assert not old["has_more"] and old["next_after"] == 3
+    suffix = page(two, after_position=old["next_after"])["result"]
+    assert [(row["position"], row["turn_id"], row["seq"], row["text"]) for row in suffix["records"]] == [
+        (4, two, 1, "Second prompt"), (5, two, 2, "Second answer"),
+    ]
+    assert suffix["anchor_turn_id"] == two and suffix["through_position"] == suffix["next_after"] == 5
+    assert page(after_position=6)["error"] == {
+        "code": "cursor_ahead", "message": "Cursor is ahead of the committed conversation", "through_position": 5,
+    }
+    assert page(after_position=3, through_position=2)["error"]["code"] == "invalid_params"
+    with sqlite3.connect(journal.path) as db:
+        db.execute("DELETE FROM events WHERE stream=? AND seq=2", (one,))
+    assert page(after_position=1)["error"]["code"] == "cursor_gone"

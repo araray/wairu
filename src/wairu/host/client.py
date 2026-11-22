@@ -87,37 +87,56 @@ class HostClient:
             raise HostConnectionError("The host hello has an incompatible shape")
         self.hello = hello
 
-    async def transcript_pages(
+    def transcript_pages(
         self, turn_id: str, *, after_seq: int = 0, limit: int = 50, follow: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read an immutable committed prefix, optionally following later commits."""
-        turn_id = UUID(turn_id).hex
+        return self._transcript_pages(UUID(turn_id).hex, after_seq, limit, follow, conversation=False)
+
+    def conversation_pages(
+        self, anchor_turn_id: str, *, after_position: int = 0, limit: int = 50, follow: bool = False,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Read or follow a recorded conversation across turn boundaries."""
+        return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, limit, follow, conversation=True)
+
+    async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
+        method = "conversation.transcript" if conversation else "session.transcript"
+        identity = "anchor_turn_id" if conversation else "turn_id"
+        position = "position" if conversation else "seq"
+        after_field, through_field = f"after_{position}", f"through_{position}"
         through = None
         while True:
-            params = {"turn_id": turn_id, "after_seq": after_seq, "limit": limit}
+            params = {identity: turn, after_field: after, "limit": limit}
             if through is not None:
-                params["through_seq"] = through
-            page = await self.call("session.transcript", **params)
-            cursor, tail = page.get("next_after"), page.get("through_seq")
+                params[through_field] = through
+            page = await self.call(method, **params)
+            cursor, tail = page.get("next_after"), page.get(through_field)
             records, state = page.get("records"), page.get("turn_state")
             if (
-                page.get("turn_id") != turn_id
+                page.get(identity) != turn
                 or type(cursor) is not int or type(tail) is not int
-                or not after_seq <= cursor <= tail or (cursor == after_seq and cursor < tail)
+                or not after <= cursor <= tail or (cursor == after and cursor < tail)
                 or (through is not None and tail != through)
                 or page.get("has_more") is not (cursor < tail)
-                or state not in ("open", "archiving", "archived", "closed")
+                or (not conversation and state not in ("open", "archiving", "archived", "closed"))
                 or not isinstance(records, list)
             ):
                 raise HostConnectionError("Invalid transcript page")
-            prev = after_seq
+            prev = after
             for record in records:
-                seq = record.get("seq") if isinstance(record, dict) else None
-                if type(seq) is not int or not prev < seq <= cursor:
+                if not isinstance(record, dict):
+                    raise HostConnectionError("Invalid transcript record")
+                ordinal = record.get(position)
+                if type(ordinal) is not int or not prev < ordinal <= cursor:
                     raise HostConnectionError("Invalid transcript record sequence")
-                prev = seq
+                if conversation and (
+                    not isinstance(record.get("turn_id"), str) or len(record["turn_id"]) != 32
+                    or type(record.get("seq")) is not int or record["seq"] < 1
+                ):
+                    raise HostConnectionError("Missing transcript source turn")
+                prev = ordinal
             yield page
-            after_seq = cursor
+            after = cursor
             if cursor < tail:
                 through = tail
             elif not follow or state in ("archived", "closed"):

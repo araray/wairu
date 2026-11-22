@@ -4,6 +4,7 @@ import json
 from base64 import b64encode
 
 from wairu.host.protocol import MAX_FRAME, HostError
+from wairu.sessions.conversation_index import conversation_parent, conversation_positions
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 
 TEXT_RANGE_LIMIT = 64 * 1024
@@ -76,33 +77,66 @@ def read_page(db, turn, after, through, limit):
         "AND kind IN ('archive.requested','turn.archived','turn.closed') ORDER BY seq DESC LIMIT 1",
         (turn, through),
     ).fetchone()
-    cursor, end = after, min(through, after + limit)
-    records, used = [], 0
-    for row in db.execute(
+    end = min(through, after + limit)
+    rows = db.execute(
         f"SELECT {_RECORD_COLUMNS} FROM events WHERE stream=? AND seq>? AND seq<=? ORDER BY seq",
         (turn, after, end),
-    ):
-        if row["seq"] != cursor + 1:
+    )
+    return {
+        "turn_id": turn, "through_seq": through,
+        "turn_state": _TURN_STATES[state["kind"]] if state else "open",
+        **_project(rows, after, end, through, position_key="seq"),
+    }
+
+
+def read_conversation(db, workspace, anchor, after, through, limit):
+    """Follow a recorded parent across turns, including after an archive."""
+    parent = conversation_parent(db, workspace, anchor)
+    if parent is None:
+        raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+    selection, scope = conversation_positions(db, workspace, parent)
+    tail = db.execute(f"SELECT coalesce(max(position),0) FROM ({selection})", scope).fetchone()[0]
+    if after > tail or (through is not None and through > tail):
+        raise HostError("cursor_ahead", "Cursor is ahead of the committed conversation", through_position=tail)
+    through = tail if through is None else through
+    end = min(through, after + limit)
+    rows = db.execute(
+        f"""SELECT position,turn_id,{_RECORD_COLUMNS}
+            FROM (
+                SELECT p.position,p.stream AS turn_id,e.seq,e.at,e.kind,e.body
+                FROM ({selection}) p
+                LEFT JOIN events e ON e.stream=p.stream AND e.seq=p.seq
+                WHERE p.position>? AND p.position<=?
+            )
+            ORDER BY position""",
+        (*scope, after, end),
+    )
+    return {
+        "anchor_turn_id": anchor, "through_position": through,
+        **_project(rows, after, end, through, position_key="position"),
+    }
+
+
+def _project(rows, cursor, end, through, *, position_key):
+    records, used = [], 0
+    for row in rows:
+        position = row[position_key]
+        if position != cursor + 1 or row["kind"] is None:
             raise HostError("cursor_gone", "Committed events are missing from the requested range")
         record = _record(row)
         if record is not None:
+            if position_key == "position":
+                record.update(position=position, turn_id=row["turn_id"])
             size = len(json.dumps(record, separators=(",", ":"))) + 1
             if used + size > _PAGE_BUDGET:
-                return _page(turn, through, cursor, state, records)
+                break
             records.append(record)
             used += size
-        cursor = row["seq"]
-    if cursor != end:
-        raise HostError("cursor_gone", "Committed events are missing from the requested range")
-    return _page(turn, through, cursor, state, records)
-
-
-def _page(turn, through, cursor, state, records):
-    return {
-        "turn_id": turn, "through_seq": through, "next_after": cursor,
-        "has_more": cursor < through, "turn_state": _TURN_STATES[state["kind"]] if state else "open",
-        "records": records,
-    }
+        cursor = position
+    else:
+        if cursor != end:
+            raise HostError("cursor_gone", "Committed events are missing from the requested range")
+    return {"next_after": cursor, "has_more": cursor < through, "records": records}
 
 
 def read_text(db, turn, seq, offset, limit):

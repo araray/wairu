@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wairu.sessions.conversation_index import install_conversation_index
+
 _VERSION = 1
 
 
@@ -73,6 +75,7 @@ class SessionJournal:
                         PRIMARY KEY(stream, seq), UNIQUE(stream, command)
                     )""")
                     db.execute(f"PRAGMA user_version={_VERSION}")
+                install_conversation_index(db)
             elif version == 0:
                 raise UninitializedJournal("Uninitialized Wairu journal")
             yield db
