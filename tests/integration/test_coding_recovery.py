@@ -206,10 +206,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 name = "patch_file"
                 args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
             elif names[-1] == "patch_file":
+                if (workspace / "acp-edit-handoff").exists():
+                    if "declined to acknowledge" in last.content:
+                        return {"message": {"role": "assistant", "content": "The editor skipped the edit handoff."}}
+                    assert '"handoff": "editor_acknowledged"' in last.content
                 if Path("deny-patch").exists():
                     assert "denied" in last.content
                     return {"message": {"role": "assistant", "content": "Edit was denied."}}
-                assert "post_image_observed" in last.content or '"replaced": 1' in last.content
+                assert any(marker in last.content for marker in (
+                    "post_image_observed", '"replaced": 1', '"handoff": "editor_acknowledged"',
+                ))
                 assert names == ["read_file_lines", "patch_file"]
                 if crash == "provider-feedback":
                     reached.set()

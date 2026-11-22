@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from threading import Event
@@ -44,9 +45,11 @@ def _run_acp():
         def set(self):
             Path("editor-background-admitted").touch()
 
-    crash = sys.argv[1] if len(sys.argv) > 1 else None
+    options = sys.argv[1:]
+    command = ["acp", *(option for option in options if option.startswith("--"))]
+    crash = next((option for option in options if not option.startswith("--")), None)
     reached = ReachedAdmission() if crash == "background-admitted" else Event()
-    _interactive_host(Path.cwd(), ["acp"], crash, reached, None, False, terminal=True)
+    _interactive_host(Path.cwd(), command, crash, reached, None, False, terminal=True)
 
 
 class EditorClient:
@@ -95,6 +98,28 @@ class EditorClient:
         if self.hold:
             await self.answer.wait()
         return self.form_reply
+
+
+class EditHandoffClient(EditorClient):
+    def __init__(self, workspace, *, hold_handoff=False, acknowledge="verify-saved", **kwargs):
+        super().__init__(workspace, **kwargs)
+        self.hold_handoff = hold_handoff
+        self.acknowledge = acknowledge
+        self.handoffs = []
+        self.handoff_ready = asyncio.Event()
+        self.verify = asyncio.Event()
+
+    async def request_permission(self, session_id, tool_call, options, **kwargs):
+        if options[0].option_id != "verify-saved":
+            return await super().request_permission(session_id, tool_call, options, **kwargs)
+        assert [option.option_id for option in options] == ["verify-saved", "skip-edit"]
+        assert str(self.workspace / "answer.py") == tool_call.locations[0].path
+        assert "+value = 2" in tool_call.content[0].content.text
+        self.handoffs.append(tool_call)
+        self.handoff_ready.set()
+        if self.hold_handoff:
+            await self.verify.wait()
+        return {"outcome": {"outcome": "selected", "optionId": self.acknowledge}}
 
 
 def _connection(workspace, client, *arguments):
@@ -212,6 +237,101 @@ async def test_editor_dirty_buffer_is_checked_even_after_other_client_approves(w
     assert (workspace / "answer.py").read_text() == "value = 1\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
     assert "Save the editor buffer" in _messages(client, "agent_message_chunk")
+
+
+async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_approves(workspace):
+    (workspace / "acp-edit-handoff").touch()
+    client = EditHandoffClient(workspace, hold=True, hold_handoff=True)
+    target = workspace / "answer.py"
+    async with _connection(workspace, client, "--edit-handoff") as (connection, _):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.patch_ready.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            [request] = turn.requests.values()
+            HostService(turn.journal, turn.workspace).call("interaction.decide", {
+                "turn_id": turn.id, "request_id": request["request_id"], "arguments_sha256": request["arguments_sha256"],
+                "at": turn.tail, "approved": True,
+            })
+            await asyncio.wait_for(client.handoff_ready.wait(), timeout=15)
+            assert target.read_text() == "value = 1\n"
+            client.dirty = True
+            client.verify.set()
+            parked = await work
+        finally:
+            client.allow.set()
+            client.verify.set()
+        assert parked.stop_reason == "end_turn" and parked.field_meta["wairu.dev/editorHandoff"] == "editor_handoff_unverified"
+        assert target.read_text() == "value = 1\n" and client.dirty
+        assert "Send `resume`" in _messages(client, "agent_message_chunk")
+    turn.load()
+    assert turn.opened["editor_edit_handoff"] == 1
+    assert not turn.closed and "1/patch_file" not in turn.results
+    assert turn.effects["1/patch_file"]["proof"]["editor_handoff"]["request_id"] == request["request_id"]
+    assert turn.status()["calls"][1]["editor_handoff"] == {
+        "request_id": request["request_id"], "state": "awaiting_acknowledgment",
+    }
+    assert client.handoffs[0].tool_call_id == client.permissions[0].tool_call_id
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+
+    target.write_text("value = 2\n")
+    resumed = EditHandoffClient(workspace)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        result = await _prompt(connection, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == turn.id
+    turn.load()
+    assert resumed.handoffs[0].field_meta == client.handoffs[0].field_meta
+    assert turn.results["1/patch_file"]["result"]["result"]["handoff"] == "editor_acknowledged"
+    assert turn.closed["response"] == "Verified the edit."
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "run_command"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+async def test_acp_handoff_does_not_adopt_saved_bytes_without_positive_acknowledgment(workspace):
+    (workspace / "acp-edit-handoff").touch()
+    client = EditHandoffClient(workspace, hold_handoff=True)
+    async with _connection(workspace, client, "--edit-handoff") as (connection, process):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.handoff_ready.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            (workspace / "answer.py").write_text("value = 2\n")
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+    turn.load()
+    with pytest.raises(sqlite3.IntegrityError, match="Recorded editor handoff requires a compatible owner"):
+        turn.journal.append(stream=turn.id, workspace=turn.workspace, parent=turn.parent, category="coding",
+                            expected_tail=turn.tail, command="old-writer", kind="tool.result", body={})
+    assert "1/patch_file" not in turn.results and not turn.closed
+
+    # An exact on-disk post-image alone cannot settle this recorded effect.
+    resumed = EditHandoffClient(workspace, hold_handoff=True, acknowledge="skip-edit")
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        work = asyncio.create_task(_prompt(connection, session_id, "resume"))
+        try:
+            await asyncio.wait_for(resumed.handoff_ready.wait(), timeout=15)
+            assert not work.done() and not resumed.buffer_reads
+            assert resumed.handoffs[0].tool_call_id == client.handoffs[0].tool_call_id
+            assert resumed.handoffs[0].field_meta == client.handoffs[0].field_meta
+        finally:
+            resumed.verify.set()
+        assert (await work).field_meta["wairu.dev/turnId"] == turn.id
+    turn.load()
+    assert turn.results["1/patch_file"]["result"]["success"] is False
+    assert turn.closed["response"] == "The editor skipped the edit handoff."
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
 async def test_acp_reconnect_resumes_original_pending_proposal(workspace):

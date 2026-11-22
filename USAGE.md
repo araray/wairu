@@ -3097,6 +3097,23 @@ the same durable stop and archive as the attached terminal. A pending editor
 edit that still needs a buffer check can resume from an ACP client that can
 read it. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
 
+#### Hand approved file edits to the editor
+
+Add `--edit-handoff` to the `wairu acp` launch arguments. Each native file
+edit has two steps. First approve the proposed diff. Then apply it in the
+editor, save the exact reviewed file, and choose **Verify saved edit**.
+Wairu verifies the saved bytes against both the editor buffer and the
+workspace file before reporting success to the model.
+
+If the buffer or file differs, keep your draft and reconcile the change.
+Send `resume` to reopen the same handoff, or choose **Skip this edit** to
+let the turn continue without an acknowledgment. Reconnects use the original
+diff and tool identity. The edit belongs to the editor's undo history.
+
+Use an editor that advertises ACP file reads and a profile without pre-tool
+or post-tool hooks. The mode covers the native `patch_file`, `edit_file`
+and `write_file` tools. Shell commands still use their own approval flow.
+
 #### Answer a recorded question from the editor
 
 Enable blocking questions in the Wairu profile.

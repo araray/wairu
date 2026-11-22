@@ -565,6 +565,7 @@ def acp_command(
     ctx: typer.Context,
     workspace: Optional[Path] = typer.Option(None, "--workspace", exists=True, file_okay=False, dir_okay=True,
                                              help="Bind the stdio agent to this workspace."),
+    edit_handoff: bool = typer.Option(False, "--edit-handoff", help="Ask the editor to apply and save approved file edits."),
 ):
     """Serve recorded Lite sessions over ACP v1 on stdio."""
     import asyncio
@@ -581,7 +582,7 @@ def acp_command(
     config = ctx.obj.get("config_path") if ctx.obj else None
     config = config.resolve() if config else None
     os.chdir(root)
-    asyncio.run(serve_acp(root, config))
+    asyncio.run(serve_acp(root, config, edit_handoff=edit_handoff))
 
 
 @app.command(name="run")

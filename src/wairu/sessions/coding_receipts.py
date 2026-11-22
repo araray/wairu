@@ -19,13 +19,16 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.mutation_preview import mutation_target_path
+from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 
 CODING_RECEIPT_VERSION = 2
+EDITOR_HANDOFF_VERSION = 1
+EDITOR_HANDOFF_DIFF_LIMIT = 120 * 1024
+_EDITOR_HANDOFF_EVENTS = frozenset({"attempt.started", "effect.started", "tool.result", "turn.closed"})
 INTERACTIVE_RECEIPT_VERSION = 3
 HANDOFF_RECEIPT_VERSION = 4
 INSTRUCTION_RECEIPT_VERSION = 5
@@ -220,6 +223,17 @@ def reconcile_edit(
     }
 
 
+def editor_handoff_result(call_id, tool, request, offer, confirmed):
+    result = {"call_id": call_id, "tool_name": tool, "success": confirmed}
+    if not confirmed:
+        return {**result, "result": None, "error": "The editor declined to acknowledge the reviewed edit"}
+    file = request["file"]
+    payload = {"path": file["path"], "revision": file["after"], "handoff": "editor_acknowledged"}
+    if tool == "edit_file":
+        payload["failed"] = offer["failed_edits"]
+    return {**result, "result": payload}
+
+
 class CodingReceipts(JournalWriter):
     """Project the last model step and ordered tool receipts while holding a writer lease."""
 
@@ -282,6 +296,10 @@ class CodingReceipts(JournalWriter):
             body.get("editor_buffer_guard") is not self.opened.get("editor_buffer_guard")
         ):
             raise ValueError("Recorded editor buffer guard changed")
+        if kind in _EDITOR_HANDOFF_EVENTS:
+            version = body.get("editor_edit_handoff")
+            if version != self.opened.get("editor_edit_handoff") or (version is not None and type(version) is not int):
+                raise ValueError("Recorded editor edit policy changed")
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
@@ -401,6 +419,11 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["editor_buffer_guard"] is not True
             ):
                 raise ValueError("Invalid recorded editor buffer guard")
+            if "editor_edit_handoff" in body and (
+                body.get("editor_buffer_guard") is not True
+                or type(body["editor_edit_handoff"]) is not int or body["editor_edit_handoff"] != EDITOR_HANDOFF_VERSION
+            ):
+                raise ValueError("Invalid recorded editor handoff policy")
             if {"interactive_questions", "question_version"} & body.keys() and (
                 version not in _INTERACTIVE_VERSIONS or body.get("interactive_questions") is not True
                 or ("question_version" in body and (
@@ -722,6 +745,26 @@ class CodingReceipts(JournalWriter):
         elif kind == "effect.started":
             key = self.call_key(body.get("step"), body["call_id"])
             proof = body.get("proof")
+            request = self.requests.get(key) or {}
+            if (self.opened.get("editor_edit_handoff") and request.get("tool") in MUTATING_FILE_TOOLS
+                    and not (isinstance(proof, dict) and "editor_handoff" in proof)):
+                raise ValueError("Recorded local edit lacks its editor handoff")
+            if isinstance(proof, dict) and "editor_handoff" in proof:
+                offer = proof["editor_handoff"]
+                file = request.get("file") or {}
+                if (
+                    not self.opened.get("editor_edit_handoff") or key in self.effects or key in self.results
+                    or set(proof) != {"editor_handoff"} or not isinstance(offer, dict)
+                    or set(offer) != {"request_id", "failed_edits"} or offer["request_id"] != request.get("request_id")
+                    or self.approvals.get(key, {}).get("approved") is not True
+                    or request.get("tool") not in MUTATING_FILE_TOOLS or not isinstance(request.get("diff"), str)
+                    or len(request["diff"].encode()) > EDITOR_HANDOFF_DIFF_LIMIT
+                    or not isinstance(file, dict) or not isinstance(file.get("path"), str) or not Path(file["path"]).is_absolute()
+                    or not isinstance(file.get("after"), str) or not file["after"].startswith("sha256:")
+                    or not _valid_digest(file["after"][len("sha256:"):])
+                    or (type(offer["failed_edits"]) is not int or offer["failed_edits"] < 0)
+                ):
+                    raise ValueError("Invalid recorded editor handoff")
             if isinstance(proof, dict) and "swarm" in proof:
                 effect = proof["swarm"]
                 call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
@@ -736,6 +779,14 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if offer := (self.effects.get(key, {}).get("proof") or {}).get("editor_handoff"):
+                request = self.requests[key]
+                if (
+                    key in self.results or body.get("pending") is not None or body.get("executed") is not True
+                    or type(result.get("success")) is not bool
+                    or result != editor_handoff_result(result["call_id"], request["tool"], request, offer, result["success"])
+                ):
+                    raise ValueError("Invalid recorded editor handoff result")
             if key in self.questions:
                 from wairu.sessions.user_questions import (
                     BACKGROUND_QUESTION_TOOL_NAME,
@@ -942,6 +993,8 @@ class CodingReceipts(JournalWriter):
 
         if self.opened.get("editor_buffer_guard") and kind in {"attempt.started", "effect.started", "turn.closed"}:
             body["editor_buffer_guard"] = True
+        if self.opened.get("editor_edit_handoff") and kind in _EDITOR_HANDOFF_EVENTS:
+            body["editor_edit_handoff"] = EDITOR_HANDOFF_VERSION
         if self.interactive and kind in PROTECTED_ADMISSIONS:
             prior = before_insert
 
@@ -1046,6 +1099,16 @@ class CodingReceipts(JournalWriter):
                      AND EXISTS (SELECT 1 FROM events WHERE stream=NEW.stream AND seq=1
                                  AND json_type(body,'$.editor_buffer_guard')='true')
                     BEGIN SELECT RAISE(ABORT,'Recorded editor turns require a compatible owner'); END
+                """)
+            if body.get("editor_edit_handoff") == EDITOR_HANDOFF_VERSION:
+                db.execute("""
+                    CREATE TRIGGER IF NOT EXISTS protect_editor_edit_handoff BEFORE INSERT ON events
+                    WHEN NEW.kind IN ('attempt.started','effect.started','tool.result','turn.closed')
+                     AND (json_type(NEW.body,'$.editor_edit_handoff') IS NOT 'integer'
+                          OR json_extract(NEW.body,'$.editor_edit_handoff') != 1)
+                     AND EXISTS (SELECT 1 FROM events WHERE stream=NEW.stream AND seq=1
+                                 AND json_extract(body,'$.editor_edit_handoff')=1)
+                    BEGIN SELECT RAISE(ABORT,'Recorded editor handoff requires a compatible owner'); END
                 """)
 
         await self.add(
@@ -1321,6 +1384,9 @@ class CodingReceipts(JournalWriter):
                 effect = (self.effects.get(key, {}).get("proof") or {}).get("swarm")
                 if effect:
                     item["swarm_batch"] = effect["batch"]
+                if offer := (self.effects.get(key, {}).get("proof") or {}).get("editor_handoff"):
+                    item["editor_handoff"] = {"request_id": offer["request_id"],
+                                              "state": "settled" if key in self.results else "awaiting_acknowledgment"}
                 saved = self.results.get(key, {})
                 if "shell_completion" in saved:
                     item["shell_completion"] = {

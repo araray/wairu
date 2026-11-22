@@ -93,12 +93,13 @@ class EditorTurn:
 
     requires_editor_buffer_check = True
 
-    def __init__(self, connection, session_id, workspace, read_buffer, *, elicit_form=False):
+    def __init__(self, connection, session_id, workspace, read_buffer, *, elicit_form=False, edit_handoff=False):
         self.connection = connection
         self.session_id = session_id
         self.workspace = workspace
         self.read_buffer = read_buffer
         self.elicit_form = elicit_form
+        self.requires_editor_edit_handoff = edit_handoff
         self.receipts = None
         self.cancel_id = None
         self.tools = {}
@@ -197,6 +198,8 @@ class EditorTurn:
         details = json.dumps(arguments, ensure_ascii=False, indent=2)
         if preview and preview.diff:
             details += "\n" + preview.diff
+        if preview and receipts.opened.get("editor_edit_handoff"):
+            details += "\n\nReview the proposed change. Wairu will ask you to apply and save it after approval."
         if len(details.encode()) > _REVIEW_BYTES:
             return False
         decision = await self.connection.request_permission(
@@ -262,24 +265,62 @@ class EditorTurn:
         return None
 
     async def check_editor_buffer(self, preview):
-        path = Path(preview.path)
+        return await self._compare_editor_file(preview.path, preview.revision)
+
+    async def _compare_editor_file(self, target, revision):
+        path = Path(target)
         if not path.is_relative_to(self.workspace):
             return "Editor edit target is outside the ACP workspace"
         if not self.read_buffer:
             return "Editor file reads are required to compare the buffer with the approved file"
         try:
-            response = await asyncio.wait_for(self.connection.read_text_file(self.session_id, preview.path), timeout=10)
+            response = await asyncio.wait_for(self.connection.read_text_file(self.session_id, target), timeout=10)
         except RequestError as exc:
-            if exc.code == -32002 and preview.revision == "absent" and await asyncio.to_thread(file_revision, path) == "absent":
+            if exc.code == -32002 and revision == "absent" and await asyncio.to_thread(file_revision, path) == "absent":
                 return None
             return "Editor could not verify the approved file revision"
         except TimeoutError:
             return "Editor buffer check timed out"
-        if byte_revision(response.content.encode()) != preview.revision:
+        if byte_revision(response.content.encode()) != revision:
             return "Editor buffer differs from the approved file. Save or reconcile it before retrying the edit."
-        if await asyncio.to_thread(file_revision, path) != preview.revision:
+        if await asyncio.to_thread(file_revision, path) != revision:
             return "Workspace file changed after approval"
         return None
+
+    async def confirm_editor_edit(self, request):
+        if not self.read_buffer:
+            raise UnsettledTurn("editor_handoff_pending", "Reopen this turn in an editor with ACP file-read support.")
+        file = request["file"]
+        identifier = _tool_id(request["turn_id"], request["step"], request["call_id"])
+        details = ("Apply the reviewed change in the editor and save the file, then choose Verify saved edit. "
+                   "Keep any unsaved draft while reviewing the change.\n\n" + request["diff"])
+        if len(details.encode()) > _REVIEW_BYTES:
+            raise UnsettledTurn("editor_handoff_pending", "The reviewed diff exceeds the editor handoff limit.")
+        await self.sync_tools()
+        decision = await self.connection.request_permission(
+            self.session_id,
+            ToolCallUpdate(tool_call_id=identifier, title="Verify the saved edit", kind="edit",
+                           content=_text_content(details), locations=[ToolCallLocation(path=file["path"])],
+                           field_meta={"wairu.dev/editorHandoff": {"requestId": request["request_id"],
+                                                                 "before": file["before"], "after": file["after"]}}),
+            [PermissionOption(option_id="verify-saved", kind="allow_once", name="Verify saved edit"),
+             PermissionOption(option_id="skip-edit", kind="reject_once", name="Skip this edit")],
+        )
+        if decision.outcome.outcome != "selected":
+            raise UnsettledTurn("editor_handoff_pending", "Reopen the handoff after saving the reviewed edit.")
+        if decision.outcome.option_id == "skip-edit":
+            return False
+        if decision.outcome.option_id != "verify-saved":
+            raise UnsettledTurn("editor_handoff_pending", "Choose Verify saved edit after saving the reviewed file.")
+        try:
+            resolved = await asyncio.to_thread(Path(file["path"]).resolve)
+        except (OSError, RuntimeError):
+            raise UnsettledTurn("editor_handoff_changed", "The approved edit target cannot be resolved.") from None
+        if str(resolved) != file["path"] or not resolved.is_relative_to(self.workspace):
+            raise UnsettledTurn("editor_handoff_changed", "The approved edit target changed before verification.")
+        if problem := await self._compare_editor_file(file["path"], file["after"]):
+            raise UnsettledTurn("editor_handoff_unverified", f"{problem} The handoff still needs the saved reviewed bytes.")
+        return True
 
     def error(self, text):
         self.error_message = text
@@ -291,9 +332,10 @@ class EditorTurn:
 
 
 class WairuAcp:
-    def __init__(self, workspace, config=None):
+    def __init__(self, workspace, config=None, *, edit_handoff=False):
         self.workspace = str(workspace)
         self.config = config
+        self.edit_handoff = edit_handoff
         self.journal = default_journal()
         self.host = HostService(self.journal, self.workspace)
         self.initialized = False
@@ -598,7 +640,8 @@ class WairuAcp:
             validate_prompt(text)
         except ValueError as exc:
             raise _invalid(str(exc)) from exc
-        bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer, elicit_form=self.elicit_form)
+        bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer, elicit_form=self.elicit_form,
+                            edit_handoff=self.edit_handoff)
         self.active[session_id] = bridge
         session = None
         try:
@@ -691,6 +734,12 @@ class WairuAcp:
         if receipts.cancelled:
             return PromptResponse(stop_reason="cancelled", field_meta=meta)
         if not receipts.closed:
+            blocked = receipts.blocked or {}
+            if blocked.get("state", "").startswith("editor_handoff_"):
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                await bridge.send_text(blocked["detail"] + " Send `resume` to reopen the recorded handoff.")
+                meta["wairu.dev/editorHandoff"] = blocked["state"]
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if bridge.parked_question:
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 question = await self._pending_question(receipts.id)
@@ -736,7 +785,7 @@ class WairuAcp:
             await bridge.cancel()
 
 
-async def serve_acp(workspace, config):
+async def serve_acp(workspace, config, *, edit_handoff=False):
     """Give protocol framing its own pipe descriptor and send all other output to stderr."""
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=_ACP_BUFFER)
@@ -746,7 +795,7 @@ async def serve_acp(workspace, config):
     sys.stdout.flush()
     protocol_pipe = os.fdopen(os.dup(1), "wb", buffering=0)
     os.dup2(2, 1)
-    agent = WairuAcp(workspace, config)
+    agent = WairuAcp(workspace, config, edit_handoff=edit_handoff)
     try:
         transport, protocol = await loop.connect_write_pipe(
             lambda: asyncio.streams.FlowControlMixin(loop=loop), protocol_pipe,

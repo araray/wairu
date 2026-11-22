@@ -539,6 +539,7 @@ class REPLSession:
         self._ui = ui
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.editor_buffer_check = getattr(ui, "check_editor_buffer", None)
+            self._tool_dispatcher.editor_handoff = getattr(ui, "confirm_editor_edit", None)
 
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
@@ -738,6 +739,7 @@ class REPLSession:
 
     async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options, *, submission=None):
         from wairu.sessions.automatic_compaction import compaction_policy
+        from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
         from wairu.sessions.user_questions import BACKGROUND_QUESTION_VERSION, QUESTION_FORM_VERSION
 
         receipts = CodingReceipts(
@@ -806,6 +808,8 @@ class REPLSession:
                    and self._tool_dispatcher.supports_attached_steering() else {}),
                 **questions,
                 **({"editor_buffer_guard": True} if getattr(self._ui, "requires_editor_buffer_check", False) is True else {}),
+                **({"editor_edit_handoff": EDITOR_HANDOFF_VERSION}
+                   if getattr(self._ui, "requires_editor_edit_handoff", False) is True else {}),
                 **({"compaction": compaction} if compaction else {}),
                 **context_options,
                 **instruction_options,

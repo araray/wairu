@@ -58,10 +58,12 @@ if TYPE_CHECKING:
 from wairu.plugins.line_reader import compact_line_page
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
+    EDITOR_HANDOFF_DIFF_LIMIT,
     OUTPUT_READER_TOOL,
     CodingReceipts,
     RecordedOutputReader,
     UnsettledTurn,
+    editor_handoff_result,
     history_receipt,
     local_edit,
     reconcile_edit,
@@ -1141,6 +1143,7 @@ class ToolDispatcher:
         self._on_stream_preview = on_stream_preview
         self._on_tool_activity = on_tool_activity
         self.editor_buffer_check = None
+        self.editor_handoff = None
         # F3: pre-image snapshots for mutating file tools (None = disabled).
         self._undo_manager = undo_manager
         # F3: user-configured [wairu.hooks] pre/post-tool commands.
@@ -2708,6 +2711,10 @@ class ToolDispatcher:
                           **await self._recorded_swarm_call(source, receipts, call, swarm, retry=options)}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif offer := proof.get("editor_handoff"):
+                if receipts.budget_id:
+                    await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+                result = await self._confirm_editor_handoff(receipts, step, call, definition, offer)
             else:
                 result = await asyncio.to_thread(reconcile_edit, call, definition, proof)
             executed.append(result)
@@ -2979,7 +2986,8 @@ class ToolDispatcher:
                     )
                     continue
 
-            if receipts and receipts.interactive and call["name"] in MUTATING_FILE_TOOLS and (
+            handoff = receipts and receipts.opened.get("editor_edit_handoff") and call["name"] in MUTATING_FILE_TOOLS
+            if not handoff and receipts and receipts.interactive and call["name"] in MUTATING_FILE_TOOLS and (
                 receipts.opened.get("editor_buffer_guard") or self.editor_buffer_check is not None
             ):
                 if self.editor_buffer_check is None:
@@ -3006,6 +3014,34 @@ class ToolDispatcher:
             # blocks — see wairu.sessions.hooks).
             handler_owner = getattr(getattr(tool_def, "handler", None), "__self__", None)
             has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+            if handoff:
+                if tool_source is not None or not local_edit(tool_def) or not preview or not expected_post or has_tool_hooks:
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"], "success": False, "result": None,
+                        "error": "Editor handoff requires an exact local file preview and a profile without tool hooks",
+                    })
+                    continue
+                if len(preview.diff.encode()) > EDITOR_HANDOFF_DIFF_LIMIT:
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"], "success": False, "result": None,
+                        "error": "Editor handoff diff exceeds 120 KiB. Propose a smaller edit.",
+                    })
+                    continue
+                if self.editor_handoff is None:
+                    raise UnsettledTurn("editor_handoff_pending", "Resume the reviewed edit from an ACP editor")
+                key = receipts.call_key(step, call["id"])
+                request = receipts.requests[key]
+                offer = {"request_id": request["request_id"], "failed_edits": preview.failed_edits or 0}
+                await receipts.add_call("effect.started", step, call["id"], call_id=call["id"],
+                                        proof={"editor_handoff": offer})
+                if recorder:
+                    recorder.tool_event("effect.started", ref, journal_seq=receipts.effect_sequences[key],
+                                        step=step, tool=call["name"], proposal_sequence=receipts.step_sequences[step],
+                                        approval_sequence=receipts.approval_sequences[key])
+                result = await self._confirm_editor_handoff(receipts, step, call, tool_def, offer)
+                round_results.append(result)
+                tools_executed.append(result)
+                continue
             recorded_swarm = None
             if receipts and receipts.opened.get("swarm_scope") and not has_tool_hooks and call["name"] == "agent_swarm":
                 from wairu.plugins.swarm import LocalSwarm
@@ -3152,6 +3188,16 @@ class ToolDispatcher:
             )
             tools_executed.append(round_results[-1])
         return round_results
+
+    async def _confirm_editor_handoff(self, receipts, step, call, definition, offer):
+        if self.editor_handoff is None:
+            raise UnsettledTurn("editor_handoff_pending", "Resume the reviewed edit from an ACP editor")
+        request = receipts.requests[receipts.call_key(step, call["id"])]
+        target = mutation_target_path(call["name"], call["arguments"], definition=definition) if local_edit(definition) else None
+        if target != request["file"]["path"]:
+            raise UnsettledTurn("editor_handoff_changed", "The approved editor edit target is no longer in scope")
+        confirmed = await self.editor_handoff(request)
+        return editor_handoff_result(call["id"], call["name"], request, offer, confirmed)
 
     async def _execute_recorded_shell(
         self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,
