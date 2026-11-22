@@ -113,7 +113,10 @@ def _journal_timeline(journal, workspace, stream, category, needed):
     try:
         if category != "council":
             return (*project_coding_timeline(journal.replay(workspace, category, stream), needed), None)
-        from wairu.sessions.council_review import WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION
+        from wairu.sessions.council_review import (
+            WORKFLOW_COUNCIL_VERSION,
+            WORKFLOW_POOL_COUNCIL_VERSION,
+        )
         from wairu.sessions.journal import JournalWriter
         from wairu.sessions.workflow_council_binding import council_workflow_receipts
 
