@@ -2914,6 +2914,28 @@ JSON output is a single object:
 }
 ```
 
+### Follow a headless turn as JSONL
+
+```sh
+wairu --record-turn -p "Review the current diff" --output-format jsonl
+wairu --resume-turn TURN_ID --output-format jsonl
+```
+
+Stdout contains one UTF-8 JSON object per line. Every frame has
+`version: 1`, a per-invocation `seq` starting at 1, and a `type`. Read through
+the final `result` frame and check the process exit status. On success, the
+frame's `result.response` is the final answer. Earlier `response.delta` frames
+are previews from supported streams. Treat EOF before a result as an
+interruption. Diagnostics appear on stderr.
+
+Recorded Lite includes durable model and tool progress. Join a tool by
+`(turn_id, step, call_id)`. The `at` value is a journal sequence and
+`replayed: true` identifies a receipt from before this invocation. Referring
+to that receipt again does not execute its effect again. Resume in the
+original workspace with the original approval flags and configuration.
+Unrecorded Lite exposes live text where supported and reports local
+tool activity. Darwin returns its final structured result.
+
 ### Attach a companion client to a recorded turn
 
 Launch `wairu host` in the same workspace as a recorded turn. The process
