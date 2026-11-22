@@ -1344,7 +1344,7 @@ def host_command(
                               config_path=(ctx.obj or {}).get("config_path"))
         if socket_path is None:
             sys.stdout.flush()
-            with os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as protocol:
+            with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as protocol:
                 os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
                 serve_stdio(sys.stdin.buffer, protocol, service)
         else:
