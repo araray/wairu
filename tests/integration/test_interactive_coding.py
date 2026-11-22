@@ -33,12 +33,15 @@ from wairu.sessions.coding_receipts import (
     pending_interactive,
 )
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
+from wairu.sessions.turn_steering import CONTINUE_STEERED_TURN
 from wairu.sessions.turn_submissions import next_submission
 
 workspace = coding_workspace
 NEXT_PROMPT = "Continue from the verified review."
 LOCAL_DRAFT = "Finish the local draft."
 FRESH_ATTACHED = "Handle this fresh attached prompt."
+FIRST_STEER = "Include the verification result in your answer."
+SECOND_STEER = "Keep the answer to two sentences."
 
 
 def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False):
@@ -55,6 +58,14 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     async def reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if current.content.endswith(CONTINUE_STEERED_TURN):
+            assert sum(m.role == "user" and m.content == NEXT_PROMPT for m in prior) == 1
+            assert not any(FIRST_STEER in m.content or SECOND_STEER in m.content for m in prior)
+            [correction] = [text for text in (FIRST_STEER, SECOND_STEER) if text in current.content]
+            with (root / "requests").open("a") as log:
+                log.write(correction + "\n")
+            response = "Applied first correction." if correction == FIRST_STEER else "Applied both corrections."
+            return {"message": {"role": "assistant", "content": response}}
         if current.content in {LOCAL_DRAFT, FRESH_ATTACHED}:
             with (root / "owner-prompts").open("a") as log:
                 log.write(current.content + "\n")
@@ -129,6 +140,16 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return tool_stream()
 
     provider.chat_completion.side_effect = reply
+    if crash == "steer-pinned":
+        original_add = CodingReceipts.add
+
+        async def cut_after_steering_pin(self, kind, key, **body):
+            await original_add(self, kind, key, **body)
+            if kind == "attempt.started" and body.get("steering"):
+                (root / "steer-pinned").touch()
+                await asyncio.Event().wait()
+
+        CodingReceipts.add = cut_after_steering_pin
     if crash == "cancel-stamped":
         original_add = CodingReceipts.add
 
@@ -1236,6 +1257,85 @@ def test_avui_live_response_reconnects_without_confusing_preview_and_commit(work
         _stop(owner, output)
     assert not (observer / ".local/share/wairu/journal").exists()
     assert (workspace / "requests").read_text().splitlines() == ["after archive"]
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_steering_pins_a_natural_stop_continuation_across_owner_death(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    profile = _text_only_profile(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
+    (workspace / "companion-live").touch()
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    owner, flowing, output = _start(workspace, profile, crash="steer-pinned", initial=NEXT_PROMPT)
+    try:
+        _eventually(owner, output, flowing.is_set)
+        turn = _turn(workspace)
+        assert turn.attached_steering
+        with TemporaryDirectory(prefix="wairu-steer-") as directory:
+            endpoint = Path(directory) / "host.sock"
+            with local_host(workspace, workspace, endpoint) as listener:
+                def finish_reply():
+                    (workspace / "live-more").touch()
+                    (workspace / "live-finish").touch()
+                    return b""
+
+                command = [
+                    sys.executable, "-c", "from wairu.cli.main import main; main()",
+                    "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
+                ]
+                run_terminal_case(
+                    command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                    [
+                        (b"Response in progress.", f"/steer {FIRST_STEER}\r".encode()),
+                        (b"queued for the next model step", finish_reply),
+                        (b"included in the admitted request", b"\x11"),
+                    ],
+                    cwd=workspace, dimensions=(24, 80), line_input=False,
+                )
+                _eventually(owner, output, (workspace / "steer-pinned").exists)
+                owner.kill()
+                owner.join(5)
+                assert owner.exitcode < 0
+                turn.load()
+                assert turn.inflight == 1 and turn.provider_retry_eligible and turn.closed is None
+                [first] = turn.steering_steps[1]
+                assert first["text"] == FIRST_STEER
+                admitted_at = turn.provider_attempt["sequence"]
+                assert (workspace / "requests").read_text().splitlines() == ["after archive"]
+                later = uuid4().hex
+
+                async def queue_later():
+                    async with ready_socket(listener, endpoint, workspace) as client:
+                        return await client.steer_turn(turn.id, later, at=turn.tail, text=SECOND_STEER)
+
+                assert asyncio.run(queue_later())["state"] == "queued"
+                _command(["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
+                result = _complete(workspace, [*profile, "--resume-turn", turn.id])
+                assert "Applied both corrections." in " ".join(result.split()), result
+
+                async def receipts():
+                    async with ready_socket(listener, endpoint, workspace) as client:
+                        return [await client.turn_steering(turn.id, key) for key in (first["command_id"], later)]
+
+                predecessor, successor = asyncio.run(receipts())
+                assert [(entry["state"], entry["step"]) for entry in (predecessor, successor)] == [
+                    ("delivered", 1), ("delivered", 2),
+                ]
+                assert predecessor["attempt_seq"] == admitted_at
+    finally:
+        _stop(owner, output)
+    turn.load()
+    assert turn.closed["response"] == "Applied both corrections."
+    assert (workspace / "requests").read_text().splitlines() == ["after archive", FIRST_STEER, SECOND_STEER]
+    saved = (workspace / "sessions/owner.json").read_text()
+    assert FIRST_STEER not in saved and SECOND_STEER not in saved
+    assert not (observer / ".local/share/wairu/journal").exists()
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):

@@ -1,0 +1,95 @@
+"""Operator input is admitted in order and joined to native model receipts."""
+
+import sqlite3
+from uuid import uuid4
+
+import pytest
+
+from wairu.host.protocol import HostError
+from wairu.host.service import HostService
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.turn_steering import (
+    MAX_STEERS_PER_TURN,
+    SteeringAdvanced,
+    bind_steering,
+    queued_steering,
+    require_steering_drained,
+    with_steering_guidance,
+)
+
+
+async def test_steering_receipts_are_scoped_and_bound_in_one_native_write(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner", display_prompt="Start", attached_steering=True)
+    host = HostService(journal, workspace)
+    observer = HostService(journal, workspace, read_only=True)
+    original = {"turn_id": turn.id, "command_id": uuid4().hex, "at": turn.tail, "text": "First correction."}
+    with pytest.raises(HostError) as forbidden:
+        observer.call("turn.steer", original)
+    assert forbidden.value.error["code"] == "forbidden"
+    with pytest.raises(HostError) as outside:
+        HostService(journal, "/another").call("turn.steer", original)
+    assert outside.value.error["code"] == "not_found"
+
+    first = host.call("turn.steer", original)
+    assert first == host.call("turn.steer", original) and "text" not in first
+    with pytest.raises(HostError) as changed:
+        host.call("turn.steer", {**original, "text": "Different body"})
+    assert changed.value.error["code"] == "conflict"
+    stale_selection = queued_steering(turn)
+    second_input = {**original, "command_id": uuid4().hex, "text": "Second correction."}
+    second = host.call("turn.steer", second_input)
+    assert second["position"] == first["position"] + 1
+    with pytest.raises(SteeringAdvanced):
+        await turn.add(
+            "attempt.started", "0", step=0, steering=stale_selection,
+            before_insert=lambda db: bind_steering(db, turn, 0, stale_selection),
+        )
+    assert turn.tail == original["at"]
+    with pytest.raises(SteeringAdvanced):
+        await turn.add("turn.closed", "", response="Premature",
+                       before_insert=lambda db: require_steering_drained(db, turn))
+    with pytest.raises(sqlite3.IntegrityError, match="compatible owner"):
+        journal.append(
+            stream=turn.id, workspace=workspace, parent=turn.parent, category=turn.category,
+            expected_tail=turn.tail, command="old-close", kind="turn.closed", body={"response": "Legacy early stop"},
+        )
+
+    selected = queued_steering(turn)
+    assert [item["text"] for item in selected] == ["First correction.", "Second correction."]
+    composed = with_steering_guidance({"request_guidance": "Original workspace guidance"}, selected)
+    assert composed["request_guidance"].startswith("Original workspace guidance\n\n")
+    await turn.add(
+        "attempt.started", "0", step=0, steering=selected,
+        before_insert=lambda db: bind_steering(db, turn, 0, selected),
+    )
+    turn.load()
+    assert turn.steering_steps == {0: selected} and not queued_steering(turn)
+    for entry in (first, second):
+        receipt = observer.call("turn.steer.status", {key: entry[key] for key in ("turn_id", "command_id")})
+        assert receipt["state"] == "admitted" and receipt["attempt_seq"] == turn.tail
+
+    with pytest.raises(HostError) as stale:
+        host.call("turn.steer", {**original, "command_id": uuid4().hex})
+    assert stale.value.error["code"] == "conflict"
+    await turn.add("attempt.settled", "0", step=0, calls=[], text="Result", history="proof")
+    assert host.call("turn.steer", original)["state"] == "delivered"
+    assert host.call("turn.steer", second_input)["state"] == "delivered"
+
+
+async def test_steering_has_a_bounded_queue_and_finishes_with_the_original_turn(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner", display_prompt="Start", attached_steering=True)
+    host = HostService(journal, workspace)
+    last = None
+    for _ in range(MAX_STEERS_PER_TURN):
+        last = {"turn_id": turn.id, "command_id": uuid4().hex, "at": turn.tail, "text": "Queued"}
+        assert host.call("turn.steer", last)["state"] == "queued"
+    with pytest.raises(HostError) as full:
+        host.call("turn.steer", {**last, "command_id": uuid4().hex})
+    assert full.value.error["code"] == "busy"
+    await turn.add("archive.requested", "", reviewed_at=turn.tail)
+    assert host.call("turn.steer", last)["state"] == "undelivered"

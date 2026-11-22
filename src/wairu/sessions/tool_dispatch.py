@@ -105,6 +105,15 @@ from wairu.sessions.tool_artifacts import (
     read_artifact,
 )
 from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.turn_steering import (
+    CONTINUE_STEERED_TURN,
+    MAX_GUIDANCE_BYTES,
+    MAX_STEERS_PER_TURN,
+    SteeringAdvanced,
+    bind_steering,
+    queued_steering,
+    with_steering_guidance,
+)
 from wairu.sessions.usage import UsageTally
 
 try:
@@ -1612,7 +1621,7 @@ class ToolDispatcher:
                         raise UnsettledTurn(
                             "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
                         )
-                if (cached["calls"] or worker_turn) and not recovered:
+                if (cached["calls"] or worker_turn or receipts.attached_steering) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
                 if worker_turn:
@@ -1669,7 +1678,9 @@ class ToolDispatcher:
         peers = worker_inbox.peers if worker_inbox else None
         if guarded_peers and peers is None:
             raise UnsettledTurn("contract_changed", "The guarded worker's peer scope is unavailable")
-        for _round in range(start, max(0, max_tool_rounds) + 1):
+        attached_steering = bool(receipts and receipts.attached_steering)
+        round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if attached_steering else 0)
+        for _round in range(start, round_limit):
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (
@@ -1764,6 +1775,7 @@ class ToolDispatcher:
                 response_text = cached["text"]
             tool_calls = []
             request_id = None
+            rejected_round = bool(cached and cached.get("tool_round_rejected"))
             reply = saved or (self._stream_completion if not cached else None)
             if (
                 _round < max_tool_rounds
@@ -1811,6 +1823,7 @@ class ToolDispatcher:
                         self._recorder.round_rejected()
                     response_text = f"Tool round rejected: {exc}."
                     tool_calls = []
+                    rejected_round = True
             if receipts and not cached:
                 binding = {}
                 history = None
@@ -1836,7 +1849,7 @@ class ToolDispatcher:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
-                elif tool_calls and reply is None:
+                elif (tool_calls or attached_steering) and reply is None:
                     history = await self._history_digest()
                 try:
                     await receipts.add(
@@ -1851,7 +1864,8 @@ class ToolDispatcher:
                             recovered=saved is not None,
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
-                        history=history if tool_calls or worker_turn else None,
+                        history=history if tool_calls or worker_turn or attached_steering else None,
+                        **({"tool_round_rejected": True} if attached_steering and rejected_round else {}),
                         **binding,
                     )
                 except UnsettledTurn:
@@ -1868,6 +1882,16 @@ class ToolDispatcher:
                     if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
                         await self._emit_token(response_text)
             if not tool_calls:
+                if attached_steering and _round + 1 < round_limit and (
+                    _round + 1 in receipts.steering_steps or await asyncio.to_thread(queued_steering, receipts)
+                ):
+                    if rejected_round:
+                        raise UnsettledTurn("steering_boundary", "The preceding native tool group was rejected")
+                    request_text = CONTINUE_STEERED_TURN
+                    request_options = {}
+                    if _round + 1 >= max_tool_rounds:
+                        llmcore_tools = None
+                    continue
                 break
 
             # SF-1: post-flight moderation on the model output, BEFORE any
@@ -2068,9 +2092,26 @@ class ToolDispatcher:
                 if options.get("request_guidance"):
                     raise UnsettledTurn("contract_changed", "Guarded steering requires its own request guidance")
                 prepared_options = {**options, "request_guidance": " ".join(worker_guidance)}
+            steering = None
+            bind = None
+            if receipts.attached_steering:
+                if not self.supports_attached_steering():
+                    raise UnsettledTurn("contract_changed", "The admitted turn requires saved operator guidance")
+                if step in receipts.steering_steps:
+                    steering = receipts.steering_steps[step]
+                else:
+                    steering = await asyncio.to_thread(queued_steering, receipts)
+
+                    def bind(db, selection=steering):
+                        bind_steering(db, receipts, step, selection)
+
+                prepared_options = with_steering_guidance(prepared_options, steering)
+                if len((prepared_options.get("request_guidance") or "").encode()) > MAX_GUIDANCE_BYTES:
+                    raise UnsettledTurn("context_instructions_overflow", "Required workspace and steering guidance exceeds the byte limit")
             if reactive:
-                request = request_fingerprint(request_text, runtime_digest, options)
-                prepared_options = await recovery_options(self._llmcore, receipts, step, request, options)
+                input_options = prepared_options if receipts.attached_steering else options
+                request = request_fingerprint(request_text, runtime_digest, input_options)
+                prepared_options = await recovery_options(self._llmcore, receipts, step, request, input_options)
             retry = receipts.context_retry
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
@@ -2106,19 +2147,24 @@ class ToolDispatcher:
                 from wairu.sessions.trace_worker_inputs import worker_input_probe
 
                 traced_inputs = worker_input_probe(receipts, step, system_prompt, attempt_text, prepared_options)
-            await receipts.add(
-                "attempt.started", attempt, step=step,
-                **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
-                **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
-                **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
-                **({"replay_pin": replay_pin} if replay_pin else {}),
-                **({"initial_input": initial} if initial is not None else {}),
-                **({"completion": completion} if completion is not None else {}),
-                **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
-                **({"guarded_input": guarded_input} if guarded_input is not None else {}),
-                **({"peer_input": peer_input} if peer_input is not None else {}),
-                **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
-            )
+            try:
+                await receipts.add(
+                    "attempt.started", attempt, step=step,
+                    **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
+                    **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
+                    **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
+                    **({"replay_pin": replay_pin} if replay_pin else {}),
+                    **({"initial_input": initial} if initial is not None else {}),
+                    **({"completion": completion} if completion is not None else {}),
+                    **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
+                    **({"guarded_input": guarded_input} if guarded_input is not None else {}),
+                    **({"peer_input": peer_input} if peer_input is not None else {}),
+                    **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
+                    **({"steering": steering} if steering is not None else {}),
+                    **({"before_insert": bind} if bind is not None else {}),
+                )
+            except SteeringAdvanced:
+                continue
             try:
                 with (
                     self._recorder.bind_context_sequences(
@@ -2192,6 +2238,14 @@ class ToolDispatcher:
             receipts.step_scoped and self._context_window is None
             and (self._spend_guard is None or self._spend_guard.budget == receipts.budget_id)
             and callable(getattr(config, "get", None))
+        )
+
+    def supports_attached_steering(self) -> bool:
+        return (
+            self._context_window is None and self._supports_chat_field("request_guidance")
+            and self._supports_chat_field("session_input_pin") and self._supports_chat_field("completion_key")
+            and self._retains_tool_requests()
+            and callable(getattr(self._llmcore, "get_saved_chat_completion", None))
         )
 
     async def _require_coding_settlement(self, spend, receipts):
@@ -2389,8 +2443,10 @@ class ToolDispatcher:
 
     def _provider_replay_pin(self, receipts, step, request, runtime, options, initial):
         previous = receipts.steps.get(step - 1)
+        continuation = bool(receipts.attached_steering and previous and not previous["calls"])
         if not self._can_pin_provider_input(receipts) or (
-            initial is None and (not previous or not previous.get("history") or not options.get("required_tool_result_ids"))
+            initial is None and (not previous or not previous.get("history")
+                                 or not (continuation or options.get("required_tool_result_ids")))
         ):
             return None
         return contract_digest({

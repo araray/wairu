@@ -242,6 +242,7 @@ class CodingReceipts(JournalWriter):
         self.session_hook: str | None = None
         self.closed: dict[str, Any] | None = None
         self.cancelled: dict[str, Any] | None = None
+        self.steering_steps: dict[int, list[dict[str, str]]] = {}
         self.pool = None
         self.archive_request: dict[str, Any] | None = None
         self.archived: dict[str, Any] | None = None
@@ -359,6 +360,10 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded project binding policy")
             if "submission_id" in body and (version not in _INTERACTIVE_VERSIONS or not _valid_identifier(body["submission_id"])):
                 raise ValueError("Invalid attached prompt ID")
+            if "attached_steering" in body and (
+                version not in _INTERACTIVE_VERSIONS or body["attached_steering"] is not True
+            ):
+                raise ValueError("Invalid attached steering profile")
             self.opened = body
         elif kind == "turn.pool_admitted":
             from wairu.sessions.coding_pool import CodingPool
@@ -367,6 +372,23 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unexpected guarded pool admission")
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
         elif kind == "attempt.started":
+            if self.attached_steering:
+                from wairu.sessions.turn_steering import MAX_STEERS_PER_TURN, validate_steer_text
+
+                step, steering = body["step"], body.get("steering")
+                if (
+                    not isinstance(steering, list) or len(steering) > MAX_STEERS_PER_TURN
+                    or any(not isinstance(item, dict) or set(item) != {"command_id", "text"}
+                           or not _valid_identifier(item["command_id"]) for item in steering)
+                    or len({item["command_id"] for item in steering}) != len(steering)
+                    or (step in self.steering_steps and self.steering_steps[step] != steering)
+                ):
+                    raise ValueError("Invalid recorded steering selection")
+                for item in steering:
+                    validate_steer_text(item["text"])
+                self.steering_steps[step] = steering
+            elif "steering" in body:
+                raise ValueError("Steering is unavailable for this turn profile")
             if self.pool_name and self.pool is None:
                 raise ValueError("The guarded pool must be admitted before dispatch")
             retry = self.pending_provider_retry
@@ -756,6 +778,7 @@ class CodingReceipts(JournalWriter):
 
     async def open_interactive(self, *, submission=None, **body) -> None:
         from wairu.sessions.coding_handoff import handoff_pin
+        from wairu.sessions.turn_steering import install_steering_inbox
         from wairu.sessions.turn_submissions import bind_submission
 
         current = body["llmcore_session_id"]
@@ -797,6 +820,8 @@ class CodingReceipts(JournalWriter):
             if pin != handoff_pin(db, self.workspace, self.parent, current):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
             bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission)
+            if body.get("attached_steering") is True:
+                install_steering_inbox(db)
 
         await self.add(
             "turn.opened", "", version=version,
@@ -812,6 +837,10 @@ class CodingReceipts(JournalWriter):
     @property
     def interactive(self) -> bool:
         return self.version in _INTERACTIVE_VERSIONS
+
+    @property
+    def attached_steering(self) -> bool:
+        return self.interactive and self.opened.get("attached_steering") is True
 
     @property
     def step_scoped(self) -> bool:
@@ -968,6 +997,11 @@ class CodingReceipts(JournalWriter):
         previous = self.steps.get(self.inflight - 1)
         if self.inflight == 0:
             return bool(self.initial_input and not self.steps)
+        if previous and not previous["calls"]:
+            return bool(
+                self.attached_steering and self.steering_steps.get(self.inflight)
+                and previous.get("history") and not previous.get("tool_round_rejected")
+            )
         return bool(previous and previous["calls"] and all(
             self.call_key(previous["step"], call["id"]) in self.results for call in previous["calls"]
         ))
@@ -1112,6 +1146,10 @@ class CodingReceipts(JournalWriter):
                 "archive_pending": self.archive_request is not None and self.archived is None,
                 "archived": self.archived,
                 **({"cancelled": self.cancelled} if self.cancelled else {}),
+                **({"steering": [
+                    {"step": step, "commands": [item["command_id"] for item in messages]}
+                    for step, messages in self.steering_steps.items() if messages
+                ]} if self.attached_steering else {}),
                 "pending_approvals": [
                     {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
                     for key, request in self.requests.items() if key not in self.approvals

@@ -157,6 +157,14 @@ class HostClient:
         """Read the committed disposition of a cancellation command."""
         return await self.call("turn.cancel.status", turn_id=turn_id, command_id=command_id)
 
+    async def steer_turn(self, turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:
+        """Queue literal guidance at a reviewed turn sequence."""
+        return await self.call("turn.steer", turn_id=turn_id, command_id=command_id, at=at, text=text)
+
+    async def turn_steering(self, turn_id: str, command_id: str) -> dict[str, Any]:
+        """Inspect admission and settlement of an existing steering command."""
+        return await self.call("turn.steer.status", turn_id=turn_id, command_id=command_id)
+
     async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"

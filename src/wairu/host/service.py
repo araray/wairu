@@ -41,13 +41,15 @@ from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.turn_cancellation import cancel_status, cancel_target, queue_cancel
+from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
-         "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status", "interaction.read",
+         "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
+         "turn.steer.status", "interaction.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
-_CONTROL = ("turn.submit", "turn.cancel", "interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
+_CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
 _VIEW_CHUNK = 128 * 1024
 _MAX_CURSOR = 2**63 - 1
@@ -258,6 +260,25 @@ class HostService:
                     receipt = cancel_status(db, self.workspace, turn, command)
                 if receipt is None:
                     raise HostError("not_found", "Unknown cancellation for this turn")
+                return receipt
+            case "turn.steer" | "turn.steer.status":
+                is_write = method == "turn.steer"
+                require_fields(params, ("turn_id", "command_id", "at", "text") if is_write else ("turn_id", "command_id"))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                command = _stream_id(params["command_id"], "command_id")
+                self._parent(turn)
+                if is_write:
+                    at = _number(params["at"], "at", 1)
+                    try:
+                        validate_steer_text(params["text"])
+                    except ValueError as exc:
+                        raise HostError("invalid_params", str(exc)) from exc
+                    return queue_steering(self.journal, self.workspace, turn, command, at, params["text"])
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    receipt = steering_status(db, self.workspace, turn, command)
+                if receipt is None:
+                    raise HostError("not_found", "Unknown steering command for this turn")
                 return receipt
             case "interaction.read":
                 require_fields(params, ("turn_id", "request_id"))

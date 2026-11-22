@@ -52,6 +52,8 @@ class TurnObserver:
         self.cancel_target = None
         self.cancellation = None
         self.unconfirmed_cancel = None
+        self.steering = None
+        self.unconfirmed_steer = None
         self.live_key = None
         self.live_text = ""
         self.live_offset = 0
@@ -169,6 +171,8 @@ class TurnObserver:
                     ) else self.approval_hint
                     if "turn.cancel" in methods:
                         hint = hint.replace("Ctrl+Q", "/cancel · Ctrl+Q")
+                    if "turn.steer" in methods:
+                        hint = hint.replace("Ctrl+Q", "/steer · Ctrl+Q")
                     self.help.set_text(hint)
                     while True:
                         async for page in self._pages(client):
@@ -210,6 +214,15 @@ class TurnObserver:
                                 )
                                 if current != self.cancellation:
                                     self._show_cancellation(current)
+                            if (
+                                "turn.steer.status" in methods and self.steering and not self.action
+                                and self.steering["state"] in ("queued", "admitted")
+                            ):
+                                current = await client.turn_steering(
+                                    self.steering["turn_id"], self.steering["command_id"],
+                                )
+                                if current != self.steering:
+                                    self._show_steering(current)
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
                         await asyncio.sleep(0.5)
@@ -239,6 +252,10 @@ class TurnObserver:
                 self.app.stop(reason="operator quit")
             elif command == "/cancel" and not rest:
                 await self._cancel_turn()
+            elif command == "/steer":
+                if not rest:
+                    raise ValueError("Enter /steer followed by the correction")
+                await self._steer_turn(draft.split(maxsplit=1)[1])
             elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
                 text = draft.split(maxsplit=1)[1] if command == "/send" else draft
                 await self._send_prompt(text)
@@ -273,6 +290,8 @@ class TurnObserver:
                 raise ValueError("Prompt submission unavailable on this host")
             if method == "turn.cancel":
                 raise ValueError("Cancellation unavailable on this host")
+            if method == "turn.steer":
+                raise ValueError("Steering unavailable on this host")
             raise ValueError("Review unavailable")
         return self.client
 
@@ -307,6 +326,39 @@ class TurnObserver:
             raise
         self.unconfirmed_cancel = None
         self._show_cancellation(receipt)
+
+    def _show_steering(self, receipt):
+        self.steering = receipt
+        self.status.set_text({
+            "queued": "Steering queued for the next model step",
+            "admitted": "Steering included in the admitted request",
+            "delivered": "Steering delivered",
+            "unconfirmed": "Steering delivery unconfirmed",
+            "undelivered": "Turn ended before steering was delivered",
+        }[receipt["state"]])
+
+    async def _steer_turn(self, text):
+        client = self._connected("turn.steer")
+        if self.unconfirmed_steer is not None:
+            turn, command, at, original = self.unconfirmed_steer
+            if text != original:
+                raise ValueError("Retry the unchanged correction to check its receipt first")
+        else:
+            target = self.cancel_target
+            if not target or target["state"] != "ready":
+                raise ValueError("No recorded turn to steer")
+            turn, at = target["turn_id"], target["at"]
+            command = uuid4().hex
+        try:
+            receipt = await client.steer_turn(turn, command, at=at, text=text)
+        except OSError as exc:
+            self.unconfirmed_steer = (turn, command, at, text)
+            raise ValueError("Steering reply unavailable. Retry the unchanged /steer draft") from exc
+        except HostError:
+            self.unconfirmed_steer = None
+            raise
+        self.unconfirmed_steer = None
+        self._show_steering(receipt)
 
     def _show_submission(self, receipt):
         self.submission = receipt

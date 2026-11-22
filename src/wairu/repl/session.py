@@ -764,6 +764,8 @@ class REPLSession:
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
                 binding=self._recorded_binding(RECORDED_PROJECT_BINDING),
                 archive_history_digest=history.pop("archive_digest"), history=history,
+                **({"attached_steering": True} if self.accepts_attached_prompts
+                   and self._tool_dispatcher.supports_attached_steering() else {}),
                 **({"compaction": compaction} if compaction else {}),
                 **context_options,
                 **instruction_options,
@@ -832,6 +834,8 @@ class REPLSession:
     async def _execute_recorded_turn(
         self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
     ) -> str:
+        from wairu.sessions.turn_steering import SteeringAdvanced, require_steering_drained
+
         opened = receipts.opened
         dispatcher = self._tool_dispatcher
         if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
@@ -861,20 +865,26 @@ class REPLSession:
             dispatcher.capture(recorder) if recorder else nullcontext(),
             dispatcher.recorded_spending(*spending) if spending is not None else nullcontext(),
         ):
-            turn = await dispatcher.run_turn(
-                opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
-                **({"swarm_retry": swarm_retry} if swarm_retry else {}),
-            )
-        if receipts.context_retry:
-            from wairu.sessions.reactive_compaction import publish_recovered_handoff
+            while True:
+                turn = await dispatcher.run_turn(
+                    opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
+                    **({"swarm_retry": swarm_retry} if swarm_retry else {}),
+                )
+                if receipts.context_retry:
+                    from wairu.sessions.reactive_compaction import publish_recovered_handoff
 
-            await publish_recovered_handoff(self._llmcore, receipts)
-        response = clean_assistant_text(turn.response_text)
-        await receipts.add(
-            "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
-            **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
-        )
-        return response
+                    await publish_recovered_handoff(self._llmcore, receipts)
+                response = clean_assistant_text(turn.response_text)
+                try:
+                    await receipts.add(
+                        "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
+                        **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
+                        **({"before_insert": lambda db: require_steering_drained(db, receipts)}
+                           if receipts.attached_steering else {}),
+                    )
+                except SteeringAdvanced:
+                    continue
+                return response
 
     @property
     def has_turn_to_resume(self) -> bool:
