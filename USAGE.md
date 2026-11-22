@@ -2477,8 +2477,8 @@ before swarm admission, the approval cannot start that batch.
 #### Schedule a typed ritual
 
 Preview the ritual, then enroll its exact plan with a one-shot `--at`,
-`--at` and `--every SECONDS`, or an IANA local-time rule. Add `--weekday`
-to a local-time rule to make it weekly.
+`--at` and `--every SECONDS`, an IANA local-time rule, or a cron or RRULE
+expression. Add `--weekday` to a local-time rule to make it weekly.
 
 ```sh
 wairu workflow plan team/review-parsers --model-route "$instance/$model" --budget "$budget"
@@ -2504,6 +2504,27 @@ cancelled when its schedule is edited, paused or deleted. A claimed run
 keeps its original approvals and plan. Use `workflow cancel RUN` to stop
 that run separately. If the worker reports a configuration block, restore
 the enrolled runtime policy and use `workflow run RUN` to resume it.
+
+#### Preview cron and RRULE schedules
+
+Both `workflow schedule` and `worktree handoff schedule` accept these
+timing options on `preview`, `create`, and `edit`.
+
+```sh
+wairu workflow schedule preview --cron '0 9 * * MON-FRI' --timezone America/Sao_Paulo
+wairu worktree handoff schedule preview --rrule 'DTSTART;TZID=Europe/Lisbon:20270129T090000
+RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=6' --from 2027-01-01T00:00:00Z
+```
+
+Cron uses minute, hour, day of month, month, and weekday. A two-line RRULE
+declares its own UTC or IANA-zone start. Use `--from` to inspect a specific
+window. The three preview instants are UTC. A spring-forward gap consumes no
+RRULE count. A repeated wall time fires once at its earlier instant.
+
+Enrolling a calendar expression starts at the first occurrence at or after
+enrollment. When an extensive calendar catch-up suspends with
+`recurrence_catchup_limit`, its history retains the previous delivered cursor
+and omission count. Editing the schedule establishes a new future cursor.
 
 #### Convene a model council
 
@@ -2849,6 +2870,7 @@ nonexistent local time and use the first occurrence of a repeated time.
 For missed due times, the worker delivers the latest due occurrence and
 counts the earlier ones. It skips a new occurrence while the previous
 handoff is queued, running, or blocked at council review.
+The [cron and RRULE options](#preview-cron-and-rrule-schedules) also apply here.
 
 ```sh
 wairu worktree handoff schedule list
