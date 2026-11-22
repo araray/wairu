@@ -1,11 +1,11 @@
-"""Async Python client for the inherited-pipe host protocol."""
+"""Async Python client for the local companion protocol."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +17,9 @@ class HostConnectionError(ConnectionError):
 
 
 class HostClient:
-    def __init__(self, process: asyncio.subprocess.Process, timeout: float):
-        self._process = process
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, timeout: float):
+        self._reader = reader
+        self._writer = writer
         self._timeout = timeout
         self._lock = asyncio.Lock()
         self._next = 0
@@ -41,9 +42,9 @@ class HostClient:
 
             try:
                 async with asyncio.timeout(self._timeout):
-                    self._process.stdin.write(frame)
-                    await self._process.stdin.drain()
-                    line = await self._process.stdout.readline()
+                    self._writer.write(frame)
+                    await self._writer.drain()
+                    line = await self._reader.readline()
                     if len(line) > MAX_FRAME or not line.endswith(b"\n"):
                         raise ValueError("Missing response frame")
                     response = json.loads(line.decode("utf-8"))
@@ -70,6 +71,18 @@ class HostClient:
             raise HostError(error["code"], error["message"],
                             **{k: v for k, v in error.items() if k not in ("code", "message")})
 
+    async def negotiate(self) -> None:
+        hello = await self.call("hello", min_minor=MINOR, max_minor=MINOR)
+        if (
+            type(hello.get("major")) is not int or hello["major"] != MAJOR
+            or type(hello.get("minor")) is not int or hello["minor"] != MINOR
+            or type(hello.get("max_frame")) is not int or not 1 <= hello["max_frame"] <= MAX_FRAME
+            or not isinstance(hello.get("instance_id"), str)
+            or not isinstance(hello.get("capabilities"), list)
+            or not all(isinstance(method, str) for method in hello["capabilities"])
+        ):
+            raise HostConnectionError("The host hello has an incompatible shape")
+        self.hello = hello
 
 @asynccontextmanager
 async def connect_host(
@@ -81,19 +94,9 @@ async def connect_host(
         *command, *(("--read-only",) if read_only else ()), cwd=workspace, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=MAX_FRAME,
     )
-    client = HostClient(process, request_timeout)
+    client = HostClient(process.stdout, process.stdin, request_timeout)
     try:
-        hello = await client.call("hello", min_minor=MINOR, max_minor=MINOR)
-        if (
-            type(hello.get("major")) is not int or hello["major"] != MAJOR
-            or type(hello.get("minor")) is not int or hello["minor"] != MINOR
-            or type(hello.get("max_frame")) is not int or not 1 <= hello["max_frame"] <= MAX_FRAME
-            or not isinstance(hello.get("instance_id"), str)
-            or not isinstance(hello.get("capabilities"), list)
-            or not all(isinstance(method, str) for method in hello["capabilities"])
-        ):
-            raise HostConnectionError("The host hello has an incompatible shape")
-        client.hello = hello
+        await client.negotiate()
         yield client
     finally:
         client._usable = False
@@ -101,5 +104,34 @@ async def connect_host(
             await asyncio.wait_for(process.communicate(), timeout=2)
         except TimeoutError:
             if process.returncode is None:
-                process.kill()
+                with suppress(ProcessLookupError):
+                    process.kill()
             await process.communicate()
+
+
+@asynccontextmanager
+async def attach_host(
+    socket_path: str | Path, *, workspace: str | Path | None = None, request_timeout: float = 10.0,
+) -> AsyncIterator[HostClient]:
+    """Attach to a running Unix socket host and optionally verify its workspace."""
+    from wairu.host.local_socket import is_owner, require_peer_credentials
+
+    require_peer_credentials()
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_unix_connection(socket_path, limit=MAX_FRAME), request_timeout,
+    )
+    client = HostClient(reader, writer, request_timeout)
+    try:
+        if not is_owner(writer.get_extra_info("socket")):
+            raise HostConnectionError("The local host socket belongs to a different OS user")
+        await client.negotiate()
+        if workspace is not None:
+            expected = await asyncio.to_thread(Path(workspace).resolve)
+            if client.hello.get("workspace") != str(expected):
+                raise HostConnectionError("The host is bound to a different workspace")
+        yield client
+    finally:
+        client._usable = False
+        writer.close()
+        with suppress(OSError):
+            await writer.wait_closed()

@@ -1,0 +1,181 @@
+"""Shared owner-private Unix socket for the companion protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import socket
+import stat
+import struct
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from uuid import uuid4
+
+from wairu.host.protocol import MAX_FRAME, HostConnection, invalid_length_reply
+
+_PEER = struct.Struct("iII")
+_LOCK_MARKER = b"wairu-host-v1\n"
+_MAX_CONNECTIONS = 32
+_READ_TIMEOUT = 120
+_WRITE_TIMEOUT = 10
+
+
+def require_peer_credentials() -> None:
+    if not hasattr(socket, "SO_PEERCRED") or not hasattr(os, "geteuid"):
+        raise ValueError("Local sockets require Linux peer credentials. Use stdio on this platform.")
+
+
+def is_owner(peer) -> bool:
+    if peer is None:
+        return False
+    try:
+        raw = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER.size)
+        _, uid, _ = _PEER.unpack(raw)
+    except (OSError, struct.error):
+        return False
+    return uid == os.geteuid()
+
+
+def _private(info) -> bool:
+    return info.st_uid == os.geteuid() and not info.st_mode & 0o077
+
+
+@contextmanager
+def _lock_socket(path: Path):
+    import fcntl
+
+    directory = path.parent.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or not _private(directory):
+        raise ValueError("The socket directory must be owned by this user and private")
+    lock = path.with_name(path.name + ".lock")
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(lock, flags | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        fd = os.open(lock, flags)
+        created = False
+    else:
+        created = True
+
+    with os.fdopen(fd, "r+b") as receipt:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not _private(info) or info.st_nlink != 1:
+            raise ValueError("The socket ownership record must be a private regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("A host already owns this socket") from exc
+        saved = receipt.read(128)
+        if not created and not saved.startswith(_LOCK_MARKER):
+            raise ValueError("The socket ownership record belongs to another program")
+        if created:
+            receipt.write(_LOCK_MARKER)
+            receipt.flush()
+        yield receipt, saved.removeprefix(_LOCK_MARKER)
+
+
+def _identity(info) -> bytes:
+    return f"{info.st_dev}:{info.st_ino}\n".encode("ascii")
+
+
+def _retire_socket(path: Path, previous: bytes) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(info.st_mode) or not _private(info) or _identity(info) != previous:
+        raise ValueError("The socket path is already occupied by an unrecognized file")
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(0.25)
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            if _identity(path.lstat()) != previous:
+                raise ValueError("The socket path changed during recovery") from None
+            path.unlink()
+        else:
+            raise ValueError("A server is already accepting connections on this socket")
+
+
+@contextmanager
+def _listener(path: Path):
+    path = path.absolute()
+    with _lock_socket(path) as (receipt, previous), socket.socket(socket.AF_UNIX) as sock:
+        _retire_socket(path, previous)
+        sock.bind(str(path))
+        identity = _identity(path.lstat())
+        try:
+            path.chmod(0o600)
+            receipt.seek(0)
+            receipt.write(_LOCK_MARKER + identity)
+            receipt.truncate()
+            receipt.flush()
+            os.fsync(receipt.fileno())
+            sock.listen(_MAX_CONNECTIONS)
+            sock.setblocking(False)
+            yield sock
+        finally:
+            with suppress(FileNotFoundError):
+                if _identity(path.lstat()) == identity:
+                    path.unlink()
+
+
+async def _serve_client(reader, writer, connection: HostConnection) -> None:
+    while True:
+        try:
+            frame = await asyncio.wait_for(reader.readuntil(b"\n"), _READ_TIMEOUT)
+        except asyncio.IncompleteReadError as exc:
+            if not exc.partial:
+                return
+            frame = b""
+        except asyncio.LimitOverrunError:
+            frame = b""
+        invalid = not frame or len(frame) > MAX_FRAME
+        reply = invalid_length_reply() if invalid else await asyncio.to_thread(connection.reply, frame)
+        writer.write(reply)
+        await asyncio.wait_for(writer.drain(), _WRITE_TIMEOUT)
+        if invalid:
+            return
+
+
+async def serve_local(path: Path, service) -> None:
+    """Serve independent connections with one instance identity and workspace."""
+    require_peer_credentials()
+    instance = uuid4().hex
+    stopped = asyncio.Event()
+    connections: dict[asyncio.Task, asyncio.StreamWriter] = {}
+
+    async def accept(reader, writer):
+        if stopped.is_set() or len(connections) >= _MAX_CONNECTIONS or not is_owner(writer.get_extra_info("socket")):
+            writer.close()
+            return
+        task = asyncio.current_task()
+        connections[task] = writer
+        try:
+            await _serve_client(reader, writer, HostConnection(service, instance))
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            writer.close()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), _WRITE_TIMEOUT)
+            connections.pop(task)
+
+    loop = asyncio.get_running_loop()
+    with _listener(path) as sock:
+        server = await asyncio.start_unix_server(accept, sock=sock, limit=MAX_FRAME - 1)
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, stopped.set)
+        try:
+            await stopped.wait()
+        finally:
+            stopped.set()
+            server.close()
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(signum)
+            active = tuple(connections.items())
+            for _, writer in active:
+                writer.close()
+            await asyncio.gather(*(task for task, _ in active), return_exceptions=True)
+            await server.wait_closed()

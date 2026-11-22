@@ -1,4 +1,4 @@
-"""Bounded JSON lines for a local companion client on inherited stdio."""
+"""Bounded JSON lines for local companion connections."""
 
 from __future__ import annotations
 
@@ -60,17 +60,19 @@ def _frame(response: dict) -> bytes:
     return json.dumps({"v": MAJOR, "id": response["id"], "error": error.error}).encode("ascii") + b"\n"
 
 
-def serve_stdio(source: BinaryIO, sink: BinaryIO, service) -> None:
-    """Serve one client per process over inherited pipes."""
-    instance = uuid4().hex
-    negotiated = False
-    while frame := source.readline(MAX_FRAME + 1):
-        if len(frame) > MAX_FRAME or not frame.endswith(b"\n"):
-            error = HostError("invalid_frame", "Frame requires a newline within the host byte limit")
-            sink.write(_frame({"v": MAJOR, "id": None, "error": error.error}))
-            sink.flush()
-            return
+def invalid_length_reply() -> bytes:
+    error = HostError("invalid_frame", "Frame requires a newline within the host byte limit")
+    return _frame({"v": MAJOR, "id": None, "error": error.error})
 
+
+class HostConnection:
+    def __init__(self, service, instance: str):
+        self.service = service
+        self.instance = instance
+        self.negotiated = False
+
+    def reply(self, frame: bytes) -> bytes:
+        """Handle one complete frame after the transport checks its length."""
         request_id = None
         try:
             request = _request(frame)
@@ -92,17 +94,28 @@ def serve_stdio(source: BinaryIO, sink: BinaryIO, service) -> None:
                 if type(low) is not int or type(high) is not int or not 0 <= low <= MINOR <= high:
                     raise HostError("unsupported_version", "Host supports protocol minor version 0")
                 result = {
-                    "major": MAJOR, "minor": MINOR, "instance_id": instance,
-                    "max_frame": MAX_FRAME, "capabilities": service.capabilities,
+                    "major": MAJOR, "minor": MINOR, "instance_id": self.instance,
+                    "max_frame": MAX_FRAME, "capabilities": self.service.capabilities,
+                    "workspace": self.service.workspace,
                 }
-                negotiated = True
-            elif negotiated:
-                result = service.call(method, params)
+                self.negotiated = True
+            elif self.negotiated:
+                result = self.service.call(method, params)
             else:
                 raise HostError("hello_required", "Negotiate the protocol before calling a method")
         except HostError as exc:
             response = {"error": exc.error}
         else:
             response = {"result": result}
-        sink.write(_frame({"v": MAJOR, "id": request_id, **response}))
+        return _frame({"v": MAJOR, "id": request_id, **response})
+
+
+def serve_stdio(source: BinaryIO, sink: BinaryIO, service) -> None:
+    """Serve one client per process over inherited pipes."""
+    connection = HostConnection(service, uuid4().hex)
+    while frame := source.readline(MAX_FRAME + 1):
+        invalid = len(frame) > MAX_FRAME or not frame.endswith(b"\n")
+        sink.write(invalid_length_reply() if invalid else connection.reply(frame))
         sink.flush()
+        if invalid:
+            return

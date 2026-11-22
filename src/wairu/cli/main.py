@@ -1275,21 +1275,40 @@ def init(
 
 
 @app.command("host")
-def host_command(read_only: bool = typer.Option(False, help="Disable approvals and swarm controls.")) -> None:
-    """Serve the workspace companion protocol on inherited stdin and stdout."""
+def host_command(
+    read_only: bool = typer.Option(False, help="Disable approvals and swarm controls."),
+    socket_path: Path | None = typer.Option(None, "--socket", help="Serve an owner-private Linux Unix socket."),
+) -> None:
+    """Serve the local workspace companion protocol."""
     from wairu.host.protocol import serve_stdio
     from wairu.host.service import HostService
     from wairu.sessions.journal import default_journal
 
     try:
         service = HostService(default_journal(), str(Path.cwd().resolve()), read_only=read_only)
-        serve_stdio(sys.stdin.buffer, sys.stdout.buffer, service)
+        if socket_path is None:
+            serve_stdio(sys.stdin.buffer, sys.stdout.buffer, service)
+        else:
+            import asyncio
+
+            from wairu.host.local_socket import serve_local
+
+            asyncio.run(serve_local(socket_path, service))
     except BrokenPipeError:
         # Prevent a second flush of the closed response pipe on interpreter exit.
         with open(os.devnull, "wb") as discard:
             os.dup2(discard.fileno(), sys.stdout.fileno())
     except KeyboardInterrupt:
         raise typer.Exit(130)
+    except ValueError as exc:
+        if socket_path is None:
+            typer.echo("Wairu host stopped after an internal error.", err=True)
+        else:
+            typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    except OSError as exc:
+        typer.echo(f"Wairu host could not open its transport. {exc.strerror or type(exc).__name__}", err=True)
+        raise typer.Exit(1) from exc
     except Exception:
         typer.echo("Wairu host stopped after an internal error.", err=True)
         raise typer.Exit(1)
