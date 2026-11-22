@@ -35,6 +35,24 @@ from wairu.sessions.user_questions import (
 )
 
 
+class _WorkspaceSurface(Stack):
+    def __init__(self, root, shortcut):
+        super().__init__(root, id="wairu-workspace")
+        self._shortcut = shortcut
+        self._key_handler = None
+
+    def on_mount(self):
+        super().on_mount()
+        if self.tree is not None and self.tree.router is not None:
+            self._key_handler = self.tree.router.add_handler(self, "input.key.pressed", self._shortcut, capture=True)
+
+    def on_unmount(self):
+        if self._key_handler is not None:
+            self.tree.router.remove_handler(self._key_handler)
+            self._key_handler = None
+        super().on_unmount()
+
+
 class WairuAvui:
     def __init__(self, session: Any, backend: Any = None) -> None:
         self.session = session
@@ -48,17 +66,22 @@ class WairuAvui:
             AgentComposerConfig(persist_history=False),
         )
         self.composer.set_submission_handler(self.submit)
-        self.status = Label("Enter sends · /council chooses models · /cancel interrupts · /quit exits")
+        self.status = Label(
+            "Enter sends · F8 questions · /council chooses models · /cancel interrupts · /quit exits"
+            if self._background_enabled() else
+            "Enter sends · /council chooses models · /cancel interrupts · /quit exits"
+        )
         self.question_view = TextView(WidgetConfig("question-form", focusable=True, tab_index=2))
         self.question_view.set_visibility(Visibility.HIDDEN)
         self.root = Stack(self.transcript, self.question_view, self.status, self.composer)
         self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
-        self.surface = Stack(self.root, id="wairu-workspace")
+        self.surface = _WorkspaceSurface(self.root, self._question_shortcut)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
         self.picker = None
         self.evidence = None
         self.trace_browser = None
+        self.question_inbox = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -134,6 +157,8 @@ class WairuAvui:
         future = self.pending = asyncio.get_running_loop().create_future()
         prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"
         self.status.set_text(prompt)
+        if self.question_inbox:
+            self.question_inbox.attention.set_text("Current turn needs approval · F8 returns to chat")
         details = json.dumps(arguments, ensure_ascii=False, indent=2, default=str)
         diff = getattr(getattr(context, "preview", None), "diff", None)
         self._append(TranscriptRole.SYSTEM, f"{prompt}\n{details}" + (f"\n{diff}" if diff else ""))
@@ -142,6 +167,8 @@ class WairuAvui:
         finally:
             self.pending = None
             self.status.set_text("Decision closed")
+            if self.question_inbox:
+                self.question_inbox.attention.set_text("")
 
     async def prompt_question(self, question: dict) -> dict:
         self._settle_stream(TranscriptStatus.COMPLETE)
@@ -157,6 +184,8 @@ class WairuAvui:
         else:
             block = self._append(TranscriptRole.SYSTEM, describe_question(question), TranscriptStatus.PENDING)
         self.status.set_text("Waiting for a question answer")
+        if self.question_inbox:
+            self.question_inbox.attention.set_text("Current turn is waiting for an answer · F8 returns to chat")
         try:
             return await future
         finally:
@@ -169,6 +198,8 @@ class WairuAvui:
             elif block is not None:
                 self.model.set_status(block, TranscriptStatus.COMPLETE)
             self.status.set_text("Question closed")
+            if self.question_inbox:
+                self.question_inbox.attention.set_text("")
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
         command = draft.strip()
@@ -182,6 +213,10 @@ class WairuAvui:
         elif self.picker is not None:
             done(False, "Finish or close the council picker")
             return
+        elif command == "/questions":
+            if problem := self._open_questions():
+                done(False, problem)
+                return
         elif command.split()[:1] in (["/allow"], ["/deny"]):
             if (
                 self.pending is None
@@ -305,7 +340,7 @@ class WairuAvui:
         done(True, "")
 
     def _mount_view(self, view, focus):
-        if self.picker is not None or self.evidence is not None or self.trace_browser is not None:
+        if self._inspection_open():
             raise ValueError("Close the current inspection view first")
         tree = self.surface.tree
         tree.mount(self.surface, view)
@@ -319,6 +354,50 @@ class WairuAvui:
         tree.focus_manager.request_focus(self.composer, "close-view")
         tree.unmount(view.identifier)
         self.surface.set_tracks([Length.fill()])
+
+    def _inspection_open(self):
+        return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox))
+
+    def _background_enabled(self):
+        return getattr(self.session, "accepts_background_replies", False) is True
+
+    def _question_shortcut(self, context):
+        if context.event.payload.get("key") != "F8" or not self._background_enabled():
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+        if context.event.payload.get("repeat") is not True:
+            asyncio.get_running_loop().call_soon(self._toggle_questions)
+
+    def _toggle_questions(self):
+        if self.question_inbox:
+            self.question_inbox.request_close()
+        elif problem := self._open_questions():
+            self.status.set_text(problem)
+
+    def _open_questions(self):
+        from wairu.tui.background_inbox import BackgroundInbox
+
+        if not self._background_enabled():
+            return "Enable background_questions in the recorded Lite profile"
+        if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+            return "Close the current inspection view first"
+        if self.pending is not None or self.pending_question is not None:
+            return "Finish the current approval or question before opening other questions"
+        inbox = BackgroundInbox(self.session.background_question_store(), self._close_questions, self.status.set_text)
+        self._mount_view(inbox.root, inbox.menu)
+        self.question_inbox = inbox
+        inbox.start()
+        return None
+
+    def _close_questions(self, inbox):
+        asyncio.get_running_loop().call_soon(self._finish_questions, inbox)
+
+    def _finish_questions(self, inbox):
+        if self.question_inbox is inbox and self.surface.tree is not None:
+            self.question_inbox = None
+            self._unmount_view(inbox.root)
 
     async def _open_evidence(self, args):
         from wairu.cli.commands.council import council_evidence_snapshot
@@ -562,6 +641,7 @@ class WairuAvui:
             and swarm.enabled
             and self.session.active_engine == "lite"
             and self.picker is None
+            and self.question_inbox is None
             and (self.turn is None or self.turn.done())
         ):
             return swarm
@@ -594,7 +674,7 @@ class WairuAvui:
             (getattr(self.session, "accepts_attached_prompts", False) is True
              or getattr(self.session, "accepts_background_replies", False) is True)
             and (self.turn is None or self.turn.done())
-            and self.picker is None and self.evidence is None and self.trace_browser is None
+            and not self._inspection_open()
             and not self.composer.value.strip()
         )
 
@@ -693,6 +773,8 @@ class WairuAvui:
             await asyncio.gather(follow_retries, follow_prompts, return_exceptions=True)
             if self.picker is not None:
                 self.picker.cancel()
+            if self.question_inbox is not None:
+                await self.question_inbox.shutdown()
             if self.pending is not None and not self.pending.done():
                 self.pending.set_result(False)
             if self.turn is not None:

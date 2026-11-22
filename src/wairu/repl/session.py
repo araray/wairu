@@ -660,6 +660,13 @@ class REPLSession:
             and self._wairu_config_section("protocol").get("background_questions") is True
         )
 
+    def background_question_store(self):
+        from wairu.sessions.background_questions import ConversationQuestions
+
+        if not self.accepts_background_replies:
+            raise ValueError("Enable background_questions in the recorded Lite profile")
+        return ConversationQuestions(default_journal(), str(Path.cwd().resolve()), self.session_id)
+
     async def next_background_reply(self):
         from wairu.sessions.background_questions import next_background_followup
 

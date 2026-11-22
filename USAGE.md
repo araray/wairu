@@ -3164,6 +3164,23 @@ disconnect, `resume` either runs the queued answer or reopens its already
 admitted turn. An editor that advertises session notices can show a brief
 notification when a late answer becomes runnable.
 
+### Answer a background question in your AVUI terminal
+
+Run the recorded Lite terminal with `--tui-backend avui`. Set
+`background_questions = true` in `[wairu.protocol]` and use
+`tool_loop = "coding"`.
+
+Press **F8** to open the inbox, even if you have a draft in the chat composer.
+With an empty composer you can also enter `/questions`. Choose a question
+with the arrow keys and Enter. Use the displayed form commands to record
+choices or text, then enter `/submit FORM`. **Next page**, **Previous
+page**, and **Refresh questions** help you find an open window.
+
+Press **F8** again to return to chat. Wairu runs an accepted late answer
+after the chat draft and active turn settle. Use `/withdraw FORM` from
+an open background form to close that window. Each form command uses the ID
+shown in the review.
+
 ### Share a companion host between local clients
 
 On Linux, run this from the original workspace and keep the process running

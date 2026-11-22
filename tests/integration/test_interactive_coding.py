@@ -27,6 +27,7 @@ from tests.integration.test_coding_recovery import (
 from tests.integration.test_companion_socket import local_host, ready_socket
 from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
+from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     decide_interactive_approval,
@@ -1820,6 +1821,51 @@ def test_background_answer_waits_for_a_real_owner_avui_draft(workspace):
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
     assert len(origin.journal.streams(str(workspace), "coding")) == 3
+
+
+def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    profile, origin, question = _closed_background_origin(workspace)
+    host = HostService(origin.journal, origin.workspace)
+    address = {"turn_id": origin.id, "question_id": question["question_id"]}
+    token = question["question_id"][:12]
+    f8 = b"\x1b[19~"
+    reserved = []
+
+    def return_to_draft():
+        receipt = host.call("question.background.read", address)
+        assert receipt["state"] == "queued"
+        assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+        reserved.append(receipt["followup_turn_id"])
+        return f8
+
+    command = [
+        sys.executable, "-c",
+        "import sys; from pathlib import Path;"
+        "from tests.integration.test_interactive_coding import _interactive_host;"
+        "_interactive_host(Path.cwd(), sys.argv[1:], None, None, None, False, terminal=True)",
+        *profile, "--tui-backend", "avui",
+    ]
+    run_terminal_case(
+        command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
+        [(b"F8 questions", LOCAL_DRAFT.encode()), (LOCAL_DRAFT.encode(), f8),
+         (BACKGROUND_TEXT.encode(), b"\r"),
+         (b"Question 1 of 1", f"/answer {token} note {BACKGROUND_ANSWER}\r".encode()),
+         (b"Draft answer saved", f"/submit {token}\r".encode()),
+         (b"Background answer queued.", return_to_draft), (LOCAL_DRAFT.encode(), b"\r"),
+         (b"Local draft completed.", b""), (BACKGROUND_RESULT.encode(), b"\x11")],
+        cwd=workspace, dimensions=(24, 80), line_input=False,
+    )
+    [turn_id] = reserved
+    followup = CodingReceipts(origin.journal, origin.workspace, turn_id, parent=origin.parent)
+    followup.load()
+    assert followup.opened["background_reply"]["origin"] == origin.id
+    assert followup.closed["response"] == BACKGROUND_RESULT
+    assert host.call("question.background.read", address)["state"] == "admitted"
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):
