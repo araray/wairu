@@ -1,5 +1,7 @@
 """Read workflow progress and child receipts without driving the coordinator."""
 
+from wairu.sessions.coding_program_contract import require_live_program
+from wairu.sessions.journal import JournalConflict
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
 from wairu.sessions.trace_timeline import inspect_timeline
@@ -7,12 +9,22 @@ from wairu.sessions.workflow_git import git_roster_summary
 from wairu.sessions.workflow_index import index_roster_summary
 from wairu.sessions.workflow_maps import mapped_ids
 from wairu.sessions.workflow_plan import COUNCIL, REVIEW
+from wairu.sessions.workflows import ACTIVE_STATES
 
 WORKFLOW_VIEW_SCHEMA = "wairu.workflow.view.v1"
 
 
 def workflow_graph(store, run_id, *, shared=False):
     run = store.show(run_id)
+    if run["state"] in ACTIVE_STATES and run["plan"].get("program_owner"):
+        try:
+            with store.journal.transaction() as db:
+                db.execute("BEGIN")
+                require_live_program(db, store.workspace, run_id, run["plan"])
+        except JournalConflict:
+            # The coding cancellation can advance without writing a
+            # workflow event. Keep its child receipts visible and freeze actions.
+            run.update(state="cancelled", owner_stopped=True)
     steps = []
     # Native member state can advance at the same workflow cursor.
     for step in run["plan"]["steps"]:
@@ -103,6 +115,8 @@ def _shared_graph(run):
         view["schedule"] = {"revision": schedule["revision"]}
     if owner := plan.get("program_owner"):
         view["coding_turn"] = {"id": owner["turn"], "model_step": owner["step"]}
+    if run.get("owner_stopped"):
+        view["owner_stopped"] = True
     if "worker" in run:
         view["worker"] = True
     return view

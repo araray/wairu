@@ -15,6 +15,7 @@ from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.program_sandbox import ProgramFailure, program_runtime
 from wairu.sessions.turn_cancellation import queue_cancel
+from wairu.sessions.workflow_views import workflow_graph
 from wairu.sessions.workflows import Workflows
 
 PROMPT = "Use a program to incorporate the saved evidence in the report."
@@ -145,6 +146,9 @@ def test_coding_program_keeps_native_approvals_and_turn_authority(tmp_path, monk
                 queue_cancel(journal, str(workspace), turn_id, uuid4().hex, status["through_seq"])
                 term.terminal(b"Turn cancelled and archived")
                 assert cli("workflow", "approval", workflow, "program:2", offer["approval"])["state"] == "withdrawn"
+                view = workflow_graph(store, workflow, shared=True)
+                assert view["state"] == "cancelled" and view["owner_stopped"]
+                assert view["coding_turn"] == {"id": turn_id, "model_step": 0}
                 cli("workflow", "decide", workflow, offer["approval"], "approve", code=2)
                 assert note.read_text() == "Pending\n" and model.primary == 1 and not model.failures
                 term.send(b"/quit\r")
