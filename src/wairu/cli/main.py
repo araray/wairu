@@ -1004,13 +1004,18 @@ def daemon(
     ctx: typer.Context,
     action: str = typer.Argument(
         "status",
-        help="Action: start, stop, status, logs, systemd",
+        help="Action: start, stop, pause, resume, status, logs, systemd",
     ),
     goal: Optional[str] = typer.Option(
         None,
         "--goal",
         "-g",
-        help="Goal for autonomous operation (required for start/systemd)",
+        help="Goal for autonomous operation (required for systemd)",
+    ),
+    worktree_handoffs: bool = typer.Option(
+        False,
+        "--worktree-handoffs",
+        help="Serve scheduled worktree handoffs in the current repository (start only)",
     ),
     provider: Optional[str] = typer.Option(
         None,
@@ -1060,18 +1065,21 @@ def daemon(
     """
     Manage the background daemon for 24/7 autonomous operation.
 
-    The daemon runs an autonomous session in the background,
-    communicating via Unix domain socket IPC.
+    The daemon serves an autonomous session, scheduled worktree handoffs, or both.
+    It communicates over a Unix domain socket.
 
     [bold]Actions:[/bold]
-        start    Start the daemon with a goal
+        start    Start the daemon with a goal or worktree queue
         stop     Stop the running daemon
+        pause    Pause admission of new iterations and handoffs
+        resume   Resume admission
         status   Show daemon status
         logs     View recent daemon logs
         systemd  Generate a systemd unit file
 
     [bold]Examples:[/bold]
         wairu daemon start --goal "Monitor and fix failing tests"
+        wairu daemon start --worktree-handoffs
         wairu daemon status
         wairu daemon logs --lines 100
         wairu daemon stop
@@ -1094,6 +1102,7 @@ def daemon(
         lines=lines,
         output=output,
         early_config=early_config,
+        worktree_handoffs=worktree_handoffs,
     )
 
 

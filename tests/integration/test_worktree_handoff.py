@@ -1,16 +1,21 @@
 """Qualify a scheduled worktree handoff through real CLI processes and Git."""
 
+import asyncio
 import importlib.util
 import json
 import os
 import signal
+import subprocess
 import sys
+import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 import wairu
+from wairu.daemon.client import DaemonClient
 
 HOST = """
 import os
@@ -76,14 +81,18 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
                                "strongest_objection": "Check other callers.", "verification": "Read the named receipt."})
 
     script = Script()
-    with fixture.serve(script) as base_url:
+    with fixture.serve(script) as base_url, tempfile.TemporaryDirectory(prefix="wairu-ipc-", dir="/tmp") as ipc_dir:
         env, _ = fixture.configure("wairu", tmp_path, base_url)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
+        socket_path = Path(ipc_dir) / "wairu.sock"
+        pid_file = Path(ipc_dir) / "wairu.pid"
         with config.open("a") as stream:
             stream.write(
                 '\n[wairu.council.presets.release]\nrevision=1\n'
-                'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n',
+                'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n'
+                f'\n[wairu.daemon]\nsocket_path={json.dumps(str(socket_path))}\n'
+                f'pid_file={json.dumps(str(pid_file))}\nhandoff_poll_seconds=1\n',
             )
 
         def invoke(*args, status=0, cut=None):
@@ -93,6 +102,38 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
             )
             assert not expired and code == status, (stdout + stderr).decode(errors="replace")
             return json.loads(stdout) if stdout else None
+
+        def daemon_cli(action):
+            code, expired, stdout, stderr = fixture.invoke(
+                host, ["--config", str(config), "daemon", action], env, origin, 45,
+            )
+            assert not expired and code == 0, (stdout + stderr).decode(errors="replace")
+            return stdout
+
+        @contextmanager
+        def daemon(*, cut=None):
+            local_env = {**env, **({"CUT_HANDOFF_STAGE": cut} if cut else {})}
+            argv = [str(host), "--config", str(config), "daemon", "start", "--worktree-handoffs"]
+            with subprocess.Popen(argv, cwd=origin, env=local_env, start_new_session=True,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                try:
+                    yield process
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.communicate(timeout=5)
+
+        async def observed(client, process, job):
+            async with asyncio.timeout(30):
+                while True:
+                    assert process.poll() is None
+                    try:
+                        status = await client.status()
+                        if (status["worktree_handoffs"]["last"] or {}).get("id") == job:
+                            return status
+                    except (ConnectionError, TimeoutError):
+                        pass
+                    await asyncio.sleep(0.1)
 
         def commit(contents, title):
             (checkout / "left.txt").write_text(contents)
@@ -130,7 +171,9 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
         finally:
             config.write_text(admitted_config)
         assert invoke(*transition, "retry", job["id"])["state"] == "reviewing"
-        invoke(*run, cut="handoff.reviewed", status=-signal.SIGKILL)
+        with daemon(cut="handoff.reviewed") as process:
+            stdout, stderr = process.communicate(timeout=45)
+            assert process.returncode == -signal.SIGKILL, (stdout + stderr).decode(errors="replace")
         at_cut = invoke(*transition, "show", job["id"])
         assert at_cut["state"] == "reviewing"
         assert at_cut["verification"]["round"] == job["verifier_round"]
@@ -139,8 +182,31 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
         memo = invoke("council", "show", council["id"])
         assert len(memo["rounds"]) == 1 and memo["recommendation"] is None and memo["status"] == "unresolved"
 
-        settled = invoke(*transition, "worker", "--once")
-        assert settled == invoke(*run)
+        client = DaemonClient(str(socket_path), timeout=1)
+        with daemon() as process:
+            status = asyncio.run(observed(client, process, job["id"]))
+            assert status["running"] and not status["goal_active"] and not status["heartbeat_running"]
+            assert status["worktree_handoffs"] == {
+                "repository": str(origin), "poll_seconds": 1, "last": {"id": job["id"], "state": "reviewed"},
+            }
+            assert socket_path.stat().st_mode & 0o777 == 0o600
+            stdout = daemon_cli("status")
+            assert b"Worktree Handoffs" in stdout and b"reviewed" in stdout
+            assert b"Daemon paused" in daemon_cli("pause")
+            next_head = commit("candidate two\n", "new candidate")
+            stale_job = invoke(*transition, "enqueue", assignment, "--base", base, "--head", next_head)
+            assert invoke(*transition, "show", stale_job["id"])["state"] == "queued"
+            assert asyncio.run(client.status())["paused"]
+            commit("candidate three\n", "supersede candidate")
+            assert b"Daemon resumed" in daemon_cli("resume")
+            status = asyncio.run(observed(client, process, stale_job["id"]))
+            assert status["worktree_handoffs"]["last"]["state"] == "candidate_stale"
+            assert asyncio.run(client.stop())
+            stdout, stderr = process.communicate(timeout=15)
+            assert process.returncode == 0, (stdout + stderr).decode(errors="replace")
+        assert not pid_file.exists() and not socket_path.exists()
+
+        settled = invoke(*run)
         assert settled["state"] == "reviewed" and settled["council"]["id"] == council["id"]
         assert memo["review_evidence"]["sha256"] == settled["council"]["evidence_sha256"]
         assert invoke(*transition, "worker", "--once") is None
@@ -150,10 +216,7 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
         assert cancelled["state"] == "cancelled"
         assert invoke(*transition, "cancel", future["id"]) == cancelled
 
-        next_head = commit("candidate two\n", "new candidate")
-        stale_job = invoke(*transition, "enqueue", assignment, "--base", base, "--head", next_head)
-        commit("candidate three\n", "supersede candidate")
-        stale = invoke(*transition, "worker", "--once")
+        stale = invoke(*transition, "show", stale_job["id"])
         assert stale["id"] == stale_job["id"] and stale["state"] == "candidate_stale"
         from wairu.sessions.journal import SessionJournal
         from wairu.sessions.swarm_worktrees import worktree_progress

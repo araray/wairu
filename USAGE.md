@@ -1910,17 +1910,18 @@ Manage Model Context Protocol servers (client) and expose wairu's own tools
 ### daemon
 
 ```bash
-wairu daemon [start|stop|status|logs|systemd]
-             [--goal/-g TEXT] [--provider/-p N] [--model/-m N] [--engine E]
+wairu daemon [start|stop|pause|resume|status|logs|systemd]
+             [--goal/-g TEXT] [--worktree-handoffs] [--provider/-p N] [--model/-m N] [--engine E]
              [--warm-up/--no-warm-up] [--max-iterations N] [--max-cost USD]
              [--lines/-n N] [--output/-o PATH]
 ```
 
-Runs an autonomous session in the background, communicating over a Unix-domain
-socket (`[wairu.daemon]`).
+Serves an autonomous session, the current repository's [worktree handoff queue](#queue-verification-and-council-review),
+or both over a Unix-domain socket (`[wairu.daemon]`).
 
 ```bash
 wairu daemon start --goal "Monitor and fix failing tests"
+wairu daemon start --worktree-handoffs
 wairu daemon status
 wairu daemon logs --lines 100
 wairu daemon stop
@@ -2116,15 +2117,22 @@ eligible immediately.
 ```sh
 wairu worktree handoff enqueue "$assignment" --base "$base" --head "$head" \
   --at 2027-01-15T19:00:00Z
-wairu worktree handoff worker
+wairu daemon start --worktree-handoffs
 wairu worktree handoff show "$handoff"
 ```
 
-Run the worker in the same Git repository under the account that owns the
-workspace budget. It can run in a terminal or under a service supervisor.
-`worker --once` processes one batch of up to 20 due handoffs. `handoff run ID`
-selects a particular due handoff. Repeating the same enqueue returns the
-original job. A restarted worker reuses the verifier round and council.
+Start the daemon in that Git repository under the account that owns the
+workspace budget. The queue continues running if an optional `--goal`
+finishes. `wairu daemon status` shows the repository and the last handoff
+observed by this process. Set `handoff_poll_seconds` under `[wairu.daemon]`
+to choose the interval from 1 to 300 seconds. `wairu daemon pause` and
+`wairu daemon stop` prevent new claims and let the current handoff settle.
+`wairu daemon resume` makes due handoffs eligible again.
+
+You can also run `wairu worktree handoff worker` directly. Add `--once`
+to process up to 20 due handoffs, or use `handoff run ID` for one job.
+Repeating the same enqueue returns the original job. Both workers reuse
+the saved verifier round and council after restart.
 
 `handoff show` reports the verifier receipts and the closed council ID.
 A failed or unconfirmed check ends that occurrence. A blocked council

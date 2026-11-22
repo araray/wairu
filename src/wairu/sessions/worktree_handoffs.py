@@ -7,7 +7,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 
 from wairu.sessions.journal import (
@@ -157,6 +157,18 @@ class WorktreeHandoffs:
                 )]
         except (FileNotFoundError, UninitializedJournal):
             return []
+
+    async def run_due(
+        self, review: Review, *, may_start: Callable[[], bool] | None = None,
+    ) -> AsyncIterator[dict]:
+        """Process one bounded batch, checking the coordinator before each claim."""
+        for job in await asyncio.to_thread(self.due, int(time.time())):
+            if may_start is not None and not may_start():
+                return
+            try:
+                yield await self.run(job, review)
+            except CoordinatorBusy:
+                continue
 
     def control(self, job: str, action: str) -> dict:
         state = self.show(job)

@@ -28,7 +28,7 @@ import signal
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wairu.daemon.ipc import (
     Command,
@@ -44,6 +44,9 @@ from wairu.sessions.recovery import (
     RecoveryManager,
     create_checkpoint_from_session,
 )
+
+if TYPE_CHECKING:
+    from wairu.sessions.worktree_handoffs import Review, WorktreeHandoffs
 
 logger = logging.getLogger(__name__)
 
@@ -88,9 +91,14 @@ class DaemonServer:
         self._session_manager: Any = None  # SessionManager
         self._heartbeat: Any = None  # HeartbeatManager (optional)
         self._ipc_server: asyncio.AbstractServer | None = None
+        self._ipc_ready = asyncio.Event()
         self._shutdown_event = asyncio.Event()
         self._paused = False
         self._started_at: datetime | None = None
+        self._goal_finished = False
+        self._handoffs: WorktreeHandoffs | None = None
+        self._handoff_poll_seconds = 5
+        self._last_handoff: dict[str, str] | None = None
 
         # Metrics
         self._iteration_count = 0
@@ -103,11 +111,11 @@ class DaemonServer:
     @property
     def is_running(self) -> bool:
         """Whether the daemon is currently running."""
-        return self._session is not None and not self._shutdown_event.is_set()
+        return (self._session is not None or self._handoffs is not None) and not self._shutdown_event.is_set()
 
     async def start(
         self,
-        goal: str,
+        goal: str | None,
         provider: str | None = None,
         model: str | None = None,
         execution_engine: str = "lite",
@@ -115,8 +123,10 @@ class DaemonServer:
         max_cost_usd: float = 50.0,
         config_path: Path | None = None,
         warm_up: bool = False,
+        handoff_worker: tuple[WorktreeHandoffs, Review] | None = None,
+        handoff_poll_seconds: int = 5,
     ) -> None:
-        """Start the daemon with a goal.
+        """Serve an autonomous goal, the scheduled worktree queue, or both.
 
         This is the main entry point. It runs until shutdown is requested
         or all iterations complete.
@@ -130,7 +140,16 @@ class DaemonServer:
             max_cost_usd: Maximum cost limit.
             config_path: Optional config file path.
             warm_up: Enable llmcore provider and embedding warm-up during startup.
+            handoff_worker: Explicitly bound repository queue and enrolled review runner.
+            handoff_poll_seconds: Delay between scans of the handoff queue.
         """
+        if not goal and handoff_worker is None:
+            raise ValueError("The daemon needs a goal or a worktree handoff queue")
+        if handoff_worker is not None:
+            if type(handoff_poll_seconds) is not int or not 1 <= handoff_poll_seconds <= 300:
+                raise ValueError("handoff_poll_seconds must be an integer between 1 and 300")
+            self._handoffs = handoff_worker[0]
+            self._handoff_poll_seconds = handoff_poll_seconds
         self._started_at = datetime.now(timezone.utc)
 
         # Write PID file
@@ -142,41 +161,18 @@ class DaemonServer:
             loop.add_signal_handler(sig, self._signal_shutdown)
 
         try:
-            # Initialize session
-            await self._init_session(
-                goal=goal,
-                provider=provider,
-                model=model,
-                execution_engine=execution_engine,
-                max_iterations=max_iterations,
-                max_cost_usd=max_cost_usd,
-                config_path=config_path,
-                warm_up=warm_up,
-            )
-
-            # Initialize heartbeat for plugin background tasks
-            self._init_heartbeat(config_path)
-            if self._heartbeat is not None:
-                await self._heartbeat.start()
-                logger.info(
-                    "Heartbeat started with %d task(s)",
-                    len(self._heartbeat._tasks),
+            if goal:
+                await self._init_session(
+                    goal=goal,
+                    provider=provider,
+                    model=model,
+                    execution_engine=execution_engine,
+                    max_iterations=max_iterations,
+                    max_cost_usd=max_cost_usd,
+                    config_path=config_path,
+                    warm_up=warm_up,
                 )
-
-            # Initialize state manager for iteration-level checkpointing (W4)
-            self._init_state_manager(config_path)
-            if self._state_mgr is not None:
-                try:
-                    prev_state = await self._state_mgr.load()
-                    if not prev_state.is_empty:
-                        self._restore_session_from_state(prev_state)
-                        logger.info(
-                            "Resuming from iteration %d, phase: %s",
-                            prev_state.iteration,
-                            prev_state.phase or "unknown",
-                        )
-                except Exception as exc:
-                    logger.debug("State load failed (non-fatal): %s", exc)
+                await self._start_goal_background(config_path)
 
             # Run IPC server and autonomous loop concurrently
             logger.info(
@@ -186,14 +182,16 @@ class DaemonServer:
                 os.getpid(),
             )
 
-            await asyncio.gather(
-                self._run_autonomous_loop(),
-                self._run_ipc_server(),
-            )
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(self._run_ipc_server())
+                if self._session is not None:
+                    tasks.create_task(self._run_autonomous_loop())
+                if handoff_worker is not None:
+                    tasks.create_task(self._run_handoff_loop(*handoff_worker))
 
         except Exception as e:
             logger.error("Daemon error: %s", e, exc_info=True)
-            if self._session:
+            if self._session and not self._goal_finished:
                 try:
                     checkpoint = create_checkpoint_from_session(self._session, status="failed")
                     await self._recovery.save_checkpoint(checkpoint)
@@ -202,6 +200,24 @@ class DaemonServer:
             raise
         finally:
             await self._cleanup()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.remove_signal_handler(sig)
+
+    async def _start_goal_background(self, config_path: Path | None) -> None:
+        self._init_heartbeat(config_path)
+        if self._heartbeat is not None:
+            await self._heartbeat.start()
+            logger.info("Heartbeat started with %d task(s)", len(self._heartbeat._tasks))
+
+        self._init_state_manager(config_path)
+        if self._state_mgr is not None:
+            try:
+                prev_state = await self._state_mgr.load()
+                if not prev_state.is_empty:
+                    self._restore_session_from_state(prev_state)
+                    logger.info("Resuming from iteration %d, phase: %s", prev_state.iteration, prev_state.phase or "unknown")
+            except Exception as exc:
+                logger.debug("State load failed (non-fatal): %s", exc)
 
     async def _init_session(
         self,
@@ -410,9 +426,25 @@ class DaemonServer:
         # Final checkpoint
         if not self._shutdown_event.is_set():
             await self._save_checkpoint(status="completed")
+            self._goal_finished = True
 
-        # Signal shutdown so the IPC server also stops
-        self._shutdown_event.set()
+        if self._handoffs is None:
+            self._shutdown_event.set()
+
+    def _may_start_handoff(self) -> bool:
+        return not self._paused and not self._shutdown_event.is_set()
+
+    async def _run_handoff_loop(self, queue: WorktreeHandoffs, review: Review) -> None:
+        await self._ipc_ready.wait()
+        while not self._shutdown_event.is_set():
+            if self._may_start_handoff():
+                async for result in queue.run_due(review, may_start=self._may_start_handoff):
+                    self._last_handoff = {"id": result["id"], "state": result["state"]}
+                    logger.info("Scheduled worktree handoff %s: %s", result["id"], result["state"])
+            try:
+                await asyncio.wait_for(self._shutdown_event.wait(), timeout=self._handoff_poll_seconds)
+            except TimeoutError:
+                continue
 
     async def _run_ipc_server(self) -> None:
         """Run the Unix domain socket IPC server."""
@@ -424,14 +456,13 @@ class DaemonServer:
         self._ipc_server = await asyncio.start_unix_server(
             self._handle_ipc_client,
             path=self.socket_path,
+            start_serving=False,
         )
-
-        # Make socket accessible
-        os.chmod(self.socket_path, 0o660)
-
-        logger.debug("IPC server listening on %s", self.socket_path)
-
         try:
+            os.chmod(self.socket_path, 0o600 if self._handoffs is not None else 0o660)
+            await self._ipc_server.start_serving()
+            self._ipc_ready.set()
+            logger.debug("IPC server listening on %s", self.socket_path)
             # Wait until shutdown is requested
             await self._shutdown_event.wait()
         finally:
@@ -560,12 +591,18 @@ class DaemonServer:
             "pid": os.getpid(),
             "socket": self.socket_path,
             "goal": goal,
+            "goal_active": self._session is not None and not self._goal_finished and self.is_running,
             "iteration": self._iteration_count,
             "total_cost": self._total_cost,
             "uptime_seconds": uptime,
             "heartbeat_running": self._heartbeat is not None and self._heartbeat.is_running,
             "heartbeat_tasks": (len(self._heartbeat._tasks) if self._heartbeat is not None else 0),
             "state_tracking": self._state_mgr is not None,
+            "worktree_handoffs": {
+                "repository": str(self._handoffs.worktrees.origin),
+                "poll_seconds": self._handoff_poll_seconds,
+                "last": self._last_handoff,
+            } if self._handoffs is not None else None,
             "last_response_preview": (self._last_response[:200] + "...")
             if len(self._last_response) > 200
             else self._last_response,
@@ -679,13 +716,13 @@ class DaemonServer:
         # Save final state (preserve for recovery on non-complete shutdown)
         if self._state_mgr is not None:
             try:
-                session_id = getattr(self._session, "session_id", None)
-                await self._state_mgr.checkpoint(
-                    session_id=session_id,
-                    iteration=self._iteration_count,
-                    phase="shutdown",
-                    extra=self._checkpoint_extra({}) if self._session is not None else None,
-                )
+                if not self._goal_finished:
+                    await self._state_mgr.checkpoint(
+                        session_id=getattr(self._session, "session_id", None),
+                        iteration=self._iteration_count,
+                        phase="shutdown",
+                        extra=self._checkpoint_extra({}) if self._session is not None else None,
+                    )
             except Exception as e:
                 logger.debug("Final state save error: %s", e)
             self._state_mgr = None
@@ -729,6 +766,7 @@ class DaemonServer:
                 pass
 
         logger.info("Daemon stopped")
+        self._handoffs = None
 
 
 def _ipc_dispatch_span(message: Any):

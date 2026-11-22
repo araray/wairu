@@ -3,32 +3,31 @@
 import asyncio
 import json
 import sqlite3
-import time
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from wairu.sessions.journal import CoordinatorBusy, default_journal
+from wairu.sessions.journal import default_journal
 from wairu.sessions.worktree_handoffs import WorktreeHandoffs, scheduled_time
 from wairu.sessions.worktrees import Worktrees
 
 app = typer.Typer(help="Queue pinned verification and review of exact worktree commits.")
 
 
-def _queue() -> WorktreeHandoffs:
+def local_queue() -> WorktreeHandoffs:
     return WorktreeHandoffs(Worktrees(default_journal(), Path.cwd()))
 
 
 def _result(operation, *args):
     try:
-        result = getattr(_queue(), operation)(*args)
+        result = getattr(local_queue(), operation)(*args)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result))
 
 
-async def _review(job, receipts, config: Path | None):
+async def review_handoff(job, receipts, config: Path | None):
     from llmcore.exceptions import LLMCoreError
 
     from wairu.cli.commands.council import consult_options
@@ -92,10 +91,10 @@ def run(ctx: typer.Context, handoff: str) -> None:
     config = (ctx.obj or {}).get("config_path")
 
     async def review(job, receipts):
-        return await _review(job, receipts, config)
+        return await review_handoff(job, receipts, config)
 
     try:
-        result = asyncio.run(_queue().run(handoff, review))
+        result = asyncio.run(local_queue().run(handoff, review))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result))
@@ -113,17 +112,12 @@ def worker(
     config = (ctx.obj or {}).get("config_path")
 
     async def review(job, receipts):
-        return await _review(job, receipts, config)
+        return await review_handoff(job, receipts, config)
 
     async def serve():
-        queue = _queue()
+        queue = local_queue()
         while True:
-            now = int(time.time())
-            for job in await asyncio.to_thread(queue.due, now):
-                try:
-                    result = await queue.run(job, review, now=now)
-                except CoordinatorBusy:
-                    continue
+            async for result in queue.run_due(review):
                 typer.echo(json.dumps(result))
             if once:
                 return

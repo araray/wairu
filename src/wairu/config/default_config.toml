@@ -649,6 +649,9 @@ shutdown_timeout = 30
 # Health check interval in seconds
 health_check_interval = 60
 
+# Seconds between scans when daemon start is given --worktree-handoffs
+handoff_poll_seconds = 5
+
 # How often to save checkpoints (every N iterations)
 checkpoint_interval = 5
 
