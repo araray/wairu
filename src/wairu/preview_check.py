@@ -95,8 +95,10 @@ def _layered_config() -> bool:
 
 def _mcp() -> bool:
     from mcp import ClientSession
+    from mcp.client.stdio import stdio_client
+    from mcp.server.fastmcp import FastMCP
 
-    return callable(ClientSession)
+    return all(callable(api) for api in (ClientSession, stdio_client, FastMCP))
 
 
 def _probe(check: Callable[[], bool]) -> dict[str, str]:

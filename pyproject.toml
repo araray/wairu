@@ -54,7 +54,7 @@ binary = [
     #"binfiddle>=0.1.0",
 ]
 mcp = [
-    "mcp>=1.0",
+    "mcp>=1.0,<2",
 ]
 tui = [
     "textual>=0.60",
