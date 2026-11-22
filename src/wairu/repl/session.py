@@ -537,6 +537,8 @@ class REPLSession:
         (which still controls whether streaming callbacks are wired at all).
         """
         self._ui = ui
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.editor_buffer_check = getattr(ui, "check_editor_buffer", None)
 
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
@@ -803,6 +805,7 @@ class REPLSession:
                 **({"attached_steering": True} if self.accepts_attached_prompts
                    and self._tool_dispatcher.supports_attached_steering() else {}),
                 **questions,
+                **({"editor_buffer_guard": True} if getattr(self._ui, "requires_editor_buffer_check", False) is True else {}),
                 **({"compaction": compaction} if compaction else {}),
                 **context_options,
                 **instruction_options,
@@ -840,6 +843,8 @@ class REPLSession:
     ) -> str:
         from wairu.sessions.turn_cancellation import run_cancellable
 
+        if callback := getattr(self._ui, "recorded_turn_started", None):
+            await callback(receipts)
         request, response = await run_cancellable(
             receipts, lambda: self._execute_recorded_turn(receipts, recorder, spending=spending, swarm_retry=swarm_retry),
         )
@@ -1510,23 +1515,21 @@ class REPLSession:
         except Exception as e:
             logger.debug(f"Todo panel skipped: {e}")
 
-    def _on_stream_token(self, delta: str) -> None:
+    def _on_stream_token(self, delta: str):
         """Dispatcher ``on_token`` callback → route to the active renderer (F2)."""
         if self._ui is not None:
-            self._ui.token(delta)
-            return
+            return self._ui.token(delta)
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.on_token(delta)
 
-    def _on_tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
+    def _on_tool_activity(self, tool_name: str, arguments: dict, status: str):
         """Dispatcher ``on_tool_activity`` callback → one-line activity entry (F2)."""
         # F6: remember which tools ran this session (episodic capture).
         if tool_name:
             self._tools_used.add(str(tool_name))
         if self._ui is not None:
-            self._ui.tool_activity(tool_name, arguments, status)
-            return
+            return self._ui.tool_activity(tool_name, arguments, status)
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.tool_activity(tool_name, arguments, status)

@@ -262,6 +262,10 @@ class CodingReceipts(JournalWriter):
         self.context_retry_stop: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
+        if kind in {"attempt.started", "effect.started", "turn.closed"} and (
+            body.get("editor_buffer_guard") is not self.opened.get("editor_buffer_guard")
+        ):
+            raise ValueError("Recorded editor buffer guard changed")
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
@@ -370,6 +374,10 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["attached_steering"] is not True
             ):
                 raise ValueError("Invalid attached steering profile")
+            if "editor_buffer_guard" in body and (
+                version not in _INTERACTIVE_VERSIONS or body["editor_buffer_guard"] is not True
+            ):
+                raise ValueError("Invalid recorded editor buffer guard")
             if {"interactive_questions", "question_version"} & body.keys() and (
                 version not in _INTERACTIVE_VERSIONS or body.get("interactive_questions") is not True
                 or ("question_version" in body and (
@@ -865,6 +873,8 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
+        if self.opened.get("editor_buffer_guard") and kind in {"attempt.started", "effect.started", "turn.closed"}:
+            body["editor_buffer_guard"] = True
         if self.interactive and kind in PROTECTED_ADMISSIONS:
             prior = before_insert
 
@@ -959,6 +969,15 @@ class CodingReceipts(JournalWriter):
                 install_steering_inbox(db)
             if body.get("interactive_questions") is True:
                 protect_question_profile(db, version=body.get("question_version"))
+            if body.get("editor_buffer_guard") is True:
+                db.execute("""
+                    CREATE TRIGGER IF NOT EXISTS protect_editor_buffer_guard BEFORE INSERT ON events
+                    WHEN NEW.kind IN ('attempt.started','effect.started','turn.closed')
+                     AND json_type(NEW.body,'$.editor_buffer_guard') IS NOT 'true'
+                     AND EXISTS (SELECT 1 FROM events WHERE stream=NEW.stream AND seq=1
+                                 AND json_type(body,'$.editor_buffer_guard')='true')
+                    BEGIN SELECT RAISE(ABORT,'Recorded editor turns require a compatible owner'); END
+                """)
 
         await self.add(
             "turn.opened", "", version=version,

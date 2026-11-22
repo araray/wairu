@@ -545,6 +545,30 @@ def trace(
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command(name="acp")
+def acp_command(
+    ctx: typer.Context,
+    workspace: Optional[Path] = typer.Option(None, "--workspace", exists=True, file_okay=False, dir_okay=True,
+                                             help="Bind the stdio agent to this workspace."),
+):
+    """Serve recorded Lite sessions over ACP v1 on stdio."""
+    import asyncio
+    import os
+
+    try:
+        from wairu.host.acp import serve_acp
+    except ModuleNotFoundError as exc:
+        if exc.name != "acp":
+            raise
+        typer.echo("Install Wairu with the acp extra to use this command.", err=True)
+        raise typer.Exit(2) from None
+    root = (workspace or Path.cwd()).resolve()
+    config = ctx.obj.get("config_path") if ctx.obj else None
+    config = config.resolve() if config else None
+    os.chdir(root)
+    asyncio.run(serve_acp(root, config))
+
+
 @app.command(name="run")
 def run(
     ctx: typer.Context,

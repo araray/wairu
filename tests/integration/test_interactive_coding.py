@@ -184,6 +184,13 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                 (root / "steered-feedback").touch()
             else:
                 assert FIRST_STEER not in current.content
+        if (root / "acp-dirty").exists() and any(
+            message.role == "tool" and message.tool_call_id == "patch_file"
+            and "Editor buffer differs" in message.content for message in context
+        ):
+            with (root / "requests").open("a") as log:
+                log.write("request\n")
+            return {"message": {"role": "assistant", "content": "Save the editor buffer before retrying the edit."}}
         response = await respond(context=context, **kwargs)
         if not kwargs.get("stream"):
             return response

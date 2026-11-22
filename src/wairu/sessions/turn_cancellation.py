@@ -59,10 +59,14 @@ def queue_cancel(journal, workspace, turn, command_id, at):
             raise ValueError("Unknown recorded interactive turn")
         boundaries = _boundaries(db, turn)
         if existing := _request(db, workspace, turn):
-            if (existing["command_id"], existing["at"]) != (command_id, at):
+            if at is not None and (existing["command_id"], existing["at"]) != (command_id, at):
                 raise JournalConflict("A different cancellation is already recorded for this turn")
             return _receipt(turn, existing, boundaries)
         tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn,)).fetchone()[0]
+        # A coordinator handling its own transport's cancellation uses its live
+        # turn under this transaction. Companion callers still supply a cursor.
+        if at is None:
+            at = tail
         if boundaries or tail != at:
             raise JournalConflict("Turn changed. Refresh before cancelling")
         db.execute("""

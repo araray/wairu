@@ -56,6 +56,9 @@ binary = [
 mcp = [
     "mcp>=1.0,<2",
 ]
+acp = [
+    "agent-client-protocol>=1.0,<2",
+]
 tui = [
     "textual>=0.60",
 ]
@@ -74,7 +77,7 @@ test = [
     "pytest-mock>=3.10.0",
 ]
 all = [
-    "wairu[rag,rpi,binary,mcp,tui,dev]",
+    "wairu[rag,rpi,binary,mcp,acp,tui,dev]",
 ]
 
 [project.scripts]

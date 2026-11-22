@@ -84,6 +84,7 @@ from wairu.sessions.live_response import (
     record_live_text,
 )
 from wairu.sessions.mutation_preview import (
+    MUTATING_FILE_TOOLS,
     MutationPreview,
     compute_mutation_preview,
     mutation_target_path,
@@ -1135,6 +1136,7 @@ class ToolDispatcher:
         # F2: streaming + tool-activity callbacks.
         self._on_token = on_token
         self._on_tool_activity = on_tool_activity
+        self.editor_buffer_check = None
         # F3: pre-image snapshots for mutating file tools (None = disabled).
         self._undo_manager = undo_manager
         # F3: user-configured [wairu.hooks] pre/post-tool commands.
@@ -2917,6 +2919,22 @@ class ToolDispatcher:
                             "error": "Tool execution denied — awaiting user approval",
                         }
                     )
+                    continue
+
+            if receipts and receipts.interactive and call["name"] in MUTATING_FILE_TOOLS and (
+                receipts.opened.get("editor_buffer_guard") or self.editor_buffer_check is not None
+            ):
+                if self.editor_buffer_check is None:
+                    raise UnsettledTurn("editor_buffer_unavailable", "Resume this edit from its editor client")
+                if not (tool_source is None and local_edit(tool_def) and preview and preview.proposed_revision):
+                    problem = "Editor edit requires an exact preview for a supported local file tool"
+                else:
+                    problem = await self.editor_buffer_check(preview)
+                if problem:
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"], "success": False,
+                        "result": None, "error": problem,
+                    })
                     continue
 
             if receipts and receipts.budget_id and (
