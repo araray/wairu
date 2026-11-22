@@ -2087,6 +2087,28 @@ toward the existing workspace output quota, and can be reclaimed by
 `wairu turn clean-output`. Use a regular source file up to 16 MiB on a
 filesystem that supports no-follow opens.
 
+#### Attach a second terminal
+
+```sh
+wairu workflow attach "$run"
+```
+
+With AVUI installed, attach from the original workspace to follow the run
+and its step dependencies. Use the arrow keys to select a step and Enter
+to focus its details. Press Escape to return to the graph. A running swarm
+shows the native roster. A settled swarm shows findings and confirmed read
+counts.
+
+Press `a` on a pending step to review the saved request. Page Up and
+Page Down scroll the review. Use Tab to select **Approve once** or **Deny**
+and Enter to activate the focused button. The default **Back** and Escape
+close the review without a decision. Decisions use the same workflow
+journal as the CLI. Use `wairu workflow run "$run"` to advance the run.
+
+Press `l` on a settled deliverable for a verified preview. The terminal
+shows the first 4 KiB of text or up to 64 bytes in hex for other files.
+Use `workflow output` for the remaining bytes. Press Ctrl+Q to detach.
+
 ### init
 
 ```bash

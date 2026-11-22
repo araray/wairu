@@ -1,0 +1,331 @@
+"""A local AVUI client of the durable workflow journal."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import sqlite3
+import unicodedata
+from datetime import datetime, timezone
+
+from avui import Application
+from avui.commands import CommandResult
+from avui.layout import Length
+from avui.widget import WidgetConfig
+from avui.widgets import (
+    AgentGraph,
+    AgentGraphNode,
+    AgentTaskActionService,
+    AgentTaskState,
+    Dialog,
+    Label,
+    Stack,
+    TextBuffer,
+    TextBufferConfig,
+    TextView,
+    TextWrap,
+)
+
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.tool_artifacts import ArtifactExpired
+from wairu.sessions.workflow_plan import PATCH, REVIEW
+from wairu.sessions.workflows import Workflows
+
+_STATES = {
+    "pending": AgentTaskState.PENDING,
+    "awaiting_approval": AgentTaskState.WAITING_APPROVAL,
+    "approved": AgentTaskState.PENDING,
+    "running": AgentTaskState.RUNNING,
+    "succeeded": AgentTaskState.SUCCEEDED,
+    "failed": AgentTaskState.FAILED,
+    "unconfirmed": AgentTaskState.FAILED,
+    "denied": AgentTaskState.CANCELLED,
+    "skipped": AgentTaskState.CANCELLED,
+}
+_LOCAL_ERRORS = (OSError, ValueError, sqlite3.Error)
+_PREVIEW_BYTES = 4096
+_BACK = {"label": "Back", "role": "default"}
+_APPROVAL_ACTIONS = [_BACK, {"label": "Approve once"}, {"label": "Deny", "variant": "danger"}]
+
+
+def _visible(text: str) -> str:
+    # Preserve the existence of controls in an effect preview without running them.
+    return "".join(
+        c if c in "\n\t" or unicodedata.category(c)[0] != "C" else repr(c)[1:-1] for c in text
+    )
+
+
+def _step_detail(step: dict, record: dict, roster: dict | None) -> str:
+    state = record["state"].replace("_", " ")
+    lines = [f"{step['tool']} · {state}"]
+    if step["needs"]:
+        lines.append("Depends on " + ", ".join(step["needs"]))
+    if reason := record.get("reason"):
+        lines.append(str(reason))
+    if recovery := record.get("recovery"):
+        lines.append("Recovery " + recovery.replace("_", " "))
+    if call := record.get("call_id"):
+        lines.append(f"Call {call}")
+    if artifact := record.get("artifact"):
+        lines.extend(
+            (
+                f"{artifact['label']} · {artifact['media_type']} · {artifact['retained_bytes']} bytes",
+                f"Source {artifact['source']}",
+                f"SHA-256 {artifact['sha256']}",
+                "Press l on this step to verify and preview the stored bytes.",
+            )
+        )
+    service = record.get("service") or {}
+    if swarm := roster or (service if "batch" in service else None):
+        batch = swarm.get("batch") or swarm["batch_id"]
+        lines.append(f"Swarm {batch} · generation {swarm['generation']}")
+        for member in swarm["members"]:
+            member_state = member.get("state") or ("completed" if member["ok"] else "incomplete")
+            reads = len(member.get("read_receipts", [])) or member.get("file_reads", {}).get(
+                "confirmed", 0
+            )
+            lines.append(
+                f"Member {member['ordinal']} · {member['item']} · {member_state} · {reads} confirmed reads"
+            )
+            result = member.get("result") or member
+            if summary := result.get("summary"):
+                lines.append(summary[:512])
+    if service.get("attempt"):
+        lines.append(f"Provider attempt {service['attempt']}")
+    if outputs := record.get("outputs"):
+        shown = dict(outputs)
+        if "batch" in service:
+            shown.pop("text", None)  # The ordered member findings are above.
+        if shown:
+            lines.extend(("Exports", json.dumps(shown, ensure_ascii=False, indent=2)[:4096]))
+    return _visible("\n".join(lines))
+
+
+def _approval_body(step: str, tool: str, record: dict) -> str:
+    request = record["request"]
+    heading = f"{step} · {tool}"
+    approval = f"Approval {record['approval']}"
+    if tool == PATCH:
+        proof = request["proof"]
+        return _visible(
+            f"{heading}\n\n{request['diff']}\n"
+            f"{proof['path']}\nBefore {proof['before']}\nAfter {proof['after']}\n{approval}"
+        )
+    effect = json.dumps(request, ensure_ascii=False, indent=2)
+    return _visible(f"{heading}\n{approval}\n\n{effect}")
+
+
+class WorkflowInspector(AgentTaskActionService):
+    def __init__(self, store: Workflows, run_id: str, *, backend=None):
+        if "agent_task_action_service" not in inspect.signature(Application).parameters:
+            raise ValueError("Workflow attach requires AVUI with agent task actions")
+        self.store = store
+        self.run_id = run_id
+        self.run_snapshot: dict | None = None
+        self.read_error = False
+        self.operation: asyncio.Task | None = None
+        self.graph = AgentGraph(WidgetConfig("workflow-steps", tab_index=1))
+        self.title = Label("")
+        self.progress = Label("")
+        self.feedback = Label("")
+        self.dialog = Dialog(WidgetConfig("workflow-detail"))
+        self.dialog.set_auto_open(False)
+        self.dialog.set_dismiss_policy("dismiss")
+        self.dialog.set_close_callback(self._closed)
+        self.preview = TextView(
+            WidgetConfig("workflow-preview", focusable=True),
+            TextBuffer(TextBufferConfig(max_lines=70_000, max_line_bytes=256 * 1024)),
+        )
+        self.preview.set_wrap(TextWrap.CHAR)
+        self.preview.set_selectable(True)
+        self.dialog.set_body_widget(self.preview)
+        self.offer: tuple[str, str] | None = None
+
+        self.app = Application(
+            id="wairu-workflow",
+            title="Wairu workflow",
+            backend=backend,
+            agent_task_action_service=self,
+        )
+        hints = Label("↑↓ Step · Enter Detail · a Review · l Preview · Ctrl+Q Close")
+        root = Stack(self.title, self.graph, self.progress, self.feedback, hints, self.dialog)
+        root.set_tracks([Length.cells(1), Length.fill(), *[Length.cells(1)] * 3, Length.cells(0)])
+        self.app.set_root(root)
+
+    def _snapshot(self) -> dict:
+        run = self.store.show(self.run_id)
+        # Read an admitted swarm while it is active. Settled steps already carry group results.
+        for step in run["plan"]["steps"]:
+            record = run["steps"][step["id"]]
+            if step["tool"] == REVIEW and record["state"] == "running":
+                try:
+                    roster = read_swarm(self.store.journal, self.store.workspace, record["call_id"])
+                except ValueError:
+                    continue
+                if roster.get("workflow") == {"run": self.run_id, "step": step["id"]}:
+                    record["live_roster"] = roster
+        return run
+
+    def _show(self, run: dict) -> None:
+        if self.run_snapshot is not None:
+            if run["through_seq"] < self.run_snapshot["through_seq"]:
+                return
+            if self.run_snapshot == run and not self.read_error:
+                return
+        self.read_error = False
+        self.run_snapshot = run
+        self.title.set_text(_visible(f"{run['plan']['ritual']} · {self.run_id}"))
+        self.progress.set_text(
+            f"{run['state'].replace('_', ' ').capitalize()} · journal #{run['through_seq']}"
+        )
+        for step in run["plan"]["steps"]:
+            sid = step["id"]
+            record = run["steps"][sid]
+            artifact = record.get("artifact") or {}
+            approval = (
+                record["approval"]
+                if record["state"] == "awaiting_approval" and run["state"] != "cancelled"
+                else ""
+            )
+            node = AgentGraphNode(
+                sid,
+                f"{sid} · {step['tool']}",
+                state=_STATES[record["state"]],
+                dependencies=tuple(step["needs"]),
+                approval_id=approval,
+                log_link=artifact.get("artifact_id", ""),
+                detail=_step_detail(step, record, record.get("live_roster")),
+            )
+            if self.graph.model.node(sid) is None:
+                self.graph.model.add_node(node)
+            else:
+                self.graph.model.replace_node(node)
+
+    def _one_selected(self, node) -> bool:
+        return (
+            not self.read_error
+            and self.operation is None
+            and self.offer is None
+            and not self.dialog.is_open
+            and self.graph.selected_node == node
+            and len(self.graph.selected_task_ids) <= 1
+        )
+
+    def can_raise_approval(self, node, _context) -> bool:
+        return bool(node.approval_id) and self._one_selected(node)
+
+    def can_open_log(self, node, _context) -> bool:
+        return bool(node.log_link) and self._one_selected(node)
+
+    def can_cancel(self, _node, _context) -> bool:
+        return False
+
+    can_retry = can_cancel
+
+    def cancel(self, _node, _context):
+        return CommandResult.failed("Use the workflow coordinator for run controls")
+
+    retry = cancel
+
+    def _open_dialog(self, title: str, body: str, actions: list[dict]) -> bool:
+        self.dialog.set_title(title)
+        # The text body establishes the panel width. The scrollable view retains the full review.
+        self.dialog.set_body(body[:256])
+        self.preview.set_text(body)
+        self.preview.scroll_to_line(0)
+        self.dialog.set_actions(actions)
+        return self.dialog.open()
+
+    def raise_approval(self, node, context):
+        if not self.can_raise_approval(node, context):
+            return CommandResult.failed("Select one step with an available approval")
+        run = self.run_snapshot
+        step = next(step for step in run["plan"]["steps"] if step["id"] == node.task_id)
+        record = run["steps"][node.task_id]
+        self.offer = (node.task_id, node.approval_id)
+        if self._open_dialog(
+            "Review exact request",
+            _approval_body(node.task_id, step["tool"], record),
+            _APPROVAL_ACTIONS,
+        ):
+            return CommandResult.completed()
+        self.offer = None
+        return CommandResult.failed("Could not open the approval review")
+
+    def _closed(self, result) -> None:
+        offer, self.offer = self.offer, None
+        if offer and result.reason == "action" and result.action_index in {1, 2}:
+            self.operation = asyncio.create_task(self._decide(*offer, result.action_index == 1))
+
+    async def _decide(self, step: str, digest: str, approve: bool) -> None:
+        try:
+            run = await self.store.decide(self.run_id, digest, approve)
+            self._show(run)
+            decision = "Approved" if approve else "Denied"
+            self.feedback.set_text(f"{decision} {step} · wairu workflow run to advance")
+        except _LOCAL_ERRORS as exc:
+            self.feedback.set_text(_visible(str(exc)))
+        finally:
+            self.operation = None
+
+    async def _open_artifact(self, artifact: str) -> None:
+        try:
+            record, payload = await asyncio.to_thread(
+                self.store.read_artifact, self.run_id, artifact, 0, _PREVIEW_BYTES
+            )
+            size, media_type = record["retained_bytes"], record["media_type"]
+            expiry = datetime.fromtimestamp(record["expires_at"], timezone.utc).isoformat(
+                timespec="seconds"
+            )
+            if media_type.startswith("text/") or media_type == "application/json":
+                content = payload.decode("utf-8", errors="replace")
+            else:
+                payload = payload[:64]
+                content = "First bytes (hex)\n" + payload.hex(" ", 1)
+            body = (
+                f"{record['label']} · {media_type}\n"
+                f"Verified snapshot · {size} bytes · expires {expiry}\n"
+                f"Source {record['source']}\nSHA-256 {record['sha256']}\n"
+                f"Showing {len(payload)} of {size} bytes\n\n"
+                f"{content or '(empty file)'}"
+            )
+            self._open_dialog("Retained deliverable", _visible(body), [_BACK])
+        except ArtifactExpired:
+            self.feedback.set_text("Deliverable expired")
+        except FileNotFoundError:
+            self.feedback.set_text("Retained deliverable is missing")
+        except _LOCAL_ERRORS as exc:
+            self.feedback.set_text(_visible(f"Cannot verify deliverable · {exc}"))
+        finally:
+            self.operation = None
+
+    def open_log(self, node, context):
+        if not self.can_open_log(node, context):
+            return CommandResult.failed("Select one settled deliverable")
+        self.graph.focus_graph()
+        self.operation = asyncio.create_task(self._open_artifact(node.log_link))
+        return CommandResult.pending()
+
+    async def _refresh(self) -> None:
+        while True:
+            await asyncio.sleep(0.35)
+            try:
+                run = await asyncio.to_thread(self._snapshot)
+            except _LOCAL_ERRORS:
+                self.read_error = True
+                self.progress.set_text("Workflow receipts unavailable · waiting for journal")
+            else:
+                # A completed decision can advance the view while a poll is in flight.
+                self._show(run)
+
+    async def run(self) -> None:
+        self._show(await asyncio.to_thread(self._snapshot))
+        async with asyncio.TaskGroup() as group:
+            refresh = group.create_task(self._refresh())
+            try:
+                await self.app.run_until_stopped()
+            finally:
+                refresh.cancel()
+                if self.operation:
+                    await self.operation

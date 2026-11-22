@@ -186,6 +186,21 @@ def show(workflow: str) -> None:
     _operate(_store().show, workflow)
 
 
+@app.command("attach")
+def attach(workflow: str) -> None:
+    """Inspect a live workflow, review exact approvals and preview deliverables in AVUI."""
+    try:
+        from wairu.tui.workflow_inspector import WorkflowInspector
+    except ImportError as exc:
+        raise typer.BadParameter(
+            "Workflow attach requires AVUI with its Python agent widgets"
+        ) from exc
+    try:
+        asyncio.run(WorkflowInspector(_store(), workflow).run())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("artifacts")
 def list_artifacts(workflow: str) -> None:
     """List settled deliverables and check their retained bytes."""
