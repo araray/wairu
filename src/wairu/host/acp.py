@@ -40,6 +40,7 @@ from wairu import __version__
 from wairu.host.acp_questions import (
     BACKGROUND_ADDRESS,
     background_address,
+    background_answer_text,
     elicitation_answer,
     elicitation_schema,
     question_address,
@@ -117,7 +118,7 @@ class EditorTurn:
         if self.followup:
             if self.question_command:
                 self.question_command = {**self.question_command, "state": "admitted"}
-            await self.send_text(self.followup.text, user=True, message_id=f"{receipts.id}/turn.opened")
+            await self.send_text(background_answer_text(self.followup.text), user=True, message_id=f"{receipts.id}/turn.opened")
 
     async def cancel(self):
         if not self.cancel_id:
@@ -399,6 +400,8 @@ class WairuAcp:
                     text = row["text"]
                     if len(text.encode()) < row["text_bytes"]:
                         text = await self._full_text(turn, seq)
+                    if row.get("background_reply"):
+                        text = background_answer_text(text)
                     await bridge.send_text(text, user=kind == "turn.opened", message_id=f"{turn}/{kind}")
                 elif kind in ("approval.requested", "tool.result") and "step" in row and "call_id" in row:
                     identifier = _tool_id(turn, row["step"], row["call_id"])
@@ -460,14 +463,20 @@ class WairuAcp:
             if conversation_parent(db, self.workspace, turn) != session_id:
                 raise _invalid("Use a turn from this Wairu session")
 
-    async def _show_background(self, bridge, anchor, *, turn=None, explicit=False):
+    async def _background_listing(self, anchor, turn=None):
+        if not anchor:
+            return {"questions": [], "has_more": False}
         filters = {"turn_id": turn} if turn else {"anchor_turn_id": anchor}
-        listing = (await asyncio.to_thread(self.host.call, "question.background.list", filters) if anchor else
-                   {"questions": [], "has_more": False})
+        return await asyncio.to_thread(self.host.call, "question.background.list", filters)
+
+    async def _show_background(self, bridge, anchor, *, turn=None, explicit=False):
+        listing = await self._background_listing(anchor, turn)
         followup = await self._next_background(bridge.session_id)
         queued = followup.turn_id if followup else None
         lines = [f"- {question['title']} · `question {background_address(question)}`"
                  for question in listing["questions"]]
+        if len(lines) == 1 and not listing["has_more"] and not turn:
+            lines.insert(0, "Send `question` to review the available form.")
         if listing["has_more"]:
             lines.append("Use `questions TURN_ID` to see questions from a specific turn.")
         if queued:
@@ -475,7 +484,7 @@ class WairuAcp:
             if self.background_monitor:
                 self.noticed_background[bridge.session_id] = queued
         if lines or explicit:
-            await bridge.send_text("\n".join(["Wairu background questions", "", *lines]) if lines else
+            await bridge.send_text("\n\n" + "\n".join(["Wairu background questions", "", *lines]) if lines else
                                    "There are no open background questions or runnable background answers.")
         return {**listing, **({"followupTurnId": queued} if queued else {})}
 
@@ -588,6 +597,14 @@ class WairuAcp:
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestions": listing})
 
             pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
+            if name == "question" and len(parts) == 1:
+                anchor = await asyncio.to_thread(self._anchor, session_id)
+                listing = await self._background_listing(anchor)
+                offers = listing["questions"]
+                if len(offers) != 1 or listing["has_more"]:
+                    current = await self._show_background(bridge, anchor, explicit=True)
+                    return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestions": current})
+                parts.append(background_address(offers[0]))
             background_command = command == "/question" or (name in ("question", "answer") and
                                                             len(parts) > 1 and "/" in parts[1] and "@" in parts[1])
             if background_command:

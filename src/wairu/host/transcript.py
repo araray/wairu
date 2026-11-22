@@ -26,6 +26,7 @@ _TEXT_COLUMN = """
 """
 _RECORD_COLUMNS = f"""
     seq, at, kind, {_TEXT_COLUMN} AS text,
+    CASE WHEN kind='turn.opened' THEN json_type(body,'$.background_reply')='object' END AS background_reply,
     CASE WHEN kind IN ('approval.requested','approval.decided')
          THEN json_extract(body,'$.request_id') END AS request_id,
     CASE WHEN kind='approval.requested' THEN json_extract(body,'$.tool') END AS tool,
@@ -48,6 +49,8 @@ def _record(row):
             text=raw[:_PREVIEW_LIMIT].decode("utf-8", errors="ignore"),
             text_bytes=len(raw),
         )
+        if row["background_reply"]:
+            record["background_reply"] = True
     elif kind in ("approval.requested", "approval.decided") and row["request_id"]:
         record["request_id"] = row["request_id"]
         if kind == "approval.requested":

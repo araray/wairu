@@ -14,6 +14,20 @@ def background_address(question):
     return f"{question['turn_id']}/{question['question_id']}@{question['at']}"
 
 
+def background_answer_text(prompt):
+    """Render an admitted background answer without its machine envelope."""
+    try:
+        items = json.loads(prompt.partition("\n")[2])["items"]
+        parts = ["Background answer"]
+        for item in items:
+            submitted = item["answer"]
+            answer = submitted["text"] if "text" in submitted else ", ".join(item["selected_labels"])
+            parts.append(f"{item['question']}\n{answer}")
+    except (ValueError, TypeError, KeyError):
+        return prompt
+    return "\n\n".join(parts)
+
+
 def question_address(question):
     address = {
         "turnId": question["turn_id"], "questionId": question["question_id"],

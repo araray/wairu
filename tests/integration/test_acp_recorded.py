@@ -528,7 +528,7 @@ async def test_acp_late_background_answer_after_reconnect(workspace, forms):
             with pytest.raises(acp.RequestError) as rejected:
                 await _prompt(connection, scope, invalid)
             assert rejected.value.code == -32602
-        result = await _prompt(connection, session_id, f"question {address}")
+        result = await _prompt(connection, session_id, "question" if forms else f"question {address}")
         if forms:
             [(_, mode, metadata)] = reopened.elicitations
             assert mode.session_id == session_id and mode.tool_call_id is None
@@ -545,6 +545,7 @@ async def test_acp_late_background_answer_after_reconnect(workspace, forms):
         assert receipt["followup_turn_id"] == result.field_meta["wairu.dev/turnId"]
         assert receipt["state"] == "admitted"
         assert BACKGROUND_RESULT in _messages(reopened, "agent_message_chunk")
+        assert _messages(reopened, "user_message_chunk").endswith(f"Background answer\n\n{BACKGROUND_TEXT}\n{BACKGROUND_ANSWER}")
         replayed = await _prompt(connection, session_id, submit)
         assert replayed.field_meta["wairu.dev/questionCommand"] == receipt
         with pytest.raises(acp.RequestError) as exhausted:
@@ -603,7 +604,9 @@ async def test_acp_queued_background_answer_waits_for_a_client_prompt_and_recove
     async with _connection(workspace, resumed) as (connection, _):
         await _initialize(connection)
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
-        assert BACKGROUND_ANSWER in _messages(resumed, "user_message_chunk")
+        replayed = _messages(resumed, "user_message_chunk")
+        assert f"Background answer\n\n{BACKGROUND_TEXT}\n{BACKGROUND_ANSWER}" in replayed
+        assert '"origin_turn"' not in replayed
         result = await _prompt(connection, session_id, "resume")
         assert result.field_meta["wairu.dev/turnId"] == turn_id
         assert BACKGROUND_RESULT in _messages(resumed, "agent_message_chunk")

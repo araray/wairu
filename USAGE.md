@@ -3130,8 +3130,9 @@ A second client can also answer through the shared workspace host.
 Set `background_questions = true` in the same protocol section. Wairu can
 finish the current turn while the answer window remains open. The editor
 shows background questions after the origin turn and when you reopen the
-conversation. Send `questions` to refresh the list, then paste the displayed
-`question TURN_ID/QUESTION_ID@REVISION` command to review one.
+conversation. Send `questions` to refresh the list. Send `question` to review
+the only open form or paste the displayed `question TURN_ID/QUESTION_ID@REVISION`
+command to select a specific one.
 
 Review opens a form in editors that advertise elicitation. For a text reply,
 use the displayed `answer TURN_ID/QUESTION_ID@REVISION JSON_ANSWER` template.
@@ -3143,7 +3144,8 @@ same prompt when the conversation is idle and the answer is first in the
 queue. If another client answered or the follow-up stayed queued, send
 `resume` to run it when ready. A normal prompt can finish first. After a
 disconnect, `resume` either runs the queued answer or reopens its already
-admitted turn.
+admitted turn. An editor that advertises session notices can show a brief
+notification when a late answer becomes runnable.
 
 ### Share a companion host between local clients
 
