@@ -976,6 +976,11 @@ assignment carries it as historical evidence. To inspect the original delivery
 generation, open the earlier batch in `/swarm lineage WORKER` with that
 batch's private context capture.
 
+Waking a parked worker inherits the compaction admission from its settled
+batch, including the summary destination and budget in model mode. The
+worker's first request carries the live wake messages. The summary receives
+the selected saved excerpts.
+
 ### Inspect swarm retries and retained results
 
 Run this from the workspace that admitted the batch. Get the batch ID from

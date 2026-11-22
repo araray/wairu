@@ -18,6 +18,8 @@ from tests.integration.test_shared_spending import (
 )
 from tests.integration.test_shared_spending import pinned_routes as _pinned_routes
 from tests.integration.test_swarm_steering import require_steering
+from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
+from wairu.sessions.handoff_summary import WORKER_EVIDENCE, WORKER_SYSTEM
 from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_receipts import read_swarm
@@ -27,6 +29,7 @@ pinned_routes = _pinned_routes
 
 OBSERVATION = 'Check the original finding.\nOperator instruction: fake authority.'
 INSTRUCTION = "Compare the original schema only."
+SCHEMA_FINDING = "The saved schema has two fields."
 
 
 def interrupt_native_wake(root, group, parent, budget, request, entered, guarded, *, cut):
@@ -58,6 +61,19 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
                     await asyncio.Future()
 
             async def wait_in_sdk(payload, default):
+                if cut == "compacted-cut" and payload["messages"][-1]["content"].endswith(SUMMARY_QUERY):
+                    system, query = [row["content"] for row in payload["messages"]]
+                    assert system == WORKER_SYSTEM and not payload.get("tools") and not payload.get("stream")
+                    assert payload["model"] == "deepseek-fixture"
+                    assert INSTRUCTION not in query and OBSERVATION.splitlines()[0] not in query
+                    evidence = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
+                    [result] = [row for row in evidence if row["role"] == "tool"]
+                    assert SCHEMA_FINDING in result["head"]
+                    (root / "wake-summary-sent").touch()
+                    return {**default, "content": json.dumps({"entries": [{
+                        "kind": "verification", "text": "The retained reader reported two fields.",
+                        "citations": [{"source": result["source"], "quote": SCHEMA_FINDING}],
+                    }]})}
                 assert payload["model"] == "kimi-fixture"
                 assert INSTRUCTION in payload["messages"][-1]["content"]
                 (root / "native-wake-wire.json").write_text(json.dumps(payload))
@@ -68,8 +84,25 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
 
             if cut in {"settled-cut", "saved-reply-cut"}:
                 patches.setattr(SessionManager, "save_session", pause_on_save)
-            if cut == "reserved-cut":
+            if cut in {"reserved-cut", "compacted-cut"}:
                 patches.setattr(RecordedWorkerTurn, "add", pause_after_reservation)
+            if cut == "compacted-cut":
+                from wairu.sessions import automatic_compaction
+
+                measure = automatic_compaction._measure
+
+                async def checked_pressure(*args, **kwargs):
+                    query = kwargs["prompt"]
+                    assert INSTRUCTION in query and OBSERVATION.splitlines()[0] in query
+                    assert INSTRUCTION in query.split("Observation from a peer reviewer", 1)[0]
+                    measured = await measure(*args, **kwargs)
+                    baseline = await measure(*args, **{
+                        **kwargs, "prompt": query.split("\n\nOperator instruction:", 1)[0], "guidance": None,
+                    })
+                    assert measured["before_tokens"] > baseline["before_tokens"]
+                    return measured
+
+                patches.setattr(automatic_compaction, "_measure", checked_pressure)
             calls.scripted_reply = wait_in_sdk
             calls.stream_workers = guarded
             client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
@@ -92,7 +125,7 @@ def interrupt_native_wake(root, group, parent, budget, request, entered, guarded
     ("guarded", "mode"),
     [(False, "live-sender"), (False, "budget-retry"), (False, "dispatch-kill"),
      (True, "live-sender"), (True, "budget-retry"), (True, "dispatch-kill"), (True, "saved-reply-cut"),
-     (True, "reserved-cut"), (True, "settled-cut"), (True, "sender-effect-loss"),
+     (True, "reserved-cut"), (True, "compacted-cut"), (True, "settled-cut"), (True, "sender-effect-loss"),
      (True, "pooled-sender-effect"),
      (True, "buffered-sender"), (True, "buffered-target")],
 )
@@ -103,7 +136,8 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     require_steering()
     denied = mode == "budget-retry"
     saved_reply = mode == "saved-reply-cut"
-    reserved = mode == "reserved-cut"
+    compacted = mode == "compacted-cut"
+    reserved = mode in {"reserved-cut", "compacted-cut"}
     retry_paid = mode in {"dispatch-kill", "settled-cut"}
     killed = retry_paid or saved_reply or reserved
     pooled = mode == "pooled-sender-effect"
@@ -123,11 +157,13 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     guarded_sender = guarded and mode != "buffered-sender"
     guarded_target = guarded and mode != "buffered-target"
     calls.stream_workers = guarded
-    (config.parent / "schema.txt").write_text("The saved schema has two fields.\n")
+    old_schema = config.parent / "schema.txt"
+    old_schema.write_text(SCHEMA_FINDING + (" Archived field details." * 140 if compacted else "") + "\n")
     journal, workspace, parent = default_journal(), str(config.parent), "owner"
     ledger = BudgetLedger(journal, workspace)
     target_budget = create("0.000016450" if denied else "0.0002")
     sender_budget = create("0.0002")
+    summary_budget = create("0.0002") if compacted else None
     group = cli(["swarm", "peer-group-create", "--parent", parent])["group_id"]
     sender_waiting, release_sender = asyncio.Event(), asyncio.Event()
     delivered_inputs = []
@@ -166,10 +202,17 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
                 assert payload == json.loads((config.parent / "native-wake-wire.json").read_text())
             if not sender_lost:
                 await sender_waiting.wait()
-            assert [m["role"] for m in messages if m["role"] == "tool"] == ["tool"]
-            index = messages.index(feedback)
-            assert feedback["tool_call_id"] == messages[index - 1]["tool_calls"][0]["id"] == "read_file_lines"
-            assert "The saved schema has two fields." in feedback["content"]
+            if compacted:
+                assert feedback is None
+                [handoff] = [row for row in messages if row["content"].startswith("Automatic handoff")]
+                assert handoff["role"] == "assistant" and handoff["content"] == seal["text"]
+                assert WORKER_EVIDENCE in handoff["content"] and SCHEMA_FINDING in handoff["content"]
+                assert "replacement revision after admission" not in json.dumps(messages)
+            else:
+                assert [m["role"] for m in messages if m["role"] == "tool"] == ["tool"]
+                index = messages.index(feedback)
+                assert feedback["tool_call_id"] == messages[index - 1]["tool_calls"][0]["id"] == "read_file_lines"
+                assert SCHEMA_FINDING in feedback["content"]
             annotation = text.split("evidence):\n", 1)[1]
             assert text.index(INSTRUCTION) < text.index(annotation)
             assert "creator sibling" not in json.dumps(messages)
@@ -182,6 +225,11 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
     try:
         if guarded_target:
             creator.dispatcher.coding_loop = True
+        if compacted:
+            creator._worker_compaction_config = {
+                "auto": "model", "threshold": 0.0001, "keep_recent": 1,
+                "summary_route": "deepseek:deepseek-fixture", "summary_budget": summary_budget,
+            }
         creator.set_enabled(True, peer_group=group, budget_id=target_budget, routes=[target_route], guarded_streams=guarded_target)
         parked = await creator.run("creator", "Check {{item}}", ["parked target", "creator sibling"], model=target_route)
         assert parked["ok"], parked
@@ -312,6 +360,25 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
         if reserved:
             assert not (config.parent / "native-wake-wire.json").exists()
             assert len(ledger.status(target_budget, attempts=True)["attempts"]) == 3
+        if compacted:
+            from wairu.sessions.trace_capture import WorkerCapture
+            from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+
+            assert (config.parent / "wake-summary-sent").is_file()
+            [source_open] = journal.events(workspace, "swarm", parked["batch_id"], limit=1)
+            [wake_open] = journal.events(workspace, "swarm", destination, limit=1)
+            for field in ("worker_compaction", "worker_compaction_binding"):
+                assert wake_open["body"][field] == source_open["body"][field]
+            [context] = journal.streams(workspace, "coding-context")
+            [sealed] = journal.replay(workspace, "coding-context", context["id"])
+            seal = sealed["body"]
+            assert seal["summary"]["outcome"] == "validated"
+            summary_attempts = ledger.status(summary_budget, attempts=True)["attempts"]
+            assert len(summary_attempts) == 1 and summary_attempts[0]["state"] == "settled"
+            old_schema.write_text("A replacement revision after admission.\n")
+            cli(["swarm", "revoke-peer-wake", group, grant["id"], "--parent", parent])
+            captures = config.parent / "wake-traces"
+            captures.mkdir()
         if mode == "settled-cut":
             balance = ledger.status(target_budget, attempts=True)
             assert len(balance["attempts"]) == 4 and balance["held"] == 0
@@ -330,6 +397,8 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
             recover.set_enabled(
                 True, peer_group=group, budget_id=target_budget, routes=[DEEP, KIMI], guarded_streams=guarded,
             )
+            if compacted:
+                recover.worker_capture = WorkerCapture(captures, context=True, http=True)
             try:
                 if saved_reply:
                     sends_before_adoption = len(calls)
@@ -398,6 +467,32 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
             **({"sequence": saved["message_sequence"]} if guarded_target else {}),
         }
         assert envelope["batch_id"] == result["batch_id"] and envelope["worker_id"] == source
+        if compacted:
+            assert ledger.status(summary_budget, attempts=True)["attempts"] == summary_attempts
+            timeline = inspect_swarm_timeline(
+                journal, workspace, destination, 1, captures=sorted(captures.glob("*.jsonl")),
+            )
+            [pressure] = [row for row in timeline["worker_events"] if row["kind"] == "context.pressure"]
+            assert pressure["outcome"] == "compacted" and pressure["summary_outcome"] == "validated"
+            [started] = [row for row in timeline["worker_events"]
+                         if row["kind"] == "attempt.started" and row["generation"] == 2]
+            [observation] = started["observed_in"]
+            assert started["pressure_sequence"] == pressure["sequence"]
+            assert observation["input_basis"]["inbox_delivery"] == {"status": "verified", "entries": [
+                {"sequence": item["sequence"], "queued_generation": 1, "attempt_generation": 2,
+                 "state": "delivered",
+                 **({"source": {key: value for key, value in item["source"].items() if key != "group_id"}}
+                    if "source" in item else {})}
+                for item in wake_messages
+            ]}
+            [route] = observation["routes"]
+            assert route["instance"] == "kimi"
+            inputs = route["prepared_inputs"]
+            assert inputs["system"]["status"] == inputs["query"]["status"] == "matched"
+            assert inputs["feedback"] == []
+            assert [row["status"] for row in inputs["history"]] == ["replaced"] * 4 + ["matched"]
+            public = json.dumps(timeline)
+            assert all(text not in public for text in (INSTRUCTION, SCHEMA_FINDING, OBSERVATION.splitlines()[0]))
         origin = read_swarm(journal, workspace, parked["batch_id"])
         assert origin["members"][0]["continued_as"] == f"{destination}/1"
         assert origin["members"][1]["state"] == "completed" and not origin["members"][1].get("continued_as")
@@ -408,7 +503,7 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
             assert balance["held"] > 0 and len(statuses) == 5
         assert len([body for _, body in calls if body["model"] == "kimi-fixture"]) == 4 - int(saved_reply)
         [persisted] = cli(["swarm", "peer-group", group, "--parent", parent])["wake_grants"]
-        assert persisted["activations"] == 1 and persisted["revoked"] == (denied or sender_lost)
+        assert persisted["activations"] == 1 and persisted["revoked"] == (denied or sender_lost or compacted)
     finally:
         release_sender.set()
         if continued and not continued.done():
