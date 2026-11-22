@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 BODY_LIMIT = 1024 * 1024
 RUN_LIMIT = 8 * BODY_LIMIT
 WORKSPACE_LIMIT = 256 * BODY_LIMIT
-_QUEUE_BYTES = 2 * BODY_LIMIT
 _MAX_BODIES = 128
 _MAX_RUNS = 256
 _ROW_LIMIT = 2048
@@ -175,8 +174,9 @@ class HttpBodyWriter:
         self.run, self.device, self.inode, self.expires_at = run, device, inode, expires_at
         self._root = Path.cwd().resolve()
         self._state_root = default_journal().path.parent
-        self._queue = queue.Queue(maxsize=128)
-        self._queue_size = 0
+        # Each admitted direction can enqueue at most one seal. Pending and
+        # queued prefixes draw from the same finite run budget.
+        self._queue = queue.Queue(maxsize=_MAX_BODIES)
         self._lock = threading.Lock()
         self._closed = threading.Event()
         self._remaining = RUN_LIMIT
@@ -185,19 +185,31 @@ class HttpBodyWriter:
         self._thread.start()
 
     def submit(self, frame):
-        size = len(frame.data) if frame.data is not None else 0
         with self._lock:
-            if self._closed.is_set() or time.time() >= self.expires_at or self._queue_size + size > _QUEUE_BYTES:
+            if self._closed.is_set() or time.time() >= self.expires_at:
                 return
-            try:
-                self._queue.put_nowait(frame)
-            except queue.Full:
+            name = _body_name(frame.attempt_id, frame.exchange, frame.direction)
+            if name not in self._prefixes:
+                if len(self._prefixes) >= _MAX_BODIES:
+                    return
+                self._prefixes[name] = _Prefix()
+            prefix = self._prefixes[name]
+            if prefix is None:
                 return
-            self._queue_size += size
+            if frame.data is None:
+                self._prefixes[name] = None
+                self._queue.put_nowait((name, prefix, frame))
+            else:
+                self._append(prefix, frame)
 
     def close(self):
         with self._lock:
-            self._closed.set()
+            if not self._closed.is_set():
+                self._closed.set()
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    pass  # A closed full queue is drained before the worker exits.
         self._thread.join(timeout=2)
 
     @contextmanager
@@ -222,15 +234,16 @@ class HttpBodyWriter:
         try:
             with self._open() as directory:
                 while time.time() < self.expires_at:
+                    if self._closed.is_set() and self._queue.empty():
+                        break
                     try:
-                        frame = self._queue.get(timeout=0.05)
+                        item = self._queue.get(timeout=0.05)
                     except queue.Empty:
-                        if self._closed.is_set():
-                            break
                         continue
-                    with self._lock:
-                        self._queue_size -= len(frame.data) if frame.data is not None else 0
-                    self._record(directory, frame)
+                    if item is None:
+                        break
+                    name, prefix, frame = item
+                    self._seal(directory / name, prefix, frame)
         except (OSError, ValueError) as exc:
             logger.debug("HTTP body storage unavailable (%s)", type(exc).__name__)
         finally:
@@ -239,21 +252,8 @@ class HttpBodyWriter:
                 self._prefixes.clear()
                 while not self._queue.empty():
                     self._queue.get_nowait()
-                self._queue_size = 0
 
-    def _record(self, directory, frame):
-        name = _body_name(frame.attempt_id, frame.exchange, frame.direction)
-        if name not in self._prefixes:
-            if len(self._prefixes) >= _MAX_BODIES:
-                return
-            self._prefixes[name] = _Prefix()
-        prefix = self._prefixes[name]
-        if prefix is None:
-            return
-        if frame.data is None:
-            self._prefixes[name] = None
-            self._seal(directory / name, prefix, frame)
-            return
+    def _append(self, prefix, frame):
         if prefix.gap:
             return
         if frame.offset != len(prefix.data):

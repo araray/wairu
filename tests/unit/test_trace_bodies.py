@@ -1,6 +1,7 @@
 """Verify independent body retention reservations and byte-prefix integrity."""
 
 import time
+from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -21,10 +22,9 @@ def _send(writer, attempt, offset, data, outcome=None):
                                  offset=offset, data=data, outcome=outcome))
 
 
-def test_two_live_writers_and_consecutive_prefix_on_queue_byte_pressure(tmp_path, monkeypatch):
+def test_two_live_writers_and_consecutive_prefix_after_a_gap(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(bodies, "_QUEUE_BYTES", 4)
     workspace = bodies._workspace_root(create=True)
     expiry = int(time.time()) + 60
     first = bodies.HttpBodyWriter(uuid4().hex, 1, 1, expiry)
@@ -36,7 +36,6 @@ def test_two_live_writers_and_consecutive_prefix_on_queue_byte_pressure(tmp_path
             assert writer._thread.is_alive()
         assert bodies.prune_http_bodies() == {"remaining_runs": 2, "removed_runs": 0}
         _send(first, source, 0, b"AB")
-        _send(first, source, 2, b"dropped")  # Always too large for the byte queue.
         _send(first, source, 9, b"CD")
         _send(first, source, 11, None, "eof")
         _send(second, source, 0, b"EF")
@@ -59,6 +58,46 @@ def test_two_live_writers_and_consecutive_prefix_on_queue_byte_pressure(tmp_path
         stream.write(b"corrupt tail")
     with pytest.raises(ValueError, match="differ from their receipt"):
         bodies._read_body(path, "response")
+
+
+def test_stalled_disk_writer_keeps_concurrent_fragment_seals_within_the_run_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    publish = bodies._publish
+    writing, release = Event(), Event()
+
+    def stalled(path, receipt, data=b""):
+        if path.suffix == ".body" and not writing.is_set():
+            writing.set()
+            assert release.wait(3)
+        publish(path, receipt, data)
+
+    monkeypatch.setattr(bodies, "_publish", stalled)
+    initial = uuid4().hex
+    attempts = [uuid4().hex for _ in range(12)]
+    limit = 12 * 160 + 1
+    monkeypatch.setattr(bodies, "RUN_LIMIT", limit)
+    writer = bodies.HttpBodyWriter(uuid4().hex, 1, 1, int(time.time()) + 60)
+    try:
+        _send(writer, initial, 0, b"a")
+        _send(writer, initial, 1, None, "eof")
+        assert writing.wait(3)
+        for offset in range(160):
+            for attempt in attempts:
+                _send(writer, attempt, offset, b"B")
+        for attempt in attempts:
+            _send(writer, attempt, 160, b"X")  # The shared byte reservation is fully used.
+            _send(writer, attempt, 161, None, "eof")
+    finally:
+        release.set()
+        writer.close()
+
+    directory = bodies._workspace_root() / writer.run
+    assert len(list(directory.glob("*.body"))) == 13
+    for attempt in attempts:
+        receipt, data = bodies._read_body(directory / bodies._body_name(attempt, 1, "response"), "response")
+        assert receipt == {"retained": 160, "observed": 161, "outcome": "eof", "gap": "run_limit"}
+        assert data == b"B" * 160
 
 
 def test_workspace_reservation_gives_back_unused_bytes_when_a_writer_closes(tmp_path, monkeypatch):
