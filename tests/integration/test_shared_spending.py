@@ -2703,7 +2703,10 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert ledger["settled"] == 44 and ledger["held"] == 0 and len(ledger["attempts"]) == 4
 
-def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipient(pinned_routes, monkeypatch):
+@pytest.mark.parametrize("guarded_stream", [False, True])
+def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipient(
+    pinned_routes, monkeypatch, guarded_stream,
+):
     import os
     import subprocess
     import sys
@@ -2725,6 +2728,8 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
             "--seat", f"critic={DEEP}", "--budget", budget, "--facilitator", DEEP, "--max-rounds", "2",
             "--cite", "reader=guide[1].md:1-2", "--cite", "critic=secret.md:1-1", "--cite", "critic=guide[1].md:1-2",
             "--trace-file", str(trace_path), "--trace-context"]
+    if guarded_stream:
+        args.append("--guarded-stream")
     responses = []
     async def respond(payload, default):
         wire = payload["messages"][-1]["content"]
@@ -2748,6 +2753,7 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     calls.scripted_reply = respond
     memo = cli(base + args)
     assert len(calls) == 5 and memo["facilitation"]["status"] == "published"
+    assert all(payload["stream"] is guarded_stream for _, payload in calls)
     assert memo["rounds"][0]["seats"][0]["source_citations"][0]["start"] == len("é keep the ".encode())
     evidence = cli([*base, "inspect", memo["council_id"], "--round", "1",
                     "--allow-source", "guide[1].md", "--json"])
@@ -2801,7 +2807,7 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
         assert field not in export.read_text()
     assert len(calls) == 5
 
-    if importlib.util.find_spec("avui"):
+    if not guarded_stream and importlib.util.find_spec("avui"):
         from tests.unit.test_avui_app import run_terminal_case
 
         program = """import asyncio
