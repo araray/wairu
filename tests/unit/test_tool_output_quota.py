@@ -1,17 +1,19 @@
 """Exercise shared shell retention against real coordinator leases."""
 
 import asyncio
+import hashlib
 import json
 import multiprocessing
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
 
 from wairu.sessions import tool_artifacts as artifacts
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
 
 
 def open_turn(journal, workspace):
@@ -101,3 +103,30 @@ def test_cleanup_command_only_reclaims_expired_artifacts_in_current_workspace(tm
     assert len(list(other.output_directory.glob("*.bin"))) == 1
     with pytest.raises(ValueError, match="expired"):
         artifacts.read_artifact(other.output_directory, records[1], 0, 4)
+
+
+def test_workflow_snapshots_and_shell_share_the_workspace_quota(tmp_path, monkeypatch):
+    monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
+    monkeypatch.setattr(artifacts, "WORKSPACE_LIMIT", 12)
+    journal = SessionJournal(tmp_path / "journal")
+    turn = open_turn(journal, tmp_path / "workspace")
+    workflow = JournalWriter(journal, turn.workspace, "local-operator", "workflow")
+    asyncio.run(workflow.record("open", "workflow.opened", {}))
+    quota = artifacts.WorkspaceOutputQuota(journal, turn.workspace)
+    directory = artifacts.artifact_directory(journal.path, workflow.id)
+    record = {
+        "artifact_id": uuid4().hex,
+        "retained_bytes": 6,
+        "sha256": hashlib.sha256(b"sample").hexdigest(),
+        "expires_at": int(time.time()) + artifacts.RETENTION_SECONDS,
+    }
+    with workflow.claim():
+        artifacts.publish_snapshot(directory, record, b"sample", quota)
+        with pytest.raises(ValueError, match="output quota"):
+            artifacts.publish_snapshot(directory, {**record, "artifact_id": uuid4().hex}, b"sample", quota)
+    assert artifacts.read_artifact(directory, record, 0, 6) == b"sample"
+    with turn.claim(), spill_for(turn) as spill:
+        assert spill.remaining == 6
+        spill.append(1, b"123456789")
+        assert spill.publish((True, False))["stdout"]["retained_bytes"] == 6
+    assert quota.reclaim()["used_or_reserved_bytes"] == 12

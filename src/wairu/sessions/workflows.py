@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 
@@ -24,16 +25,20 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mutation_preview import compute_mutation_preview
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
 from wairu.sessions.tool_dispatch import execute_tool, tool_outcome_ok
+from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
 from wairu.sessions.workflow_models import prepare_model, run_model
 from wairu.sessions.workflow_plan import (
     ASK,
     OUTPUT_TYPES,
     PATCH,
+    PRESENT,
     READ,
     REVIEW,
     bound_value,
     condition_matches,
+    plan_version,
 )
 from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
 
@@ -41,6 +46,7 @@ CATEGORY = "workflow"
 _OWNER = "local-operator"
 _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
+_SERVICE_STEPS = frozenset({ASK, REVIEW, PRESENT})
 _MAX_READ_CHARS = 8192
 _MAX_DIFF_BYTES = 64 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
@@ -188,11 +194,7 @@ class WorkflowTools:
 
 def _project(events: list[dict]) -> dict:
     plan = events[0]["body"]["plan"]
-    version = (
-        3
-        if any(step["tool"] == REVIEW for step in plan["steps"])
-        else (2 if "model" in plan else 1)
-    )
+    version = plan_version(plan["steps"], model="model" in plan)
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
     ):
@@ -265,6 +267,32 @@ class Workflows:
             return []
         return [self.show(row["id"]) for row in rows]
 
+    def artifacts(self, run_id: str) -> dict:
+        directory = artifact_directory(self.journal.path, run_id)
+        run = self.show(run_id)
+        return {
+            "id": run["id"],
+            "artifacts": [
+                {"step": step, **artifact, "state": artifact_state(directory, artifact)}
+                for step, record in run["steps"].items()
+                if record["state"] == "succeeded" and (artifact := record.get("artifact"))
+            ],
+        }
+
+    def read_artifact(
+        self, run_id: str, artifact_id: str, offset: int, limit: int
+    ) -> tuple[dict, bytes]:
+        run = self.show(run_id)
+        for step, record in run["steps"].items():
+            if (
+                record["state"] == "succeeded"
+                and (artifact := record.get("artifact"))
+                and artifact["artifact_id"] == artifact_id
+            ):
+                directory = artifact_directory(self.journal.path, run_id)
+                return {"step": step, **artifact}, read_artifact(directory, artifact, offset, limit)
+        raise ValueError("Unknown artifact in this workflow")
+
     async def decide(self, run_id: str, approval: str, approved: bool) -> dict:
         writer = self._writer(run_id)
         with writer.claim():
@@ -312,7 +340,18 @@ class Workflows:
                 raise ValueError("Workflow tool policy changed since admission")
             writer.tail = run["through_seq"]
 
-            async def provider_step(step, call_id, request, recovering):
+            async def service_step(step, record, recovering):
+                if step["tool"] == PRESENT:
+                    task = asyncio.create_task(
+                        run_present(writer, host, record, recovering=recovering)
+                    )
+                    try:
+                        return await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        # Keep the stream lease through publication and quota release.
+                        await task
+                        raise
+                request = record["request"]
                 if step["tool"] == REVIEW:
                     return await run_review(
                         model_client,
@@ -321,7 +360,7 @@ class Workflows:
                         host,
                         run_id,
                         step["id"],
-                        call_id,
+                        record["call_id"],
                         request,
                     )
                 return await run_model(
@@ -335,10 +374,10 @@ class Workflows:
             if "model" in plan and model_client is None:
                 raise ValueError("This workflow requires its configured guarded model client")
             for step in plan["steps"]:
-                await self._drive_step(writer, host, plan, run["steps"], step, provider_step)
+                await self._drive_step(writer, host, plan, run["steps"], step, service_step)
         return self.show(run_id)
 
-    async def _drive_step(self, writer, host, plan, outcomes, step, provider_step):
+    async def _drive_step(self, writer, host, plan, outcomes, step, service_step):
         sid, tool = step["id"], step["tool"]
         inputs = plan["inputs"]
         record = outcomes[sid]
@@ -353,16 +392,8 @@ class Workflows:
             )
             return
         if state == "running":
-            if tool in (ASK, REVIEW):
-                await self._execute_provider(
-                    writer,
-                    outcomes,
-                    step,
-                    provider_step,
-                    record["call_id"],
-                    record["request"],
-                    recovering=True,
-                )
+            if tool in _SERVICE_STEPS:
+                await self._execute_service(writer, outcomes, step, service_step, recovering=True)
             else:
                 await self._recover(writer, host, outcomes, step, record)
             return
@@ -381,12 +412,16 @@ class Workflows:
                 request = prepare_model(arguments, plan["model"], call_id)
             elif tool == REVIEW:
                 request = await asyncio.to_thread(prepare_review, host, arguments, plan["model"])
+            elif tool == PRESENT:
+                request = await asyncio.to_thread(prepare_present, host, arguments)
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
         except (OSError, ValueError, RuntimeError) as exc:
             await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
             return
-        needs_approval = tool in (PATCH, ASK, REVIEW) or host.tools[tool].requires_approval
+        needs_approval = (
+            tool in _SERVICE_STEPS or tool == PATCH or host.tools[tool].requires_approval
+        )
         if needs_approval:
             approval = contract_digest({"call_id": call_id, "tool": tool, "request": request})
             if state != "approved":
@@ -412,19 +447,22 @@ class Workflows:
                 )
                 return
         await self._save(
-            writer, outcomes, sid, "started", state="running", call_id=call_id, request=request
+            writer,
+            outcomes,
+            sid,
+            "started",
+            state="running",
+            call_id=call_id,
+            request=request,
+            **({"expires_at": int(time.time()) + RETENTION_SECONDS} if tool == PRESENT else {}),
         )
-        if tool in (ASK, REVIEW):
-            await self._execute_provider(
-                writer, outcomes, step, provider_step, call_id, request, recovering=False
-            )
+        if tool in _SERVICE_STEPS:
+            await self._execute_service(writer, outcomes, step, service_step, recovering=False)
         else:
             await self._execute(writer, host, outcomes, step, request)
 
-    async def _execute_provider(
-        self, writer, outcomes, step, provider_step, call_id, request, *, recovering
-    ):
-        result = await provider_step(step, call_id, request, recovering)
+    async def _execute_service(self, writer, outcomes, step, service_step, *, recovering):
+        result = await service_step(step, outcomes[step["id"]], recovering)
         value = result.pop("value", None)
         if value is not None:
             result["outputs"] = {key: value[key] for key in step["exports"]}

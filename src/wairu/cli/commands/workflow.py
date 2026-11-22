@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from base64 import b64encode
 from contextlib import asynccontextmanager
 from enum import Enum
 from pathlib import Path
@@ -13,10 +14,13 @@ from grimoire.exceptions import GrimoireError
 
 from wairu.exceptions import WairuError
 from wairu.sessions.journal import default_journal
+from wairu.sessions.tool_artifacts import RANGE_LIMIT
 
 app = typer.Typer(help="Run typed Grimoire workflows with durable local tool receipts.")
 InputFile = Annotated[Path | None, typer.Option(help="A JSON object binding workflow inputs.")]
-ModelRoute = Annotated[str | None, typer.Option(help="Exact INSTANCE/MODEL for model and swarm steps.")]
+ModelRoute = Annotated[
+    str | None, typer.Option(help="Exact INSTANCE/MODEL for model and swarm steps.")
+]
 ModelBudget = Annotated[
     str | None, typer.Option(help="Workspace spending budget for model and swarm steps.")
 ]
@@ -180,6 +184,35 @@ def run(ctx: typer.Context, workflow: str) -> None:
 def show(workflow: str) -> None:
     """Inspect the pinned plan, approval offers and saved step outcomes."""
     _operate(_store().show, workflow)
+
+
+@app.command("artifacts")
+def list_artifacts(workflow: str) -> None:
+    """List settled deliverables and check their retained bytes."""
+    _operate(_store().artifacts, workflow)
+
+
+@app.command("output")
+def artifact_output(
+    workflow: str,
+    artifact: str,
+    offset: Annotated[int, typer.Option(min=0, help="Zero-based byte offset.")] = 0,
+    limit: Annotated[
+        int, typer.Option(min=1, max=RANGE_LIMIT, help="Maximum bytes in this page.")
+    ] = 4096,
+) -> None:
+    """Open a verified byte range from a workflow deliverable in this workspace."""
+
+    def read():
+        record, payload = _store().read_artifact(workflow, artifact, offset, limit)
+        return {
+            **record,
+            "start": offset,
+            "end": offset + len(payload),
+            "base64": b64encode(payload).decode("ascii"),
+        }
+
+    _operate(read)
 
 
 @app.command("list")

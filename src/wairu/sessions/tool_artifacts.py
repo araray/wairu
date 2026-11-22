@@ -1,4 +1,4 @@
-"""Private, bounded spill files for settled shell results."""
+"""Private, bounded byte storage for tool and workflow results."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def _reclaimable(path: Path, info: os.stat_result, now: float) -> bool:
 
 
 class WorkspaceOutputQuota:
-    """Reserve capture space under the journal writer lock and reclaim idle turns."""
+    """Reserve capture space under the journal writer lock and reclaim idle streams."""
 
     def __init__(self, journal: SessionJournal, workspace: str) -> None:
         self.journal = journal
@@ -121,9 +121,9 @@ class WorkspaceOutputQuota:
             if not _TURN_DIRECTORY.fullmatch(directory.name):
                 continue
             scoped = db.execute(
-                "SELECT a.base_bytes, a.reserved_bytes FROM streams AS s "
+                "SELECT s.category, a.base_bytes, a.reserved_bytes FROM streams AS s "
                 "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id "
-                "WHERE s.id=? AND s.workspace=? AND s.category='coding'",
+                "WHERE s.id=? AND s.workspace=? AND s.category IN ('coding', 'workflow')",
                 (directory.name, self.workspace),
             ).fetchone()
             if scoped is None:
@@ -135,7 +135,7 @@ class WorkspaceOutputQuota:
                 total, removed, reclaimed = self._reclaim_turn(db, directory, now, keep_directory=True)
                 current = total
             elif reservation or any(_reclaimable(path, info, now) for path, info in files) or not files:
-                lease = JournalWriter(self.journal, self.workspace, "", "coding", directory.name)
+                lease = JournalWriter(self.journal, self.workspace, "", scoped["category"], directory.name)
                 try:
                     with lease.claim():
                         total, removed, reclaimed = self._reclaim_turn(db, directory, now)
@@ -312,13 +312,55 @@ class ShellOutputSpill:
             await asyncio.to_thread(self.__exit__)
 
 
+class ArtifactExpired(ValueError):
+    """The original retention interval has ended."""
+
+
+def publish_snapshot(
+    directory: Path, record: dict, payload: bytes, quota: WorkspaceOutputQuota,
+) -> None:
+    """Publish one exact, caller-identified snapshot under the owning stream lease."""
+    if (
+        len(payload) != record["retained_bytes"]
+        or hashlib.sha256(payload).hexdigest() != record["sha256"]
+    ):
+        raise ValueError("Snapshot bytes differ from their approved revision")
+    final = directory / f"{UUID(record['artifact_id']).hex}.bin"
+    expires = record["expires_at"]
+    if time.time() >= expires:
+        raise ArtifactExpired("Tool output expired")
+    granted = quota.reserve(directory)
+    try:
+        if not granted or len(payload) > granted:
+            raise ValueError("The artifact exceeds the available output quota")
+        with tempfile.NamedTemporaryFile(mode="wb", dir=directory, suffix=".part", delete=False) as sink:
+            stage = Path(sink.name)
+            try:
+                if sink.write(payload) != len(payload):
+                    raise OSError("Short artifact write")
+                sink.flush()
+                published = expires - RETENTION_SECONDS
+                os.utime(stage, (published, published))
+                os.fsync(sink.fileno())
+                # A deterministic ID may already have a snapshot after process loss.
+                os.link(stage, final)
+                stage.unlink()
+                _sync_directory(directory)
+            finally:
+                stage.unlink(missing_ok=True)
+    finally:
+        if granted:
+            with suppress(OSError, sqlite3.Error):
+                quota.release(directory)
+
+
 def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> bytes:
     """Verify and extract a range from one receipt-bound byte stream."""
     size = record["retained_bytes"]
-    if not 0 <= offset < size or not 1 <= limit <= RANGE_LIMIT:
-        raise ValueError("Tool output byte range is outside the retained stream or read limit")
     if time.time() >= record["expires_at"]:
-        raise ValueError("Tool output expired")
+        raise ArtifactExpired("Tool output expired")
+    if not (0 <= offset < size or offset == size == 0) or not 1 <= limit <= RANGE_LIMIT:
+        raise ValueError("Tool output byte range is outside the retained stream or read limit")
     for parent in (directory.parent, directory):
         _private_directory(parent)
     path = directory / f"{UUID(record['artifact_id']).hex}.bin"
@@ -342,3 +384,13 @@ def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> byt
         if cursor != size or stream.read(1) or digest.hexdigest() != record["sha256"]:
             raise ValueError("Tool output bytes differ from their receipt")
     return bytes(selected)
+
+
+def recover_snapshot(directory: Path, record: dict) -> bool:
+    """Adopt an intact snapshot whose publication acknowledgement was lost."""
+    try:
+        read_artifact(directory, record, 0, 1)
+    except FileNotFoundError:
+        return False
+    _sync_directory(directory)
+    return True

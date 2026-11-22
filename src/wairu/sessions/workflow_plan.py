@@ -14,6 +14,7 @@ READ = "files.read_file_lines"
 PATCH = "files.patch_file"
 ASK = "model.ask"
 REVIEW = "swarm.review"
+PRESENT = "artifacts.present"
 MAX_REVIEW_MEMBERS = 16
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
@@ -27,6 +28,7 @@ OUTPUT_TYPES = {
         "completion_tokens": int,
     },
     REVIEW: {"batch": str, "count": int, "text": str},
+    PRESENT: {"artifact": str, "bytes": int, "revision": str, "media_type": str, "label": str},
 }
 MODEL_ARGUMENTS = {
     "instruction": {"type": "string", "required": True},
@@ -36,6 +38,11 @@ REVIEW_ARGUMENTS = {
     "description": {"type": "string", "required": True},
     "prompt_template": {"type": "string", "required": True},
     "items": {"type": "array", "required": True},
+}
+PRESENT_ARGUMENTS = {
+    "path": {"type": "string", "required": True},
+    "label": {"type": "string"},
+    "expected_revision": {"type": "string"},
 }
 _TYPES = {"string": str, "integer": int, "boolean": bool}
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -144,6 +151,15 @@ def _condition(condition, inputs: dict, graph: dict, dependencies: set[str]) -> 
     raise ValueError("A condition needs a boolean, typed equality, or text containment")
 
 
+def plan_version(steps: list[dict], *, model: bool) -> int:
+    tools = {step["tool"] for step in steps}
+    if PRESENT in tools:
+        return 4
+    if REVIEW in tools:
+        return 3
+    return 2 if model else 1
+
+
 def compile_workflow(
     ritual, inputs: dict, tools: dict, *, layer: str, runtime: str, model: dict | None = None
 ) -> dict:
@@ -155,6 +171,8 @@ def compile_workflow(
     if model is not None:
         schemas[ASK] = MODEL_ARGUMENTS
         schemas[REVIEW] = REVIEW_ARGUMENTS
+    if READ in tools:
+        schemas[PRESENT] = PRESENT_ARGUMENTS
     graph = _graph(ritual, schemas)
     review = any(step["tool"] == REVIEW for step in graph.values())
     if model is not None and not (review or any(step["tool"] == ASK for step in graph.values())):
@@ -209,7 +227,7 @@ def compile_workflow(
         ordered.extend(graph[name] for name in ready)
         sorter.done(*ready)
     plan = {
-        "version": 3 if review else 2 if model is not None else 1,
+        "version": plan_version(ordered, model=model is not None),
         "ritual": ritual.id,
         "ritual_version": ritual.version,
         "layer": layer,

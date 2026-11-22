@@ -75,7 +75,7 @@ def _require_workflow_effect(db, receipt, effect, opened):
     plan, started, decision = (json.loads(row[key]) for key in ("opening", "started", "decision"))
     request = started["request"]
     if (
-        plan["plan"]["version"] != 3
+        plan["plan"]["version"] not in (3, 4)
         or not any(node["id"] == step and node["tool"] == "swarm.review" for node in plan["plan"]["steps"])
         or started["call_id"] != call_id
         or decision["state"] != "approved"

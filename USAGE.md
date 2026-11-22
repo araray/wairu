@@ -1932,7 +1932,8 @@ wairu daemon systemd --goal "Monitor codebase" --output wairu.service
 ### workflow
 
 Use a Grimoire ritual in the configured overlay to define a reusable graph
-of local file reads and exact patches. Here is a recipe to update one line
+of file operations, model calls, review swarms and local deliverables.
+This recipe updates one line
 after reading its current revision.
 
 ```yaml
@@ -2051,6 +2052,40 @@ step's `call_id` or exported `batch`. After interruption, use
 An incomplete batch retains its member receipts for inspection. Dependent
 steps require a complete batch with a confirmed read of every assigned
 revision. A proposed edit still has its own diff approval.
+
+#### Present a deliverable
+
+Use `artifacts.present` to retain a local file under an immutable artifact
+ID. The approval shows its source, exact revision, byte count, label and
+media type. An earlier step can pin its output revision.
+
+```yaml
+- id: deliver
+  wairu:
+    tool: artifacts.present
+    arguments:
+      path: {step: update, output: path}
+      expected_revision: {step: update, output: revision}
+      label: Updated note
+    exports: [artifact, bytes, revision, media_type]
+```
+
+```sh
+wairu workflow run "$run"
+wairu workflow decide "$run" "$artifact_approval" approve
+wairu workflow run "$run"
+wairu workflow artifacts "$run"
+wairu workflow output "$run" "$artifact" --offset 0 --limit 16384
+```
+
+`workflow output` returns base64 and byte offsets after verifying the
+entire retained file against its receipt. Read additional pages from the
+reported `end` until it equals `retained_bytes`. The original workspace
+scope applies on every read. Editing the source after publication leaves
+the retained bytes intact. The snapshot expires after 24 hours, counts
+toward the existing workspace output quota, and can be reclaimed by
+`wairu turn clean-output`. Use a regular source file up to 16 MiB on a
+filesystem that supports no-follow opens.
 
 ### init
 
