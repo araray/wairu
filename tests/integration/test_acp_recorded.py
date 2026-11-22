@@ -502,6 +502,7 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
             result = await _prompt(connection, session_id, "resume")
             snapshot = result.field_meta["wairu.dev/providerRecovery"]
             assert result.stop_reason == "end_turn" and snapshot["blocked"] == "provider_outcome_unknown"
+            assert "Wairu could not verify a completed reply for model step 3" in _messages(resumed, "agent_message_chunk")
             assert snapshot["through_seq"] > before["through_seq"]
             at = snapshot["through_seq"]
             decision = f"retry-provider {turn.id} {at}"

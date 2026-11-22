@@ -87,15 +87,18 @@ def _submission_hint(turn_id):
     return f"A companion prompt is queued. Enter `resume {turn_id}` to run it."
 
 
-def _provider_recovery_hint(snapshot):
+def _provider_recovery_hint(snapshot, *, blocked=False):
     recovery = snapshot["recovery"]
     step, attempt = recovery["step"] + 1, recovery["attempt_sequence"]
     if recovery["state"] == "authorized":
         return f"A resend is authorized for model step {step}, request #{attempt}. Enter `resume` to continue this turn."
-    hint = f"Model step {step} has a started request at journal #{attempt}. Enter `resume` to check for a saved reply."
+    hint = (f"Wairu could not verify a completed reply for model step {step}, request #{attempt}." if blocked else
+            f"Model step {step} has a started request at journal #{attempt}. Enter `resume` to check for a saved reply.")
     if recovery["retry_eligible"]:
         hint += (f"\n\nTo authorize a resend, enter `retry-provider {snapshot['turn_id']} {snapshot['through_seq']}`. "
                  "The earlier request may have incurred usage charges.")
+    elif blocked:
+        hint += f" Inspect the recorded turn with `wairu turn show {snapshot['turn_id']}`."
     return hint
 
 
@@ -894,7 +897,7 @@ class WairuAcp:
             }:
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 if blocked["state"] == "provider_outcome_unknown":
-                    hint = _provider_recovery_hint(snapshot)
+                    hint = _provider_recovery_hint(snapshot, blocked=True)
                 else:
                     hint = "The recorded input could not be verified. Restore the original Wairu profile and session, then enter `resume`."
                 await bridge.send_text("\n\n" + hint)
