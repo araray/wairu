@@ -7,6 +7,7 @@ import json
 import shlex
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from avui import Application
@@ -47,6 +48,7 @@ class WairuAvui:
         self.app.set_root(self.surface)
         self.picker = None
         self.evidence = None
+        self.trace_browser = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -147,7 +149,7 @@ class WairuAvui:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
-            _, _, args = command.partition(" ")
+            args = command[len("/trace"):].lstrip()
             self.inspection = asyncio.create_task(self._inspect_recorded_trace(args))
         elif command.split()[:2] == ["/council", "inspect"]:
             if self.inspection is not None and not self.inspection.done():
@@ -234,18 +236,18 @@ class WairuAvui:
         done(True, "")
 
     def _mount_view(self, view, focus):
-        if self.picker is not None or self.evidence is not None:
-            raise ValueError("Close the current council view first")
+        if self.picker is not None or self.evidence is not None or self.trace_browser is not None:
+            raise ValueError("Close the current inspection view first")
         tree = self.surface.tree
         tree.mount(self.surface, view)
         self.surface.set_tracks([Length.cells(0), Length.fill()])
-        tree.focus_manager.request_focus(focus, "open-council")
+        tree.focus_manager.request_focus(focus, "open-view")
         self.root.set_visibility(Visibility.HIDDEN)
 
     def _unmount_view(self, view):
         tree = self.surface.tree
         self.root.set_visibility(Visibility.VISIBLE)
-        tree.focus_manager.request_focus(self.composer, "close-council")
+        tree.focus_manager.request_focus(self.composer, "close-view")
         tree.unmount(view.identifier)
         self.surface.set_tracks([Length.fill()])
 
@@ -353,11 +355,34 @@ class WairuAvui:
         from wairu.sessions.trace import inspect_trace_command
 
         try:
+            if args.split(maxsplit=1)[:1] == ["browse"]:
+                await self._open_trace_browser(args)
+                return
             text = await asyncio.to_thread(inspect_trace_command, args)
         except (OSError, ValueError) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
         else:
             self._append(TranscriptRole.SYSTEM, text)
+
+    async def _open_trace_browser(self, args: str) -> None:
+        from wairu.tui.trace_browser import TraceBrowser, read_browser_snapshot
+
+        parts = shlex.split(args)
+        if len(parts) != 2:
+            raise ValueError("Usage: /trace browse FILE")
+        workspace = str(Path.cwd().resolve())
+        report, effects = await asyncio.to_thread(read_browser_snapshot, Path(parts[1]))
+        browser = TraceBrowser(report, effects, workspace, self._close_trace_browser)
+        self._mount_view(browser, browser.selection)
+        self.trace_browser = browser
+
+    def _close_trace_browser(self):
+        asyncio.get_running_loop().call_soon(self._finish_trace_browser, self.trace_browser)
+
+    def _finish_trace_browser(self, browser):
+        if browser is not None and self.trace_browser is browser and self.surface.tree is not None:
+            self.trace_browser = None
+            self._unmount_view(browser)
 
     async def _inspect_swarm(self) -> None:
         # Read receipts directly. Capturing the shared REPL console during a

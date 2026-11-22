@@ -148,8 +148,13 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert status != 0 and not expired and reason in " ".join(diagnostic.replace("│", " ").split()), diagnostic
             assert len(script.requests) == sent
 
-        def reopen(*, approve=False):
-            with tty("reopened", "--resume-turn", turn) as peer:
+        def reopen(*, approve=False, browse_effect=False):
+            traces = tmp_path / "reopened traces"
+            args = ()
+            if browse_effect:
+                traces.mkdir()
+                args = ("--trace-dir", str(traces))
+            with tty("reopened", "--resume-turn", turn, *args) as peer:
                 if approve:
                     peer.terminal(b"/allow 1")
                     assert len(script.requests) == 1
@@ -157,6 +162,12 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")
+                if browse_effect:
+                    (trace,) = traces.glob("*.jsonl")
+                    peer.send(f'/trace browse "{trace}"\r'.encode())
+                    peer.terminal(b"Reconciled effect")
+                    peer.send(b"\x1b[F\x1b[A\r")
+                    peer.terminal(b"Saved swarm effect start")
 
         with tty("original", "--record-turns", "--session", "owner", fault=cut) as peer:
             peer.terminal(b"Enter sends")
@@ -263,7 +274,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.terminal(ITEMS[PENDING[-1]].encode())
             assert len(script.requests) == (requests_at_death + 2 if cut == "partial" else 7)
         if not inline:
-            reopen(approve=cut == "pending")
+            reopen(approve=cut == "pending", browse_effect=cut == "slot")
 
         [only_batch] = cli("swarm", "list")
         if batch:

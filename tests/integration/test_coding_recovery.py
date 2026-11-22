@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.trace_links import inspect_effect_link
 
 PROMPT = "Read the file, update the value, and run the verifier."
 WIDE_ROW = "pad" + "word " * 102 + "😀é " + "word " * 7000
@@ -480,6 +481,8 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, ret
         event.get("kind") == "effect.reconciled" and event.get("journal_seq") == saved["sequence"]
         for event in map(json.loads, trace.read_text().splitlines())
     )
+    detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, saved["sequence"])
+    assert "run_command · Saved shell completion reused" in detail and "file checked" not in detail
 
 
 def test_shell_receipt_storage_failure_does_not_emit_a_tool_result(workspace):
@@ -700,6 +703,8 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     assert (
         original["kind"] == "tool.result" and original["body"]["result"]["call_id"] == "patch_file"
     )
+    detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, row["journal_seq"])
+    assert "patch_file · Approved post-image observed" in detail and "answer.py" not in detail
     assert not any(private in trace.read_text() for private in [PROMPT, "answer.py", "value ="])
     replay = inspect_trace(workspace / "closed.jsonl")
     assert replay["turn_id"] == turn.id and replay["counts"] == {

@@ -154,6 +154,142 @@ asyncio.run(WairuAvui(Session()).run())
     )
 
 
+def write_browser_trace(path, journal):
+    from tests.unit.test_trace_context import write_context_trace
+
+    workspace, turn = str(path.parent), "c" * 32
+    common = {"stream": turn, "workspace": workspace, "parent": "original-session", "category": "coding"}
+    journal.append(**common, expected_tail=0, command="open", kind="turn.opened", body={"version": 2})
+    journal.append(**common, expected_tail=1, command="saved-edit", kind="tool.result", body={
+        "step": 1, "executed": True, "pending": None,
+        "result": {"tool_name": "patch_file", "call_id": "private-wire-id", "success": True,
+                   "recovery": "post_image_observed", "result": {"path": "private-file.txt"}},
+    })
+    journal.append(**common, expected_tail=2, command="later-approval", kind="approval.requested", body={
+        "step": 2, "call_id": "private-approval-id",
+    })
+    write_context_trace(path)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[0]["turn"] = turn
+    for row, name, model in zip(records[1:3], ("primary", "fallback"), ("reviewer", "verifier"), strict=True):
+        row.update(configured_instance=name, model=model)
+    for sequence in (2, 9, 3):
+        records.insert(-1, {"schema": records[0]["schema"], "run": records[0]["run"],
+                            "kind": "effect.reconciled", "journal_seq": sequence})
+    path.write_text("".join(json.dumps({**row, "seq": number}) + "\n" for number, row in enumerate(records, 1)))
+
+
+@pytest.mark.parametrize("in_scope", [True, False])
+def test_real_terminal_browses_trace_and_returns_to_same_approval(tmp_path, in_scope):
+    import os
+    import sys
+
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "original"
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    home = tmp_path / "home"
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    path = workspace / "provider trace.jsonl"
+    write_browser_trace(path, journal)
+    trace_bytes = path.read_bytes()
+    program = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+    down = b"\x1b[B"
+    actions = [
+        (b"Enter sends", b"parser.py\r"),
+        (b"/allow 1", f'/trace browse "{path}"\r'.encode()),
+        (b"Space pin base", b" "),
+        (b"Base attempt 1", down + b"\r"),
+        (b"schema changed", down + b"\r"),
+    ]
+    if in_scope:
+        actions.extend([
+            (b"Approved post-image observed", down + b"\r"),
+            (b"Effect receipt #9 unavailable", b"\t\x1b"),
+        ])
+    else:
+        actions.append((b"Effect receipt #2 unavailable", b"\x1b"))
+    actions.extend([(b"/allow 1", b"/deny 1\r"), (b"Denied.", b"/quit\r")])
+    run_terminal_case(
+        [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": str(home)},
+        actions, cwd=workspace if in_scope else other, dimensions=(24, 80), line_input=False,
+    )
+    assert path.read_bytes() == trace_bytes
+    assert len(journal.events(str(workspace), "coding", "c" * 32)) == 3
+
+
+async def test_browser_effect_details_follow_only_matching_receipts(tmp_path, monkeypatch):
+    from wairu.sessions.journal import SessionJournal
+
+    path = tmp_path / "provider trace.jsonl"
+    journal = SessionJournal(tmp_path / "journal")
+    write_browser_trace(path, journal)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.tui.trace_browser.default_journal", lambda: journal)
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text(f'/trace browse "{path}"')
+        assert host.composer.submit()
+        await wait_for(lambda: "Saved trace" in backend.plain_text())
+        browser = host.trace_browser
+        browser.selection.move_cursor(2)
+        browser.selection.activate_cursor()
+        await wait_for(lambda: "Approved post-image observed" in backend.plain_text())
+        assert "Model step 1" in browser.details.export_text
+        assert "private-" not in browser.details.export_text
+        browser.selection.move_cursor(2)
+        browser.selection.activate_cursor()
+        await wait_for(lambda: "Effect receipt #3 unavailable" in backend.plain_text())
+        assert "private-" not in browser.details.export_text
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
+async def test_browser_opens_export_without_its_source_or_journal(tmp_path, monkeypatch):
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace_export import export_shareable_trace
+
+    source, export = tmp_path / "private.jsonl", tmp_path / "report.jsonl"
+    write_browser_trace(source, SessionJournal(tmp_path / "fixture-journal"))
+    export_shareable_trace(source, export)
+    source.unlink()
+
+    def unexpected_journal():
+        pytest.fail("A portable report cannot open the private journal")
+
+    monkeypatch.setattr("wairu.tui.trace_browser.default_journal", unexpected_journal)
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text(f'/trace browse "{export}"')
+        assert host.composer.submit()
+        await wait_for(lambda: "Shareable trace" in backend.plain_text())
+        browser = host.trace_browser
+        browser.selection.toggle_selection()
+        browser.selection.move_cursor(1)
+        browser.selection.activate_cursor()
+        await wait_for(lambda: "Prepared context is unavailable" in backend.plain_text())
+        screen = backend.plain_text()
+        assert "route 1" in screen and "route 2" in screen
+        assert "primary" not in screen and "fallback" not in screen and "journal #" not in screen
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_inspection_reports_durable_workers_and_funds_during_a_running_turn(
     tmp_path, monkeypatch
 ):
@@ -315,7 +451,7 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
                 return marker in data if isinstance(marker, bytes) else marker.exists()
 
             while not reached():
-                assert process.poll() is None and time.monotonic() < deadline, marker
+                assert process.poll() is None and time.monotonic() < deadline, (marker, bytes(data[-3000:]))
                 if select.select([master], [], [], 0.1)[0]:
                     data.extend(os.read(master, 32768))
 

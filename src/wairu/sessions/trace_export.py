@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 from collections import Counter
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 
@@ -316,12 +317,14 @@ def _read_shareable(stream):
     return {**header, **payload}
 
 
-def read_trace_report(path: Path) -> dict:
+def read_trace_report(
+    path: Path, *, include_context: bool = False, on_record: Callable[[dict], None] | None = None
+) -> dict:
     """Open a native trace or an exported report from the same entry point."""
     with path.open("rb") as stream:
         if stream.peek(max(map(len, _PREFIXES))).startswith(_PREFIXES):
             return _read_shareable(stream)
-        return inspect_trace(stream)
+        return inspect_trace(stream, include_context=include_context, on_record=on_record)
 
 
 def format_trace_report(report: dict) -> str:

@@ -1154,6 +1154,24 @@ and an attempt without a terminal observation is shown as unconfirmed.
 Older llmcore installations give an explicit unavailable observation.
 In AVUI or the classic terminal, use `/trace FILE` to inspect a saved trace.
 
+### Browse a trace in AVUI
+
+Enter `/trace browse "FILE"` to open the saved capture. Use ↑ and ↓ to move and
+Enter to inspect the highlighted provider attempt or reconciled effect. For a
+context comparison, press Space on the first attempt, move to the second and
+press Enter. Space on the pinned attempt clears it. Tab moves between the list
+and the scrollable detail. Esc or **Return to chat** restores the composer and
+any pending approval. Large captures have **Previous entries** and **Next entries**
+at the ends of the list.
+
+The browser opens both private and shareable traces. In a shareable report the
+routes have anonymous numbers and prepared-context comparisons are unavailable.
+A private effect link shows the receipt sequence, model step, built-in tool
+and recovery disposition when the exact receipt exists in the current
+workspace journal. A missing or mismatched receipt shows as unavailable.
+
+### Compare prepared context
+
 To compare the prepared inputs of two provider attempts, opt in when recording.
 Use the attempt numbers from the trace tree or the attempt IDs from its JSON.
 
