@@ -90,3 +90,105 @@ async def test_unanswered_question_respects_its_deadline_and_stop(tmp_path, monk
     else:
         turn.load()
         assert not turn.question_resolutions
+
+
+FORM = {"questions": [
+    {"id": "sections", "question": "Which sections?", "multi_select": True,
+     "choices": [{"id": "intro", "label": "Introduction"}, {"id": "checks", "label": "Checks"}]},
+    {"id": "note", "question": "What note should I add?"},
+]}
+
+
+@pytest.mark.parametrize("bad", [
+    {"questions": [FORM["questions"][0]]},
+    {"questions": [FORM["questions"][0], FORM["questions"][0]]},
+    {"questions": [FORM["questions"][0], {**FORM["questions"][1], "multi_select": True}]},
+])
+def test_form_requires_unique_well_typed_items(bad):
+    with pytest.raises(ValueError):
+        questions.question_spec(bad, form=True)
+
+
+def test_form_draft_retains_each_typed_answer_when_navigating():
+    spec = questions.question_spec(FORM, form=True)
+    request = questions.question_request(uuid4().hex, 0, {"id": "form"}, spec, questions.now_ms())
+    draft = questions.QuestionFormDraft(request)
+    token = draft.token
+    with pytest.raises(ValueError, match="Answer every"):
+        draft.apply(f"/submit {token}")
+    with pytest.raises(ValueError, match="distinct IDs"):
+        draft.apply(f"/choose {token} sections intro intro")
+    assert draft.apply(f"/choose {token} sections checks intro") is None
+    assert draft.apply(f"/next {token}") is None
+    with pytest.raises(ValueError, match="current question ID"):
+        draft.apply(f"/choose {token} sections intro")
+    assert draft.apply(f"/answer {token} note See the full report.") is None
+    assert draft.apply(f"/back {token}", writable=False) is None
+    assert "[x] intro" in draft.describe() and "[x] checks" in draft.describe()
+    with pytest.raises(ValueError, match="read-only"):
+        draft.apply(f"/submit {token}", writable=False)
+    assert draft.apply(f"/submit {token}") == {"answers": [
+        {"id": "sections", "answer": {"choice_ids": ["checks", "intro"]}},
+        {"id": "note", "answer": {"text": "See the full report."}},
+    ]}
+
+
+@pytest.mark.parametrize("settle", ["answered", "expired"])
+async def test_form_admits_one_atomic_resolution_in_its_own_protocol(tmp_path, monkeypatch, settle):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(
+        llmcore_session_id="owner", display_prompt="Start", interactive_questions=True, question_version=2,
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="forms require a compatible owner"):
+        await turn.add("attempt.started", "single-version", step=0, interactive_questions=True)
+    await turn.add("attempt.started", "0", step=0, **turn.question_markers)
+    call = {"id": "form", "name": questions.QUESTION_FORM_TOOL_NAME, "arguments": FORM}
+    await turn.add("attempt.settled", "0", step=0, calls=[call], text="", history="proof")
+    spec = questions.question_spec(FORM, form=True)
+    request = questions.question_request(turn.id, 0, call, spec, questions.now_ms())
+    await turn.add("question.form.requested", turn.call_key(0, call["id"]), **request)
+
+    host = HostService(journal, workspace)
+    observer = HostService(journal, workspace, read_only=True)
+    params = {"turn_id": turn.id}
+    pending = observer.call("question.form.pending", params)["question"]
+    assert pending == {**request, "at": turn.tail, "state": "pending"}
+    assert observer.call("question.pending", params)["question"] is None
+    assert "question.form.answer" not in observer.capabilities
+
+    answers = [
+        {"id": "sections", "answer": {"choice_ids": ["intro", "checks"]}},
+        {"id": "note", "answer": {"text": "A private note"}},
+    ]
+    coords = {**params, "question_id": request["question_id"]}
+    command = {**coords, "at": pending["at"], "command_id": uuid4().hex}
+    for invalid in (answers[:1], list(reversed(answers)), [answers[0], answers[0]]):
+        with pytest.raises(HostError) as rejected:
+            host.call("question.form.answer", {**command, "answer": {"answers": invalid}})
+        assert rejected.value.error["code"] == "rejected"
+    with pytest.raises(HostError) as wrong_protocol:
+        host.call("question.answer", {**command, "answer": {"answers": answers}})
+    assert wrong_protocol.value.error["code"] == "conflict"
+    if settle == "answered":
+        frame = {**command, "answer": {"answers": answers}}
+        accepted = host.call("question.form.answer", frame)
+        assert host.call("question.form.answer", frame) == accepted
+        assert observer.call("question.form.read", coords) == accepted
+        assert "answer" not in accepted
+    else:
+        monkeypatch.setattr(questions, "now_ms", lambda: request["deadline_ms"])
+
+    feedback = await questions.wait_for_question(turn, 0, call, spec, None)
+    assert feedback["state"] == settle
+    expected = ([{**entry, "state": "answered"} for entry in answers] if settle == "answered"
+                else [{"id": item["id"], "state": "unanswered"} for item in FORM["questions"]])
+    assert feedback["questions"] == expected
+    await turn.add_call("tool.result", 0, call["id"], result={
+        "tool_name": call["name"], "call_id": call["id"], "success": True, "result": feedback,
+    }, executed=True, pending=None)
+    turn.load()
+    assert turn.status()["questions"] == [
+        {"question_id": request["question_id"], "sequence": pending["at"], "step": 0,
+         "items": ["sections", "note"], "state": settle},
+    ]

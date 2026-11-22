@@ -707,6 +707,7 @@ class REPLSession:
 
     async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options, *, submission=None):
         from wairu.sessions.automatic_compaction import compaction_policy
+        from wairu.sessions.user_questions import QUESTION_FORM_VERSION
 
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
@@ -766,7 +767,7 @@ class REPLSession:
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"attached_steering": True} if self.accepts_attached_prompts
                    and self._tool_dispatcher.supports_attached_steering() else {}),
-                **({"interactive_questions": True}
+                **({"interactive_questions": True, "question_version": QUESTION_FORM_VERSION}
                    if self._wairu_config_section("protocol").get("interactive_questions") is True
                    and self._tool_dispatcher.supports_interactive_questions() else {}),
                 **({"compaction": compaction} if compaction else {}),
@@ -883,7 +884,7 @@ class REPLSession:
                     await receipts.add(
                         "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
-                        **({"interactive_questions": True} if receipts.interactive_questions else {}),
+                        **receipts.question_markers,
                         **({"before_insert": lambda db: require_steering_drained(db, receipts)}
                            if receipts.attached_steering else {}),
                     )
@@ -1503,27 +1504,33 @@ class REPLSession:
             console.print(line)
 
     async def _prompt_recorded_question(self, question):
-        from wairu.sessions.user_questions import describe_question, parse_question_command
+        from wairu.sessions.user_questions import QuestionFormDraft, describe_question, parse_question_command
 
         if self._ui is not None:
             if prompt := getattr(self._ui, "prompt_question", None):
                 return await prompt(question)
             from rich.markup import escape
 
-            self._ui.system(escape(describe_question(question)))
+            if "questions" not in question:
+                self._ui.system(escape(describe_question(question)))
             self._ui.system(f"Answer from an attached terminal for turn {question['turn_id']}")
             return None
         renderer = self._stream_renderer
         if renderer is not None:
             renderer.pause()
-        console.print(describe_question(question), markup=False, highlight=False)
+        form = QuestionFormDraft(question) if "questions" in question else None
+        console.print(form.describe() if form else describe_question(question), markup=False, highlight=False)
         try:
             while True:
                 draft = await self._prompt_session.prompt_async("Question answer> ")
                 if draft == "/quit":
                     return None
                 try:
-                    return parse_question_command(question, draft)
+                    if form is None:
+                        return parse_question_command(question, draft)
+                    if answer := form.apply(draft):
+                        return answer
+                    console.print(form.describe(), markup=False, highlight=False)
                 except ValueError as exc:
                     console.print(str(exc), markup=False)
         except (EOFError, KeyboardInterrupt):

@@ -21,10 +21,18 @@ from avui.widgets import (
     AgentTranscriptModel,
     Label,
     Stack,
+    TextView,
     TranscriptRole,
     TranscriptStatus,
 )
 from rich.text import Text
+
+from wairu.sessions.user_questions import (
+    FORM_COMMANDS,
+    QuestionFormDraft,
+    describe_question,
+    parse_question_command,
+)
 
 
 class WairuAvui:
@@ -41,8 +49,10 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label("Enter sends · /council chooses models · /cancel interrupts · /quit exits")
-        self.root = Stack(self.transcript, self.status, self.composer)
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(3)])
+        self.question_view = TextView(WidgetConfig("question-form", focusable=True, tab_index=2))
+        self.question_view.set_visibility(Visibility.HIDDEN)
+        self.root = Stack(self.transcript, self.question_view, self.status, self.composer)
+        self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
         self.surface = Stack(self.root, id="wairu-workspace")
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
@@ -54,6 +64,7 @@ class WairuAvui:
         self.member_actions: set[asyncio.Task] = set()
         self.pending: asyncio.Future[bool] | None = None
         self.pending_question: tuple[dict, asyncio.Future[dict]] | None = None
+        self.question_form: QuestionFormDraft | None = None
         self.decision_id = 0
         self.streaming_block: int | None = None
 
@@ -133,18 +144,30 @@ class WairuAvui:
             self.status.set_text("Decision closed")
 
     async def prompt_question(self, question: dict) -> dict:
-        from wairu.sessions.user_questions import describe_question
-
         self._settle_stream(TranscriptStatus.COMPLETE)
         future = asyncio.get_running_loop().create_future()
         self.pending_question = (question, future)
-        block = self._append(TranscriptRole.SYSTEM, describe_question(question), TranscriptStatus.PENDING)
+        block = None
+        if "questions" in question:
+            self.question_form = QuestionFormDraft(question)
+            self.question_view.set_text(self.question_form.describe())
+            self.question_view.scroll_to_line(0)
+            self.question_view.set_visibility(Visibility.VISIBLE)
+            self.root.set_tracks([Length.fill(), Length.cells(11), Length.cells(1), Length.cells(3)])
+        else:
+            block = self._append(TranscriptRole.SYSTEM, describe_question(question), TranscriptStatus.PENDING)
         self.status.set_text("Waiting for a question answer")
         try:
             return await future
         finally:
             self.pending_question = None
-            self.model.set_status(block, TranscriptStatus.COMPLETE)
+            if self.question_form is not None:
+                self.question_form = None
+                self.question_view.set_text("")
+                self.question_view.set_visibility(Visibility.HIDDEN)
+                self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
+            elif block is not None:
+                self.model.set_status(block, TranscriptStatus.COMPLETE)
             self.status.set_text("Question closed")
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
@@ -168,14 +191,20 @@ class WairuAvui:
                 done(False, "No matching pending decision")
                 return
             self.pending.set_result(command.startswith("/allow "))
-        elif command.split()[:1] in (["/choose"], ["/answer"]):
-            from wairu.sessions.user_questions import parse_question_command
-
+        elif command and command.split(maxsplit=1)[0] in FORM_COMMANDS:
             try:
                 if self.pending_question is None or self.pending_question[1].done():
                     raise ValueError("No matching pending question")
                 question, answer = self.pending_question
-                answer.set_result(parse_question_command(question, draft))
+                if self.question_form is None:
+                    answer.set_result(parse_question_command(question, draft))
+                elif payload := self.question_form.apply(draft):
+                    answer.set_result(payload)
+                else:
+                    self.question_view.set_text(self.question_form.describe())
+                    self.question_view.scroll_to_line(0)
+                    if command.startswith("/choose "):
+                        self.status.set_text("Draft selection saved")
             except ValueError as exc:
                 done(False, str(exc))
                 return

@@ -7,6 +7,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from avui import Application
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
@@ -23,6 +24,12 @@ from avui.widgets import (
 
 from wairu.host.client import attach_host
 from wairu.host.protocol import HostError
+from wairu.sessions.user_questions import (
+    FORM_COMMANDS,
+    QuestionFormDraft,
+    describe_question,
+    parse_question_command,
+)
 
 _SYSTEM_ROWS = {
     "turn.cancelled": "Turn cancelled. Recorded effects remain available.",
@@ -56,6 +63,7 @@ class TurnObserver:
         self.unconfirmed_steer = None
         self.question = None
         self.question_block = None
+        self.question_form = None
         self.unconfirmed_answer = None
         self.live_key = None
         self.live_text = ""
@@ -72,10 +80,14 @@ class TurnObserver:
         self.live_heading = Label("")
         self.live_body = TextView(WidgetConfig("live-response", focusable=False))
         self.live_body.set_follow(True)
+        self.question_view = TextView(WidgetConfig("question-form", focusable=True, tab_index=3))
+        self.question_view.set_visibility(Visibility.HIDDEN)
         number = "position" if conversation else "sequence"
         self.approval_hint = f"/review [{number}] · /allow {number} · /deny {number} · Ctrl+Q"
         self.help = Label(self.approval_hint)
-        self.root = Stack(self.transcript, self.live_heading, self.live_body, self.status, self.help, self.composer)
+        self.root = Stack(
+            self.transcript, self.live_heading, self.live_body, self.question_view, self.status, self.help, self.composer,
+        )
         self._layout_live(False)
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
@@ -84,7 +96,7 @@ class TurnObserver:
     def _layout_live(self, visible):
         self.root.set_tracks([
             Length.fill(), Length.cells(1 if visible else 0), Length.cells(5 if visible else 0),
-            Length.cells(1), Length.cells(1), Length.cells(3),
+            Length.cells(11 if self.question_form else 0), Length.cells(1), Length.cells(1), Length.cells(3),
         ])
 
     def _show_live(self, snapshot=None, *, disconnected=False):
@@ -205,7 +217,7 @@ class TurnObserver:
                             else:
                                 self._show_live()
                             if "question.pending" in methods and not self.action:
-                                await self._refresh_question(client)
+                                await self._refresh_question(client, reconnect=changed)
                             if self.submission and self.submission["state"] == "queued" and not self.action:
                                 current = await client.turn_submission(self.turn_id, self.submission["command_id"])
                                 if current != self.submission:
@@ -261,7 +273,7 @@ class TurnObserver:
                 if not rest:
                     raise ValueError("Enter /steer followed by the correction")
                 await self._steer_turn(draft.split(maxsplit=1)[1])
-            elif command in ("/choose", "/answer"):
+            elif command in FORM_COMMANDS:
                 await self._answer_question(draft)
             elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
                 text = draft.split(maxsplit=1)[1] if command == "/send" else draft
@@ -299,7 +311,7 @@ class TurnObserver:
                 raise ValueError("Cancellation unavailable on this host")
             if method == "turn.steer":
                 raise ValueError("Steering unavailable on this host")
-            if method == "question.answer":
+            if method in ("question.answer", "question.form.answer"):
                 raise ValueError("This shared host does not accept answers")
             raise ValueError("Review unavailable")
         return self.client
@@ -369,47 +381,90 @@ class TurnObserver:
         self.unconfirmed_steer = None
         self._show_steering(receipt)
 
-    async def _refresh_question(self, client):
-        from wairu.sessions.user_questions import describe_question
-
-        current = await client.pending_question(self.turn_id, conversation=self.conversation)
+    async def _refresh_question(self, client, *, reconnect=False):
+        methods = client.hello["capabilities"]
+        current = None
+        if "question.form.pending" in methods:
+            current = await client.pending_question(self.turn_id, conversation=self.conversation, form=True)
+        if current is None:
+            current = await client.pending_question(self.turn_id, conversation=self.conversation)
         previous = self.question
         if current == previous:
+            if reconnect and self.question_form:
+                self._show_question_form()
             return
         if previous and (not current or previous["question_id"] != current["question_id"]):
-            receipt = await client.read_question(previous["turn_id"], previous["question_id"])
-            self.model.set_status(self.question_block, TranscriptStatus.COMPLETE)
+            was_form = "questions" in previous
+            method = "question.form.read" if was_form else "question.read"
+            if method in methods:
+                receipt = await client.read_question(previous["turn_id"], previous["question_id"], form=was_form)
+            else:
+                receipt = {"state": "interrupted"}
+            if self.question_form is not None:
+                self.question_form = None
+                self.question_view.set_text("")
+                self.question_view.set_visibility(Visibility.HIDDEN)
+                self._layout_live(self.live_visible)
+            else:
+                self.model.set_status(self.question_block, TranscriptStatus.COMPLETE)
             labels = {"answered": "Question answered", "expired": "Question expired", "interrupted": "Question interrupted"}
             if receipt["state"] in labels:
                 self.model.append_block(
                     TranscriptRole.SYSTEM, labels[receipt["state"]], int(datetime.now().timestamp() * 1000),
                 )
         if current and (not previous or previous["question_id"] != current["question_id"]):
-            text = describe_question(current)
-            if "question.answer" not in client.hello["capabilities"]:
-                text = text.rsplit("\n", 1)[0] + "\nWaiting for an answer on a writable client"
-            self.question_block = self.model.append_block(
-                TranscriptRole.SYSTEM, text, int(datetime.now().timestamp() * 1000), TranscriptStatus.PENDING,
-            )
+            if "questions" in current:
+                self.question_form = QuestionFormDraft(current)
+                self.question_view.set_visibility(Visibility.VISIBLE)
+                self._layout_live(self.live_visible)
+            else:
+                text = describe_question(current)
+                if "question.answer" not in methods:
+                    text = text.rsplit("\n", 1)[0] + "\nWaiting for an answer on a writable client"
+                self.question_block = self.model.append_block(
+                    TranscriptRole.SYSTEM, text, int(datetime.now().timestamp() * 1000), TranscriptStatus.PENDING,
+                )
         self.question = current
+        if self.question_form is not None:
+            self._show_question_form()
+
+    def _show_question_form(self):
+        writable = self.question["state"] == "pending" and "question.form.answer" in self.client.hello["capabilities"]
+        self.question_view.set_text(self.question_form.describe(writable=writable))
+        self.question_view.scroll_to_line(0)
 
     async def _answer_question(self, draft):
-        from wairu.sessions.user_questions import parse_question_command
-
-        client = self._connected("question.answer")
         if self.unconfirmed_answer is not None:
             question, command, answer = self.unconfirmed_answer
-            if parse_question_command(question, draft) != answer:
+            if "questions" in question:
+                same = draft.split() == ["/submit", question["question_id"][:12]]
+            else:
+                same = parse_question_command(question, draft) == answer
+            if not same:
                 raise ValueError("Repeat the unchanged answer to check its receipt first")
         else:
             question = self.question
-            if not question or question["state"] != "pending":
+            if not question:
                 raise ValueError("No answerable question in this view")
             command = uuid4().hex
-            answer = parse_question_command(question, draft)
+            if self.question_form is not None:
+                client = self._connected("question.form.pending")
+                writable = question["state"] == "pending" and "question.form.answer" in client.hello["capabilities"]
+                answer = self.question_form.apply(draft, writable=writable)
+                if answer is None:
+                    self._show_question_form()
+                    if draft.split(maxsplit=1)[0] in ("/choose", "/answer"):
+                        self.status.set_text("Draft answer saved")
+                    return
+            elif question["state"] == "pending":
+                answer = parse_question_command(question, draft)
+            else:
+                raise ValueError("No answerable question in this view")
+        form = "questions" in question
+        client = self._connected("question.form.answer" if form else "question.answer")
         try:
             receipt = await client.answer_question(
-                question["turn_id"], question["question_id"], command, at=question["at"], answer=answer,
+                question["turn_id"], question["question_id"], command, at=question["at"], answer=answer, form=form,
             )
         except OSError as exc:
             self.unconfirmed_answer = (question, command, answer)

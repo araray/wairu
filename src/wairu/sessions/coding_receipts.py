@@ -366,8 +366,11 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["attached_steering"] is not True
             ):
                 raise ValueError("Invalid attached steering profile")
-            if "interactive_questions" in body and (
-                version not in _INTERACTIVE_VERSIONS or body["interactive_questions"] is not True
+            if {"interactive_questions", "question_version"} & body.keys() and (
+                version not in _INTERACTIVE_VERSIONS or body.get("interactive_questions") is not True
+                or ("question_version" in body and (
+                    type(body["question_version"]) is not int or body["question_version"] != 2
+                ))
             ):
                 raise ValueError("Invalid recorded question profile")
             self.opened = body
@@ -648,10 +651,10 @@ class CodingReceipts(JournalWriter):
         elif kind == "approval.requested" and self.interactive:
             key = self.call_key(body["step"], body["call_id"])
             self.requests[key] = {**body, "sequence": sequence}
-        elif kind == "question.requested":
-            self._apply_question(body, sequence)
-        elif kind == "question.resolved":
-            self._apply_question_resolution(body, sequence)
+        elif kind in ("question.requested", "question.form.requested"):
+            self._apply_question(body, sequence, form=kind == "question.form.requested")
+        elif kind in ("question.resolved", "question.form.resolved"):
+            self._apply_question_resolution(body, sequence, form=kind == "question.form.resolved")
         elif kind == "recovery.blocked":
             self.blocked = body
         elif kind == "effect.started":
@@ -672,11 +675,19 @@ class CodingReceipts(JournalWriter):
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
             if key in self.questions:
+                from wairu.sessions.user_questions import (
+                    QUESTION_FORM_TOOL_NAME,
+                    QUESTION_TOOL_NAME,
+                    question_feedback,
+                )
+
+                request = self.questions[key]
                 resolution = self.question_resolutions.get(key)
+                name = QUESTION_FORM_TOOL_NAME if "questions" in request else QUESTION_TOOL_NAME
                 if (
                     not resolution or key in self.results or not body["executed"] or body["pending"] is not None
-                    or result != {"tool_name": "ask_user_question", "call_id": result["call_id"], "success": True,
-                                  "result": {k: resolution[k] for k in ("question_id", "state", "answer") if k in resolution}}
+                    or result != {"tool_name": name, "call_id": result["call_id"], "success": True,
+                                  "result": question_feedback(request, resolution)}
                 ):
                     raise ValueError("Recorded question feedback lacks its exact resolution")
             if "shell_completion" in body:
@@ -747,14 +758,16 @@ class CodingReceipts(JournalWriter):
             raise ValueError("Unknown required coding turn transition")
 
     def _check_question_boundary(self, body):
+        fields = {key: body[key] for key in ("interactive_questions", "question_version") if key in body}
+        if fields != self.question_markers or (fields and fields["interactive_questions"] is not True):
+            raise ValueError("Recorded question profile changed")
         if self.interactive_questions:
-            if body.get("interactive_questions") is not True or self.questions.keys() - self.results.keys():
+            if self.questions.keys() - self.results.keys():
                 raise ValueError("Recorded questions require a settled interaction before advancing")
-        elif "interactive_questions" in body:
-            raise ValueError("Recorded questions are unavailable in this turn profile")
 
-    def _apply_question(self, body, sequence):
+    def _apply_question(self, body, sequence, *, form):
         from wairu.sessions.user_questions import (
+            QUESTION_FORM_TOOL_NAME,
             QUESTION_TOOL_NAME,
             question_request,
             question_spec,
@@ -764,18 +777,20 @@ class CodingReceipts(JournalWriter):
         step = body["step"]
         calls = self.steps.get(step, {}).get("calls", [])
         stamp = body.get("opened_at_ms")
+        tool = QUESTION_FORM_TOOL_NAME if form else QUESTION_TOOL_NAME
         if (
-            not self.interactive_questions or self.closed or self.cancelled or self.archive_request
+            not self.interactive_questions or (form and not self.question_forms)
+            or self.closed or self.cancelled or self.archive_request
             or step != max(self.steps, default=-1) or self.inflight is not None
-            or len(calls) != 1 or calls[0]["name"] != QUESTION_TOOL_NAME or calls[0]["id"] != body["call_id"]
+            or len(calls) != 1 or calls[0]["name"] != tool or calls[0]["id"] != body["call_id"]
             or key in self.questions or key in self.results or key in self.effects
             or type(stamp) is not int or stamp < 0
-            or body != question_request(self.id, step, calls[0], question_spec(calls[0]["arguments"]), stamp)
+            or body != question_request(self.id, step, calls[0], question_spec(calls[0]["arguments"], form=form), stamp)
         ):
             raise ValueError("Invalid recorded question request")
         self.questions[key] = {**body, "sequence": sequence}
 
-    def _apply_question_resolution(self, body, sequence):
+    def _apply_question_resolution(self, body, sequence, *, form):
         from wairu.sessions.user_questions import validate_answer
 
         key = self.call_key(body.get("step"), body.get("call_id"))
@@ -785,7 +800,8 @@ class CodingReceipts(JournalWriter):
         if state == "answered":
             fields.update(("answer", "command_id"))
         if (
-            not request or key in self.question_resolutions or self.closed or self.cancelled or self.archive_request
+            not request or ("questions" in request) != form
+            or key in self.question_resolutions or self.closed or self.cancelled or self.archive_request
             or set(body) != fields or state not in ("answered", "expired")
             or body["question_id"] != request["question_id"] or body["at"] != request["sequence"]
             or type(stamp) is not int or stamp < request["opened_at_ms"]
@@ -896,7 +912,7 @@ class CodingReceipts(JournalWriter):
             if body.get("attached_steering") is True:
                 install_steering_inbox(db)
             if body.get("interactive_questions") is True:
-                protect_question_profile(db)
+                protect_question_profile(db, version=body.get("question_version"))
 
         await self.add(
             "turn.opened", "", version=version,
@@ -920,6 +936,14 @@ class CodingReceipts(JournalWriter):
     @property
     def interactive_questions(self) -> bool:
         return self.interactive and self.opened.get("interactive_questions") is True
+
+    @property
+    def question_forms(self) -> bool:
+        return self.interactive_questions and self.opened.get("question_version") == 2
+
+    @property
+    def question_markers(self) -> dict[str, Any]:
+        return {field: self.opened[field] for field in ("interactive_questions", "question_version") if field in self.opened}
 
     @property
     def step_scoped(self) -> bool:
@@ -1231,6 +1255,7 @@ class CodingReceipts(JournalWriter):
                 ]} if self.attached_steering else {}),
                 **({"questions": [
                     {"question_id": request["question_id"], "sequence": request["sequence"], "step": request["step"],
+                     **({"items": [item["id"] for item in request["questions"]]} if "questions" in request else {}),
                      "state": self.question_resolutions.get(key, {}).get(
                          "state", "interrupted" if self.archive_request or self.cancelled else "pending",
                      )}

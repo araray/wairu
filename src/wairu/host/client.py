@@ -165,22 +165,25 @@ class HostClient:
         """Inspect admission and settlement of an existing steering command."""
         return await self.call("turn.steer.status", turn_id=turn_id, command_id=command_id)
 
-    async def pending_question(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any] | None:
+    async def pending_question(
+        self, turn_id: str, *, conversation: bool = False, form: bool = False,
+    ) -> dict[str, Any] | None:
         """Read the pending question in a turn or the active turn of a conversation."""
         key = "anchor_turn_id" if conversation else "turn_id"
-        return (await self.call("question.pending", **{key: turn_id}))["question"]
+        method = "question.form.pending" if form else "question.pending"
+        return (await self.call(method, **{key: turn_id}))["question"]
 
-    async def read_question(self, turn_id: str, question_id: str) -> dict[str, Any]:
+    async def read_question(self, turn_id: str, question_id: str, *, form: bool = False) -> dict[str, Any]:
         """Read the question or its redacted resolution receipt."""
-        return await self.call("question.read", turn_id=turn_id, question_id=question_id)
+        method = "question.form.read" if form else "question.read"
+        return await self.call(method, turn_id=turn_id, question_id=question_id)
 
     async def answer_question(
-        self, turn_id: str, question_id: str, command_id: str, *, at: int, answer: dict[str, str],
+        self, turn_id: str, question_id: str, command_id: str, *, at: int, answer: dict[str, Any], form: bool = False,
     ) -> dict[str, Any]:
         """Answer the exact question revision using a caller-owned command ID."""
-        return await self.call(
-            "question.answer", turn_id=turn_id, question_id=question_id, command_id=command_id, at=at, answer=answer,
-        )
+        method = "question.form.answer" if form else "question.answer"
+        return await self.call(method, turn_id=turn_id, question_id=question_id, command_id=command_id, at=at, answer=answer)
 
     async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
         method = "conversation.transcript" if conversation else "session.transcript"

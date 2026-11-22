@@ -1,4 +1,4 @@
-"""Single native questions with journaled answers and deadlines."""
+"""Native questions and question forms with journaled answers and deadlines."""
 
 import asyncio
 import json
@@ -13,8 +13,10 @@ from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.turn_cancellation import cancel_target
 
 QUESTION_TOOL_NAME = "ask_user_question"
+QUESTION_FORM_TOOL_NAME = "ask_user_questions"
 DEFAULT_TIMEOUT = 300
 ANSWER_BYTES = 4096
+QUESTION_FORM_VERSION = 2
 
 
 def _host_only(**arguments):
@@ -52,15 +54,42 @@ QUESTION_TOOL = ToolDefinition(
     exclusive=True,
 )
 _VALIDATE_QUESTION = Draft202012Validator(QUESTION_TOOL.parameters)
+_SINGLE_PROPERTIES = QUESTION_TOOL.parameters["properties"]
+QUESTION_FORM_TOOL = ToolDefinition(
+    name=QUESTION_FORM_TOOL_NAME,
+    description=("Ask the operator a form of two to four related questions that require one complete response. "
+                 "Use distinct question IDs. Each answer can be one choice, several choices when multi_select "
+                 "is enabled, or text when allowed. Wait for the complete result."),
+    parameters={
+        "type": "object",
+        "properties": {
+            "questions": {
+                "type": "array", "minItems": 2, "maxItems": 4,
+                "items": {
+                    "type": "object", "additionalProperties": False, "required": ["id", "question"],
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$"},
+                        **{name: _SINGLE_PROPERTIES[name] for name in ("question", "choices", "allow_text")},
+                        "multi_select": {"type": "boolean"},
+                    },
+                },
+            },
+            "timeout_seconds": _SINGLE_PROPERTIES["timeout_seconds"],
+        },
+        "required": ["questions"],
+        "additionalProperties": False,
+    },
+    handler=_host_only,
+    exclusive=True,
+)
+_VALIDATE_FORM = Draft202012Validator(QUESTION_FORM_TOOL.parameters)
 
 
 def now_ms():
     return time.time_ns() // 1_000_000
 
 
-def question_spec(arguments):
-    if not _VALIDATE_QUESTION.is_valid(arguments):
-        raise ValueError("Invalid question schema")
+def _question_input(arguments):
     choices = arguments.get("choices", [])
     allow_text = arguments.get("allow_text", not choices)
     if not choices and not allow_text:
@@ -78,8 +107,26 @@ def question_spec(arguments):
         or sum(len(field.encode()) for field in text_fields) > 8192
     ):
         raise ValueError("Question and choice text must be printable and fit within 8192 UTF-8 bytes")
-    return {"question": question, "choices": choices, "allow_text": allow_text,
-            "timeout_seconds": arguments.get("timeout_seconds", DEFAULT_TIMEOUT)}
+    return {"question": question, "choices": choices, "allow_text": allow_text}
+
+
+def question_spec(arguments, *, form=False):
+    if not (_VALIDATE_FORM if form else _VALIDATE_QUESTION).is_valid(arguments):
+        raise ValueError("Invalid question form schema" if form else "Invalid question schema")
+    timeout = {"timeout_seconds": arguments.get("timeout_seconds", DEFAULT_TIMEOUT)}
+    if not form:
+        return {**_question_input(arguments), **timeout}
+    items = []
+    ids = set()
+    for question in arguments["questions"]:
+        item_id = question["id"]
+        if item_id in ids or "\n" in item_id:
+            raise ValueError("Each question in a form requires its own distinct ID")
+        items.append({"id": item_id, **_question_input(question), "multi_select": question.get("multi_select", False)})
+        if items[-1]["multi_select"] and not items[-1]["choices"]:
+            raise ValueError("Multiple selection requires published choices")
+        ids.add(item_id)
+    return {"questions": items, **timeout}
 
 
 def question_request(turn_id, step, call, spec, opened_at):
@@ -88,10 +135,20 @@ def question_request(turn_id, step, call, spec, opened_at):
             "opened_at_ms": opened_at, "deadline_ms": opened_at + spec["timeout_seconds"] * 1000}
 
 
-def validate_answer(request, answer):
+def _validate_item_answer(request, answer):
     if not isinstance(answer, dict):
         raise ValueError("Supply a choice ID or a text answer")
-    if set(answer) == {"choice_id"}:
+    if set(answer) == {"choice_ids"} and request.get("multi_select"):
+        selected = answer["choice_ids"]
+        if (
+            not isinstance(selected, list) or not 1 <= len(selected) <= len(request["choices"])
+            or any(not isinstance(choice_id, str) for choice_id in selected)
+            or len(set(selected)) != len(selected)
+            or any(choice_id not in {choice["id"] for choice in request["choices"]} for choice_id in selected)
+        ):
+            raise ValueError("Choose distinct IDs from the published options")
+        return
+    if set(answer) == {"choice_id"} and not request.get("multi_select"):
         if any(answer["choice_id"] == choice["id"] for choice in request["choices"]):
             return
         raise ValueError("Choice ID is not among the published options")
@@ -100,7 +157,34 @@ def validate_answer(request, answer):
         if isinstance(text, str) and text.strip() and "\x00" not in text and len(text.encode()) <= ANSWER_BYTES:
             return
         raise ValueError("Supply a nonblank answer of at most 4096 UTF-8 bytes")
+    if request.get("multi_select"):
+        raise ValueError("Supply one or more of the published choice IDs")
     raise ValueError("This question requires one of its published choice IDs")
+
+
+def validate_answer(request, answer):
+    if "questions" not in request:
+        _validate_item_answer(request, answer)
+        return
+    if not isinstance(answer, dict) or set(answer) != {"answers"} or not isinstance(answer["answers"], list):
+        raise ValueError("Supply a complete answer list for the question form")
+    if len(answer["answers"]) != len(request["questions"]):
+        raise ValueError("Answer every question before submitting the form")
+    for item, entry in zip(request["questions"], answer["answers"], strict=True):
+        if not isinstance(entry, dict) or set(entry) != {"id", "answer"} or item["id"] != entry["id"]:
+            raise ValueError("Answers must address each published question in order")
+        _validate_item_answer(item, entry["answer"])
+
+
+def question_feedback(request, resolution):
+    feedback = {k: resolution[k] for k in ("question_id", "state")}
+    if "questions" not in request:
+        return {**feedback, **({"answer": resolution["answer"]} if "answer" in resolution else {})}
+    if resolution["state"] == "answered":
+        feedback["questions"] = [{**entry, "state": "answered"} for entry in resolution["answer"]["answers"]]
+    else:
+        feedback["questions"] = [{"id": item["id"], "state": "unanswered"} for item in request["questions"]]
+    return feedback
 
 
 def _receipt(turn_id, question_id, revision, body, sequence):
@@ -116,26 +200,28 @@ def _find_event(db, turn_id, kind, question_id=None):
     ).fetchone()
 
 
-def question_status(db, workspace, turn_id, question_id=None):
-    if not turn_id or (request := _find_event(db, turn_id, "question.requested", question_id)) is None:
+def question_status(db, workspace, turn_id, question_id=None, *, form=False):
+    event_prefix = "question.form" if form else "question"
+    if not turn_id or (request := _find_event(db, turn_id, f"{event_prefix}.requested", question_id)) is None:
         return None
     body = json.loads(request["body"])
     revision, question_id = request["seq"], body["question_id"]
-    if resolved := _find_event(db, turn_id, "question.resolved", question_id):
+    if resolved := _find_event(db, turn_id, f"{event_prefix}.resolved", question_id):
         return _receipt(turn_id, question_id, revision, json.loads(resolved["body"]), resolved["seq"])
     ready = cancel_target(db, workspace, turn_id)["state"] == "ready"
     state = "interrupted" if not ready else "expiring" if now_ms() >= body["deadline_ms"] else "pending"
     return {**body, "at": revision, "state": state}
 
 
-def resolve_question(journal, workspace, turn_id, parent, question_id, at, *, command_id=None, answer=None):
+def resolve_question(journal, workspace, turn_id, parent, question_id, at, *, command_id=None, answer=None, form=False):
     """An answer and expiry compete under the same lock as cancellation."""
+    event_prefix = "question.form" if form else "question"
     with journal.transaction(write=True) as db:
         target = db.execute(
             "SELECT tail FROM streams WHERE id=? AND workspace=? AND parent=? AND category='coding'",
             (turn_id, workspace, parent),
         ).fetchone()
-        request = _find_event(db, turn_id, "question.requested", question_id) if target else None
+        request = _find_event(db, turn_id, f"{event_prefix}.requested", question_id) if target else None
         if request is None or request["seq"] != at:
             raise JournalConflict("Question revision changed. Read the pending question again")
         spec = json.loads(request["body"])
@@ -144,7 +230,7 @@ def resolve_question(journal, workspace, turn_id, parent, question_id, at, *, co
         if command_id:
             validate_answer(spec, answer)
             payload.update(command_id=command_id, answer=answer)
-        if saved := _find_event(db, turn_id, "question.resolved", question_id):
+        if saved := _find_event(db, turn_id, f"{event_prefix}.resolved", question_id):
             body = json.loads(saved["body"])
             if not command_id or payload == {k: v for k, v in body.items() if k != "resolved_at_ms"}:
                 return _receipt(turn_id, question_id, at, body, saved["seq"])
@@ -159,12 +245,12 @@ def resolve_question(journal, workspace, turn_id, parent, question_id, at, *, co
         payload["resolved_at_ms"] = stamp
         committed = journal.append_in_transaction(
             db, stream=turn_id, workspace=workspace, parent=parent, category="coding", expected_tail=target["tail"],
-            command=f"question.resolved/{question_id}", kind="question.resolved", body=payload,
+            command=f"{event_prefix}.resolved/{question_id}", kind=f"{event_prefix}.resolved", body=payload,
         )
         return _receipt(turn_id, question_id, at, payload, committed)
 
 
-def protect_question_profile(db):
+def protect_question_profile(db, *, version=None):
     db.execute("""
         CREATE TRIGGER IF NOT EXISTS protect_interactive_question_profile BEFORE INSERT ON events
         WHEN NEW.kind IN ('attempt.started','turn.closed')
@@ -173,13 +259,24 @@ def protect_question_profile(db):
                      AND json_type(e.body,'$.interactive_questions')='true')
         BEGIN SELECT RAISE(ABORT,'Recorded questions require a compatible owner'); END
     """)
+    if version == QUESTION_FORM_VERSION:
+        db.execute("""
+            CREATE TRIGGER IF NOT EXISTS protect_question_form_profile BEFORE INSERT ON events
+            WHEN NEW.kind IN ('attempt.started','turn.closed')
+             AND coalesce(json_extract(NEW.body,'$.question_version'),0) != 2
+             AND EXISTS (SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.seq=1
+                         AND json_extract(e.body,'$.question_version')=2)
+            BEGIN SELECT RAISE(ABORT,'Recorded question forms require a compatible owner'); END
+        """)
 
 
 async def wait_for_question(turn, step, call, spec, prompt):
+    form = call.get("name") == QUESTION_FORM_TOOL_NAME
+    event_prefix = "question.form" if form else "question"
     key = turn.call_key(step, call["id"])
     if key not in turn.questions:
         request = question_request(turn.id, step, call, spec, now_ms())
-        await turn.add("question.requested", key, **request)
+        await turn.add(f"{event_prefix}.requested", key, **request)
     request = turn.questions[key]
     args = (turn.journal, turn.workspace, turn.id, turn.parent, request["question_id"], request["sequence"])
 
@@ -187,19 +284,19 @@ async def wait_for_question(turn, step, call, spec, prompt):
         answer = await prompt(request)
         if answer is not None:
             with suppress(JournalConflict):
-                await asyncio.to_thread(resolve_question, *args, command_id=uuid4().hex, answer=answer)
+                await asyncio.to_thread(resolve_question, *args, command_id=uuid4().hex, answer=answer, form=form)
 
     task = asyncio.create_task(ask_owner()) if prompt and key not in turn.question_resolutions else None
     try:
         while key not in turn.question_resolutions:
             if now_ms() >= request["deadline_ms"]:
-                await asyncio.to_thread(resolve_question, *args)
+                await asyncio.to_thread(resolve_question, *args, form=form)
             rows = await asyncio.to_thread(
                 turn.journal.events, turn.workspace, turn.category, turn.id, after=turn.tail, limit=1,
             )
             if rows:
                 event = rows[0]
-                if event["kind"] != "question.resolved" or event["body"]["question_id"] != request["question_id"]:
+                if event["kind"] != f"{event_prefix}.resolved" or event["body"]["question_id"] != request["question_id"]:
                     raise JournalConflict("The pending question boundary changed")
                 turn._apply(event["kind"], event["body"], event["seq"])
                 turn.tail = event["seq"]
@@ -214,8 +311,7 @@ async def wait_for_question(turn, step, call, spec, prompt):
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-    resolution = turn.question_resolutions[key]
-    return {k: resolution[k] for k in ("question_id", "state", "answer") if k in resolution}
+    return question_feedback(request, turn.question_resolutions[key])
 
 
 def describe_question(question):
@@ -238,3 +334,76 @@ def parse_question_command(question, draft):
     answer = {"choice_id" if words[0] == "/choose" else "text": words[2]}
     validate_answer(question, answer)
     return answer
+
+
+FORM_COMMANDS = frozenset({"/next", "/back", "/choose", "/answer", "/submit"})
+
+
+class QuestionFormDraft:
+    """Keep uncommitted answers keyed by the published item IDs."""
+
+    def __init__(self, request):
+        self.request = request
+        self.items = request["questions"]
+        self.token = request["question_id"][:12]
+        self.index = 0
+        self.answers = {}
+
+    def apply(self, draft, *, writable=True):
+        words = draft.split(maxsplit=3)
+        if len(words) < 2 or words[0] not in FORM_COMMANDS or words[1] != self.token:
+            raise ValueError("Use a command and form ID shown with the active question")
+        command, *args = words
+        if command in ("/next", "/back") and len(args) == 1:
+            target = self.index + (1 if command == "/next" else -1)
+            if not 0 <= target < len(self.items):
+                raise ValueError("Already at the end of the form in that direction")
+            self.index = target
+            return None
+        if not writable:
+            raise ValueError("This shared host is read-only")
+        if command == "/submit" and len(args) == 1:
+            answer = {"answers": [{"id": item["id"], "answer": self.answers[item["id"]]}
+                                  for item in self.items if item["id"] in self.answers]}
+            validate_answer(self.request, answer)
+            return answer
+        item = self.items[self.index]
+        if command not in ("/choose", "/answer") or len(args) != 3 or args[1] != item["id"]:
+            raise ValueError("Include the displayed form ID and current question ID")
+        text = args[2]
+        if command == "/answer":
+            answer = {"text": text}
+        elif item["multi_select"]:
+            answer = {"choice_ids": text.split()}
+        else:
+            answer = {"choice_id": text.strip()}
+        _validate_item_answer(item, answer)
+        self.answers[item["id"]] = answer
+        return None
+
+    def describe(self, *, writable=True):
+        item = self.items[self.index]
+        identity = f"{self.token} {item['id']}"
+        answer = self.answers.get(item["id"], {})
+        selected = answer.get("choice_ids", [answer.get("choice_id")])
+        lines = [f"Question {self.index + 1} of {len(self.items)} · {len(self.answers)} answered", item["question"]]
+        for option in item["choices"]:
+            flag = "[x]" if option["id"] in selected else "[ ]"
+            description = f" · {option['description']}" if option.get("description") else ""
+            lines.append(f"{flag} {option['id']}  {option['label']}{description}")
+        if "text" in answer:
+            lines.append(f"Draft text: {json.dumps(answer['text'], ensure_ascii=False)}")
+        if writable and item["choices"]:
+            choices = "CHOICE [CHOICE ...]" if item["multi_select"] else "CHOICE"
+            lines.append(f"/choose {identity} {choices}")
+        if writable and item["allow_text"]:
+            lines.append(f"/answer {identity} TEXT")
+        navigation = []
+        if self.index:
+            navigation.append(f"/back {self.token}")
+        if self.index + 1 < len(self.items):
+            navigation.append(f"/next {self.token}")
+        if writable:
+            navigation.append(f"/submit {self.token}")
+        lines.append(" · ".join(navigation))
+        return "\n".join(lines)
