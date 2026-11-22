@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import wairu
+from wairu.sessions.journal import contract_digest
 
 RITUAL = """\
 id: team/review
@@ -48,6 +49,8 @@ async def interrupt(self, command, kind, body, **kwargs):
                 await asyncio.sleep(0.01)
         os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "after_seal" and kind == "step.finished" and body.get("step") == "review":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    if cut == "after_discovery" and kind == "step.approval_requested" and body.get("step") == "review":
         os.killpg(os.getpid(), signal.SIGKILL)
     await record(self, command, kind, body, **kwargs)
 
@@ -210,3 +213,111 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         assert refused["steps"]["save"]["reason"] == "dependency_unsatisfied"
         cli("swarm", "status", batch, status=2)
         assert len(script.requests) == 4
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_workflow_discovery_freezes_roster_before_approval(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            assignment = next(row["content"] for row in messages if row["role"] == "user")
+            assert "src/first.txt" in assignment and "late.txt" not in assignment
+            assert [tool["function"]["name"] for tool in body["tools"]] == ["read_file_lines"]
+            feedback = [row["content"] for row in messages if row["role"] == "tool"]
+            if feedback:
+                assert "FIRST_FILE" in feedback[0]
+                return "First finding. GOAL_COMPLETE"
+            return [("read", "read_file_lines", {"path": "src/first.txt"})]
+
+    root = tmp_path / "workspace"
+    source = root / "src"
+    source.mkdir(parents=True)
+    first = source / "first.txt"
+    first.write_text("FIRST_FILE\n")
+    (root / "report.txt").write_text("Pending\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = RITUAL.replace(
+        "steps:\n",
+        "steps:\n  - id: roster\n    wairu:\n      tool: files.glob\n"
+        "      arguments: {path: src, pattern: '**/*.txt'}\n      exports: [files, count]\n",
+    ).replace("items: [left.txt, right.txt]", "items: {step: roster, output: files}")
+    (overlay / "rituals" / "review.ritual.yaml").write_text(ritual)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+
+        def cli(*args, status=0, cut=None):
+            child = {**env, **({"SWARM_CUT": cut} if cut else {})}
+            code, expired, stdout, stderr = fixture.invoke(
+                harness, ["--config", str(config), *args], child, root, 45
+            )
+            assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            return json.loads(stdout) if stdout else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        authority = (
+            "--model-route",
+            f"deepseek/{fixture.MODEL}",
+            "--budget",
+            budget,
+            "--jobs",
+            "2",
+        )
+        plan = cli("workflow", "plan", "team/review", *authority)
+        assert plan["version"] == 7 and plan["steps"][1]["needs"] == ["roster"]
+        run = cli("workflow", "open", "team/review", *authority, "--expect", plan["sha256"])["id"]
+        cli("workflow", "run", run, cut="after_discovery", status=-signal.SIGKILL)
+        roster = cli("workflow", "show", run)["steps"]["roster"]
+        assert roster["outputs"] == {"files": ["src/first.txt"], "count": 1}
+
+        late = source / "late.txt"
+        late.write_text("LATE_FILE\n")
+        offer = cli("workflow", "run", run)["steps"]["review"]
+        assert offer["state"] == "awaiting_approval"
+        assert offer["request"]["review"]["discovery"] == {
+            "step": "roster",
+            "call_id": roster["call_id"],
+            "roster_sha256": contract_digest(["src/first.txt"]),
+        }
+        assert [row["path"] for row in offer["request"]["review"]["files"]] == [str(first)]
+        assert script.requests == []
+        cli("workflow", "decide", run, offer["approval"], "approve")
+        cli("workflow", "run", run, cut="after_seal", status=-signal.SIGKILL)
+        recovered = cli("workflow", "run", run)["steps"]
+        review = recovered["review"]
+        assert review["state"] == "succeeded" and review["recovery"] == "sealed_swarm"
+        assert review["outputs"]["count"] == 1 and recovered["roster"] == roster
+        (member,) = json.loads(review["outputs"]["text"])
+        assert member["summary"] == "First finding." and len(member["read_receipts"]) == 1
+        assert len(script.requests) == 2 and not script.failures
+        assert recovered["save"]["state"] == "awaiting_approval"
+
+        stale = cli("workflow", "open", "team/review", *authority)["id"]
+        stale_offer = cli("workflow", "run", stale)["steps"]["review"]
+        assert stale_offer["request"]["arguments"]["items"] == ["src/first.txt", "src/late.txt"]
+        cli("workflow", "decide", stale, stale_offer["approval"], "approve")
+        first.write_text("CHANGED\n")
+        refused = cli("workflow", "run", stale, status=1)["steps"]["review"]
+        assert refused["state"] == "failed" and refused["reason"] == "approved_request_changed"
+        assert len(script.requests) == 2 and not script.failures
+        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert len(attempts) == 2 and all(row["state"] == "settled" for row in attempts)

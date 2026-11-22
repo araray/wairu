@@ -98,7 +98,7 @@ def expand_swarm_prompts(
     return prompts
 
 
-def _review_inputs(description, template, items, resume_agent_ids):
+def _review_inputs(description, template, items, resume_agent_ids, *, minimum=2):
     items = [] if items is _OMITTED else items
     raw = {} if resume_agent_ids is _OMITTED else resume_agent_ids
     if not isinstance(description, str) or not description.strip():
@@ -118,7 +118,7 @@ def _review_inputs(description, template, items, resume_agent_ids):
         instructions[ref] = prompt
     if items or not instructions:
         prompts = expand_swarm_prompts(
-            description, template, items, minimum=1 if instructions else 2
+            description, template, items, minimum=1 if instructions else minimum
         )
     else:
         if template is not None and (not isinstance(template, str) or ITEM not in template):
@@ -684,9 +684,11 @@ class LocalSwarm:
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
+        workflow_review = (_parent_effect or {}).get("review")
         try:
             items, prompts, requests = _review_inputs(
-                description, prompt_template, items, resume_agent_ids
+                description, prompt_template, items, resume_agent_ids,
+                minimum=1 if workflow_review and workflow_review.get("discovery") else 2,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
@@ -727,7 +729,6 @@ class LocalSwarm:
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
-        workflow_review = (_parent_effect or {}).get("review")
         if guarded and items and not fork and not choices:
             if len(self.route_grants) != 1:
                 return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}

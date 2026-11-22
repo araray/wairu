@@ -120,6 +120,10 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
             f"{heading}\n\n{request['diff']}\n"
             f"{proof['path']}\nBefore {proof['before']}\nAfter {proof['after']}\n{approval}"
         )
+    discovery = request.get("review", {}).get("discovery")
+    if discovery:
+        count = len(request["review"]["files"])
+        heading += f"\n{count} discovered files from {discovery['step']}"
     effect = json.dumps(request, ensure_ascii=False, indent=2)
     return _visible(f"{heading}\n{approval}\n\n{effect}")
 

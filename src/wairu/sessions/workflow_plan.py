@@ -12,6 +12,7 @@ MAX_STEPS = 32
 MAX_DEFINITION_BYTES = 128 * 1024
 MAX_WORKFLOW_JOBS = 4
 READ = "files.read_file_lines"
+GLOB = "files.glob"
 PATCH = "files.patch_file"
 ASK = "model.ask"
 REVIEW = "swarm.review"
@@ -20,6 +21,7 @@ COUNCIL = "council.review"
 MAX_REVIEW_MEMBERS = 16
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
+    GLOB: {"files": list, "count": int},
     PATCH: {"path": str, "revision": str},
     ASK: {
         "text": str,
@@ -162,9 +164,11 @@ def _condition(condition, inputs: dict, graph: dict, dependencies: set[str]) -> 
 def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
+    tools = {step["tool"] for step in steps}
+    if GLOB in tools:
+        return 7
     if jobs > 1:
         return 6
-    tools = {step["tool"] for step in steps}
     if COUNCIL in tools:
         return 5
     if PRESENT in tools:
@@ -184,6 +188,7 @@ def compile_workflow(
     model: dict | None = None,
     council: dict | None = None,
     jobs: int = 1,
+    discovery_runtime: str | None = None,
 ) -> dict:
     if not isinstance(inputs, dict) or any(
         not _name(key) or type(value) not in _TYPES.values() for key, value in inputs.items()
@@ -198,6 +203,9 @@ def compile_workflow(
     if council is not None:
         schemas[COUNCIL] = COUNCIL_ARGUMENTS
     graph = _graph(ritual, schemas)
+    discovery = any(step["tool"] == GLOB for step in graph.values())
+    if discovery and not discovery_runtime:
+        raise ValueError("File discovery requires a configured workflow search policy")
     review = any(step["tool"] == REVIEW for step in graph.values())
     if model is not None and not (review or any(step["tool"] == ASK for step in graph.values())):
         raise ValueError("Model authority requires a model.ask or swarm.review workflow step")
@@ -211,14 +219,13 @@ def compile_workflow(
         schema = schemas[step["tool"]]
         for name, value in step["arguments"].items():
             if step["tool"] == REVIEW and name == "items":
-                if (
-                    not isinstance(value, list)
-                    or not 2 <= len(value) <= MAX_REVIEW_MEMBERS
-                    or any(
+                if isinstance(value, list):
+                    if not 2 <= len(value) <= MAX_REVIEW_MEMBERS or any(
                         _value_type(item, inputs, graph, dependencies) is not str for item in value
-                    )
-                ):
-                    raise ValueError("A review needs a fixed roster of 2 to 16 string items")
+                    ):
+                        raise ValueError("A fixed review roster needs 2 to 16 string items")
+                elif _value_type(value, inputs, graph, dependencies) is not list:
+                    raise ValueError("A dynamic review roster needs an exported files.glob list")
                 continue
             if step["tool"] == COUNCIL and name == "options":
                 if (
@@ -238,6 +245,10 @@ def compile_workflow(
                 schema[name].get("type")
             ):
                 raise ValueError(f"Step {step['id']} has an invalid type for {name}")
+            if step["tool"] == GLOB and isinstance(value, dict) and "step" in value:
+                raise ValueError(
+                    "Discovery directory and pattern must come from the ritual or inputs"
+                )
             if (
                 step["tool"] == ASK
                 and name == "instruction"
@@ -284,6 +295,7 @@ def compile_workflow(
         **({"model": model} if model is not None else {}),
         **({"council": council} if council is not None else {}),
         **({"jobs": jobs} if jobs > 1 else {}),
+        **({"discovery_runtime": discovery_runtime} if discovery else {}),
     }
     if _size(plan) > MAX_DEFINITION_BYTES:
         raise ValueError("Workflow definition or inputs are too large")

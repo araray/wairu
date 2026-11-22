@@ -152,6 +152,7 @@ async def _prepare(
         model=model,
         council=council,
         jobs=jobs,
+        discovery_runtime=host.discovery_digest,
     )
     await asyncio.to_thread(host.validate_static_paths, plan)
     return plan

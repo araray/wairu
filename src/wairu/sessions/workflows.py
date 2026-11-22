@@ -30,10 +30,18 @@ from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory,
 from wairu.sessions.tool_dispatch import execute_tool, tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
 from wairu.sessions.workflow_councils import prepare_council, run_council
+from wairu.sessions.workflow_discovery import (
+    MAX_ROSTER_BYTES,
+    MAX_SCAN_ENTRIES,
+    discover_files,
+    pattern_parts,
+)
 from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model, run_model
 from wairu.sessions.workflow_plan import (
     ASK,
     COUNCIL,
+    GLOB,
+    MAX_REVIEW_MEMBERS,
     OUTPUT_TYPES,
     PATCH,
     PRESENT,
@@ -68,6 +76,25 @@ class WorkflowTools:
         self.has_tool_hooks = bool(
             self.hooks and (self.hooks.has_pre_tool or self.hooks.has_post_tool)
         )
+        self.discovery_limit = min(files.max_glob_results, MAX_REVIEW_MEMBERS)
+        discovery = tools.get(GLOB)
+        self.discovery_digest = (
+            contract_digest(
+                {
+                    "version": 1,
+                    "entries": MAX_SCAN_ENTRIES,
+                    "roster_bytes": MAX_ROSTER_BYTES,
+                    "matches": self.discovery_limit,
+                    "tool": [
+                        discovery.parameters,
+                        discovery.requires_approval,
+                        discovery.risk_level,
+                    ],
+                }
+            )
+            if discovery and self.discovery_limit > 0
+            else None
+        )
         self.digest = contract_digest(
             {
                 "version": 1,
@@ -79,6 +106,7 @@ class WorkflowTools:
                 "tools": {
                     name: [td.parameters, td.requires_approval, td.risk_level]
                     for name, td in tools.items()
+                    if name != GLOB
                 },
             }
         )
@@ -126,16 +154,30 @@ class WorkflowTools:
         for step in plan["steps"]:
             if step["tool"] in (ASK, COUNCIL):
                 continue
+            if step["tool"] == GLOB:
+                self.prepare(
+                    GLOB,
+                    {
+                        key: bound_value(value, plan["inputs"], {})
+                        for key, value in step["arguments"].items()
+                    },
+                )
+                continue
             values = (
                 step["arguments"]["items"]
                 if step["tool"] == REVIEW
                 else [step["arguments"]["path"]]
             )
+            if isinstance(values, dict):  # An exported collection will bind at runtime.
+                continue
             for value in values:
                 if not isinstance(value, dict) or "input" in value:
                     self.target(bound_value(value, plan["inputs"], {}))
 
     def prepare(self, tool: str, arguments: dict) -> dict:
+        if tool == GLOB:
+            pattern_parts(arguments["pattern"])
+            return {"arguments": {**arguments, "path": self.target(arguments.get("path", "."))}}
         arguments = {**arguments, "path": self.target(arguments["path"])}
         if tool == READ:
             cap = arguments.get("max_chars", 0)
@@ -180,11 +222,17 @@ class WorkflowTools:
             path = await asyncio.to_thread(self.target, arguments["path"])
             if path != arguments["path"]:
                 return {"success": False, "error": "The authorized file path changed"}
-            if await asyncio.to_thread(_source_size, path) > _MAX_SOURCE_BYTES:
+            if tool == GLOB:
+                payload = await asyncio.to_thread(discover_files, self, **arguments)
+            elif await asyncio.to_thread(_source_size, path) > _MAX_SOURCE_BYTES:
                 return {"success": False, "error": "The workflow source file exceeds 16 MiB"}
         except (OSError, ValueError, RuntimeError) as exc:
             return {"success": False, "error": str(exc)}
-        result = await execute_tool(definition, arguments)
+        result = (
+            {"success": True, "result": payload}
+            if tool == GLOB
+            else await execute_tool(definition, arguments)
+        )
         if self.hooks:
             await asyncio.to_thread(
                 self.hooks.run_post_tool,
@@ -344,7 +392,9 @@ class Workflows:
             if run["state"] not in ("ready", "awaiting_approval"):
                 return run
             plan = run["plan"]
-            if plan["runtime"] != host.digest:
+            if plan["runtime"] != host.digest or (
+                "discovery_runtime" in plan and plan["discovery_runtime"] != host.discovery_digest
+            ):
                 raise ValueError("Workflow tool policy changed since admission")
             writer.tail = run["through_seq"]
             outcomes = run["steps"]
@@ -432,7 +482,7 @@ class Workflows:
     async def _drive_parallel(self, steps, outcomes, drive, jobs, has_tool_hooks):
         parallel = {ASK, COUNCIL}
         if not has_tool_hooks:
-            parallel.update((READ, REVIEW))
+            parallel.update((READ, GLOB, REVIEW))
         cohort = []
         for step in steps:
             if step["tool"] in parallel:
@@ -518,7 +568,27 @@ class Workflows:
             elif tool == COUNCIL:
                 request = prepare_council(arguments, plan["council"])
             elif tool == REVIEW:
-                request = await asyncio.to_thread(prepare_review, host, arguments, plan["model"])
+                discovery = None
+                if isinstance(source := step["arguments"]["items"], dict):
+                    upstream = source["step"]
+                    if not arguments["items"]:
+                        await self._save(
+                            writer,
+                            outcomes,
+                            sid,
+                            "finished",
+                            state="skipped",
+                            reason="no_discovered_files",
+                        )
+                        return
+                    discovery = {
+                        "step": upstream,
+                        "call_id": outcomes[upstream]["call_id"],
+                        "roster_sha256": contract_digest(arguments["items"]),
+                    }
+                request = await asyncio.to_thread(
+                    prepare_review, host, arguments, plan["model"], discovery=discovery
+                )
             elif tool == PRESENT:
                 request = await asyncio.to_thread(prepare_present, host, arguments)
             else:
@@ -587,8 +657,9 @@ class Workflows:
                 reason="hook_outcome_unknown",
             )
             return
-        if tool == READ:
-            await self._execute(writer, host, outcomes, step, request, recovery="read_replayed")
+        if tool in {READ, GLOB}:
+            recovery = "read_replayed" if tool == READ else "discovery_replayed"
+            await self._execute(writer, host, outcomes, step, request, recovery=recovery)
             return
         try:
             recovered = await asyncio.to_thread(
@@ -677,7 +748,7 @@ class Workflows:
             "finished",
             state="succeeded",
             outputs=outputs,
-            revision=payload["revision"],
+            **({"revision": payload["revision"]} if step["tool"] != GLOB else {}),
             **({"recovery": recovery} if recovery else {}),
         )
 

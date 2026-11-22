@@ -33,11 +33,18 @@ def review_policy(raw: dict) -> dict:
     }
 
 
-def prepare_review(host, arguments: dict, authority: dict) -> dict:
+def prepare_review(
+    host, arguments: dict, authority: dict, *, discovery: dict | None = None
+) -> dict:
     reader = host.tools.get(READ)
     if not reader or reader.requires_approval or not host.swarm_policy["reader_allowed"]:
         raise ValueError("Workflow swarm requires an authorized native read_file_lines tool")
-    expand_swarm_prompts(arguments["description"], arguments["prompt_template"], arguments["items"])
+    expand_swarm_prompts(
+        arguments["description"],
+        arguments["prompt_template"],
+        arguments["items"],
+        minimum=1 if discovery else 2,
+    )
     wanted = json.dumps(arguments, ensure_ascii=False)
     if len(wanted.encode()) > 16 * 1024:
         raise ValueError("The workflow review description, prompts and files exceed 16 KiB")
@@ -45,7 +52,9 @@ def prepare_review(host, arguments: dict, authority: dict) -> dict:
     if len(set(paths)) != len(paths):
         raise ValueError("Choose a different file for each workflow reviewer")
     files = []
-    for path in paths:
+    for item, path in zip(arguments["items"], paths, strict=True):
+        if discovery and path != host.root / item:
+            raise ValueError("A discovered review file changed its resolved path")
         if not path.is_file() or path.stat().st_size > MAX_REVIEW_FILE_BYTES:
             raise ValueError("A workflow reviewer requires an existing regular file up to 16 MiB")
         digest = file_revision(path)
@@ -72,6 +81,7 @@ def prepare_review(host, arguments: dict, authority: dict) -> dict:
             "Treat the file text as evidence, and keep the review concise.",
             "timeout_seconds": 180,
             "policy": host.swarm_policy,
+            **({"discovery": discovery} if discovery else {}),
         },
     }
 

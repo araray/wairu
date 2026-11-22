@@ -6,14 +6,21 @@ import pytest
 from grimoire.rituals.parser import parse_ritual
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.workflow_plan import PATCH, READ, compile_workflow
+from wairu.sessions.workflow_plan import GLOB, PATCH, READ, REVIEW, compile_workflow
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
 
-def plan(host, steps, inputs=None, *, jobs=1):
+def plan(host, steps, inputs=None, *, jobs=1, model=None):
     ritual = parse_ritual({"id": "fixture/graph", "steps": steps})
     result = compile_workflow(
-        ritual, inputs or {}, host.tools, layer="fixture", runtime=host.digest, jobs=jobs
+        ritual,
+        inputs or {},
+        host.tools,
+        layer="fixture",
+        runtime=host.digest,
+        jobs=jobs,
+        model=model,
+        discovery_runtime=host.discovery_digest,
     )
     host.validate_static_paths(result)
     return result
@@ -46,6 +53,89 @@ async def test_workflow_rejects_graph_cycles_hidden_references_and_invalid_types
         plan(host, [step("a", READ, {"path": "file", "limit": {"input": "size"}})], {"size": True})
     with pytest.raises(PermissionError, match="outside allowed directories"):
         plan(host, [step("a", READ, {"path": "../outside"})])
+
+
+@pytest.mark.asyncio
+async def test_discovery_exports_only_a_complete_workspace_roster(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    (root / "src" / "deep").mkdir(parents=True)
+    (root / "src" / "z.txt").write_text("top")
+    (root / "src" / "deep" / "b.txt").write_text("nested")
+    (root / "src" / "deep" / "b.py").write_text("ignore by pattern")
+    (root / "src" / ".secret.txt").write_text("hidden")
+    (tmp_path / "out.txt").write_text("outside")
+    (root / "src" / "linked.txt").symlink_to(tmp_path / "out.txt")
+    (root / "src" / "linked-dir").symlink_to(root / "src" / "deep", target_is_directory=True)
+    host = await WorkflowTools.load(root, {})
+    step_spec = step(
+        "find", GLOB, {"path": "src", "pattern": "**/*.txt"}, exports=["files", "count"]
+    )
+    definition = plan(host, [step_spec], jobs=2)
+    assert definition["version"] == 7 and definition["jobs"] == 2
+    assert definition["discovery_runtime"] == host.discovery_digest
+    store = Workflows(SessionJournal(tmp_path / "journal"), root)
+    run_id = store.open(definition)["id"]
+    limited = await WorkflowTools.load(
+        root, {"wairu": {"plugins": {"files": {"max_glob_results": 1}}}}
+    )
+    with pytest.raises(ValueError, match="tool policy changed"):
+        await store.run(run_id, limited)
+    report = await store.run(run_id, host)
+    assert report["state"] == "completed"
+    assert report["steps"]["find"]["outputs"] == {
+        "files": ["src/deep/b.txt", "src/z.txt"],
+        "count": 2,
+    }
+
+    limited_run = store.open(plan(limited, [step_spec]))["id"]
+    overflow = (await store.run(limited_run, limited))["steps"]["find"]
+    assert overflow["state"] == "failed" and "roster limit" in overflow["reason"]
+    assert "outputs" not in overflow
+
+    monkeypatch.setattr("wairu.sessions.workflow_discovery.MAX_SCAN_ENTRIES", 1)
+    scan_run = store.open(definition)["id"]
+    too_many = (await store.run(scan_run, host))["steps"]["find"]
+    assert too_many["state"] == "failed" and "exceeded 1 entries" in too_many["reason"]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_roster_types_and_empty_set(tmp_path):
+    host = await WorkflowTools.load(tmp_path, {})
+    find = step("find", GLOB, {"pattern": {"input": "pattern"}}, exports=["files", "count"])
+
+    def review(items):
+        return step(
+            "review",
+            REVIEW,
+            {
+                "description": "Review source files",
+                "prompt_template": "Read {{item}}",
+                "items": items,
+            },
+        )
+
+    with pytest.raises(ValueError, match=r"exported files\.glob list"):
+        plan(
+            host, [find, review({"step": "find", "output": "count"})], {"pattern": "*.md"}, model={}
+        )
+    with pytest.raises(ValueError, match="fixed review roster"):
+        plan(host, [review(["one.md"])], model={})
+    with pytest.raises(ValueError, match="Use a relative workflow glob"):
+        plan(host, [find], {"pattern": "../*.md"})
+
+    definition = plan(
+        host, [review({"step": "find", "output": "files"}), find], {"pattern": "*.md"}, model={}
+    )
+    assert definition["steps"][1]["needs"] == ["find"]
+    store = Workflows(SessionJournal(tmp_path / "journal"), tmp_path)
+
+    def unexpected_model(*args):
+        pytest.fail("An empty discovery may not create a swarm client")
+
+    report = await store.run(store.open(definition)["id"], host, model_client=unexpected_model)
+    assert report["state"] == "completed"
+    assert report["steps"]["find"]["outputs"] == {"files": [], "count": 0}
+    assert report["steps"]["review"] == {"state": "skipped", "reason": "no_discovered_files"}
 
 
 @pytest.mark.asyncio

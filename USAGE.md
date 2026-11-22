@@ -1999,7 +1999,7 @@ wairu workflow open team/review --jobs 3 --model-route "$instance/$model" \
 ```
 
 Patches and deliverable snapshots retain their order and run alone within
-the workflow. File reads and swarm steps that could invoke configured
+the workflow. File reads, discovery and swarm steps that could invoke configured
 tool hooks also run alone. The graph limit counts a swarm or council as
 one step. Its native workers still use their own concurrency controls
 and the shared workspace route scheduler and budget. Each step keeps
@@ -2072,6 +2072,44 @@ step's `call_id` or exported `batch`. After interruption, use
 An incomplete batch retains its member receipts for inspection. Dependent
 steps require a complete batch with a confirmed read of every assigned
 revision. A proposed edit still has its own diff approval.
+
+#### Discover a review roster at runtime
+
+Use `files.glob` to find matching workspace files and export the sorted
+roster to `swarm.review`. This example creates one reviewer for each
+matching Python file under `src/parsers`.
+
+```yaml
+id: team/review-parsers
+steps:
+  - id: discover
+    wairu:
+      tool: files.glob
+      arguments: {path: src/parsers, pattern: '**/*.py'}
+      exports: [files, count]
+  - id: review
+    wairu:
+      tool: swarm.review
+      arguments:
+        description: Review parser changes.
+        prompt_template: Read {{item}} and report the highest-priority finding.
+        items: {step: discover, output: files}
+      exports: [batch, count, text]
+```
+
+Open this ritual with `--model-route` and `--budget`, then run it to see
+the discovered files and the exact revisions offered for approval. The
+pattern is case-sensitive and relative to `path`, which defaults to `.`.
+Use `/` between components, `*` and `?` within a component, and `**` for
+zero or more directories. Discovery skips hidden entries and symbolic
+links beneath the search directory. If there are no matches, the review
+skips. A single match creates one reviewer. If discovery exceeds its
+16-file maximum, a lower configured `max_glob_results` limit, or the
+scan bounds, use a narrower path or pattern.
+
+The workflow reuses a recorded roster after a restart. Open a new run
+to include files added since discovery. If any offered file changes
+before swarm admission, the approval cannot start that batch.
 
 #### Convene a model council
 
