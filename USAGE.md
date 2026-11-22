@@ -2847,6 +2847,37 @@ commits within the assignment's owned paths. Staged changes or a different
 file tree prevent the follow-up. The source roster links to the successor.
 For a crash after transfer, recover the new batch from the recorded parent.
 
+#### Retire a managed worktree
+
+From another checkout in the same repository, inspect the assignment. Use
+its current `through_seq` as `--at` and its full `head` as `--head`.
+
+```bash
+wairu worktree show ASSIGNMENT
+wairu worktree retire ASSIGNMENT --at OBSERVED_SEQUENCE --head EXACT_COMMIT
+```
+
+Retirement releases the checkout directory and retains the commit at the
+reported `retirement.ref`. The assignment branch, prepared branches, reviews
+and verifier receipts stay available. Swarm status and AVUI show the same
+retirement on the original assignment and any successor.
+
+Finish the writer and any pending handoff, pause active schedules for the
+assignment, and stop external editors, background programs and Git commands
+that still use the checkout. Wairu compares the index, files and symbolic links
+against the exact commit. Ignored files, untracked entries, local byte changes,
+submodules and staged changes block removal. Preserve any local data before
+retrying.
+
+If `worktree show` reports `retire_pending`, repeat the original command with
+the same sequence and commit. You can also cancel while the original
+registered checkout still exists. Use `retirement.request_seq` for cancellation.
+If a pin already exists, cancellation keeps it.
+
+```bash
+wairu worktree cancel-retirement ASSIGNMENT --at REQUEST_SEQUENCE
+```
+
 ## REPL Slash Commands
 
 Inside `wairu run`, lines beginning with `/` are commands. Everything else is a
