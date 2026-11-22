@@ -9,7 +9,7 @@ import sqlite3
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
-from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, _pending_interactive
+from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, pending_interactive_in
 from wairu.sessions.handoff_summary import (
     INPUT_BYTES,
     SYSTEM,
@@ -90,7 +90,7 @@ def _review_state(db, turn, *, admission=None):
         ):
             raise JournalConflict("The recorded worker turn changed during compaction")
         return _event(db, turn.workspace, turn.parent, source_session)
-    pending = _pending_interactive(db, turn.workspace, turn.parent)
+    pending = pending_interactive_in(db, turn.workspace, turn.parent)
     if admission is not None:
         active = db.execute("SELECT tail FROM streams WHERE id=?", (pending,)).fetchone()
         if (

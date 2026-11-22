@@ -99,6 +99,26 @@ class HostClient:
         """Read or follow a recorded conversation across turn boundaries."""
         return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, limit, follow, conversation=True)
 
+    async def read_live_response(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
+        """Inspect a transient snapshot separately from the committed cursor."""
+        identity = "anchor_turn_id" if conversation else "turn_id"
+        turn = UUID(turn_id).hex
+        reply = await self.call("session.live", **{identity: turn})
+        state, attempt, source = reply.get("state"), reply.get("attempt_seq"), reply.get("turn_id")
+        if (
+            (not conversation and source != turn)
+            or (source is not None and (not isinstance(source, str) or len(source) != 32))
+            or state not in ("idle", "unavailable", "streaming")
+            or (state == "idle" and attempt is not None)
+            or (state != "idle" and (source is None or type(attempt) is not int or attempt < 1))
+            or (state == "streaming" and (
+                not isinstance(reply.get("text"), str)
+                or type(reply.get("offset")) is not int or reply["offset"] < 0
+            ))
+        ):
+            raise HostConnectionError("Invalid live response snapshot")
+        return reply
+
     async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"

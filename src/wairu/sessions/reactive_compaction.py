@@ -9,7 +9,7 @@ from wairu.sessions.coding_handoff import (
     CATEGORY, KIND, POLICY, _event, _handoff, _literal_extract, _local_estimate,
     _select_sources, handoff_stream,
 )
-from wairu.sessions.coding_receipts import UnsettledTurn, _pending_interactive
+from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
@@ -139,7 +139,7 @@ async def publish_recovered_handoff(client, receipts):
     writer.tail = body["previous_sequence"]
 
     def check(db):
-        if _pending_interactive(db, receipts.workspace, receipts.parent) != receipts.id:
+        if pending_interactive_in(db, receipts.workspace, receipts.parent) != receipts.id:
             raise JournalConflict("The recovered turn changed before handoff publication")
         _, previous = _event(db, receipts.workspace, receipts.parent, source)
         if (contract_digest(previous) if previous else None) != body["previous"]:

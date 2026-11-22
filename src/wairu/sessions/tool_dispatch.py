@@ -78,6 +78,11 @@ from wairu.sessions.context_window import (
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.live_response import (
+    live_response_supported,
+    publish_live_response,
+    record_live_text,
+)
 from wairu.sessions.mutation_preview import (
     MutationPreview,
     compute_mutation_preview,
@@ -2122,13 +2127,19 @@ class ToolDispatcher:
                         **({"worker_input": traced_inputs} if traced_inputs is not None else {}),
                     ) if self._recorder else nullcontext()
                 ):
-                    answer = await self._chat(
-                        attempt_text, system_prompt,
-                        **prepared_options,
-                        **({"completion_key": completion["key"]} if completion else {}),
-                        **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),
-                        **({"single_attempt": True} if owner_retry or (completion and completion.get("stream")) else {}),
+                    streaming = completion and completion.get("stream")
+                    live = (
+                        publish_live_response(receipts.journal.path, receipts.id, receipts.tail)
+                        if streaming and receipts.category == "coding" and live_response_supported() else nullcontext()
                     )
+                    async with live:
+                        answer = await self._chat(
+                            attempt_text, system_prompt,
+                            **prepared_options,
+                            **({"completion_key": completion["key"]} if completion else {}),
+                            **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),
+                            **({"single_attempt": True} if owner_retry or streaming else {}),
+                        )
                     if worker_turn and not worker_turn.worker.guarded:
                         saved = await self._lookup_saved_completion(receipts)
                         if not saved or saved[1].assistant.content != answer:
@@ -3808,6 +3819,7 @@ class ToolDispatcher:
             if not text:
                 continue
             parts.append(text)
+            record_live_text(text)
             await self._emit_token(text)
         self._last_response_streamed = True
         return "".join(parts)

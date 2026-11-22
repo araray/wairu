@@ -11,7 +11,12 @@ from uuid import UUID, uuid4
 from wairu.host.protocol import MAX_SWARM_VIEW, HostError, require_fields
 from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
 from wairu.host.transcript import read_page as read_transcript_page
-from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
+from wairu.sessions.coding_receipts import (
+    CodingReceipts,
+    decide_interactive_approval,
+    pending_interactive_in,
+)
+from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -19,6 +24,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.live_response import live_response_supported, read_live_snapshot
 from wairu.sessions.swarm_addresses import (
     inspect_worker_address,
     read_worker_message,
@@ -44,6 +50,16 @@ _CONTROL = ("interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "s
 _VIEW_CHUNK = 128 * 1024
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_LIVE_BOUNDARY = """
+    SELECT seq,kind,CASE WHEN kind='attempt.started'
+        THEN json_extract(body,'$.completion.stream') END AS streaming
+    FROM events
+    WHERE stream=? AND kind IN (
+        'attempt.started','attempt.settled','attempt.reconciled','attempt.not_sent',
+        'attempt.input_changed','attempt.feedback_input_changed','attempt.context_rejected','attempt.owner_retry',
+        'recovery.blocked','turn.closed','archive.requested','turn.archived'
+    ) ORDER BY seq DESC LIMIT 1
+"""
 
 # The public feed selects metadata in SQLite. Large tool replies, prompts,
 # reports and request arguments stay off the wire.
@@ -107,7 +123,8 @@ class HostService:
         self.journal = journal
         self.workspace = workspace
         self.read_only = read_only
-        self.capabilities = _READ if read_only else _READ + _CONTROL
+        reads = _READ + (("session.live",) if live_response_supported() else ())
+        self.capabilities = reads if read_only else reads + _CONTROL
         self._view: tuple[str, bytes] | None = None
 
     def for_connection(self):
@@ -185,6 +202,12 @@ class HostService:
                     db.execute("BEGIN")
                     self._scope_in(db, "coding", turn)
                     return read_text(db, turn, seq, offset, limit)
+            case "session.live" if live_response_supported():
+                require_fields(params, optional=("turn_id", "anchor_turn_id"))
+                if len(params) != 1:
+                    raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
+                field, value = next(iter(params.items()))
+                return self._live(_stream_id(value, field), conversation=field == "anchor_turn_id")
             case "interaction.read":
                 require_fields(params, ("turn_id", "request_id"))
                 return self._interaction(params["turn_id"], params["request_id"])
@@ -276,6 +299,27 @@ class HostService:
     def _scope(self, category, stream):
         with self.journal.transaction() as db:
             return self._scope_in(db, category, stream)
+
+    def _live(self, target, *, conversation):
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if conversation:
+                parent = conversation_parent(db, self.workspace, target)
+                if parent is None:
+                    raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+                turn = pending_interactive_in(db, self.workspace, parent)
+            else:
+                self._scope_in(db, "coding", target)
+                turn = target
+            row = db.execute(_LIVE_BOUNDARY, (turn,)).fetchone() if turn is not None else None
+        if row is None or row["kind"] != "attempt.started" or row["streaming"] != 1:
+            return {"turn_id": turn, "attempt_seq": None, "state": "idle"}
+        attempt = row["seq"]
+        result = {"turn_id": turn, "attempt_seq": attempt}
+        snapshot = read_live_snapshot(self.journal.path, turn, attempt)
+        if snapshot is None:
+            return {**result, "state": "unavailable"}
+        return {**result, "state": "streaming", **snapshot}
 
     def _scope_in(self, db, category, stream):
         row = db.execute(

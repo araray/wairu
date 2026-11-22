@@ -117,7 +117,7 @@ def request_fingerprint(request, runtime, options):
     })
 
 
-def _pending_interactive(db, workspace, parent):
+def pending_interactive_in(db, workspace, parent):
     row = db.execute(
         """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
            AND EXISTS(SELECT 1 FROM events WHERE stream=streams.id AND kind='turn.opened')
@@ -132,7 +132,7 @@ def _pending_interactive(db, workspace, parent):
 def pending_interactive(journal, workspace, parent):
     try:
         with journal.transaction() as db:
-            return _pending_interactive(db, workspace, parent)
+            return pending_interactive_in(db, workspace, parent)
     except (FileNotFoundError, UninitializedJournal):
         return None
 
@@ -764,7 +764,7 @@ class CodingReceipts(JournalWriter):
             version = SWARM_INTERACTIVE_RECEIPT_VERSION
 
         def require_idle(db):
-            if pending := _pending_interactive(db, self.workspace, self.parent):
+            if pending := pending_interactive_in(db, self.workspace, self.parent):
                 raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
             archive = _archive_binding(db, self.workspace, self.parent, current)
             if archive and archive["destination_session"] != current:
