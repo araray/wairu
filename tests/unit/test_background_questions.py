@@ -16,11 +16,11 @@ from wairu.sessions.journal import JournalConflict, SessionJournal
 ANSWER = {"answers": [{"id": "note", "answer": {"text": "Include the migration note."}}]}
 
 
-async def opened_question(path, wait_seconds=0):
+async def opened_question(path, wait_seconds=0, *, parent="owner"):
     journal, workspace = SessionJournal(path / "journal"), str(path)
-    turn = CodingReceipts(journal, workspace, parent="owner")
+    turn = CodingReceipts(journal, workspace, parent=parent)
     await turn.open_interactive(
-        llmcore_session_id="owner", display_prompt="Start", interactive_questions=True, question_version=3,
+        llmcore_session_id=parent, display_prompt="Start", interactive_questions=True, question_version=3,
     )
     with pytest.raises(sqlite3.IntegrityError, match="Background questions require a compatible owner"):
         await turn.add("attempt.started", "old-owner", step=0, interactive_questions=True, question_version=2)
@@ -115,6 +115,8 @@ async def test_timed_background_question_keeps_a_foreground_answer_native(tmp_pa
     host = HostService(turn.journal, turn.workspace)
     request = questions.question_request(turn.id, 0, call, spec, questions.now_ms())
     await turn.add("question.background.requested", turn.call_key(0, call["id"]), **request)
+    page = host.call("question.background.page", {"turn_id": turn.id, "limit": 1})
+    assert page["foreground"]["question_id"] == request["question_id"] and page["questions"] == []
     frame = {"turn_id": turn.id, "question_id": request["question_id"], "at": turn.tail,
              "command_id": uuid4().hex, "answer": ANSWER}
     receipt = host.call("question.background.answer", frame)
@@ -124,6 +126,47 @@ async def test_timed_background_question_keeps_a_foreground_answer_native(tmp_pa
     await close_question(turn, call, payload)
     assert host.call("question.background.answer", frame) == receipt
     assert not background.next_background_followup(turn.journal, turn.workspace, turn.parent)
+
+
+async def test_background_offer_pages_fence_births_and_enforce_live_scope(tmp_path):
+    async def window(*, parent="owner"):
+        turn, call, spec = await opened_question(tmp_path, parent=parent)
+        payload = await questions.wait_for_question(turn, 0, call, spec, None)
+        await close_question(turn, call, payload)
+        return turn, payload["question_id"]
+
+    windows = [await window() for _ in range(19)]
+    anchor = windows[0][0]
+    host = HostService(anchor.journal, anchor.workspace)
+    observer = HostService(anchor.journal, anchor.workspace, read_only=True)
+    store = background.ConversationQuestions(anchor.journal, anchor.workspace, anchor.parent)
+    scope = {"anchor_turn_id": anchor.id}
+    first = observer.call("question.background.page", {**scope, "limit": 8})
+    assert first == store.page(limit=8) and first["foreground"] is None
+    assert [item["question_id"] for item in first["questions"]] == [identifier for _, identifier in windows[:8]]
+    legacy = observer.call("question.background.list", scope)
+    assert len(legacy["questions"]) == 16 and legacy["has_more"]
+
+    removed, removed_id = windows[9]
+    offer = store.read(removed.id, removed_id)
+    assert store.withdraw(offer, uuid4().hex)["state"] == "withdrawn"
+    extra, extra_id = await window()
+    foreign, foreign_id = await window(parent="foreign")
+    after = first["next_after"]
+    seen = []
+    while after is not None:
+        page = observer.call("question.background.page", {**scope, "through": first["through"], "after": after, "limit": 8})
+        assert page["through"] == first["through"] and len(page["questions"]) <= 8
+        seen.extend(row["question_id"] for row in page["questions"])
+        after = page["next_after"]
+    assert seen == [identifier for _, identifier in windows[8:] if identifier != removed_id]
+    assert [row["question_id"] for row in host.call(
+        "question.background.page", {"turn_id": extra.id},
+    )["questions"]] == [extra_id]
+    with pytest.raises(HostError):
+        observer.call("question.background.page", {**scope, "through": first["through"], "after": first["through"] + 1})
+    with pytest.raises(ValueError, match="unavailable in this conversation"):
+        store.read(foreign.id, foreign_id)
 
 
 async def test_owner_returning_after_both_deadlines_reports_expired(tmp_path, monkeypatch):

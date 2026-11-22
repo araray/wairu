@@ -189,6 +189,14 @@ class HostClient:
         key = "anchor_turn_id" if conversation else "turn_id"
         return await self.call("question.background.list", **{key: turn_id})
 
+    async def background_question_page(
+        self, turn_id: str, *, conversation=False, after=0, through=None, limit=16,
+    ) -> dict[str, Any]:
+        scope = {"anchor_turn_id" if conversation else "turn_id": turn_id}
+        if through is not None:
+            scope["through"] = through
+        return await self.call("question.background.page", **scope, after=after, limit=limit)
+
     async def read_background_question(self, turn_id: str, question_id: str) -> dict[str, Any]:
         return await self.call("question.background.read", turn_id=turn_id, question_id=question_id)
 

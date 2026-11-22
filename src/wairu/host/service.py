@@ -12,7 +12,9 @@ from wairu.host.protocol import MAX_SWARM_VIEW, HostError, require_fields
 from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
 from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.background_questions import (
+    MAX_VISIBLE_QUESTIONS,
     answer_background_question,
+    background_offer_page,
     background_offers,
     background_status,
     withdraw_background_question,
@@ -55,7 +57,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "interaction.read", "question.pending", "question.read",
          "question.form.pending", "question.form.read",
-         "question.background.list", "question.background.read",
+         "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
@@ -324,23 +326,35 @@ class HostService:
                 if question is None:
                     raise HostError("not_found", "No such recorded question")
                 return question
-            case "question.background.list":
-                require_fields(params, optional=("turn_id", "anchor_turn_id"))
-                if len(params) != 1:
+            case "question.background.list" | "question.background.page":
+                paged = method.endswith(".page")
+                selection = ("turn_id", "anchor_turn_id")
+                require_fields(params, optional=selection + (("after", "through", "limit") if paged else ()))
+                fields = [field for field in selection if field in params]
+                if len(fields) != 1:
                     raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
-                field, value = next(iter(params.items()))
-                anchor = _stream_id(value, field)
+                field = fields[0]
+                anchor = _stream_id(params[field], field)
+                if paged:
+                    options = {
+                        "after": _number(params.get("after", 0), "after", 0),
+                        "through": _number(params["through"], "through", 0) if "through" in params else None,
+                        "limit": _number(params.get("limit", MAX_VISIBLE_QUESTIONS), "limit", 1, MAX_VISIBLE_QUESTIONS),
+                    }
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
                     parent = conversation_parent(db, self.workspace, anchor)
                     if parent is None:
-                        if field == "turn_id":
+                        if field == "turn_id" and not paged:
                             self._scope_in(db, "coding", anchor)
                             return {"questions": [], "has_more": False}
                         raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
                     turn = anchor if field == "turn_id" else None
                     active = pending_interactive_in(db, self.workspace, parent)
-                    return background_offers(db, self.workspace, parent, turn, active if not turn or turn == active else None)
+                    foreground = active if not turn or turn == active else None
+                    if paged:
+                        return background_offer_page(db, self.workspace, parent, turn, foreground, **options)
+                    return background_offers(db, self.workspace, parent, turn, foreground)
             case "question.background.read" | "question.background.answer" | "question.background.withdraw":
                 write = method != "question.background.read"
                 answer = method == "question.background.answer"

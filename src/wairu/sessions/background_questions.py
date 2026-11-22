@@ -4,7 +4,12 @@ import json
 from dataclasses import dataclass
 from uuid import uuid4
 
-from wairu.sessions.journal import JournalConflict, UninitializedJournal, contract_digest
+from wairu.sessions.journal import (
+    JournalConflict,
+    SessionJournal,
+    UninitializedJournal,
+    contract_digest,
+)
 from wairu.sessions.turn_cancellation import cancellation_requested_in
 from wairu.sessions.user_questions import _find_event, now_ms, question_status, validate_answer
 
@@ -47,6 +52,9 @@ def install_background_questions(db):
     db.execute("""
         CREATE INDEX IF NOT EXISTS coding_question_open ON coding_question_deliveries(workspace,parent,position)
         WHERE command_id IS NULL AND withdrawn IS NULL
+    """)
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS coding_question_births ON coding_question_deliveries(workspace,parent,position)
     """)
 
 
@@ -115,26 +123,91 @@ def background_status(db, workspace, turn, question=None):
     return None
 
 
-def background_offers(db, workspace, parent, turn, active):
-    def summary(status):
-        return {**{field: status[field] for field in ("turn_id", "question_id", "at", "stage", "state")},
-                "title": status["questions"][0]["question"].splitlines()[0][:120]}
+def _summary(status):
+    return {**{field: status[field] for field in ("turn_id", "question_id", "at", "stage", "state")},
+            "title": status["questions"][0]["question"].splitlines()[0][:120]}
 
-    offers = []
-    if active and (status := background_status(db, workspace, active)):
+
+def background_offer_page(db, workspace, parent, turn, active, *, after=0, through=None, limit=MAX_VISIBLE_QUESTIONS):
+    """Page window births by a fixed cursor, applying live eligibility on every read."""
+    scope = (workspace, parent, turn, turn)
+    installed = _installed(db)
+    latest = db.execute("""
+        SELECT coalesce(max(position),0) FROM coding_question_deliveries
+        WHERE workspace=? AND parent=? AND (? IS NULL OR origin=?)
+    """, scope).fetchone()[0] if installed else 0
+    boundary = latest if through is None else through
+    if (type(after) is not int or type(boundary) is not int or type(limit) is not int
+            or (after and through is None) or not 0 <= after <= boundary <= latest
+            or not 1 <= limit <= MAX_VISIBLE_QUESTIONS):
+        raise ValueError("Invalid background question page boundary or limit")
+    foreground = None
+    if not after and active and (status := background_status(db, workspace, active)):
         if status["state"] in ("pending", "expiring") and "questions" in status:
-            offers.append(summary(status))
-    if _installed(db):
+            foreground = _summary(status)
+    offers, last, next_after = [], after, None
+    if installed and after < boundary:
         for row in db.execute("""
             SELECT * FROM coding_question_deliveries WHERE workspace=? AND parent=?
             AND (? IS NULL OR origin=?) AND withdrawn IS NULL AND command_id IS NULL AND deadline_ms>?
-            ORDER BY position
-        """, (workspace, parent, turn, turn, now_ms())):
-            if _state(db, row) == "open":
-                if len(offers) >= MAX_VISIBLE_QUESTIONS:
-                    return {"questions": offers, "has_more": True}
-                offers.append(summary(_snapshot(db, row)))
-    return {"questions": offers, "has_more": False}
+            AND position>? AND position<=? ORDER BY position
+        """, (*scope, now_ms(), after, boundary)):
+            record = _snapshot(db, row)
+            if record["state"] == "open":
+                if len(offers) == limit:
+                    next_after = last
+                    break
+                offers.append(_summary(record))
+                last = row["position"]
+    return {"questions": offers, "foreground": foreground, "through": boundary, "next_after": next_after}
+
+
+def background_offers(db, workspace, parent, turn, active):
+    page = background_offer_page(db, workspace, parent, turn, active)
+    offers = ([page["foreground"]] if page["foreground"] else []) + page["questions"]
+    return {"questions": offers[:MAX_VISIBLE_QUESTIONS],
+            "has_more": page["next_after"] is not None or len(offers) > MAX_VISIBLE_QUESTIONS}
+
+
+@dataclass(frozen=True)
+class ConversationQuestions:
+    """The owner terminal's local access to the same conversation-scoped records."""
+
+    journal: SessionJournal
+    workspace: str
+    parent: str
+
+    def page(self, *, after=0, through=None, limit=MAX_VISIBLE_QUESTIONS):
+        from wairu.sessions.coding_receipts import pending_interactive_in
+
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                active = pending_interactive_in(db, self.workspace, self.parent)
+                return background_offer_page(db, self.workspace, self.parent, None, active,
+                                             after=after, through=through, limit=limit)
+        except (FileNotFoundError, UninitializedJournal):
+            if after or through:
+                raise ValueError("Invalid background question page boundary") from None
+            return {"questions": [], "foreground": None, "through": 0, "next_after": None}
+
+    def read(self, turn, question):
+        from wairu.sessions.conversation_index import conversation_parent
+
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if conversation_parent(db, self.workspace, turn) == self.parent:
+                if record := background_status(db, self.workspace, turn, question):
+                    return record
+        raise ValueError("The question is unavailable in this conversation")
+
+    def answer(self, question, command, answer):
+        return answer_background_question(self.journal, self.workspace, self.parent, question["turn_id"],
+                                          question["question_id"], question["at"], command, answer)
+
+    def withdraw(self, question, command):
+        return withdraw_background_question(self.journal, self.workspace, self.parent, question["turn_id"],
+                                            question["question_id"], question["at"], command)
 
 
 def answer_background_question(journal, workspace, parent, turn, question, at, command_id, answer):
