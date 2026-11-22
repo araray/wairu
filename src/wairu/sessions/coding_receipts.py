@@ -31,6 +31,12 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
+from wairu.sessions.session_plans import (
+    PLAN_TURN_VERSION,
+    require_plan_pin,
+    valid_execution_pin,
+    valid_pin,
+)
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
@@ -323,6 +329,21 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
+            if version == PLAN_TURN_VERSION:
+                version = body.get("plan_profile_version")
+                if (
+                    self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
+                    or not valid_pin(body.get("plan_policy"))
+                    or {"program_profile", "program_profile_version", "swarm_scope", "swarm_profile"} & body.keys()
+                ):
+                    raise ValueError("Invalid recorded planning profile")
+            elif {"plan_policy", "plan_profile_version"} & body.keys():
+                raise ValueError("Unsupported recorded planning profile")
+            if "accepted_plan" in body and (
+                "plan_policy" in body or not valid_execution_pin(body["accepted_plan"])
+                or self.stream_category != "coding" or not body.get("parent_session")
+            ):
+                raise ValueError("Invalid accepted plan binding")
             if version in (PROGRAM_TURN_VERSION, ACP_PROGRAM_TURN_VERSION):
                 acp_program = version == ACP_PROGRAM_TURN_VERSION
                 version = body.get("program_profile_version")
@@ -1143,6 +1164,11 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid coding program admission")
             body["program_profile_version"] = version
             version = ACP_PROGRAM_TURN_VERSION if body.get("editor_buffer_guard") else PROGRAM_TURN_VERSION
+        if "plan_policy" in body:
+            if version not in _INTERACTIVE_VERSIONS or not valid_pin(body["plan_policy"]):
+                raise ValueError("Invalid planning admission")
+            body["plan_profile_version"] = version
+            version = PLAN_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         if followup is not None:
@@ -1152,6 +1178,7 @@ class CodingReceipts(JournalWriter):
         def require_idle(db):
             if pending := pending_interactive_in(db, self.workspace, self.parent):
                 raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
+            require_plan_pin(db, self.workspace, self.parent, body.get("plan_policy"), body.get("accepted_plan"))
             archive = _archive_binding(db, self.workspace, self.parent, current)
             if archive and archive["destination_session"] != current:
                 raise JournalConflict("Conversation was archived. Reopen the parent session.")
@@ -1193,7 +1220,14 @@ class CodingReceipts(JournalWriter):
 
     @property
     def version(self) -> int | None:
-        return self.opened.get("swarm_profile", self.opened.get("program_profile_version", self.opened.get("version")))
+        for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "version"):
+            if key in self.opened:
+                return self.opened[key]
+        return None
+
+    @property
+    def planning(self) -> bool:
+        return self.opened.get("version") == PLAN_TURN_VERSION
 
     @property
     def interactive(self) -> bool:
@@ -1571,6 +1605,7 @@ class CodingReceipts(JournalWriter):
                if self.tracks_file_instructions else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
+            **{key: self.opened[key] for key in ("plan_policy", "accepted_plan") if key in self.opened},
             **({
                 "parent_session": self.opened["parent_session"],
                 "archive_pending": self.archive_request is not None and self.archived is None,

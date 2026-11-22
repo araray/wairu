@@ -50,6 +50,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.session_plans import format_plan, plan_command, plan_pin, planning_instruction, read_plan
 from wairu.sessions.spending import bind_coding_spend
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
@@ -365,6 +366,7 @@ class REPLSession:
             self._resume_coding_turn
             or await self._pending_recorded_turn()
             or await self._find_archive_binding(fallback=True)
+            or plan_pin(await self._session_plan())
         ):
             self._session_start_hook_fired = True
         # F3: [wairu.hooks] — build the runner and fire session_start once.
@@ -580,6 +582,9 @@ class REPLSession:
         if self._record_coding_turns and (self.active_engine != "lite" or self._tool_dispatcher is None):
             self._recorded_notice("Recorded interactive turns require the lite dispatcher")
             return
+        if not self._record_coding_turns and plan_pin(await self._session_plan()):
+            self._recorded_notice("Reopen this planning session with --engine lite --record-turns")
+            return
         self._turn_count += 1
         if submission is None:
             self._record_turn("user", message)
@@ -651,6 +656,17 @@ class REPLSession:
         return await asyncio.to_thread(
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
+
+    async def _session_plan(self, *, execution=False):
+        return await asyncio.to_thread(
+            read_plan, default_journal(), str(Path.cwd().resolve()), self.session_id, execution=execution,
+        )
+
+    async def review_session_plan(self, arguments):
+        if not self._record_coding_turns or self.active_engine != "lite":
+            raise ValueError("Planning requires --engine lite --record-turns")
+        view = await plan_command(default_journal(), str(Path.cwd().resolve()), self.session_id, arguments)
+        return format_plan(view)
 
     @property
     def accepts_attached_prompts(self):
@@ -760,8 +776,15 @@ class REPLSession:
             stream=submission.turn_id if submission is not None else None,
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+            plan = await self._session_plan(execution=True)
+            planning = plan_pin(plan)
+            accepted = plan.get("execution")
+            if planning:
+                prompt = f"{planning_instruction(plan)}\n\nUser request:\n{prompt}"
+            elif accepted:
+                prompt = f"Accepted plan revision {accepted['revision']}\n\n{plan['markdown']}\n\nUser request:\n{prompt}"
             compaction = compaction_policy(self._wairu_config_section("compaction"))
-            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None else None
+            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
             spending = None
             budget_fields = {}
             if self._recorded_budget is not None:
@@ -803,13 +826,13 @@ class REPLSession:
                 self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
             )
             questions = {}
-            background = self.accepts_background_replies
-            if (background or self._wairu_config_section("protocol").get("interactive_questions") is True
+            background = self.accepts_background_replies and not planning
+            if (self.accepts_background_replies or self._wairu_config_section("protocol").get("interactive_questions") is True
                     ) and self._tool_dispatcher.supports_interactive_questions():
                 questions = {"interactive_questions": True,
                              "question_version": BACKGROUND_QUESTION_VERSION if background else QUESTION_FORM_VERSION}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
-            program_profile = await self._tool_dispatcher.program_admission(receipts.workspace)
+            program_profile = None if planning else await self._tool_dispatcher.program_admission(receipts.workspace)
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -831,6 +854,8 @@ class REPLSession:
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
+                **({"plan_policy": planning} if planning else {}),
+                **({"accepted_plan": accepted} if accepted else {}),
             )
             if submission is not None:
                 from wairu.sessions.background_questions import (
@@ -955,6 +980,8 @@ class REPLSession:
                     )
                 except SteeringAdvanced:
                     continue
+                if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
+                    self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
                 return response
 
     @property
@@ -2399,7 +2426,8 @@ class REPLSession:
         # F6: store one episodic long-term memory for this session (no-op
         # unless [wairu.memory] long_term is enabled and >= 1 real turn ran).
         # Must run before plugin shutdown — the memory plugin owns the service.
-        await self._capture_episode()
+        if not plan_pin(await self._session_plan()):
+            await self._capture_episode()
 
         # Disconnect MCP servers (F1) and release Grimoire rune sources (F8)
         for source in (*self._mcp_sources, *getattr(self, "_grimoire_sources", [])):

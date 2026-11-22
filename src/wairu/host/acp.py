@@ -57,6 +57,7 @@ from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pendin
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.turn_cancellation import queue_cancel
 from wairu.sessions.turn_submissions import (
@@ -511,6 +512,7 @@ class WairuAcp:
             AvailableCommand(name="question", description="Review a background question by its displayed address"),
             AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
             AvailableCommand(name="cancel", description="Stop the recorded turn at its pending question"),
+            AvailableCommand(name="plan", description="Enter read-only planning or review an exact plan revision"),
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
@@ -889,6 +891,13 @@ class WairuAcp:
             parts = text.split(maxsplit=2)
             command = parts[0]
             name = command.removeprefix("/")
+            if command == "/plan":
+                try:
+                    view = await plan_command(self.journal, self.workspace, session_id, " ".join(parts[1:]))
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise _invalid(str(exc)) from exc
+                await bridge.send_text(format_plan(view))
+                return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/plan": plan_address(view)})
             if name == "questions" and (command.startswith("/") or len(parts) == 1 or parts[1] == "page"
                                         or (len(parts) == 2 and _SESSION_ID.fullmatch(parts[1]))
                                         or (len(parts) == 3 and _TURN_ID.fullmatch(parts[1]))):
@@ -984,6 +993,9 @@ class WairuAcp:
         await asyncio.to_thread(receipts.load)
         await bridge.sync_tools()
         meta = {"wairu.dev/turnId": receipts.id}
+        if receipts.planning:
+            plan = await asyncio.to_thread(read_plan, self.journal, self.workspace, bridge.session_id)
+            meta["wairu.dev/plan"] = plan_address(plan)
         if bridge.trace is not None:
             meta["wairu.dev/trace"] = bridge.trace
         if command_id := receipts.opened.get("submission_id"):

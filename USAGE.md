@@ -137,6 +137,25 @@ command. If the archive itself is interrupted, repeat the same command with the
 same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
 the original command with its cursor.
 
+#### Review a plan before allowing edits
+
+Use a recorded Lite session with the native tool loop configured.
+
+```sh
+wairu run --engine lite --record-turns --tui-backend avui --session project-plan
+```
+
+Send `/plan on`, then describe the task. The model can inspect files and
+submit a plan for review. Run `/plan show` to read the stored Markdown and see
+its revision and digest. Copy the displayed accept command to approve that
+revision. To request changes, copy the revise command and replace `FEEDBACK`
+with your feedback. Then send a prompt asking the model to revise the plan.
+
+The plan and its review survive reopening the same recorded session. Once you
+accept, send a new prompt to begin implementation. The first execution turn
+receives the accepted plan, and tools that require approval still ask for it.
+The same `/plan` commands work in an ACP session.
+
 #### Budget a recorded interactive run
 
 Choose an existing workspace budget and a priced Kimi or DeepSeek Chat

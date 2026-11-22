@@ -79,7 +79,7 @@ from wairu.sessions.context_window import (
 )
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.coding_pool import CodingPool
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.live_response import (
     live_response_supported,
     publish_live_response,
@@ -1328,7 +1328,9 @@ class ToolDispatcher:
         """
         self._sources.append(source)
 
-    def _aggregate_tools(self, *, guarded_peers: bool = False) -> list[tuple[Any, Optional["ToolSource"]]]:
+    def _aggregate_tools(
+        self, *, guarded_peers: bool = False, local_only: bool = False,
+    ) -> list[tuple[Any, Optional["ToolSource"]]]:
         """Aggregate tool definitions from the direct list and all sources.
 
         W3 seam: when a :class:`~wairu.plugins.rune_catalog.RuneCatalog` is
@@ -1350,6 +1352,8 @@ class ToolDispatcher:
             except Exception as e:
                 logger.warning("Rune catalog policy stamp failed: %s", e)
         entries: list[tuple[Any, Optional[Any]]] = [(td, None) for td in self._tools]
+        if local_only:
+            return entries
         seen: set[str] = {td.name for td in self._tools}
 
         for source in self._sources:
@@ -1564,9 +1568,19 @@ class ToolDispatcher:
         # blocking here would freeze the REPL and every other task sharing
         # the loop (fly/daemon heartbeats, monitors) for the whole connect.
         guarded_peers = bool(worker_turn and worker_turn.worker.peer_effects)
+        planning = bool(receipts and receipts.planning)
+        if planning:
+            from wairu.sessions.session_plans import SUBMIT_PLAN, trusted_plan_read
+
+            if not self.coding_loop or not self._retains_tool_requests() or not self._supports_required_feedback():
+                raise UnsettledTurn("contract_changed", "Planning requires recorded native tool feedback")
         tool_entries = await asyncio.to_thread(
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
+            **({"local_only": True} if planning else {}),
         )
+        if planning:
+            tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
+            tool_entries.append((SUBMIT_PLAN, None))
         if receipts and receipts.interactive_questions:
             question_tools = (QUESTION_TOOL, QUESTION_FORM_TOOL) if receipts.question_forms else (QUESTION_TOOL,)
             if receipts.background_questions:
@@ -1575,7 +1589,7 @@ class ToolDispatcher:
             if not self.supports_interactive_questions() or any(td.name in names for td, _ in tool_entries):
                 raise UnsettledTurn("contract_changed", "The admitted question tool requires native feedback and no tool hooks or name collision")
             tool_entries.extend((tool, None) for tool in question_tools)
-        output_reader = self._output_reader(receipts, tool_entries)
+        output_reader = None if planning else self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
         if receipts and (profile := receipts.program_profile):
@@ -1598,7 +1612,7 @@ class ToolDispatcher:
         # the execution round so a disallowed tool called anyway resolves to a
         # real definition and is blocked with a typed error there, not merely
         # reported as "unknown".
-        advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name)]
+        advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name) or (planning and td is SUBMIT_PLAN)]
         llmcore_tools = convert_tools_to_llmcore(advertised) if advertised else None
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
@@ -2706,6 +2720,24 @@ class ToolDispatcher:
                     result["error"] = error
                 if payload is not None:
                     executed.append(result)
+        elif (
+            receipts.planning and call["name"] == "submit_plan" and call["name"] in (advertised_names or ())
+            and moderation_reason is None
+        ):
+            from wairu.sessions.session_plans import SUBMIT_PLAN, record_plan_proposal
+
+            if definition is not SUBMIT_PLAN:
+                raise UnsettledTurn("contract_changed", "The plan proposal handler changed")
+            if receipts.budget_id:
+                await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+            try:
+                result = await record_plan_proposal(receipts, step, call)
+            except JournalConflict as exc:
+                raise UnsettledTurn("plan_changed", str(exc)) from exc
+            except ValueError as exc:
+                result = {"tool_name": call["name"], "call_id": call_id, "success": False, "result": None, "error": str(exc)}
+            else:
+                executed.append(result)
         elif any(definition is tool for tool in (QUESTION_TOOL, QUESTION_FORM_TOOL, BACKGROUND_QUESTION_TOOL)) and (
             self._is_tool_allowed(call["name"])
         ) and (
@@ -3140,7 +3172,13 @@ class ToolDispatcher:
                 ):
                     handler = tool_source.direct_handler(call["name"]) if tool_source else tool_def.handler
                     pure_worker_read = type(getattr(handler, "__self__", None)) in (FilesPlugin, ShellPlugin)
-            if receipts and not (pure_output_read or pure_worker_read):
+            planning_read = bool(receipts and receipts.planning)
+            if planning_read:
+                from wairu.sessions.session_plans import trusted_plan_read
+
+                if tool_source is not None or not trusted_plan_read(tool_def):
+                    raise UnsettledTurn("contract_changed", "The planning tool is not a verified local read")
+            if receipts and not (pure_output_read or pure_worker_read or planning_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
@@ -3158,7 +3196,7 @@ class ToolDispatcher:
                     if preview is not None and preview.failed_edits is not None:
                         proof["failed_edits"] = preview.failed_edits
                 await receipts.add_call("effect.started", step, call["id"], call_id=call["id"], proof=proof)
-            if not await self._run_pre_tool_hook(tool_def, call["arguments"]):
+            if not planning_read and not await self._run_pre_tool_hook(tool_def, call["arguments"]):
                 if recorder:
                     recorder.tool_event("call.blocked", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
@@ -3243,7 +3281,8 @@ class ToolDispatcher:
                 # unchanged from its pre-image.
                 await asyncio.to_thread(self._undo_manager.discard_if_unchanged, undo_snapshot)
             # F3: post_tool hook gets a result summary; exit ignored.
-            await self._run_post_tool_hook(tool_def, exec_result)
+            if not planning_read:
+                await self._run_post_tool_hook(tool_def, exec_result)
             ok = tool_outcome_ok(call["name"], exec_result)
             if recorder and receipts is None:
                 recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref)

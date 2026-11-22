@@ -881,6 +881,15 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
+    @command("plan", help="Review a recorded session plan with /plan on, show, accept or revise")
+    async def _cmd_plan(self, args: str) -> bool:
+        try:
+            message = await self.session.review_session_plan(args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            message = str(exc)
+        console.print(message, markup=False, highlight=False)
+        return True
+
     @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|tree BATCH|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
