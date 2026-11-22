@@ -432,6 +432,26 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         final_generation = {"before-dispatch": 2, "before-save": 3, "after-save": 5}[cut]
         assert final["state"] == "completed" and final["generation"] == final_generation
         assert final["members"][0] == initial["members"][0]
+        timeline = cli("swarm", "timeline", ident, "--member", "2")
+        assert timeline["parent"] is None
+        batch_events = {entry["sequence"]: entry for entry in timeline["batch_events"]}
+        assert len([entry for entry in batch_events.values() if entry["kind"] == "batch.resumed"]) == final_generation - 1
+        for entry in batch_events.values():
+            if entry["kind"] == "batch.resumed":
+                assert entry["selected_members"] == [2]
+                assert [(item["member"], item["generation"]) for item in entry["retained_results"]] == [(1, 1)]
+        assert {entry["origin"] for entry in timeline["worker_events"]} == {1}
+        linked_kind = {"before-dispatch": "attempt.undispatched_retry", "before-save": "attempt.owner_retry",
+                       "after-save": "attempt.reconciled"}[cut]
+        worker_events = {(entry["iteration"], entry["sequence"]): entry for entry in timeline["worker_events"]}
+        causes = [entry for entry in worker_events.values() if entry["kind"] == linked_kind]
+        assert len(causes) == (2 if cut == "after-save" else 1)
+        for cause in causes:
+            original = worker_events[cause["iteration"], cause["original_attempt_sequence"]]
+            assert original["kind"] == "attempt.started"
+            assert original["step"] == cause["step"]
+            assert batch_events[original["batch_start_sequence"]]["generation"] == original["generation"]
+        assert all(secret not in json.dumps(timeline) for secret in (first_instruction, late_instruction, "verified café"))
         resumed = final["members"][1]
         assert resumed["result"]["summary"] == "Latest instruction applied."
         assert resumed["result"]["tools_used"] == ["read_file_lines"]
