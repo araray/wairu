@@ -14,9 +14,12 @@ from wairu.sessions.turn_cancellation import cancel_target
 
 QUESTION_TOOL_NAME = "ask_user_question"
 QUESTION_FORM_TOOL_NAME = "ask_user_questions"
+BACKGROUND_QUESTION_TOOL_NAME = "ask_user_in_background"
 DEFAULT_TIMEOUT = 300
+DEFAULT_ANSWER_WINDOW = 3600
 ANSWER_BYTES = 4096
 QUESTION_FORM_VERSION = 2
+BACKGROUND_QUESTION_VERSION = 3
 
 
 def _host_only(**arguments):
@@ -83,6 +86,28 @@ QUESTION_FORM_TOOL = ToolDefinition(
     exclusive=True,
 )
 _VALIDATE_FORM = Draft202012Validator(QUESTION_FORM_TOOL.parameters)
+BACKGROUND_QUESTION_TOOL = ToolDefinition(
+    name=BACKGROUND_QUESTION_TOOL_NAME,
+    description=("Ask one to four related questions while allowing the current work to continue. "
+                 "Set timeout_seconds to zero for immediate background delivery, or wait briefly for an answer. "
+                 "A pending result means an accepted late answer will arrive as a separate operator turn."),
+    parameters={
+        **QUESTION_FORM_TOOL.parameters,
+        "properties": {
+            "questions": {**QUESTION_FORM_TOOL.parameters["properties"]["questions"], "minItems": 1},
+            "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+            "answer_window_seconds": {"type": "integer", "minimum": 5, "maximum": 86400},
+        },
+    },
+    handler=_host_only,
+    exclusive=True,
+)
+_VALIDATE_BACKGROUND = Draft202012Validator(BACKGROUND_QUESTION_TOOL.parameters)
+
+
+def question_event_prefix(tool):
+    return {QUESTION_TOOL_NAME: "question", QUESTION_FORM_TOOL_NAME: "question.form",
+            BACKGROUND_QUESTION_TOOL_NAME: "question.background"}.get(tool)
 
 
 def now_ms():
@@ -110,11 +135,14 @@ def _question_input(arguments):
     return {"question": question, "choices": choices, "allow_text": allow_text}
 
 
-def question_spec(arguments, *, form=False):
-    if not (_VALIDATE_FORM if form else _VALIDATE_QUESTION).is_valid(arguments):
+def question_spec(arguments, *, form=False, background=False):
+    validator = _VALIDATE_BACKGROUND if background else _VALIDATE_FORM if form else _VALIDATE_QUESTION
+    if not validator.is_valid(arguments):
         raise ValueError("Invalid question form schema" if form else "Invalid question schema")
-    timeout = {"timeout_seconds": arguments.get("timeout_seconds", DEFAULT_TIMEOUT)}
-    if not form:
+    timeout = {"timeout_seconds": arguments.get("timeout_seconds", 0 if background else DEFAULT_TIMEOUT)}
+    if background:
+        timeout["answer_window_seconds"] = arguments.get("answer_window_seconds", DEFAULT_ANSWER_WINDOW)
+    if not (form or background):
         return {**_question_input(arguments), **timeout}
     items = []
     ids = set()
@@ -180,6 +208,9 @@ def question_feedback(request, resolution):
     feedback = {k: resolution[k] for k in ("question_id", "state")}
     if "questions" not in request:
         return {**feedback, **({"answer": resolution["answer"]} if "answer" in resolution else {})}
+    if resolution["state"] == "pending":
+        return {**feedback, "answer_deadline_ms": resolution["answer_deadline_ms"],
+                "questions": [{"id": item["id"], "state": "pending"} for item in request["questions"]]}
     if resolution["state"] == "answered":
         feedback["questions"] = [{**entry, "state": "answered"} for entry in resolution["answer"]["answers"]]
     else:
@@ -200,8 +231,8 @@ def _find_event(db, turn_id, kind, question_id=None):
     ).fetchone()
 
 
-def question_status(db, workspace, turn_id, question_id=None, *, form=False):
-    event_prefix = "question.form" if form else "question"
+def question_status(db, workspace, turn_id, question_id=None, *, form=False, background=False):
+    event_prefix = "question.background" if background else "question.form" if form else "question"
     if not turn_id or (request := _find_event(db, turn_id, f"{event_prefix}.requested", question_id)) is None:
         return None
     body = json.loads(request["body"])
@@ -213,9 +244,11 @@ def question_status(db, workspace, turn_id, question_id=None, *, form=False):
     return {**body, "at": revision, "state": state}
 
 
-def resolve_question(journal, workspace, turn_id, parent, question_id, at, *, command_id=None, answer=None, form=False):
+def resolve_question(
+    journal, workspace, turn_id, parent, question_id, at, *, command_id=None, answer=None, form=False, background=False,
+):
     """An answer and expiry compete under the same lock as cancellation."""
-    event_prefix = "question.form" if form else "question"
+    event_prefix = "question.background" if background else "question.form" if form else "question"
     with journal.transaction(write=True) as db:
         target = db.execute(
             "SELECT tail FROM streams WHERE id=? AND workspace=? AND parent=? AND category='coding'",
@@ -242,11 +275,19 @@ def resolve_question(journal, workspace, turn_id, parent, question_id, at, *, co
             raise JournalConflict("The question deadline passed")
         if not command_id and stamp < spec["deadline_ms"]:
             return None
+        if background and not command_id:
+            answer_deadline = spec["deadline_ms"] + spec["answer_window_seconds"] * 1000
+            if stamp < answer_deadline:
+                payload.update(state="pending", answer_deadline_ms=answer_deadline)
         payload["resolved_at_ms"] = stamp
         committed = journal.append_in_transaction(
             db, stream=turn_id, workspace=workspace, parent=parent, category="coding", expected_tail=target["tail"],
             command=f"{event_prefix}.resolved/{question_id}", kind=f"{event_prefix}.resolved", body=payload,
         )
+        if payload["state"] == "pending":
+            from wairu.sessions.background_questions import open_answer_window
+
+            open_answer_window(db, workspace, parent, turn_id, question_id, at, committed, payload["answer_deadline_ms"])
         return _receipt(turn_id, question_id, at, payload, committed)
 
 
@@ -268,11 +309,18 @@ def protect_question_profile(db, *, version=None):
                          AND json_extract(e.body,'$.question_version')=2)
             BEGIN SELECT RAISE(ABORT,'Recorded question forms require a compatible owner'); END
         """)
+    if version == BACKGROUND_QUESTION_VERSION:
+        from wairu.sessions.background_questions import install_background_questions
+
+        install_background_questions(db)
 
 
 async def wait_for_question(turn, step, call, spec, prompt):
-    form = call.get("name") == QUESTION_FORM_TOOL_NAME
-    event_prefix = "question.form" if form else "question"
+    event_prefix = question_event_prefix(call["name"])
+    if event_prefix is None:
+        raise ValueError("Unknown native question tool")
+    form = event_prefix == "question.form"
+    background = event_prefix == "question.background"
     key = turn.call_key(step, call["id"])
     if key not in turn.questions:
         request = question_request(turn.id, step, call, spec, now_ms())
@@ -284,13 +332,15 @@ async def wait_for_question(turn, step, call, spec, prompt):
         answer = await prompt(request)
         if answer is not None:
             with suppress(JournalConflict):
-                await asyncio.to_thread(resolve_question, *args, command_id=uuid4().hex, answer=answer, form=form)
+                await asyncio.to_thread(resolve_question, *args, command_id=uuid4().hex, answer=answer,
+                                        form=form, background=background)
 
-    task = asyncio.create_task(ask_owner()) if prompt and key not in turn.question_resolutions else None
+    task = (asyncio.create_task(ask_owner())
+            if prompt and key not in turn.question_resolutions and now_ms() < request["deadline_ms"] else None)
     try:
         while key not in turn.question_resolutions:
             if now_ms() >= request["deadline_ms"]:
-                await asyncio.to_thread(resolve_question, *args, form=form)
+                await asyncio.to_thread(resolve_question, *args, form=form, background=background)
             rows = await asyncio.to_thread(
                 turn.journal.events, turn.workspace, turn.category, turn.id, after=turn.tail, limit=1,
             )

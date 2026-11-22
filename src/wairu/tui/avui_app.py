@@ -591,14 +591,17 @@ class WairuAvui:
 
     def _can_accept_prompt(self):
         return (
-            getattr(self.session, "accepts_attached_prompts", False) is True
+            (getattr(self.session, "accepts_attached_prompts", False) is True
+             or getattr(self.session, "accepts_background_replies", False) is True)
             and (self.turn is None or self.turn.done())
             and self.picker is None and self.evidence is None and self.trace_browser is None
             and not self.composer.value.strip()
         )
 
     async def _follow_attached_prompts(self):
-        attempted, last_error = None, None
+        from wairu.sessions.background_questions import BackgroundFollowup
+
+        attempted, attempted_at, last_error = None, 0.0, None
         while True:
             if self._can_accept_prompt():
                 try:
@@ -609,8 +612,11 @@ class WairuAvui:
                         last_error = str(exc)
                 else:
                     last_error = None
-                    if request and request.command_id != attempted and self._can_accept_prompt():
-                        attempted = request.command_id
+                    now = time.monotonic()
+                    if request and self._can_accept_prompt() and (
+                        request.turn_id != attempted or (isinstance(request, BackgroundFollowup) and now - attempted_at >= 3)
+                    ):
+                        attempted, attempted_at = request.turn_id, now
                         self.turn = asyncio.create_task(self._accept_attached_prompt(request))
             await asyncio.sleep(0.25)
 

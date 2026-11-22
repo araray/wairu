@@ -40,6 +40,12 @@ _SYSTEM_ROWS = {
 _APPROVAL_BYTES = 128 * 1024
 
 
+def _question_method(question, action):
+    if "stage" in question:
+        return f"question.background.{action}"
+    return f"question.form.{action}" if "questions" in question else f"question.{action}"
+
+
 class TurnObserver:
     def __init__(self, endpoint, workspace, turn_id, *, conversation=False, backend=None):
         self.endpoint = endpoint
@@ -65,6 +71,8 @@ class TurnObserver:
         self.question_block = None
         self.question_form = None
         self.unconfirmed_answer = None
+        self.background_selection = None
+        self.background_offers = []
         self.live_key = None
         self.live_text = ""
         self.live_offset = 0
@@ -275,6 +283,12 @@ class TurnObserver:
                 await self._steer_turn(draft.split(maxsplit=1)[1])
             elif command in FORM_COMMANDS:
                 await self._answer_question(draft)
+            elif command == "/questions" and not rest:
+                await self._list_background_questions()
+            elif command == "/question" and len(rest) == 1:
+                await self._select_background_question(rest[0])
+            elif command == "/withdraw" and len(rest) == 1:
+                await self._withdraw_question(rest[0])
             elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
                 text = draft.split(maxsplit=1)[1] if command == "/send" else draft
                 await self._send_prompt(text)
@@ -311,7 +325,8 @@ class TurnObserver:
                 raise ValueError("Cancellation unavailable on this host")
             if method == "turn.steer":
                 raise ValueError("Steering unavailable on this host")
-            if method in ("question.answer", "question.form.answer"):
+            if method in ("question.answer", "question.form.answer", "question.background.answer",
+                          "question.background.withdraw"):
                 raise ValueError("This shared host does not accept answers")
             raise ValueError("Review unavailable")
         return self.client
@@ -383,8 +398,8 @@ class TurnObserver:
 
     async def _refresh_question(self, client, *, reconnect=False):
         methods = client.hello["capabilities"]
-        current = None
-        if "question.form.pending" in methods:
+        current = await self._read_active_background(client) if "question.background.list" in methods else None
+        if current is None and "question.form.pending" in methods:
             current = await client.pending_question(self.turn_id, conversation=self.conversation, form=True)
         if current is None:
             current = await client.pending_question(self.turn_id, conversation=self.conversation)
@@ -394,10 +409,10 @@ class TurnObserver:
                 self._show_question_form()
             return
         if previous and (not current or previous["question_id"] != current["question_id"]):
-            was_form = "questions" in previous
-            method = "question.form.read" if was_form else "question.read"
-            if method in methods:
-                receipt = await client.read_question(previous["turn_id"], previous["question_id"], form=was_form)
+            if "stage" in previous and "question.background.read" in methods:
+                receipt = await client.read_background_question(previous["turn_id"], previous["question_id"])
+            elif "stage" not in previous and _question_method(previous, "read") in methods:
+                receipt = await client.read_question(previous["turn_id"], previous["question_id"], form="questions" in previous)
             else:
                 receipt = {"state": "interrupted"}
             if self.question_form is not None:
@@ -407,7 +422,9 @@ class TurnObserver:
                 self._layout_live(self.live_visible)
             else:
                 self.model.set_status(self.question_block, TranscriptStatus.COMPLETE)
-            labels = {"answered": "Question answered", "expired": "Question expired", "interrupted": "Question interrupted"}
+            labels = {"answered": "Question answered", "expired": "Question expired", "interrupted": "Question interrupted",
+                      "queued": "Background answer queued", "admitted": "Background answer admitted",
+                      "withdrawn": "Background question withdrawn"}
             if receipt["state"] in labels:
                 self.model.append_block(
                     TranscriptRole.SYSTEM, labels[receipt["state"]], int(datetime.now().timestamp() * 1000),
@@ -429,9 +446,62 @@ class TurnObserver:
             self._show_question_form()
 
     def _show_question_form(self):
-        writable = self.question["state"] == "pending" and "question.form.answer" in self.client.hello["capabilities"]
+        writable = self._can_answer_question(self.client, self.question)
         self.question_view.set_text(self.question_form.describe(writable=writable))
         self.question_view.scroll_to_line(0)
+
+    @staticmethod
+    def _can_answer_question(client, question):
+        return (question["state"] in ("pending", "open")
+                and _question_method(question, "answer") in client.hello["capabilities"])
+
+    async def _read_active_background(self, client):
+        listing = await client.background_questions(self.turn_id, conversation=self.conversation)
+        previous, self.background_offers = self.background_offers, listing["questions"]
+        if not previous and any(item["stage"] == "background" for item in self.background_offers):
+            self.status.set_text("Background question available · /questions")
+        selected = self.background_selection
+        if selected is None and self.question and self.question.get("stage") == "foreground":
+            selected = self.question["question_id"]
+        offered = next((item for item in self.background_offers if item["question_id"] == selected), None)
+        if offered is None:
+            self.background_selection = None
+            offered = next((item for item in self.background_offers if item["stage"] == "foreground"), None)
+        if offered is not None:
+            record = await client.read_background_question(offered["turn_id"], offered["question_id"])
+            if "questions" in record and record["state"] in ("open", "pending", "expiring"):
+                if record["stage"] == "background":
+                    self.background_selection = record["question_id"]
+                return record
+        return None
+
+    async def _list_background_questions(self):
+        client = self._connected("question.background.list")
+        listing = await client.background_questions(self.turn_id, conversation=self.conversation)
+        rows = [f"/question {item['question_id'][:12]}  {item['title']}" for item in listing["questions"]]
+        if listing["has_more"]:
+            rows.append("More questions are available by origin turn")
+        self.model.append_block(TranscriptRole.SYSTEM, "\n".join(rows) or "No open background questions",
+                                int(datetime.now().timestamp() * 1000))
+
+    async def _select_background_question(self, token):
+        client = self._connected("question.background.list")
+        listing = await client.background_questions(self.turn_id, conversation=self.conversation)
+        matches = [item for item in listing["questions"] if item["question_id"][:12] == token]
+        if len(matches) != 1:
+            raise ValueError("Use /questions to find the exact background question")
+        self.background_selection = matches[0]["question_id"]
+        await self._refresh_question(client)
+
+    async def _withdraw_question(self, token):
+        client = self._connected("question.background.withdraw")
+        question = self.question
+        if not question or question.get("state") != "open" or token != question["question_id"][:12]:
+            raise ValueError("Select the open background question to withdraw")
+        await client.withdraw_background_question(
+            question["turn_id"], question["question_id"], uuid4().hex, at=question["at"],
+        )
+        await self._refresh_question(client)
 
     async def _answer_question(self, draft):
         if self.unconfirmed_answer is not None:
@@ -448,8 +518,8 @@ class TurnObserver:
                 raise ValueError("No answerable question in this view")
             command = uuid4().hex
             if self.question_form is not None:
-                client = self._connected("question.form.pending")
-                writable = question["state"] == "pending" and "question.form.answer" in client.hello["capabilities"]
+                client = self._connected("question.background.list" if "stage" in question else "question.form.pending")
+                writable = self._can_answer_question(client, question)
                 answer = self.question_form.apply(draft, writable=writable)
                 if answer is None:
                     self._show_question_form()
@@ -460,12 +530,13 @@ class TurnObserver:
                 answer = parse_question_command(question, draft)
             else:
                 raise ValueError("No answerable question in this view")
-        form = "questions" in question
-        client = self._connected("question.form.answer" if form else "question.answer")
+        client = self._connected(_question_method(question, "answer"))
         try:
-            receipt = await client.answer_question(
-                question["turn_id"], question["question_id"], command, at=question["at"], answer=answer, form=form,
-            )
+            address = (question["turn_id"], question["question_id"], command)
+            if "stage" in question:
+                receipt = await client.answer_background_question(*address, at=question["at"], answer=answer)
+            else:
+                receipt = await client.answer_question(*address, at=question["at"], answer=answer, form="questions" in question)
         except OSError as exc:
             self.unconfirmed_answer = (question, command, answer)
             raise ValueError("Answer reply unavailable. Repeat the unchanged answer after reconnecting") from exc
@@ -473,7 +544,10 @@ class TurnObserver:
             self.unconfirmed_answer = None
             raise
         self.unconfirmed_answer = None
-        self.status.set_text(f"Answer recorded · sequence {receipt['sequence']}")
+        if receipt["state"] in ("queued", "admitted"):
+            self.status.set_text(f"Background answer {receipt['state']}")
+        else:
+            self.status.set_text(f"Answer recorded · sequence {receipt['sequence']}")
 
     def _show_submission(self, receipt):
         self.submission = receipt

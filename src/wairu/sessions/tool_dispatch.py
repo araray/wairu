@@ -115,7 +115,13 @@ from wairu.sessions.turn_steering import (
     with_steering_guidance,
 )
 from wairu.sessions.usage import UsageTally
-from wairu.sessions.user_questions import QUESTION_FORM_TOOL, QUESTION_TOOL, question_spec, wait_for_question
+from wairu.sessions.user_questions import (
+    BACKGROUND_QUESTION_TOOL,
+    QUESTION_FORM_TOOL,
+    QUESTION_TOOL,
+    question_spec,
+    wait_for_question,
+)
 
 try:
     from llmcore.exceptions import RequiredFeedbackOverflow
@@ -1517,6 +1523,8 @@ class ToolDispatcher:
         )
         if receipts and receipts.interactive_questions:
             question_tools = (QUESTION_TOOL, QUESTION_FORM_TOOL) if receipts.question_forms else (QUESTION_TOOL,)
+            if receipts.background_questions:
+                question_tools += (BACKGROUND_QUESTION_TOOL,)
             names = {tool.name for tool in question_tools}
             if not self.supports_interactive_questions() or any(td.name in names for td, _ in tool_entries):
                 raise UnsettledTurn("contract_changed", "The admitted question tool requires native feedback and no tool hooks or name collision")
@@ -2563,7 +2571,9 @@ class ToolDispatcher:
         definition, source = self._resolve_tool(call["name"], tool_entries)
         from wairu.plugins.swarm import NestedReviewSource
 
-        if (definition is QUESTION_TOOL or definition is QUESTION_FORM_TOOL) and self._is_tool_allowed(call["name"]) and (
+        if any(definition is tool for tool in (QUESTION_TOOL, QUESTION_FORM_TOOL, BACKGROUND_QUESTION_TOOL)) and (
+            self._is_tool_allowed(call["name"])
+        ) and (
             advertised_names is None or call["name"] in advertised_names
         ):
             if moderation_reason is not None:
@@ -2573,7 +2583,8 @@ class ToolDispatcher:
             else:
                 result = {"tool_name": call["name"], "call_id": call_id}
                 try:
-                    spec = question_spec(call["arguments"], form=definition is QUESTION_FORM_TOOL)
+                    spec = question_spec(call["arguments"], form=definition is QUESTION_FORM_TOOL,
+                                         background=definition is BACKGROUND_QUESTION_TOOL)
                 except ValueError as exc:
                     result.update(success=False, result=None, error=str(exc))
                 else:

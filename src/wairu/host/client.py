@@ -185,6 +185,21 @@ class HostClient:
         method = "question.form.answer" if form else "question.answer"
         return await self.call(method, turn_id=turn_id, question_id=question_id, command_id=command_id, at=at, answer=answer)
 
+    async def background_questions(self, turn_id: str, *, conversation=False) -> dict[str, Any]:
+        key = "anchor_turn_id" if conversation else "turn_id"
+        return await self.call("question.background.list", **{key: turn_id})
+
+    async def read_background_question(self, turn_id: str, question_id: str) -> dict[str, Any]:
+        return await self.call("question.background.read", turn_id=turn_id, question_id=question_id)
+
+    async def answer_background_question(self, turn_id, question_id, command_id, *, at, answer) -> dict[str, Any]:
+        return await self.call("question.background.answer", turn_id=turn_id, question_id=question_id,
+                               command_id=command_id, at=at, answer=answer)
+
+    async def withdraw_background_question(self, turn_id, question_id, command_id, *, at) -> dict[str, Any]:
+        return await self.call("question.background.withdraw", turn_id=turn_id, question_id=question_id,
+                               command_id=command_id, at=at)
+
     async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"

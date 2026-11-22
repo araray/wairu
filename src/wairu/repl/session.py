@@ -445,10 +445,18 @@ class REPLSession:
         if self._resume_coding_turn:
             await self.resume_recorded_turn()
 
+        attempted_followup = None
         while self._running:
             try:
+                if self.accepts_background_replies:
+                    followup = await self.next_background_reply()
+                    if followup and followup.turn_id != attempted_followup:
+                        attempted_followup = followup.turn_id
+                        await self.accept_attached_prompt(followup)
+                        continue
                 # Get user input
                 user_input = await self._prompt_session.prompt_async(f"wairu [{self.session_id}]> ")
+                attempted_followup = None
 
                 if not user_input.strip():
                     continue
@@ -642,15 +650,36 @@ class REPLSession:
             and self._wairu_config_section("protocol").get("accept_attached_prompts") is True
         )
 
+    @property
+    def accepts_background_replies(self):
+        return (
+            self._record_coding_turns and self.active_engine == "lite" and self._tool_dispatcher is not None
+            and self._wairu_config_section("protocol").get("background_questions") is True
+        )
+
+    async def next_background_reply(self):
+        from wairu.sessions.background_questions import next_background_followup
+
+        return await asyncio.to_thread(
+            next_background_followup, default_journal(), str(Path.cwd().resolve()), self.session_id,
+        )
+
     async def next_attached_prompt(self):
         from wairu.sessions.turn_submissions import next_submission
 
-        return await asyncio.to_thread(
-            next_submission, default_journal(), str(Path.cwd().resolve()), self.session_id,
-        )
+        if self.accepts_attached_prompts:
+            request = await asyncio.to_thread(
+                next_submission, default_journal(), str(Path.cwd().resolve()), self.session_id,
+            )
+            if request is not None:
+                return request
+        return await self.next_background_reply() if self.accepts_background_replies else None
 
     async def accept_attached_prompt(self, submission):
-        if self.accepts_attached_prompts:
+        from wairu.sessions.background_questions import BackgroundFollowup
+
+        enabled = self.accepts_background_replies if isinstance(submission, BackgroundFollowup) else self.accepts_attached_prompts
+        if enabled:
             await self._chat(submission.text, submission=submission)
 
     async def _find_archive_binding(self, *, fallback=False):
@@ -707,7 +736,7 @@ class REPLSession:
 
     async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options, *, submission=None):
         from wairu.sessions.automatic_compaction import compaction_policy
-        from wairu.sessions.user_questions import QUESTION_FORM_VERSION
+        from wairu.sessions.user_questions import BACKGROUND_QUESTION_VERSION, QUESTION_FORM_VERSION
 
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
@@ -756,6 +785,12 @@ class REPLSession:
             history = await saved_history(
                 self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
             )
+            questions = {}
+            background = self.accepts_background_replies
+            if (background or self._wairu_config_section("protocol").get("interactive_questions") is True
+                    ) and self._tool_dispatcher.supports_interactive_questions():
+                questions = {"interactive_questions": True,
+                             "question_version": BACKGROUND_QUESTION_VERSION if background else QUESTION_FORM_VERSION}
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -767,9 +802,7 @@ class REPLSession:
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"attached_steering": True} if self.accepts_attached_prompts
                    and self._tool_dispatcher.supports_attached_steering() else {}),
-                **({"interactive_questions": True, "question_version": QUESTION_FORM_VERSION}
-                   if self._wairu_config_section("protocol").get("interactive_questions") is True
-                   and self._tool_dispatcher.supports_interactive_questions() else {}),
+                **questions,
                 **({"compaction": compaction} if compaction else {}),
                 **context_options,
                 **instruction_options,

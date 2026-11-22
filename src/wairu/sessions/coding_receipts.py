@@ -71,6 +71,10 @@ def _valid_identifier(value: object) -> bool:
     return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
 
 
+def _valid_digest(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
 class UnsettledTurn(ValueError):
     """An admitted operation has no conclusive receipt."""
 
@@ -369,10 +373,20 @@ class CodingReceipts(JournalWriter):
             if {"interactive_questions", "question_version"} & body.keys() and (
                 version not in _INTERACTIVE_VERSIONS or body.get("interactive_questions") is not True
                 or ("question_version" in body and (
-                    type(body["question_version"]) is not int or body["question_version"] != 2
+                    type(body["question_version"]) is not int or body["question_version"] not in (2, 3)
                 ))
             ):
                 raise ValueError("Invalid recorded question profile")
+            if "background_reply" in body:
+                provenance = body["background_reply"]
+                if (
+                    version not in _INTERACTIVE_VERSIONS or "submission_id" in body
+                    or not isinstance(provenance, dict) or set(provenance) != {"origin", "question_id", "at", "command_id"}
+                    or not _valid_identifier(provenance["origin"]) or not _valid_identifier(provenance["command_id"])
+                    or not _valid_digest(provenance["question_id"])
+                    or type(provenance["at"]) is not int or provenance["at"] < 1
+                ):
+                    raise ValueError("Invalid background answer provenance")
             self.opened = body
         elif kind == "turn.pool_admitted":
             from wairu.sessions.coding_pool import CodingPool
@@ -651,10 +665,10 @@ class CodingReceipts(JournalWriter):
         elif kind == "approval.requested" and self.interactive:
             key = self.call_key(body["step"], body["call_id"])
             self.requests[key] = {**body, "sequence": sequence}
-        elif kind in ("question.requested", "question.form.requested"):
-            self._apply_question(body, sequence, form=kind == "question.form.requested")
-        elif kind in ("question.resolved", "question.form.resolved"):
-            self._apply_question_resolution(body, sequence, form=kind == "question.form.resolved")
+        elif kind in ("question.requested", "question.form.requested", "question.background.requested"):
+            self._apply_question(body, sequence, kind.rsplit(".", 1)[0])
+        elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
+            self._apply_question_resolution(body, sequence, kind.rsplit(".", 1)[0])
         elif kind == "recovery.blocked":
             self.blocked = body
         elif kind == "effect.started":
@@ -676,6 +690,7 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body.get("step"), result["call_id"])
             if key in self.questions:
                 from wairu.sessions.user_questions import (
+                    BACKGROUND_QUESTION_TOOL_NAME,
                     QUESTION_FORM_TOOL_NAME,
                     QUESTION_TOOL_NAME,
                     question_feedback,
@@ -683,7 +698,10 @@ class CodingReceipts(JournalWriter):
 
                 request = self.questions[key]
                 resolution = self.question_resolutions.get(key)
-                name = QUESTION_FORM_TOOL_NAME if "questions" in request else QUESTION_TOOL_NAME
+                if "answer_window_seconds" in request:
+                    name = BACKGROUND_QUESTION_TOOL_NAME
+                else:
+                    name = QUESTION_FORM_TOOL_NAME if "questions" in request else QUESTION_TOOL_NAME
                 if (
                     not resolution or key in self.results or not body["executed"] or body["pending"] is not None
                     or result != {"tool_name": name, "call_id": result["call_id"], "success": True,
@@ -765,10 +783,9 @@ class CodingReceipts(JournalWriter):
             if self.questions.keys() - self.results.keys():
                 raise ValueError("Recorded questions require a settled interaction before advancing")
 
-    def _apply_question(self, body, sequence, *, form):
+    def _apply_question(self, body, sequence, prefix):
         from wairu.sessions.user_questions import (
-            QUESTION_FORM_TOOL_NAME,
-            QUESTION_TOOL_NAME,
+            question_event_prefix,
             question_request,
             question_spec,
         )
@@ -777,37 +794,51 @@ class CodingReceipts(JournalWriter):
         step = body["step"]
         calls = self.steps.get(step, {}).get("calls", [])
         stamp = body.get("opened_at_ms")
-        tool = QUESTION_FORM_TOOL_NAME if form else QUESTION_TOOL_NAME
+        form, background = prefix == "question.form", prefix == "question.background"
         if (
             not self.interactive_questions or (form and not self.question_forms)
+            or (background and not self.background_questions)
             or self.closed or self.cancelled or self.archive_request
             or step != max(self.steps, default=-1) or self.inflight is not None
-            or len(calls) != 1 or calls[0]["name"] != tool or calls[0]["id"] != body["call_id"]
+            or len(calls) != 1 or calls[0]["id"] != body["call_id"]
+            or question_event_prefix(calls[0]["name"]) != prefix
             or key in self.questions or key in self.results or key in self.effects
             or type(stamp) is not int or stamp < 0
-            or body != question_request(self.id, step, calls[0], question_spec(calls[0]["arguments"], form=form), stamp)
+            or body != question_request(self.id, step, calls[0],
+                                        question_spec(calls[0]["arguments"], form=form, background=background), stamp)
         ):
             raise ValueError("Invalid recorded question request")
         self.questions[key] = {**body, "sequence": sequence}
 
-    def _apply_question_resolution(self, body, sequence, *, form):
+    def _apply_question_resolution(self, body, sequence, prefix):
         from wairu.sessions.user_questions import validate_answer
 
         key = self.call_key(body.get("step"), body.get("call_id"))
         request = self.questions.get(key)
         state, stamp = body.get("state"), body.get("resolved_at_ms")
+        background = prefix == "question.background"
         fields = {"question_id", "step", "call_id", "at", "state", "resolved_at_ms"}
         if state == "answered":
             fields.update(("answer", "command_id"))
+        if state == "pending":
+            fields.add("answer_deadline_ms")
         if (
-            not request or ("questions" in request) != form
+            not request or ("questions" in request) != (prefix != "question")
+            or background != ("answer_window_seconds" in request)
             or key in self.question_resolutions or self.closed or self.cancelled or self.archive_request
-            or set(body) != fields or state not in ("answered", "expired")
+            or set(body) != fields or state not in ("answered", "expired", "pending")
             or body["question_id"] != request["question_id"] or body["at"] != request["sequence"]
             or type(stamp) is not int or stamp < request["opened_at_ms"]
-            or (state == "expired") != (stamp >= request["deadline_ms"])
+            or (state != "answered") != (stamp >= request["deadline_ms"])
         ):
             raise ValueError("Invalid recorded question resolution")
+        if state == "pending" and (
+            not background or body["answer_deadline_ms"] != request["deadline_ms"] + request["answer_window_seconds"] * 1000
+            or stamp >= body["answer_deadline_ms"]
+        ):
+            raise ValueError("Invalid recorded background answer window")
+        if state == "expired" and background and stamp < request["deadline_ms"] + request["answer_window_seconds"] * 1000:
+            raise ValueError("The recorded background window had time remaining")
         if state == "answered":
             if not _valid_identifier(body["command_id"]):
                 raise ValueError("Invalid question answer command ID")
@@ -823,6 +854,13 @@ class CodingReceipts(JournalWriter):
             self.tail = event["seq"]
         if not self.opened:
             raise ValueError("Missing coding turn admission")
+        if provenance := self.opened.get("background_reply"):
+            from wairu.sessions.background_questions import verify_background_followup
+
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                verify_background_followup(db, self.workspace, self.opened["parent_session"], self.id,
+                                           self.opened["display_prompt"], provenance)
 
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
@@ -865,6 +903,7 @@ class CodingReceipts(JournalWriter):
                 raise
 
     async def open_interactive(self, *, submission=None, **body) -> None:
+        from wairu.sessions.background_questions import BackgroundFollowup, bind_background_followup
         from wairu.sessions.coding_handoff import handoff_pin
         from wairu.sessions.turn_steering import install_steering_inbox
         from wairu.sessions.turn_submissions import bind_submission
@@ -900,6 +939,11 @@ class CodingReceipts(JournalWriter):
             body["swarm_profile"] = version
             version = SWARM_INTERACTIVE_RECEIPT_VERSION
 
+        followup = submission if isinstance(submission, BackgroundFollowup) else None
+        if followup is not None:
+            body["background_reply"] = followup.provenance
+            submission = None
+
         def require_idle(db):
             if pending := pending_interactive_in(db, self.workspace, self.parent):
                 raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
@@ -909,6 +953,8 @@ class CodingReceipts(JournalWriter):
             if pin != handoff_pin(db, self.workspace, self.parent, current):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
             bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission)
+            if followup is not None:
+                bind_background_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), followup)
             if body.get("attached_steering") is True:
                 install_steering_inbox(db)
             if body.get("interactive_questions") is True:
@@ -939,7 +985,11 @@ class CodingReceipts(JournalWriter):
 
     @property
     def question_forms(self) -> bool:
-        return self.interactive_questions and self.opened.get("question_version") == 2
+        return self.interactive_questions and self.opened.get("question_version") in (2, 3)
+
+    @property
+    def background_questions(self) -> bool:
+        return self.interactive_questions and self.opened.get("question_version") == 3
 
     @property
     def question_markers(self) -> dict[str, Any]:
@@ -1249,6 +1299,7 @@ class CodingReceipts(JournalWriter):
                 "archive_pending": self.archive_request is not None and self.archived is None,
                 "archived": self.archived,
                 **({"cancelled": self.cancelled} if self.cancelled else {}),
+                **({"background_reply": self.opened["background_reply"]} if "background_reply" in self.opened else {}),
                 **({"steering": [
                     {"step": step, "commands": [item["command_id"] for item in messages]}
                     for step, messages in self.steering_steps.items() if messages

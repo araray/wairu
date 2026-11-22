@@ -11,7 +11,8 @@ _BOUNDARIES = """
 """
 PROTECTED_ADMISSIONS = frozenset({
     "attempt.started", "attempt.owner_retry", "effect.started", "session_hook.started",
-    "approval.requested", "approval.decided", "question.requested", "question.form.requested", "turn.closed",
+    "approval.requested", "approval.decided", "question.requested", "question.form.requested",
+    "question.background.requested", "turn.closed",
 })
 
 
@@ -85,6 +86,10 @@ def cancel_status(db, workspace, turn, command_id):
 def require_no_cancel(db, workspace, turn, kind):
     if kind in PROTECTED_ADMISSIONS and _request(db, workspace, turn):
         raise JournalConflict("Cancellation is queued for this turn")
+
+
+def cancellation_requested_in(db, workspace, turn):
+    return _request(db, workspace, turn) is not None
 
 
 def confirm_cancel(db, workspace, turn, request):

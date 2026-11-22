@@ -84,7 +84,7 @@ async def test_unanswered_question_respects_its_deadline_and_stop(tmp_path, monk
         host.call("question.answer", attempt)
     assert late.value.error["code"] == "conflict"
     if end == "expiry":
-        payload = await questions.wait_for_question(turn, 0, {"id": "ask"}, None, None)
+        payload = await questions.wait_for_question(turn, 0, {"id": "ask", "name": questions.QUESTION_TOOL_NAME}, None, None)
         assert payload == {"question_id": body["question_id"], "state": "expired"}
         assert host.call("question.read", coordinates)["state"] == "expired"
     else:

@@ -11,6 +11,12 @@ from uuid import UUID, uuid4
 from wairu.host.protocol import MAX_SWARM_VIEW, HostError, require_fields
 from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
 from wairu.host.transcript import read_page as read_transcript_page
+from wairu.sessions.background_questions import (
+    answer_background_question,
+    background_offers,
+    background_status,
+    withdraw_background_question,
+)
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     decide_interactive_approval,
@@ -49,9 +55,11 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "interaction.read", "question.pending", "question.read",
          "question.form.pending", "question.form.read",
+         "question.background.list", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
+            "question.background.answer", "question.background.withdraw",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
 _VIEW_CHUNK = 128 * 1024
@@ -315,6 +323,44 @@ class HostService:
                     question = question_status(db, self.workspace, turn, question_id, form=form)
                 if question is None:
                     raise HostError("not_found", "No such recorded question")
+                return question
+            case "question.background.list":
+                require_fields(params, optional=("turn_id", "anchor_turn_id"))
+                if len(params) != 1:
+                    raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
+                field, value = next(iter(params.items()))
+                anchor = _stream_id(value, field)
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    parent = conversation_parent(db, self.workspace, anchor)
+                    if parent is None:
+                        if field == "turn_id":
+                            self._scope_in(db, "coding", anchor)
+                            return {"questions": [], "has_more": False}
+                        raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+                    turn = anchor if field == "turn_id" else None
+                    active = pending_interactive_in(db, self.workspace, parent)
+                    return background_offers(db, self.workspace, parent, turn, active if not turn or turn == active else None)
+            case "question.background.read" | "question.background.answer" | "question.background.withdraw":
+                write = method != "question.background.read"
+                answer = method == "question.background.answer"
+                require_fields(params, ("turn_id", "question_id") + (("at", "command_id") if write else ())
+                               + (("answer",) if answer else ()))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                question_id = _digest(params["question_id"], "question_id")
+                if write:
+                    parent = self._parent(turn)
+                    args = (self.journal, self.workspace, parent, turn, question_id, _number(params["at"], "at", 1),
+                            _stream_id(params["command_id"], "command_id"))
+                    if answer:
+                        return answer_background_question(*args, params["answer"])
+                    return withdraw_background_question(*args)
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    self._scope_in(db, "coding", turn)
+                    question = background_status(db, self.workspace, turn, question_id)
+                if question is None:
+                    raise HostError("not_found", "No such background question")
                 return question
             case "swarm.tree":
                 require_fields(params, ("batch_id",))
