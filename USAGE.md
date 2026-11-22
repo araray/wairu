@@ -2965,8 +2965,22 @@ host after a crash.
 
 ```sh
 wairu_host_dir=$(mktemp -d /tmp/wairu-host-XXXXXXXX)
+printf '%s\n' "$wairu_host_dir/host.sock"
 wairu host --socket "$wairu_host_dir/host.sock"
 ```
+
+From another terminal in the same workspace, attach AVUI to any recorded batch
+on that host.
+
+```sh
+wairu swarm attach BATCH_ID --socket /path/to/host.sock
+```
+
+Use the socket path printed by the first terminal.
+The inspector keeps its selected worker and draft during reconnect. It
+verifies the current roster before it enables controls. For steering, retry
+and wake, resubmitting the same retained draft after a lost reply reuses its
+command ID. The listener's `--read-only` option applies to the inspector too.
 
 In the Python example above, replace `connect_host(Path.cwd(), read_only=True)`
 with `attach_host(socket_path, workspace=Path.cwd())` and import `attach_host`

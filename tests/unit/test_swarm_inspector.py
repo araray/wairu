@@ -1,6 +1,7 @@
 """Roster projection through the AVUI graph with full-sized batches and missed updates."""
 
 import asyncio
+import time
 from copy import deepcopy
 
 import pytest
@@ -10,9 +11,12 @@ pytest.importorskip("avui")
 from avui.backend import HeadlessBackend
 from avui.widgets import AgentTaskState
 
+from wairu.host.client import HostConnectionError
+from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import batch_retries
+from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.tui.swarm_inspector import SwarmInspector
 from wairu.subagents import SubagentResult
 
@@ -131,3 +135,47 @@ async def test_retry_composer_pins_exact_cursor_and_requires_explicit_unknown_au
     assert (await submit(f"/retry 1 {batch.tail} 2 1 --retry-unknown"))[0]
     [request] = batch_retries(journal, workspace, batch.id)
     assert request["members"] == [1, 2] and request["retry_unknown"]
+
+
+async def test_socket_draft_reuses_message_identity_after_lost_reply(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    batch = SwarmReceipts(journal, workspace, "parent")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "parent", "description": "review", "items": ["alpha"],
+        "member_control": 1, "steering": 1, "generation_deadline": time.time() + 300,
+    })
+    service = HostService(journal, workspace)
+    command_ids = []
+
+    class DroppedReply:
+        def permits(self, method):
+            return method in service.capabilities
+
+        async def read(self, batch_id):
+            roster = await asyncio.to_thread(read_swarm_roster, journal, workspace, batch_id)
+            return project_swarm_view(batch_id, roster)
+
+        async def call(self, method, params):
+            command_ids.append(params["message_id"])
+            receipt = await asyncio.to_thread(service.call, method, params)
+            if len(command_ids) == 1:
+                raise HostConnectionError("lost after commit")
+            return receipt
+
+    inspector = SwarmInspector(None, workspace, batch.id, socket_path=tmp_path / "host.sock", backend=HeadlessBackend())
+    inspector.connection = DroppedReply()
+    await inspector._update()
+
+    async def submit():
+        result = asyncio.get_running_loop().create_future()
+        inspector._submit_message("1 1 Check the same draft", lambda *values: result.set_result(values))
+        return await asyncio.wait_for(result, timeout=5)
+
+    assert not (await submit())[0] and inspector.read_error
+    assert not (await submit())[0] and len(command_ids) == 1
+    await inspector._update()
+    assert (await submit())[0]
+    assert command_ids[0] == command_ids[1]
+    [message] = read_swarm(journal, workspace, batch.id)["members"][0]["messages"]
+    assert message["message_id"] == command_ids[0]

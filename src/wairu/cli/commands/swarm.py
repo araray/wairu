@@ -351,7 +351,10 @@ def message(batch_id: str, message_id: str, parent: str = typer.Option(...)) -> 
 
 
 @app.command("attach")
-def attach(batch_id: str) -> None:
+def attach(
+    batch_id: str,
+    socket_path: Path | None = typer.Option(None, "--socket", help="Use a shared local Wairu host."),
+) -> None:
     """Open the live AVUI member graph in this terminal."""
     import asyncio
 
@@ -362,7 +365,15 @@ def attach(batch_id: str) -> None:
             "Swarm attach requires AVUI with its Python agent widgets"
         ) from exc
     try:
-        inspector = SwarmInspector(default_journal(), str(Path.cwd().resolve()), batch_id)
+        if socket_path is not None:
+            from wairu.host.local_socket import require_peer_credentials
+
+            require_peer_credentials()
+        batch = uuid.UUID(batch_id).hex
+        inspector = SwarmInspector(
+            default_journal() if socket_path is None else None, str(Path.cwd().resolve()),
+            batch, socket_path=socket_path,
+        )
         asyncio.run(inspector.run())
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
