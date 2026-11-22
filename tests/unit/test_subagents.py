@@ -153,16 +153,15 @@ class TestScopeToolEntries:
 
     def test_restricted_delegation_tools_always_dropped(self):
         read = _mk_tool("read_file")
-        task = _mk_tool("task", risk_level="high", requires_approval=True)
-        batch = _mk_tool("batch_task", risk_level="high", requires_approval=True)
-        # Even if explicitly requested, the delegation tools never survive.
+        delegation = ["task", "batch_task", "agent_swarm", "delegate_review"]
+        tools = [_mk_tool(name, risk_level="low", requires_approval=False) for name in delegation]
         scoped = scope_tool_entries(
-            _entries(read, task, batch),
-            requested=["read_file", "task", "batch_task"],
+            _entries(read, *tools),
+            requested=["read_file", *delegation],
         )
         names = {td.name for td, _ in scoped}
         assert names == {"read_file"}
-        assert RESTRICTED_TOOL_NAMES == {"task", "batch_task", "agent_swarm"}
+        assert RESTRICTED_TOOL_NAMES == set(delegation)
 
     def test_requested_intersected_with_parent_tools(self):
         read = _mk_tool("read_file")
