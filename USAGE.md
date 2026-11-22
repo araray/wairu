@@ -3097,6 +3097,26 @@ the same durable stop and archive as the attached terminal. A pending editor
 edit that still needs a buffer check can resume from an ACP client that can
 read it. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
 
+#### Inspect an editor turn across reconnects
+
+Create a private capture directory and add `--trace-dir /absolute/path/to/traces`
+to the editor's Wairu launch arguments. Each recorded prompt or recovery writes
+its own private file. ACP clients can read its basename in the prompt response's
+`_meta["wairu.dev/trace"].file`. You can also locate the captures by their common
+turn ID prefix in the configured directory.
+
+From the original workspace, inspect one capture or join both sides of a restart.
+
+```sh
+wairu trace show /absolute/path/to/traces/first.jsonl --tree
+wairu trace timeline /absolute/path/to/traces/first.jsonl /absolute/path/to/traces/resumed.jsonl --tree
+```
+
+The timeline shows when an edit was offered and acknowledged, when a recorded
+question resolved, and when cancellation committed. Extra capture modes use
+`--trace-context`, `--trace-workers`, `--trace-http` or `--trace-http-bodies MINUTES`
+at launch. For sharing, use `wairu trace export FILE --profile shareable --output NEW_FILE`.
+
 #### Hand approved file edits to the editor
 
 Add `--edit-handoff` to the `wairu acp` launch arguments. Each native file
