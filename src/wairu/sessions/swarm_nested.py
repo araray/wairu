@@ -11,6 +11,7 @@ from wairu.sessions.swarm_routes import read_member_route
 
 TOOL = "delegate_review"
 MAX_NESTED_REVIEWERS = 16
+MAX_NESTED_DEPTH = 3
 
 
 def validate_nested_limit(value):
@@ -19,22 +20,48 @@ def validate_nested_limit(value):
     return value
 
 
+def validate_nested_depth(value):
+    if type(value) is not int or not 1 <= value <= MAX_NESTED_DEPTH:
+        raise ValueError(f"Nested depth must be between 1 and {MAX_NESTED_DEPTH}")
+    return value
+
+
 def nested_effect(turn, step, call):
+    worker = turn.worker
     batch = uuid5(NAMESPACE_URL, f"wairu:nested-review:{turn.id}:{step}:{call['id']}").hex
     return {
-        "batch": batch, "root_batch": turn.worker.batch, "member": turn.worker.member,
-        "origin": turn.worker.origin, "iteration": turn.iteration, "turn": turn.id, "step": step,
+        "batch": batch, "root_batch": worker.nested_parent["root_batch"] if worker.nested_parent else worker.batch,
+        "member": worker.member, "origin": worker.origin, "iteration": turn.iteration, "turn": turn.id, "step": step,
         "call_id": call["id"], "arguments_sha256": contract_digest(call["arguments"]),
+        **({"parent_batch": worker.batch, "depth": worker.review_depth + 1} if worker.nested_depth is not None else {}),
     }
 
 
 def nested_binding(opened):
     readers = opened.get("nested_reader_catalog")
-    if "nested_reviewers" in opened:
-        validate_nested_limit(opened["nested_reviewers"])
-        return contract_digest({"nested_reviewers": opened["nested_reviewers"], "readers": readers})
     effect = opened.get("parent_effect") or {}
-    return contract_digest({"effect": effect, "readers": readers}) if "root_batch" in effect else None
+    grant = {}
+    if "nested_reviewers" in opened:
+        grant["nested_reviewers"] = validate_nested_limit(opened["nested_reviewers"])
+    if "nested_depth" in opened:
+        if not grant:
+            raise ValueError("Nested depth requires a root reviewer allowance")
+        grant["nested_depth"] = validate_nested_depth(opened["nested_depth"])
+    if "root_batch" in effect:
+        inherited = "depth" in effect
+        if inherited != ("parent_batch" in effect) or inherited != ("nested_depth" in grant) or (not inherited and grant):
+            raise ValueError("Invalid nested review policy version")
+        return contract_digest({"effect": effect, "readers": readers, **grant})
+    return contract_digest({"readers": readers, **grant}) if grant else None
+
+
+def _batch_manifest(db, receipt, batch):
+    row = db.execute(
+        """SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='batch.opened'
+           WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm'""",
+        (batch, receipt.workspace, receipt.parent),
+    ).fetchone()
+    return json.loads(row["body"]) if row else None
 
 
 def _worker(db, receipt, effect, *, current, retry_unknown=False):
@@ -48,52 +75,70 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
     )
 
     root = effect["root_batch"]
-    if root == receipt.id or effect["batch"] != receipt.id:
+    parent_batch = effect.get("parent_batch", root)
+    depth = validate_nested_depth(effect.get("depth", 1))
+    if root == receipt.id or parent_batch == receipt.id or effect["batch"] != receipt.id or (parent_batch == root) != (depth == 1):
         raise ValueError("Nested review has an invalid batch identity")
-    row = db.execute(
-        """SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='batch.opened'
-           WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm'""",
-        (root, receipt.workspace, receipt.parent),
-    ).fetchone()
-    manifest = json.loads(row["body"]) if row else {}
-    grant = manifest.get("nested_reviewers")
-    if not grant:
+    root_manifest = _batch_manifest(db, receipt, root) or {}
+    grant = root_manifest.get("nested_reviewers")
+    if not grant or "root_batch" in (root_manifest.get("parent_effect") or {}):
         raise ValueError("Nested review has no matching root grant")
+    depth_limit = root_manifest.get("nested_depth")
+    if depth > (depth_limit or 1) or ("depth" in effect) != (depth_limit is not None):
+        raise ValueError("Nested review exceeds its recorded depth grant")
     parent = SimpleNamespace(id=root, workspace=receipt.workspace, parent=receipt.parent)
     if current:
-        require_parent_effect(db, parent, manifest["parent_effect"])
+        require_parent_effect(db, parent, root_manifest["parent_effect"], opened=root_manifest)
     else:
-        coding_parent_start(db, parent, manifest["parent_effect"])
+        coding_parent_start(db, parent, root_manifest["parent_effect"], opened=root_manifest)
+    manifest = root_manifest
+    ancestry = None
+    if parent_batch != root:
+        manifest = _batch_manifest(db, receipt, parent_batch) or {}
+        ancestry = manifest.get("parent_effect") or {}
+        if (
+            ancestry.get("root_batch") != root or ancestry.get("depth") != depth - 1
+            or manifest.get("nested_depth") != depth_limit or manifest.get("nested_reviewers") != grant
+            or manifest.get("budget_id") != root_manifest["budget_id"]
+        ):
+            raise ValueError("Nested review has no matching immediate parent")
+        if not current:
+            owner = SimpleNamespace(id=parent_batch, workspace=receipt.workspace,
+                                    parent=receipt.parent, journal=receipt.journal)
+            nested_parent_start(db, owner, ancestry)
     member, origin, iteration = (effect[name] for name in ("member", "origin", "iteration"))
     if (
         type(member) is not int or not 1 <= member <= len(manifest["items"])
         or type(origin) is not int or origin < 1 or type(iteration) is not int or iteration < 0
     ):
         raise ValueError("Invalid delegating worker coordinates")
-    active = _scope(db, receipt.workspace, receipt.parent, root, require_steering=False) if current else None
+    active = _scope(db, receipt.workspace, receipt.parent, parent_batch, require_steering=False) if current else None
     if retry_unknown and (not active or active.get("retry_unknown") is not True):
         raise ValueError("Retry the unknown child request through the original operator-approved root retry")
     generation = active["generation"] if active else origin
     source = RecordedWorker(
-        receipt.journal, receipt.workspace, receipt.parent, root, member, generation, origin,
+        receipt.journal, receipt.workspace, receipt.parent, parent_batch, member, generation, origin,
         manifest["budget_id"], read_member_route(manifest["member_routes"][member - 1]),
+        retry_unknown=retry_unknown,
         forked=bool(manifest.get("fork") or member <= len(manifest.get("continuations", ()))),
         steering=manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS,
         peer_effects=manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS,
         wake_inputs=manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
         compaction=manifest.get("worker_compaction"),
         nested_reviewers=grant,
+        nested_depth=depth_limit,
+        nested_parent=ancestry,
     )
     if source.turn_id(iteration) != effect["turn"]:
         raise ValueError("Nested review belongs to a different worker turn")
     if current:
         source.require_current(db)
-    return source, manifest
+    return source, root_manifest
 
 
 def fence_nested_owner(db, worker):
     receipt = SimpleNamespace(workspace=worker.workspace, parent=worker.parent, id=worker.batch, journal=worker.journal)
-    _worker(db, receipt, worker.nested_parent, current=True)
+    _worker(db, receipt, worker.nested_parent, current=True, retry_unknown=worker.retry_unknown)
     _require_pending(db, worker.nested_parent)
 
 
@@ -147,8 +192,10 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("member_routes") != [source.route.record()] * len(items)
             or opened.get("nested_system") != opening["system_prompt"]
             or opened.get("nested_reader_catalog") != root["nested_reader_catalog"]
+            or opened.get("nested_depth") != source.nested_depth
+            or opened.get("nested_reviewers") != (source.nested_reviewers if source.nested_depth is not None else None)
             or any(name in opened for name in (
-                "nested_reviewers", "peer_group", "peer_messages", "fork", "continuations", "member_worktrees",
+                "peer_group", "peer_messages", "fork", "continuations", "member_worktrees",
                 "wake_request", "worker_compaction",
             ))
         ):
@@ -161,8 +208,9 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
         if used + len(items) > root["nested_reviewers"]:
             raise ValueError("Nested reviewer capacity exhausted for this root batch")
     return {
-        "kind": "worker", "root_batch": source.batch, "member": source.member, "origin": source.origin,
+        "kind": "worker", "root_batch": effect["root_batch"], "member": source.member, "origin": source.origin,
         "turn_id": turn.id, "step": effect["step"], "start_sequence": rows[-1]["seq"],
+        **({"parent_batch": source.batch, "depth": effect["depth"]} if "depth" in effect else {}),
     }
 
 
@@ -179,7 +227,7 @@ def nested_child_in(db, parent, effect, *, member, origin, turn, start):
     if json.loads(row["body"]).get("parent_effect") != effect:
         raise ValueError("Nested review child has a different invocation")
     link = nested_parent_start(db, child, effect)
-    if (link["root_batch"], link["member"], link["origin"], link["turn_id"], link["start_sequence"]) != (
+    if (link.get("parent_batch", link["root_batch"]), link["member"], link["origin"], link["turn_id"], link["start_sequence"]) != (
         parent.id, member, origin, turn, start,
     ):
         raise ValueError("Nested review child differs from the worker receipt")

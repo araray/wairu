@@ -881,7 +881,7 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -1023,7 +1023,7 @@ class REPLCommandHandler:
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
                 peer_group = None
-                nested_reviewers = None
+                nested_reviewers = nested_depth = None
                 routes, roles, worktrees = [], [], []
                 try:
                     while tokens:
@@ -1044,6 +1044,8 @@ class REPLCommandHandler:
                             guarded_streams = True
                         elif option == "--nested-reviewers" and nested_reviewers is None and tokens:
                             nested_reviewers = int(tokens.pop(0))
+                        elif option == "--nested-depth" and nested_depth is None and tokens:
+                            nested_depth = int(tokens.pop(0))
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
                             routes.append(tokens.pop(0))
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
@@ -1051,7 +1053,7 @@ class REPLCommandHandler:
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
                             worktrees.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
+                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
                         **({"routes": routes} if routes else {}),
@@ -1063,6 +1065,7 @@ class REPLCommandHandler:
                         **({"accept_worker_wakes": True} if accept_wakes else {}),
                         **({"guarded_streams": True} if guarded_streams else {}),
                         **({"nested_reviewers": nested_reviewers} if nested_reviewers is not None else {}),
+                        **({"nested_depth": nested_depth} if nested_depth is not None else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
@@ -1070,7 +1073,7 @@ class REPLCommandHandler:
             elif choice == "off":
                 swarm.set_enabled(False)
             else:
-                console.print("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] | off | status", markup=False)
+                console.print("Usage: /swarm on [--fork] [--peer-messages] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] | off | status", markup=False)
                 return True
             if swarm.enabled and swarm.budget_id:
                 console.print(f"Worker spending is charged to budget {swarm.budget_id}.", markup=False)

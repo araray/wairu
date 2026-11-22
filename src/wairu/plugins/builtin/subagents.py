@@ -326,7 +326,7 @@ class SubagentsPlugin(WairuPlugin):
         *, review: bool = False, inbox=None, system_prompt=None, recorded_worker=None, hooks=None,
     ) -> SubagentRunner:
         delegation = None
-        if recorded_worker and recorded_worker.nested_reviewers:
+        if recorded_worker and recorded_worker.can_delegate:
             from wairu.plugins.swarm import NestedReviewSource
 
             delegation = NestedReviewSource(self, recorded_worker)

@@ -120,6 +120,8 @@ class SwarmReceipts(JournalWriter):
                       AND json_extract(body,'$.worker_compaction_binding') IS NOT json_extract(NEW.body,'$.worker_compaction_binding'))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the recorded worker compaction binding'); END""")
             if kind == "batch.opened" and "nested_binding" in body:
+                db.execute("""CREATE INDEX IF NOT EXISTS swarm_nested_by_root
+                    ON events(json_extract(body,'$.parent_effect.root_batch')) WHERE kind='batch.opened'""")
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_nested_review_binding BEFORE INSERT ON events
                     WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
                       AND kind='batch.opened' AND json_extract(body,'$.nested_binding') IS NOT NULL
@@ -257,7 +259,7 @@ def _nested_binding(body):
         not body.get("worker_transport") or not body.get("budget_id")
         or not isinstance(body.get("nested_reader_catalog"), list) or not body["nested_reader_catalog"]
         or ("nested_reviewers" in body and (
-            not effect or "workflow" in effect or "root_batch" in effect or "member_worktrees" in body
+            not effect or "workflow" in effect or "member_worktrees" in body
         ))
     )):
         raise ValueError("Invalid recorded nested review binding")
@@ -517,7 +519,10 @@ def read_swarm(
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
-        **({"delegated_by": {key: opened["parent_effect"][key] for key in ("root_batch", "member", "origin")}}
+        **({"nested_depth": opened["nested_depth"]} if "nested_depth" in opened else {}),
+        **({"delegated_by": {key: opened["parent_effect"][key]
+                            for key in ("root_batch", "parent_batch", "depth", "member", "origin")
+                            if key in opened["parent_effect"]}}
            if "root_batch" in (opened.get("parent_effect") or {}) else {}),
         **({"guarded_inputs": guarded_inputs} if guarded_inputs else {}),
         **({"guarded_peer_effects": guarded_peers} if guarded_peers else {}),

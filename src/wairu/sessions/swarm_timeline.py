@@ -309,9 +309,12 @@ def format_swarm_batch_entry(entry, parent):
                          f"journal #{parent['start_sequence']}")
         elif parent and parent["kind"] == "worker":
             lines.extend((
-                f"  Delegated by member {parent['member']} · origin {parent['origin']} · root {parent['root_batch']}",
+                f"  Delegated by member {parent['member']} · origin {parent['origin']} · "
+                f"batch {parent.get('parent_batch', parent['root_batch'])}",
                 f"  Worker turn {parent['turn_id']} · step {parent['step']} · journal #{parent['start_sequence']}",
             ))
+            if "depth" in parent:
+                lines.append(f"  Nested depth {parent['depth']} · root {parent['root_batch']}")
         elif parent:
             lines.extend((
                 f"  Workflow {parent['run_id']} · step {parent['step']}",

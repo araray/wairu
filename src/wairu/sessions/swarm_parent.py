@@ -6,7 +6,11 @@ import json
 from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.swarm_nested import nested_parent_start, validate_nested_limit
+from wairu.sessions.swarm_nested import (
+    nested_parent_start,
+    validate_nested_depth,
+    validate_nested_limit,
+)
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID
 from wairu.sessions.workflow_parent import (
     require_workflow_effect,
@@ -19,7 +23,7 @@ def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
-    optional = {"worktree_grants", "worker_compaction", "nested_reviewers"}
+    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "worker_compaction" in scope:
@@ -45,6 +49,10 @@ def validate_swarm_scope(scope, session):
         validate_nested_limit(scope["nested_reviewers"])
         if not scope["guarded_streams"] or not scope["budget_id"] or "worktree_grants" in scope:
             raise ValueError("Nested review grants require guarded read-only workers and a workspace budget")
+    if "nested_depth" in scope:
+        validate_nested_depth(scope["nested_depth"])
+        if "nested_reviewers" not in scope:
+            raise ValueError("Nested depth requires --nested-reviewers")
     if (history := scope["history"]) is not None:
         if (not scope["allow_fork"] or not isinstance(history, dict)
             or set(history) != {"session", "message_ids", "digest", "provider", "model"}
@@ -106,14 +114,7 @@ def require_parent_effect(db, receipt, effect, *, opened=None):
     if "root_batch" in effect:
         nested_parent_start(db, receipt, effect, opened, current=True)
         return
-    coding_parent_start(db, receipt, effect)
-    if opened is not None:
-        row = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (effect["turn"],)).fetchone()
-        scope = json.loads(row["body"])["swarm_scope"]
-        if (opened.get("worker_compaction") or {}).get("policy") != scope.get("worker_compaction"):
-            raise ValueError("Worker compaction differs from the recorded parent grant")
-        if opened.get("nested_reviewers") != scope.get("nested_reviewers"):
-            raise ValueError("Nested capacity differs from the recorded parent grant")
+    coding_parent_start(db, receipt, effect, opened=opened)
     call_key = f"{effect['step']}/{effect['call_id']}"
     if db.execute(
         "SELECT 1 FROM events WHERE stream=? AND (kind IN ('archive.requested','turn.closed') OR command=?)",
@@ -122,7 +123,7 @@ def require_parent_effect(db, receipt, effect, *, opened=None):
         raise ValueError("Swarm batch is outside the recorded parent call")
 
 
-def coding_parent_start(db, receipt, effect):
+def coding_parent_start(db, receipt, effect, *, opened=None):
     """Verify the original scoped invocation even after the parent settles."""
     parent = db.execute(
         "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='coding'",
@@ -143,6 +144,12 @@ def coding_parent_start(db, receipt, effect):
         or contract_digest(parent_scope.get("swarm_scope")) != effect["scope_sha256"]
         or json.loads(started["body"]).get("proof") != {"swarm": effect}):
         raise ValueError("Swarm batch is outside the recorded parent call")
+    if opened is not None:
+        scope = parent_scope["swarm_scope"]
+        if (opened.get("worker_compaction") or {}).get("policy") != scope.get("worker_compaction"):
+            raise ValueError("Worker compaction differs from the recorded parent grant")
+        if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
+            raise ValueError("Nested capacity or depth differs from the recorded parent grant")
     return started["seq"]
 
 

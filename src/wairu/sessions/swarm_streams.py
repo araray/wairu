@@ -60,7 +60,16 @@ class RecordedWorker:
     capture: Callable[[RecordedWorkerTurn], AbstractAsyncContextManager[TraceRecorder | None]] | None = None
     compaction: dict | None = None
     nested_reviewers: int | None = None
+    nested_depth: int | None = None
     nested_parent: dict | None = None
+
+    @property
+    def review_depth(self) -> int:
+        return self.nested_parent.get("depth", 1) if self.nested_parent else 0
+
+    @property
+    def can_delegate(self) -> bool:
+        return bool(self.nested_reviewers and self.review_depth < (self.nested_depth or 1))
 
     @property
     def guarded(self) -> bool:
@@ -125,6 +134,7 @@ class RecordedWorker:
             or admission.get("worktree_binding") != manifest.get("worktree_binding")
             or manifest.get("worker_compaction") != self.compaction
             or manifest.get("nested_reviewers") != self.nested_reviewers
+            or manifest.get("nested_depth") != self.nested_depth
             or ((manifest.get("parent_effect") or {}).get("root_batch") is not None
                 and manifest["parent_effect"] != self.nested_parent)
             or worktree != (self.checkout.binding if self.checkout else None)
@@ -181,7 +191,7 @@ class RecordedWorkerTurn(CodingReceipts):
             key = self.call_key(step, call_id)
             calls = [call for call in self.steps.get(step, {}).get("calls", ())
                      if call["id"] == call_id and call["name"] == TOOL]
-            if (not self.worker.nested_reviewers or self.worker.checkout or len(calls) != 1 or key in self.effects
+            if (not self.worker.can_delegate or self.worker.checkout or len(calls) != 1 or key in self.effects
                 or body["proof"] != {"nested_review": nested_effect(self, step, calls[0])}):
                 raise ValueError("Invalid recorded nested review effect binding")
         if kind == "turn.pool_admitted" and (pool is None or body.get("pool") != asdict(pool)):
