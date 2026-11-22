@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from pathlib import Path
 
 import pytest
 from grimoire.rituals.parser import parse_ritual
@@ -9,10 +10,10 @@ from wairu.sessions.workflow_plan import PATCH, READ, compile_workflow
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
 
-def plan(host, steps, inputs=None):
+def plan(host, steps, inputs=None, *, jobs=1):
     ritual = parse_ritual({"id": "fixture/graph", "steps": steps})
     result = compile_workflow(
-        ritual, inputs or {}, host.tools, layer="fixture", runtime=host.digest
+        ritual, inputs or {}, host.tools, layer="fixture", runtime=host.digest, jobs=jobs
     )
     host.validate_static_paths(result)
     return result
@@ -104,3 +105,51 @@ async def test_conflicting_revision_and_pre_tool_veto_prevent_approved_writes(tm
     result = await store.run(stale_id, without_hook)
     assert result["steps"]["patch"]["reason"] == "approved_request_changed"
     assert target.read_text() == "before… altered\n"
+
+
+@pytest.mark.asyncio
+async def test_parallel_workflow_drains_started_siblings_before_reporting_internal_failure(
+    tmp_path, monkeypatch
+):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    files = ("problem", "inflight", "queued")
+    for name in files:
+        (workspace / name).write_text(name + "\n")
+    host = await WorkflowTools.load(workspace, {})
+    store = Workflows(SessionJournal(tmp_path / "journal"), workspace)
+    definition = plan(
+        host, [step(name, READ, {"path": name}, exports=["text"]) for name in files], jobs=2
+    )
+    run = store.open(definition)["id"]
+    real_invoke = host.invoke
+    sibling_started = asyncio.Event()
+    failed = asyncio.Event()
+    calls = []
+
+    async def invoke(tool, arguments):
+        name = Path(arguments["path"]).name
+        calls.append(name)
+        if name == "problem":
+            await sibling_started.wait()
+            failed.set()
+            raise RuntimeError("fixture execution error")
+        assert name == "inflight"
+        sibling_started.set()
+        await failed.wait()
+        return await real_invoke(tool, arguments)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "invoke", invoke)
+        async with asyncio.timeout(5):
+            with pytest.raises(RuntimeError, match="fixture execution error"):
+                await store.run(run, host)
+    assert set(calls) == {"problem", "inflight"}
+    interrupted = store.show(run)["steps"]
+    assert interrupted["problem"]["state"] == "running"
+    assert interrupted["inflight"]["state"] == "succeeded"
+    assert interrupted["queued"]["state"] == "pending"
+    finished = await store.run(run, host)
+    assert finished["state"] == "completed"
+    assert finished["steps"]["problem"]["recovery"] == "read_replayed"
+    assert finished["steps"]["inflight"] == interrupted["inflight"]

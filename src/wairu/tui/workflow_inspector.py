@@ -184,9 +184,10 @@ class WorkflowInspector(AgentTaskActionService):
         self.read_error = False
         self.run_snapshot = run
         self.title.set_text(_visible(f"{run['plan']['ritual']} · {self.run_id}"))
-        self.progress.set_text(
-            f"{run['state'].replace('_', ' ').capitalize()} · journal #{run['through_seq']}"
-        )
+        progress = f"{run['state'].replace('_', ' ').capitalize()} · journal #{run['through_seq']}"
+        if jobs := run["plan"].get("jobs"):
+            progress += f" · {jobs} jobs"
+        self.progress.set_text(progress)
         for step in run["plan"]["steps"]:
             sid = step["id"]
             record = run["steps"][sid]

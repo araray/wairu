@@ -1985,6 +1985,26 @@ list`, `show` or `cancel` from the original workspace. After interruption,
 use `workflow run` with the same ID. A started patch without a matching
 approved post-image is reported as unconfirmed.
 
+#### Run independent steps in parallel
+
+Pass the same `--jobs` value to `workflow plan` and `workflow open` to pin
+up to four active graph steps. The default is one. On each run, Wairu
+can start a newly ready read or model-facing step as soon as a slot
+opens and its dependencies have settled.
+
+```sh
+wairu workflow plan team/review --jobs 3 --model-route "$instance/$model" --budget "$budget"
+wairu workflow open team/review --jobs 3 --model-route "$instance/$model" \
+  --budget "$budget" --expect "$plan_sha256"
+```
+
+Patches and deliverable snapshots retain their order and run alone within
+the workflow. File reads and swarm steps that could invoke configured
+tool hooks also run alone. The graph limit counts a swarm or council as
+one step. Its native workers still use their own concurrency controls
+and the shared workspace route scheduler and budget. Each step keeps
+its own approval and recovery receipts.
+
 #### Add a model step
 
 Add `model.ask` to have one configured model work from saved evidence.

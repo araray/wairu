@@ -10,6 +10,7 @@ from wairu.sessions.journal import contract_digest
 
 MAX_STEPS = 32
 MAX_DEFINITION_BYTES = 128 * 1024
+MAX_WORKFLOW_JOBS = 4
 READ = "files.read_file_lines"
 PATCH = "files.patch_file"
 ASK = "model.ask"
@@ -158,7 +159,11 @@ def _condition(condition, inputs: dict, graph: dict, dependencies: set[str]) -> 
     raise ValueError("A condition needs a boolean, typed equality, or text containment")
 
 
-def plan_version(steps: list[dict], *, model: bool) -> int:
+def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
+    if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
+        raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
+    if jobs > 1:
+        return 6
     tools = {step["tool"] for step in steps}
     if COUNCIL in tools:
         return 5
@@ -178,6 +183,7 @@ def compile_workflow(
     runtime: str,
     model: dict | None = None,
     council: dict | None = None,
+    jobs: int = 1,
 ) -> dict:
     if not isinstance(inputs, dict) or any(
         not _name(key) or type(value) not in _TYPES.values() for key, value in inputs.items()
@@ -268,7 +274,7 @@ def compile_workflow(
         ordered.extend(graph[name] for name in ready)
         sorter.done(*ready)
     plan = {
-        "version": plan_version(ordered, model=model is not None),
+        "version": plan_version(ordered, model=model is not None, jobs=jobs),
         "ritual": ritual.id,
         "ritual_version": ritual.version,
         "layer": layer,
@@ -277,6 +283,7 @@ def compile_workflow(
         "steps": ordered,
         **({"model": model} if model is not None else {}),
         **({"council": council} if council is not None else {}),
+        **({"jobs": jobs} if jobs > 1 else {}),
     }
     if _size(plan) > MAX_DEFINITION_BYTES:
         raise ValueError("Workflow definition or inputs are too large")

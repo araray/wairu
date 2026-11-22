@@ -25,11 +25,12 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mutation_preview import compute_mutation_preview
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
 from wairu.sessions.tool_dispatch import execute_tool, tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
 from wairu.sessions.workflow_councils import prepare_council, run_council
-from wairu.sessions.workflow_models import prepare_model, run_model
+from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model, run_model
 from wairu.sessions.workflow_plan import (
     ASK,
     COUNCIL,
@@ -196,7 +197,8 @@ class WorkflowTools:
 
 def _project(events: list[dict]) -> dict:
     plan = events[0]["body"]["plan"]
-    version = plan_version(plan["steps"], model="model" in plan)
+    jobs = plan.get("jobs", 1)
+    version = plan_version(plan["steps"], model="model" in plan, jobs=jobs)
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
     ):
@@ -207,6 +209,8 @@ def _project(events: list[dict]) -> dict:
         kind, body = event["kind"], event["body"]
         if kind == "workflow.cancelled":
             cancelled = True
+            continue
+        if kind == "workflow.dispatched" and jobs > 1:
             continue
         if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished"}:
             raise ValueError("Unknown workflow receipt")
@@ -343,6 +347,27 @@ class Workflows:
             if plan["runtime"] != host.digest:
                 raise ValueError("Workflow tool policy changed since admission")
             writer.tail = run["through_seq"]
+            outcomes = run["steps"]
+            jobs = plan.get("jobs", 1)
+            if "model" in plan and model_client is None:
+                raise ValueError("This workflow requires its configured guarded model client")
+            if "council" in plan and (model_client is None or grimoire_runtime is None):
+                raise ValueError(
+                    "This workflow requires its guarded council client and Grimoire runtime"
+                )
+
+            scheduler = None
+            if jobs > 1 and any(
+                step["tool"] == ASK and outcomes[step["id"]]["state"] in {"approved", "running"}
+                for step in plan["steps"]
+            ):
+                await writer.record(
+                    f"dispatch:{writer.tail + 1}", "workflow.dispatched", {"jobs": jobs}
+                )
+                generation = writer.tail
+                scheduler = RouteScheduler(self.journal, self.workspace)
+                await asyncio.to_thread(scheduler.start_generation, run_id, generation)
+                ordinals = {step["id"]: index for index, step in enumerate(plan["steps"], 1)}
 
             async def service_step(step, record, recovering):
                 if step["tool"] == PRESENT:
@@ -382,17 +407,80 @@ class Workflows:
                     run_id,
                     request,
                     recovering=recovering,
+                    schedule=scheduler.bind(
+                        run_id,
+                        generation,
+                        ordinals[step["id"]],
+                        time.time() + MODEL_TIMEOUT_SECONDS,
+                    )
+                    if scheduler
+                    else None,
                 )
 
-            if "model" in plan and model_client is None:
-                raise ValueError("This workflow requires its configured guarded model client")
-            if "council" in plan and (model_client is None or grimoire_runtime is None):
-                raise ValueError(
-                    "This workflow requires its guarded council client and Grimoire runtime"
+            async def drive(step):
+                await self._drive_step(writer, host, plan, outcomes, step, service_step)
+
+            if jobs == 1:
+                for step in plan["steps"]:
+                    await drive(step)
+            else:
+                await self._drive_parallel(
+                    plan["steps"], outcomes, drive, jobs, host.has_tool_hooks
                 )
-            for step in plan["steps"]:
-                await self._drive_step(writer, host, plan, run["steps"], step, service_step)
         return self.show(run_id)
+
+    async def _drive_parallel(self, steps, outcomes, drive, jobs, has_tool_hooks):
+        parallel = {ASK, COUNCIL}
+        if not has_tool_hooks:
+            parallel.update((READ, REVIEW))
+        cohort = []
+        for step in steps:
+            if step["tool"] in parallel:
+                cohort.append(step)
+            else:
+                await self._drive_cohort(cohort, outcomes, drive, jobs)
+                cohort.clear()
+                await drive(step)
+        await self._drive_cohort(cohort, outcomes, drive, jobs)
+
+    @staticmethod
+    async def _drive_cohort(steps, outcomes, drive, jobs):
+        pending = {
+            step["id"]: step
+            for step in steps
+            if outcomes[step["id"]]["state"] not in _COMPLETE | {"awaiting_approval"}
+        }
+
+        async def attempt(step):
+            try:
+                await drive(step)
+            except Exception as exc:
+                # Stop issuing new work on internal errors and let in-flight siblings settle.
+                return exc
+            return None
+
+        running = set()
+        failure = None
+        async with asyncio.TaskGroup() as group:
+            while pending or running:
+                ready = [
+                    step
+                    for step in pending.values()
+                    if all(outcomes[dep]["state"] in _COMPLETE for dep in step["needs"])
+                ]
+                for step in ready[: jobs - len(running)]:
+                    pending.pop(step["id"])
+                    running.add(group.create_task(attempt(step)))
+                if not running:
+                    break
+                done, running = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                failure = next(
+                    (error for task in done if (error := task.result()) is not None), None
+                )
+                if failure is not None:
+                    break
+        if failure is not None:
+            raise failure
 
     async def _drive_step(self, writer, host, plan, outcomes, step, service_step):
         sid, tool = step["id"], step["tool"]

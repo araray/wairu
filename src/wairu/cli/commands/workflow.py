@@ -15,6 +15,7 @@ from grimoire.exceptions import GrimoireError
 from wairu.exceptions import WairuError
 from wairu.sessions.journal import default_journal
 from wairu.sessions.tool_artifacts import RANGE_LIMIT
+from wairu.sessions.workflow_plan import MAX_WORKFLOW_JOBS
 
 app = typer.Typer(help="Run typed Grimoire workflows with durable local tool receipts.")
 InputFile = Annotated[Path | None, typer.Option(help="A JSON object binding workflow inputs.")]
@@ -30,6 +31,10 @@ CouncilPreset = Annotated[
 ModelTokens = Annotated[
     int | None,
     typer.Option(help="Per-step output cap, further limited by the budget.", min=1, max=1600),
+]
+Jobs = Annotated[
+    int,
+    typer.Option(min=1, max=MAX_WORKFLOW_JOBS, help="Maximum independent steps active at once."),
 ]
 
 
@@ -83,6 +88,7 @@ async def _prepare(
     budget: str | None,
     model_tokens: int | None,
     council_preset: str | None,
+    jobs: int,
 ) -> dict:
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.spending import BudgetLedger
@@ -125,6 +131,7 @@ async def _prepare(
                 model_route,
                 budget,
                 model_tokens or DEFAULT_OUTPUT_TOKENS,
+                scheduled=jobs > 1,
             )
     if council_preset:
         from wairu.sessions.council_presets import resolve_preset
@@ -144,6 +151,7 @@ async def _prepare(
         runtime=host.digest,
         model=model,
         council=council,
+        jobs=jobs,
     )
     await asyncio.to_thread(host.validate_static_paths, plan)
     return plan
@@ -158,9 +166,10 @@ def plan(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    jobs: Jobs = 1,
 ) -> None:
     """Validate and show the graph without creating a workflow or executing tools."""
-    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens, council_preset)
+    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs)
 
 
 @app.command("open")
@@ -175,12 +184,13 @@ def open_workflow(
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
+    jobs: Jobs = 1,
 ) -> None:
     """Pin a validated plan and return its durable run ID before executing tools."""
 
     async def admit():
         definition = await _prepare(
-            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset
+            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
         )
         if expect is not None and definition["sha256"] != expect:
             raise ValueError("Workflow plan changed since preview")
