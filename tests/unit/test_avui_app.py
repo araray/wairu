@@ -243,6 +243,138 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     assert len(journal.events(str(workspace), "coding", "c" * 32)) == 7
 
 
+@pytest.mark.parametrize("ending", ["closed", "interrupted"])
+def test_real_terminal_follows_live_trace_and_keeps_cursor_pin_and_approval(tmp_path, ending):
+    import os
+    import subprocess
+    import sys
+
+    from wairu.sessions.journal import SessionJournal
+
+    pytest.importorskip("fcntl")
+    home = tmp_path / "home"
+    seed = tmp_path / "seed.jsonl"
+    path = tmp_path / "live trace.jsonl"
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    write_browser_trace(seed, journal)
+    rows = [json.loads(line) for line in seed.read_text().splitlines()]
+    third = {**rows[2], "provider_attempt": "3" * 32, "route_ordinal": 3, "observation_sequence": 3,
+             "observed_ns": 3, "configured_instance": "third", "model": "reviewer"}
+    seed.write_text(json.dumps([rows[1:4], [third, rows[4]]]))
+    source = """import json, sys
+from pathlib import Path
+from wairu.sessions.trace import TraceRecorder
+
+path, seed = map(Path, sys.argv[1:])
+first, later = json.loads(seed.read_text())
+recorder = TraceRecorder(path, turn_id="c" * 32, provider_attempts=True, trace_context=True)
+
+def append(rows):
+    for row in rows:
+        kind = row.pop("kind")
+        recorder._event(kind, **{key: value for key, value in row.items() if key not in ("run", "schema", "seq")})
+
+append(first)
+print("ready", flush=True)
+if sys.stdin.readline() == "append\\n":
+    append(later)
+    if sys.stdin.readline() == "close\\n":
+        recorder.close(0)
+"""
+    program = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+    env = {**os.environ, "TERM": "xterm-256color", "HOME": str(home)}
+    with subprocess.Popen([sys.executable, "-c", source, str(path), str(seed)], env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as writer:
+        def append():
+            writer.stdin.write(b"append\n")
+            writer.stdin.flush()
+            return b""
+
+        def finish():
+            if ending == "closed":
+                writer.stdin.write(b"close\n")
+                writer.stdin.flush()
+            else:
+                writer.kill()
+            writer.wait(timeout=5)
+            return b""
+
+        down = b"\x1b[B"
+        actions = [
+            (b"Enter sends", b"pending.py\r"),
+            (b"/allow 1", f'/trace follow "{path}"\r'.encode()),
+            (b"fallback/verifier", b" "),
+            (b"Base attempt 1", down + b"\r"),
+            (b"schema changed", down),
+            (b"Reconciled effect", append),
+            (b"third/reviewer", b"\r"),
+            (b"Approved post-image observed", down + b"\r"),
+            (b"Shell exit code 7", finish),
+            (ending.encode(), b"\x1b[H" + down + b"\r"),
+            (b"schema changed", b"\x1b"),
+            (b"/allow 1", b"/allow 1\r"),
+            (b"Approved.", b"/quit\r"),
+        ]
+        try:
+            assert writer.stdout.readline() == b"ready\n"
+            run_terminal_case([sys.executable, "-c", program], env, actions, cwd=tmp_path,
+                              dimensions=(24, 80), line_input=False)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait(timeout=5)
+    assert writer.returncode == (0 if ending == "closed" else -9)
+    assert len(journal.events(str(tmp_path), "coding", "c" * 32)) == 7
+
+
+async def test_follow_keeps_effect_cursor_across_pages_and_rejects_replacement(tmp_path, monkeypatch):
+    from wairu.sessions.journal import SessionJournal
+
+    path = tmp_path / "growing trace.jsonl"
+    journal = SessionJournal(tmp_path / "journal")
+    write_browser_trace(path, journal)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows[:4]))
+    monkeypatch.setattr("wairu.tui.trace_browser._PAGE_SIZE", 3)
+    monkeypatch.setattr("wairu.tui.trace_browser.default_journal", lambda: journal)
+    monkeypatch.chdir(tmp_path)
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text(f'/trace follow "{path}"')
+        assert host.composer.submit()
+        await wait_for(lambda: "Live trace" in backend.plain_text())
+        browser = host.trace_browser
+        browser.selection.toggle_selection()
+        browser.selection.move_cursor(2)
+        assert browser.selection.cursor_key == "effect:2"
+        third = {**rows[2], "seq": 5, "provider_attempt": "3" * 32, "observation_sequence": 3,
+                 "observed_ns": 3, "route_ordinal": 3}
+        with path.open("a") as stream:
+            stream.write(json.dumps(third) + "\n")
+        await wait_for(lambda: browser.page_start == 3)
+        assert browser.selection.cursor_key == "effect:2"
+        assert browser.base == "attempt:" + "0" * 31 + "1"
+        replacement = tmp_path / "another trace.jsonl"
+        write_browser_trace(replacement, SessionJournal(tmp_path / "another-journal"))
+        replacement.replace(path)
+        await wait_for(lambda: "source changed" in backend.plain_text())
+        assert browser.follow_task.done()
+        assert len(browser.attempts) == 3 and browser.selection.cursor_key == "effect:2"
+        browser.selection.activate_cursor()
+        await wait_for(lambda: "Approved post-image observed" in backend.plain_text())
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_browser_effect_details_follow_only_matching_receipts(tmp_path, monkeypatch):
     from wairu.sessions.journal import SessionJournal
 

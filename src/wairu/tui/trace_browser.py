@@ -1,4 +1,4 @@
-"""Keyboard navigation for an independent, read-only trace snapshot."""
+"""Keyboard navigation for saved and changing read-only trace snapshots."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, format_context_diff
 from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
+from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
 
@@ -52,16 +53,15 @@ class _Entries(ListView):
 
 
 class TraceBrowser(Stack):
-    def __init__(self, report, workspace, close):
-        self.report = report
-        self.portable = report["schema"] in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA)
-        self.attempts = report["attempts"] if self.portable else report.get("provider_attempts", ())
-        self.effects = report.get("effect_links", ())
-        self.row_count = len(self.attempts) + len(self.effects)
+    def __init__(self, report, workspace, close, *, follow_state=None):
+        self._load_report(report)
         self.workspace = workspace
         self.close = close
+        self.follow_state = follow_state
         self.page_start = 0
-        self.base: int | None = None
+        self.base: str | None = None
+        self.detail_attempt: tuple[str, str | None] | None = None
+        self.follow_task: asyncio.Task | None = None
         self.lookup: asyncio.Task | None = None
         self.router = None
         self.key_handler: int | None = None
@@ -70,13 +70,33 @@ class TraceBrowser(Stack):
         self.details = TextView(WidgetConfig("trace-detail", focusable=True, tab_index=2), TextBuffer())
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
-        super().__init__(Label(self._title()), self.selection, self.instructions, self.details, id="trace-browser")
-        self._populate()
+        self.title = Label(self._title())
+        self.page_rows = []
+        super().__init__(self.title, self.selection, self.instructions, self.details, id="trace-browser")
+        self._populate(reset=True)
         self._instructions()
+        self._initial_detail()
+
+    def _load_report(self, report):
+        self.report = report
+        self.portable = report["schema"] in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA)
+        self.attempts = report["attempts"] if self.portable else report.get("provider_attempts", ())
+        self.attempt_indices = {
+            f"attempt:{index + 1 if self.portable else item['provider_attempt']}": index
+            for index, item in enumerate(self.attempts)
+        }
+        self.effects = {f"effect:{link['journal_seq']}": link for link in report.get("effect_links", ())}
+        self.row_keys = [*self.attempt_indices, *self.effects]
+        self.row_positions = {key: index for index, key in enumerate(self.row_keys)}
+
+    def _initial_detail(self):
         if self.attempts:
-            self._set_detail(self._attempt_detail(0))
+            self.detail_attempt = (next(iter(self.attempt_indices)), None)
+            self._show_attempt()
         elif self.effects:
             self._set_detail("Select a tool effect or approval decision to look up its local receipt.")
+        elif self.follow_state in ("following", "catching up", "waiting for header", "writer status unknown"):
+            self._set_detail("Waiting for recorded attempts or tool results.")
         else:
             self._set_detail("The capture has no selectable provider attempts or effect links.")
 
@@ -86,6 +106,8 @@ class TraceBrowser(Stack):
         self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
 
     def on_unmount(self):
+        if self.follow_task is not None:
+            self.follow_task.cancel()
         if self.lookup is not None:
             self.lookup.cancel()
         if self.key_handler is not None:
@@ -93,6 +115,41 @@ class TraceBrowser(Stack):
             self.key_handler = None
             self.router = None
         super().on_unmount()
+
+    def follow(self, follower: TraceFollower):
+        self.follow_task = asyncio.create_task(self._follow(follower))
+
+    async def _follow(self, follower):
+        while True:
+            await asyncio.sleep(0.05 if self.follow_state == "catching up" else 0.25)
+            try:
+                update = await asyncio.to_thread(follower.poll)
+            except TraceSourceChanged:
+                self._set_follow_state("source changed")
+                return
+            except OSError:
+                self._set_follow_state("source unavailable")
+                return
+            except ValueError:
+                self._set_follow_state("invalid source")
+                return
+            if update.report is not None:
+                had_rows = bool(self.row_keys)
+                self._load_report(update.report)
+                self._populate(reset=not had_rows)
+                if not had_rows and self.row_keys:
+                    self._initial_detail()
+                elif self.detail_attempt:
+                    self._show_attempt(reset_scroll=False)
+            self._set_follow_state(update.state)
+            if update.terminal:
+                return
+
+    def _set_follow_state(self, state):
+        self.follow_state = state
+        self.title.set_text(self._title())
+        if not self.row_keys:
+            self._initial_detail()
 
     def _key(self, context):
         payload = context.event.payload
@@ -109,6 +166,8 @@ class TraceBrowser(Stack):
         else:
             title, gaps = "Saved trace", self.report["missing_events"]
             missing = self.report.get("provider_capture", {}).get("missing_observations")
+            if self.follow_state is not None:
+                title, state = "Live trace", self.follow_state
         coverage = "provider observations unavailable" if missing is None else f"{missing} missing provider observations"
         return f"{title} · {state} · {gaps} missing file events · {coverage}"
 
@@ -121,36 +180,57 @@ class TraceBrowser(Stack):
         identity = f"{instance}/{item['model']}" if item["model"] else instance
         return f"{route} · {identity}"
 
-    def _populate(self):
+    def _populate(self, *, reset=False):
+        cursor = None if reset else self.selection.cursor_key
+        if cursor in self.row_positions:
+            self.page_start = self.row_positions[cursor] // _PAGE_SIZE * _PAGE_SIZE
         rows = []
         if self.page_start:
             rows.append({"id": "previous", "label": "Previous entries"})
-        end = min(self.page_start + _PAGE_SIZE, self.row_count)
-        for index in range(self.page_start, end):
-            if index < len(self.attempts):
+        end = min(self.page_start + _PAGE_SIZE, len(self.row_keys))
+        for key in self.row_keys[self.page_start:end]:
+            if key in self.attempt_indices:
+                index = self.attempt_indices[key]
                 label = f"{self._route(index)} · {self.attempts[index]['outcome']}"
             else:
-                label = describe_effect_link(self.effects[index - len(self.attempts)])
-            rows.append({"id": index, "label": label})
-        if end < self.row_count:
+                label = describe_effect_link(self.effects[key])
+            rows.append({"id": key, "label": label})
+        if end < len(self.row_keys):
             rows.append({"id": "next", "label": "Next entries"})
         rows.append({"id": "close", "label": "Return to chat"})
-        self.selection.model.replace_all(rows)
-        self.selection.move_cursor_edge(False)
-        if self.page_start:
-            self.selection.move_cursor(1)
-        self.set_tracks([Length.cells(1), Length.cells(min(5, len(rows))), Length.cells(1), Length.fill()])
+        if rows != self.page_rows:
+            self.selection.model.replace_all(rows)
+            self.page_rows = rows
+            self.set_tracks([Length.cells(1), Length.cells(min(5, len(rows))), Length.cells(1), Length.fill()])
+        if reset:
+            self.selection.move_cursor_edge(False)
+            if self.page_start:
+                self.selection.move_cursor(1)
+        elif cursor in self.row_positions and cursor != self.selection.cursor_key:
+            row = self.row_positions[cursor] - self.page_start + bool(self.page_start)
+            self.selection.move_cursor(row - self.selection.cursor_row)
 
     def _instructions(self):
         if self.base is None:
             prompt = "↑↓ Choose · Enter inspect · Space pin base · Tab read · Esc close"
         else:
-            prompt = f"Base attempt {self.base + 1} · Enter compare · Space clear/change · Tab read · Esc close"
+            number = self.attempt_indices[self.base] + 1
+            prompt = f"Base attempt {number} · Enter compare · Space clear/change · Tab read · Esc close"
         self.instructions.set_text(prompt)
 
-    def _set_detail(self, text):
-        self.details.set_text(text)
-        self.details.scroll_to_line(0)
+    def _set_detail(self, text, *, reset_scroll=True):
+        line = 0 if reset_scroll else self.details.scroll_line
+        if text != self.details.export_text:
+            self.details.set_text(text)
+            self.details.scroll_to_line(line)
+        elif reset_scroll:
+            self.details.scroll_to_line(0)
+
+    def _show_attempt(self, *, reset_scroll=True):
+        key, base = self.detail_attempt
+        index = self.attempt_indices[key]
+        text = self._attempt_detail(index) if base is None else self._compare(self.attempt_indices[base], index)
+        self._set_detail(text, reset_scroll=reset_scroll)
 
     def _attempt_detail(self, index):
         item = self.attempts[index]
@@ -186,7 +266,7 @@ class TraceBrowser(Stack):
         return "\n\n".join(sections)
 
     def pin(self, key):
-        if type(key) is int and key < len(self.attempts):
+        if key in self.attempt_indices:
             self.base = None if key == self.base else key
             self._instructions()
 
@@ -198,21 +278,23 @@ class TraceBrowser(Stack):
             self.close()
         elif key in ("next", "previous"):
             self.page_start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
-            self._populate()
-        elif type(key) is int and key < len(self.attempts):
-            self._set_detail(self._compare(key) if self.base not in (None, key) else self._attempt_detail(key))
-        elif type(key) is int:
-            link = self.effects[key - len(self.attempts)]
+            self._populate(reset=True)
+        elif key in self.attempt_indices:
+            self.detail_attempt = (key, self.base if self.base != key else None)
+            self._show_attempt()
+        elif key in self.effects:
+            self.detail_attempt = None
+            link = self.effects[key]
             self._set_detail(f"Looking up effect receipt #{link['journal_seq']}…")
             self.lookup = asyncio.create_task(self._open_effect(link))
 
-    def _compare(self, index):
-        routes = f"Before · {self._route(self.base)}\nAfter · {self._route(index)}"
+    def _compare(self, base, index):
+        routes = f"Before · {self._route(base)}\nAfter · {self._route(index)}"
         if self.portable:
             comparison = "Prepared context is unavailable in shareable traces."
         else:
             try:
-                comparison = format_context_diff(compare_contexts(self.report, str(self.base + 1), str(index + 1)))
+                comparison = format_context_diff(compare_contexts(self.report, str(base + 1), str(index + 1)))
             except ValueError as exc:
                 comparison = str(exc)
         return f"{routes}\n\n{comparison}"

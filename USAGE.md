@@ -1164,6 +1164,13 @@ and the scrollable detail. Esc or **Return to chat** restores the composer and
 any pending approval. Large captures have **Previous entries** and **Next entries**
 at the ends of the list.
 
+Use `/trace follow "FILE"` for a native trace that is still being written. The
+same list updates as attempts finish and effect receipts arrive. The cursor and
+pinned comparison keep their original identities as rows move. The title shows
+whether the writer is active, closed, interrupted, or unavailable. Older files
+with an open capture can show **writer status unknown**. Esc stops following
+and returns to the current turn.
+
 The browser opens both private and shareable traces. In a shareable report the
 routes have anonymous numbers and prepared-context comparisons are unavailable.
 A private effect link opens the exact receipt in the current workspace journal.

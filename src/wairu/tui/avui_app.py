@@ -355,7 +355,7 @@ class WairuAvui:
         from wairu.sessions.trace import inspect_trace_command
 
         try:
-            if args.split(maxsplit=1)[:1] == ["browse"]:
+            if args.split(maxsplit=1)[:1] in (["browse"], ["follow"]):
                 await self._open_trace_browser(args)
                 return
             text = await asyncio.to_thread(inspect_trace_command, args)
@@ -365,16 +365,28 @@ class WairuAvui:
             self._append(TranscriptRole.SYSTEM, text)
 
     async def _open_trace_browser(self, args: str) -> None:
+        from wairu.sessions.trace_follow import start_trace_follow
         from wairu.tui.trace_browser import TraceBrowser, read_browser_snapshot
 
         parts = shlex.split(args)
         if len(parts) != 2:
-            raise ValueError("Usage: /trace browse FILE")
+            raise ValueError("Usage: /trace browse FILE or /trace follow FILE")
         workspace = str(Path.cwd().resolve())
-        report = await asyncio.to_thread(read_browser_snapshot, Path(parts[1]))
-        browser = TraceBrowser(report, workspace, self._close_trace_browser)
+        path = Path(parts[1])
+        follower = None
+        if parts[0] == "follow":
+            follower, first = await asyncio.to_thread(start_trace_follow, path)
+            assert first.report is not None
+            browser = TraceBrowser(first.report, workspace, self._close_trace_browser, follow_state=first.state)
+            if first.terminal:
+                follower = None
+        else:
+            report = await asyncio.to_thread(read_browser_snapshot, path)
+            browser = TraceBrowser(report, workspace, self._close_trace_browser)
         self._mount_view(browser, browser.selection)
         self.trace_browser = browser
+        if follower is not None:
+            browser.follow(follower)
 
     def _close_trace_browser(self):
         asyncio.get_running_loop().call_soon(self._finish_trace_browser, self.trace_browser)
