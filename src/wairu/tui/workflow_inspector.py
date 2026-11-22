@@ -29,6 +29,7 @@ from avui.widgets import (
 
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
 from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.workflow_plan import PATCH, REVIEW
 from wairu.sessions.workflows import Workflows
@@ -81,6 +82,7 @@ def _step_detail(step: dict, record: dict, roster: dict | None) -> str:
     if swarm := roster or (service if "batch" in service else None):
         batch = swarm.get("batch") or swarm["batch_id"]
         lines.append(f"Swarm {batch} · generation {swarm['generation']}")
+        lines.append("Press l to preview the review timeline.")
         for member in swarm["members"]:
             member_state = member.get("state") or ("completed" if member["ok"] else "incomplete")
             reads = len(member.get("read_receipts", [])) or member.get("file_reads", {}).get(
@@ -134,11 +136,12 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
 
 
 class WorkflowInspector(AgentTaskActionService):
-    def __init__(self, store: Workflows, run_id: str, *, backend=None):
+    def __init__(self, store: Workflows, run_id: str, *, backend=None, captures=()):
         if "agent_task_action_service" not in inspect.signature(Application).parameters:
             raise ValueError("Workflow attach requires AVUI with agent task actions")
         self.store = store
         self.run_id = run_id
+        self.captures = tuple(captures)
         self.run_snapshot: dict | None = None
         self.read_error = False
         self.operation: asyncio.Task | None = None
@@ -205,6 +208,8 @@ class WorkflowInspector(AgentTaskActionService):
             sid = step["id"]
             record = run["steps"][sid]
             artifact = record.get("artifact") or {}
+            roster = record.get("live_roster")
+            review = (roster or {}).get("batch_id") or (record.get("service") or {}).get("batch")
             approval = (
                 record["approval"]
                 if record["state"] == "awaiting_approval" and run["state"] != "cancelled"
@@ -216,8 +221,8 @@ class WorkflowInspector(AgentTaskActionService):
                 state=_STATES[record["state"]],
                 dependencies=tuple(step["needs"]),
                 approval_id=approval,
-                log_link=artifact.get("artifact_id", ""),
-                detail=_step_detail(step, record, record.get("live_roster")),
+                log_link=artifact.get("artifact_id") or (review if step["tool"] == REVIEW else "") or "",
+                detail=_step_detail(step, record, roster),
             )
             if self.graph.model.node(sid) is None:
                 self.graph.model.add_node(node)
@@ -324,10 +329,27 @@ class WorkflowInspector(AgentTaskActionService):
 
     def open_log(self, node, context):
         if not self.can_open_log(node, context):
-            return CommandResult.failed("Select one settled deliverable")
+            return CommandResult.failed("Select one step with an available preview")
         self.graph.focus_graph()
-        self.operation = asyncio.create_task(self._open_artifact(node.log_link))
+        record = self.run_snapshot["steps"][node.task_id]
+        preview = (self._open_artifact(node.log_link) if record.get("artifact")
+                   else self._open_review(node.task_id, node.log_link))
+        self.operation = asyncio.create_task(preview)
         return CommandResult.pending()
+
+    async def _open_review(self, step: str, batch: str) -> None:
+        try:
+            report = await asyncio.to_thread(
+                inspect_swarm_timeline, self.store.journal, self.store.workspace, batch, captures=self.captures,
+            )
+            parent = report["parent"] or {}
+            if (parent.get("kind"), parent.get("run_id"), parent.get("step")) != ("workflow", self.run_id, step):
+                raise ValueError("The review batch belongs to another workflow step")
+            self._open_dialog("Review timeline", _visible(format_swarm_timeline(report)), [_BACK])
+        except _LOCAL_ERRORS as exc:
+            self.feedback.set_text(_visible(f"Cannot inspect review · {exc}"))
+        finally:
+            self.operation = None
 
     async def _refresh(self) -> None:
         while True:

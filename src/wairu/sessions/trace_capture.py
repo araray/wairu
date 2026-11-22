@@ -1,0 +1,70 @@
+"""Opt-in private trace production for leased coding turns and swarm worker turns."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shlex
+import uuid
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from wairu.sessions.coding_receipts import UnsettledTurn
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def capture_recorded_turn(
+    receipts, directory: Path, *, worker=None, context=False, http=False, http_bodies=None, notice=None,
+):
+    from wairu.sessions.trace import TraceRecorder
+
+    stem = (f"swarm-{worker['batch']}-{worker['member']}-g{worker['generation']}-i{worker['iteration']}"
+            if worker else receipts.id)
+    path = directory / f"{stem}-{uuid.uuid4().hex}.jsonl"
+    try:
+        recorder = TraceRecorder(
+            path, turn_id=receipts.id, provider_attempts=True, trace_context=context,
+            trace_http=http, trace_http_bodies=http_bodies, **({"worker": worker} if worker else {}),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        if notice is None:
+            logger.warning("Could not open private worker trace (%s)", type(exc).__name__)
+        else:
+            notice(f"Could not open the private trace in {directory} ({type(exc).__name__}).")
+        yield None
+        return
+
+    exit_code = 1
+    try:
+        if notice is not None:
+            notice(f"Private trace {shlex.quote(str(path))}")
+        yield recorder
+    except UnsettledTurn:
+        if receipts.blocked:
+            recorder.receipt("turn.suspended", receipts.tail)
+        raise
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        exit_code = 130
+        raise
+    else:
+        exit_code = 0
+    finally:
+        await asyncio.to_thread(recorder.close, exit_code)
+
+
+@dataclass(frozen=True)
+class WorkerCapture:
+    directory: Path
+    context: bool = False
+    http: bool = False
+    notice: Callable[[str], None] | None = None
+
+    def __call__(self, receipts):
+        return capture_recorded_turn(
+            receipts, self.directory, worker=receipts.trace_scope(),
+            context=self.context, http=self.http, notice=self.notice,
+        )

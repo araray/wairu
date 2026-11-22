@@ -52,6 +52,10 @@ Jobs = Annotated[
 ]
 Expect = Annotated[str | None, typer.Option(help="Require this digest from workflow plan.")]
 PollSeconds = Annotated[int, typer.Option(min=1, max=300, help="Seconds between checks for work.")]
+WorkerTraceDir = Annotated[
+    Path | None, typer.Option(exists=True, file_okay=False, resolve_path=True, help="Capture private review worker traces here.")
+]
+WorkerTraceHttp = Annotated[bool, typer.Option(help="Include native HTTP metadata in worker traces.")]
 
 
 class Decision(str, Enum):
@@ -71,9 +75,9 @@ def local_schedules():
     return WorkflowSchedules(_store())
 
 
-def _operate(operation, *args):
+def _operate(operation, *args, **kwargs):
     try:
-        result = operation(*args)
+        result = operation(*args, **kwargs)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
     except (GrimoireError, WairuError, OSError, ValueError, sqlite3.Error) as exc:
@@ -225,7 +229,18 @@ def _require_preview(definition, expect):
         raise ValueError("Workflow plan changed since preview")
 
 
-async def drive_workflow(workflows, workflow, config, config_path, *, cursor=None):
+def workflow_worker_capture(directory, trace_http):
+    if directory is None:
+        if trace_http:
+            raise typer.BadParameter("--trace-http requires --worker-trace-dir")
+        return None
+
+    from wairu.sessions.trace_capture import WorkerCapture
+
+    return WorkerCapture(directory, http=trace_http)
+
+
+async def drive_workflow(workflows, workflow, config, config_path, *, cursor=None, worker_capture=None):
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.workflows import WorkflowTools
 
@@ -238,22 +253,26 @@ async def drive_workflow(workflows, workflow, config, config_path, *, cursor=Non
             config.get("wairu", {}).get("grimoire", {}), validate=False
         ),
         worker_cursor=cursor,
+        **({"worker_capture": worker_capture} if worker_capture else {}),
     )
 
 
-async def step_scheduled_workflow(workflows, workflow, cursor, config_path):
+async def step_scheduled_workflow(workflows, workflow, cursor, config_path, *, worker_capture=None):
     from wairu.cli.main import _load_toml_config
 
     config = await asyncio.to_thread(_load_toml_config, config_path)
-    return await drive_workflow(workflows, workflow, config, config_path, cursor=cursor)
+    return await drive_workflow(workflows, workflow, config, config_path, cursor=cursor, worker_capture=worker_capture)
 
 
 @app.command()
-def run(ctx: typer.Context, workflow: str) -> None:
+def run(
+    ctx: typer.Context, workflow: str, worker_trace_dir: WorkerTraceDir = None, trace_http: WorkerTraceHttp = False,
+) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
     report = _operate(
-        drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path")
+        drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path"),
+        worker_capture=workflow_worker_capture(worker_trace_dir, trace_http),
     )
     if report["state"] in ("failed", "partial", "cancelled"):
         raise typer.Exit(1)
@@ -266,7 +285,10 @@ def show(workflow: str) -> None:
 
 
 @app.command("attach")
-def attach(workflow: str) -> None:
+def attach(
+    workflow: str,
+    capture: list[Path] | None = typer.Option(None, "--capture", help="Private worker captures for a review preview."),
+) -> None:
     """Inspect a live workflow, review exact approvals and preview deliverables in AVUI."""
     try:
         from wairu.tui.workflow_inspector import WorkflowInspector
@@ -275,7 +297,7 @@ def attach(workflow: str) -> None:
             "Workflow attach requires AVUI with its Python agent widgets"
         ) from exc
     try:
-        asyncio.run(WorkflowInspector(_store(), workflow).run())
+        asyncio.run(WorkflowInspector(_store(), workflow, captures=capture or ()).run())
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -432,13 +454,18 @@ def schedule_worker(
     ctx: typer.Context,
     once: Annotated[bool, typer.Option(help="Process one bounded batch.")] = False,
     poll_seconds: PollSeconds = 5,
+    worker_trace_dir: WorkerTraceDir = None,
+    trace_http: WorkerTraceHttp = False,
 ) -> None:
     """Run due workflows or advance occurrences after an operator decides."""
     config_path = (ctx.obj or {}).get("config_path")
+    worker_capture = workflow_worker_capture(worker_trace_dir, trace_http)
     schedules = local_schedules()
 
     async def drive(workflow, cursor):
-        return await step_scheduled_workflow(schedules.workflows, workflow, cursor, config_path)
+        return await step_scheduled_workflow(
+            schedules.workflows, workflow, cursor, config_path, worker_capture=worker_capture,
+        )
 
     async def serve():
         while True:

@@ -7,7 +7,11 @@ from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID
-from wairu.sessions.workflow_parent import require_workflow_effect, workflow_effect
+from wairu.sessions.workflow_parent import (
+    require_workflow_effect,
+    workflow_effect,
+    workflow_effect_receipts,
+)
 
 
 def validate_swarm_scope(scope, session):
@@ -56,8 +60,19 @@ def workflow_swarm_effect(run, step, call_id, request):
 
 
 def _require_workflow_effect(db, receipt, effect, opened):
-    run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
     request = require_workflow_effect(db, receipt, effect, tool="swarm.review")
+    _check_workflow_batch(effect, opened, request)
+
+
+def workflow_parent_start(db, receipt, effect, opened):
+    request, start, approval = workflow_effect_receipts(db, receipt, effect, tool="swarm.review")
+    _check_workflow_batch(effect, opened, request)
+    return {"kind": "workflow", "run_id": effect["workflow"], "step": effect["step"],
+            "start_sequence": start, "approval_sequence": approval}
+
+
+def _check_workflow_batch(effect, opened, request):
+    run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
     if effect != workflow_swarm_effect(run, step, call_id, request):
         raise ValueError("Swarm batch differs from the approved workflow request")
     if opened is not None and (

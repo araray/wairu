@@ -751,41 +751,16 @@ class REPLSession:
         if self._trace_dir is None:
             yield None
             return
-        from wairu.sessions.swarm_streams import RecordedWorkerTurn
-        from wairu.sessions.trace import TraceRecorder
+        from wairu.sessions.trace_capture import capture_recorded_turn
 
-        worker = receipts.trace_scope() if isinstance(receipts, RecordedWorkerTurn) else None
-        stem = (f"swarm-{worker['batch']}-{worker['member']}-g{worker['generation']}-i{worker['iteration']}"
-                if worker else receipts.id)
-        path = self._trace_dir / f"{stem}-{uuid.uuid4().hex}.jsonl"
-        try:
-            recorder = TraceRecorder(
-                path, turn_id=receipts.id, provider_attempts=True, trace_context=self._trace_context,
-                trace_http=self._trace_http,
-                trace_http_bodies=self._trace_http_bodies if worker is None else None,
-                **({"worker": worker} if worker else {}),
-            )
-        except (OSError, RuntimeError, ValueError) as exc:
-            self._recorded_notice(f"Could not open the private trace in {escape(str(self._trace_dir))} "
-                                  f"({type(exc).__name__}).")
-            yield None
-            return
-        exit_code = 1
-        try:
-            self._recorded_notice(f"Private trace {escape(shlex.quote(str(path)))}")
+        async with capture_recorded_turn(
+            receipts, self._trace_dir, context=self._trace_context, http=self._trace_http,
+            http_bodies=self._trace_http_bodies, notice=self._notice_trace,
+        ) as recorder:
             yield recorder
-        except UnsettledTurn:
-            # The coordinator has already journaled the suspension.
-            if receipts.blocked:
-                recorder.receipt("turn.suspended", receipts.tail)
-            raise
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            exit_code = 130
-            raise
-        else:
-            exit_code = 0
-        finally:
-            await asyncio.to_thread(recorder.close, exit_code)
+
+    def _notice_trace(self, message: str) -> None:
+        self._recorded_notice(escape(message))
 
     async def _drive_recorded_turn(
         self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
@@ -1204,10 +1179,17 @@ class REPLSession:
 
             from wairu.sessions.journal import SessionJournal
 
+            from wairu.sessions.trace_capture import WorkerCapture
+
+            worker_capture = None
+            if self._trace_workers and self._trace_dir is not None:
+                worker_capture = WorkerCapture(
+                    self._trace_dir, context=self._trace_context, http=self._trace_http, notice=self._notice_trace,
+                )
             self._swarm = LocalSwarm(
                 self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal"),
                 runtime=self._require_grimoire_runtime(),
-                worker_capture=self._capture_recorded_turn if self._trace_workers else None,
+                worker_capture=worker_capture,
             )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:

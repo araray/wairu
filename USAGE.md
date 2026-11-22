@@ -2303,6 +2303,25 @@ An incomplete batch retains its member receipts for inspection. Dependent
 steps require a complete batch with a confirmed read of every assigned
 revision. A proposed edit still has its own diff approval.
 
+#### Trace a workflow review and its recovery
+
+Pass an existing directory as `--worker-trace-dir` when running or resuming
+a workflow. Add `--trace-http` to include native exchange metadata. The
+same options apply to `wairu workflow schedule worker` and
+`wairu daemon start --workflow-schedules`. Each process opts in separately.
+
+```sh
+wairu workflow run "$run" --worker-trace-dir ./private-traces --trace-http
+wairu swarm timeline "$batch" --capture ORIGINAL.jsonl --capture RESUMED.jsonl --tree
+wairu workflow attach "$run" --capture ORIGINAL.jsonl --capture RESUMED.jsonl
+```
+
+In the workflow inspector, select the review step and press `l` to view
+the trace and receipt timeline. The source row identifies the exact workflow
+approval and step start. Use files from that review batch. Esc returns to
+the workflow graph. The worker capture records provider metadata and excludes
+retained HTTP bodies.
+
 #### Discover a review roster at runtime
 
 Use `files.glob` to find matching workspace files and export the sorted

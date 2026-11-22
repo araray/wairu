@@ -86,7 +86,7 @@ def prepare_review(
     }
 
 
-async def _local_swarm(client, journal, parent, host, review):
+async def _local_swarm(client, journal, parent, host, review, *, worker_capture=None):
     provider, model = review["route"]["grant"].split("/", 1)
     dispatcher = ToolDispatcher(
         client,
@@ -102,14 +102,14 @@ async def _local_swarm(client, journal, parent, host, review):
     await plugin.initialize()
     plugin.set_llmcore(client)
     plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
-    swarm = LocalSwarm(dispatcher, plugin, journal=journal)
+    swarm = LocalSwarm(dispatcher, plugin, journal=journal, worker_capture=worker_capture)
     swarm.set_enabled(
         True, budget_id=review["budget"], routes=[review["route"]["grant"]], guarded_streams=True
     )
     return swarm
 
 
-async def run_review(client_factory, journal, workspace, host, run_id, step, call_id, request):
+async def run_review(client_factory, journal, workspace, host, run_id, step, call_id, request, *, worker_capture=None):
     from llmcore.exceptions import LLMCoreError
 
     review = request["review"]
@@ -133,7 +133,7 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
                     "state": "unconfirmed" if admitted else "failed",
                     "reason": "swarm_store_changed",
                 }
-            swarm = await _local_swarm(client, journal, parent, host, review)
+            swarm = await _local_swarm(client, journal, parent, host, review, worker_capture=worker_capture)
             if admitted:
                 await swarm.reconcile_recorded_parent(effect)
                 _, sealed = await observe()

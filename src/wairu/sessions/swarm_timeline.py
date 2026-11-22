@@ -10,7 +10,7 @@ from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
 from wairu.sessions.swarm_continuations import continuation_records
-from wairu.sessions.swarm_parent import coding_parent_start
+from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
 from wairu.sessions.swarm_routes import manifest_routes
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.swarm_worktrees import member_worktrees
@@ -217,7 +217,7 @@ def swarm_timeline_in(db, receipt, member, selected):
     parent = None
     if effect := manifest.get("parent_effect"):
         if "workflow" in effect:
-            parent = {"kind": "workflow", "status": "admission_only"}
+            parent = workflow_parent_start(db, receipt, effect, manifest)
         else:
             parent = {"kind": "coding", "turn_id": effect["turn"], "step": effect["step"],
                       "start_sequence": coding_parent_start(db, receipt, effect)}
@@ -286,7 +286,10 @@ def format_swarm_batch_entry(entry, parent):
             lines.append(f"  Coding turn {parent['turn_id']} · step {parent['step']} · "
                          f"journal #{parent['start_sequence']}")
         elif parent:
-            lines.append("  Workflow parent recorded in batch admission")
+            lines.extend((
+                f"  Workflow {parent['run_id']} · step {parent['step']}",
+                f"  Workflow approval #{parent['approval_sequence']} · step start #{parent['start_sequence']}",
+            ))
     if "selected_members" in entry:
         lines.append("  Selected members · " + ", ".join(map(str, entry["selected_members"])))
         if entry["retry_unknown"]:

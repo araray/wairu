@@ -1098,6 +1098,11 @@ def daemon(
         "--workflow-schedules",
         help="Serve scheduled typed workflows in the current workspace (start only)",
     ),
+    worker_trace_dir: Path | None = typer.Option(
+        None, "--worker-trace-dir", exists=True, file_okay=False, resolve_path=True,
+        help="Capture private workflow review worker traces here.",
+    ),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Include native HTTP metadata in workflow worker traces."),
     provider: Optional[str] = typer.Option(
         None,
         "--provider",
@@ -1185,6 +1190,7 @@ def daemon(
         early_config=early_config,
         worktree_handoffs=worktree_handoffs,
         workflow_schedules=workflow_schedules,
+        **({"worker_trace_dir": worker_trace_dir, "trace_http": trace_http} if worker_trace_dir or trace_http else {}),
     )
 
 

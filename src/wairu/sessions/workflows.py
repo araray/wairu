@@ -436,6 +436,7 @@ class Workflows:
         model_client=None,
         grimoire_runtime=None,
         worker_cursor: int | None = None,
+        worker_capture=None,
     ) -> dict:
         writer = self._writer(run_id)
         with writer.claim():
@@ -531,6 +532,7 @@ class Workflows:
                         step["id"],
                         record["call_id"],
                         request,
+                        worker_capture=worker_capture,
                     )
                 return await run_model(
                     model_client,
