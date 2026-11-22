@@ -2479,6 +2479,45 @@ The workflow reuses a recorded roster after a restart. Open a new run
 to include files added since discovery. If any offered file changes
 before swarm admission, the approval cannot start that batch.
 
+#### Map native file operations over a discovered roster
+
+Use `for_each` to apply the same native operation to each file in a
+settled `files.glob` export. Bind `path` with `{item: true}`. In this
+example, each file gets its own bounded text page and receipt.
+
+```yaml
+steps:
+  - id: discover
+    wairu:
+      tool: files.glob
+      arguments: {path: docs, pattern: "**/*.md"}
+      exports: [files]
+  - id: pages
+    wairu:
+      tool: files.read_file_lines
+      for_each: {step: discover, output: files}
+      arguments: {path: {item: true}, max_chars: 1200}
+      exports: [text, revision, truncated]
+      collect: [count, items]
+```
+
+`exports` selects the fields saved for each child. `collect` exposes the
+mapped step's `count`, structured `items`, or `text` as compact JSON for a
+later text argument. A map over an empty roster returns zero items. An
+unavailable, changed, denied or unconfirmed file leaves its own outcome
+visible and stops the aggregate from reaching dependent steps. Other
+files in the roster can still finish.
+
+The same syntax works with `files.patch_file` and `artifacts.present`.
+The workflow pins each file's revision when it expands the map and
+offers each patch or artifact separately. Review the child by its ID,
+such as `edits:2`, in the AVUI graph or with `workflow approval`.
+File edits and deliverables keep their native recovery rules. A resumed
+run keeps the same child IDs and continues from the saved receipts.
+Mapped reads share the `--jobs` limit, and mapped writes run in order.
+The planner reports the maximum mapped calls. A run admits up to 16
+files per map and reserves at most 128 mapped calls across the graph.
+
 #### Schedule a typed ritual
 
 Preview the ritual, then enroll its exact plan with a one-shot `--at`,

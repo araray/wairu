@@ -1,0 +1,138 @@
+"""Freeze a discovered roster and project native per-file workflow calls."""
+
+import json
+import os
+import re
+from pathlib import Path
+from uuid import UUID, uuid5
+
+from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.workflow_artifacts import read_workflow_source
+from wairu.sessions.workflow_discovery import MAX_ROSTER_BYTES
+from wairu.sessions.workflow_plan import MAX_MAPPED_ITEMS
+
+MAX_COLLECTION_BYTES = 256 * 1024
+_REVISION = re.compile(r"sha256:[0-9a-f]{64}")
+_UNAVAILABLE = "mapped_source_unavailable"
+
+
+def workflow_call_id(run_id, step_id):
+    return uuid5(UUID(run_id), step_id).hex
+
+
+def _relative_item(item):
+    if not isinstance(item, str) or "\x00" in item:
+        return False
+    path = Path(item)
+    return bool(path.parts) and not path.is_absolute() and ".." not in path.parts and path.as_posix() == item
+
+
+def _roster(step, outcomes):
+    source = step["for_each"]["step"]
+    record = outcomes[source]
+    roster = record.get("outputs", {}).get("files")
+    if (
+        record["state"] != "succeeded" or not isinstance(roster, list)
+        or len(roster) > MAX_MAPPED_ITEMS or not all(_relative_item(item) for item in roster)
+        or roster != sorted(set(roster)) or sum(len(item.encode()) for item in roster) > MAX_ROSTER_BYTES
+    ):
+        raise ValueError("Mapped workflow requires a complete, ordered discovery roster")
+    return {"step": source, "call_id": record["call_id"], "sha256": contract_digest(roster)}, roster
+
+
+def freeze_items(host, step, outcomes):
+    source, roster = _roster(step, outcomes)
+    if roster and (os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
+        raise ValueError("Mapped workflow files require filesystem support for no-follow opens")
+    items = []
+    for item in roster:
+        target = host.root / item
+        try:
+            if str(target) != host.target(item):
+                raise ValueError("A discovered file changed its resolved path")
+            revision = byte_revision(read_workflow_source(target))
+        except (OSError, ValueError):
+            items.append({"path": item, "error": _UNAVAILABLE})
+        else:
+            items.append({"path": item, "revision": revision})
+    return {"source": source, "items": items}
+
+
+def _valid_item(item, path):
+    return isinstance(item, dict) and item.get("path") == path and (
+        (set(item) == {"path", "revision"} and isinstance(item["revision"], str) and _REVISION.fullmatch(item["revision"]))
+        or item == {"path": path, "error": _UNAVAILABLE}
+    )
+
+
+def expand_map(run_id, step, outcomes, body):
+    """Adopt the one expansion receipt and initialize its ordered child records."""
+    sid = step["id"]
+    source, roster = _roster(step, outcomes)
+    manifest = body.get("expansion")
+    if (
+        outcomes[sid]["state"] != "pending" or body.get("state") != "running"
+        or body.get("call_id") != workflow_call_id(run_id, sid)
+        or not isinstance(manifest, dict) or manifest.get("source") != source
+        or not isinstance(items := manifest.get("items"), list) or len(items) != len(roster)
+        or not all(_valid_item(item, path) for item, path in zip(items, roster, strict=True))
+    ):
+        raise ValueError("Invalid workflow expansion receipt")
+    outcomes[sid].update(state="running", call_id=body["call_id"], expansion=manifest)
+    for ordinal, item in enumerate(items, 1):
+        binding = {"bound_revision": item["revision"]} if "revision" in item else {"map_error": item["error"]}
+        outcomes[f"{sid}:{ordinal}"] = {
+            "state": "pending", "map_step": sid, "ordinal": ordinal, "path": item["path"], **binding,
+        }
+
+
+def mapped_ids(step, record):
+    return [f"{step}:{ordinal}" for ordinal, _ in enumerate(record["expansion"]["items"], 1)]
+
+
+def child_plan(step, identifier, record):
+    return {
+        "id": identifier, "tool": step["tool"], "needs": [], "when": True,
+        "arguments": {
+            **step["arguments"], "path": record["path"], "expected_revision": record.get("bound_revision", ""),
+        },
+        "exports": step["exports"],
+    }
+
+
+def validate_child_event(run_id, workspace, kind, body, record):
+    if {"map_step", "ordinal", "path", "bound_revision", "map_error"}.intersection(body):
+        raise ValueError("A mapped child receipt cannot change its item binding")
+    if kind in ("step.approval_requested", "step.started"):
+        request = body.get("request")
+        args = request.get("arguments") if isinstance(request, dict) else None
+        if (
+            body.get("call_id") != workflow_call_id(run_id, body["step"])
+            or not isinstance(args, dict) or not record.get("bound_revision")
+            or args.get("expected_revision") != record["bound_revision"]
+            or args.get("path") != str(Path(workspace) / record["path"])
+        ):
+            raise ValueError("Mapped child request differs from its frozen file and revision")
+
+
+def collect_results(step, children):
+    if any(record["state"] != "succeeded" for _, record in children):
+        return {"state": "failed", "reason": "mapped_items_incomplete"}
+    rows = [
+        {"step": sid, "path": record["path"], "call_id": record["call_id"], "outputs": record["outputs"]}
+        for sid, record in children
+    ]
+    selected = step["collect"]
+    outputs = {key: value for key, value in (("count", len(rows)), ("items", rows)) if key in selected}
+    if "text" in selected:
+        outputs["text"] = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+    if len(json.dumps(outputs, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_COLLECTION_BYTES:
+        return {"state": "failed", "reason": "mapped_output_too_large"}
+    return {"state": "succeeded", "outputs": outputs}
+
+
+def artifact_scope(step, record):
+    if parent := record.get("map_step"):
+        return {"step": step, "map_step": parent, "item": record["path"]}
+    return {"step": step}

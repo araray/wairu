@@ -19,6 +19,10 @@ REVIEW = "swarm.review"
 PRESENT = "artifacts.present"
 COUNCIL = "council.review"
 MAX_REVIEW_MEMBERS = 16
+MAPPED_TOOLS = frozenset({READ, PATCH, PRESENT})
+COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
+MAX_MAPPED_ITEMS = 16
+MAX_MAPPED_CALLS = 128
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
     GLOB: {"files": list, "count": int},
@@ -97,6 +101,8 @@ def _graph(ritual, schemas: dict) -> dict[str, dict]:
             "needs",
             "exports",
             "when",
+            "for_each",
+            "collect",
         }:
             raise ValueError(f"Step {step.id} has an invalid wairu block")
         tool = spec.get("tool")
@@ -120,6 +126,19 @@ def _graph(ritual, schemas: dict) -> dict[str, dict]:
             or not _names(needs)
         ):
             raise ValueError(f"Step {step.id} has invalid dependencies or exports")
+        mapped = "for_each" in spec
+        collect = spec.get("collect", [])
+        if mapped:
+            path = arguments.get("path")
+            if (
+                tool not in MAPPED_TOOLS or not isinstance(path, dict) or set(path) != {"item"}
+                or path["item"] is not True
+                or "expected_revision" in arguments or not _names(collect)
+                or not set(collect) <= COLLECTION_OUTPUTS.keys()
+            ):
+                raise ValueError(f"Step {step.id} needs a mapped read, patch or artifact with a roster-bound path")
+        elif "collect" in spec:
+            raise ValueError(f"Step {step.id} can collect results only from a mapped roster")
         graph[step.id] = {
             "id": step.id,
             "tool": tool,
@@ -127,6 +146,7 @@ def _graph(ritual, schemas: dict) -> dict[str, dict]:
             "exports": exports,
             "needs": needs,
             "when": spec.get("when", True),
+            **({"for_each": spec["for_each"], "collect": collect} if mapped else {}),
         }
     return graph
 
@@ -138,9 +158,10 @@ def _value_type(value, inputs: dict, graph: dict, dependencies: set[str]) -> typ
         return type(inputs[value["input"]])
     if set(value) == {"step", "output"} and _name(value["step"]) and _name(value["output"]):
         source = graph.get(value["step"])
-        if source is not None and value["output"] in source["exports"]:
+        mapped = source is not None and "for_each" in source
+        if source is not None and value["output"] in source["collect" if mapped else "exports"]:
             dependencies.add(value["step"])
-            return OUTPUT_TYPES[source["tool"]][value["output"]]
+            return (COLLECTION_OUTPUTS if mapped else OUTPUT_TYPES[source["tool"]])[value["output"]]
     raise ValueError(
         "Workflow reference must select an input or an explicitly exported step output"
     )
@@ -161,10 +182,23 @@ def _condition(condition, inputs: dict, graph: dict, dependencies: set[str]) -> 
     raise ValueError("A condition needs a boolean, typed equality, or text containment")
 
 
+def _discovery_roster(value, graph, dependencies):
+    if (
+        not isinstance(value, dict) or set(value) != {"step", "output"}
+        or not _name(value["step"]) or value["output"] != "files"
+        or (source := graph.get(value["step"])) is None
+        or source["tool"] != GLOB or "files" not in source["exports"]
+    ):
+        raise ValueError("Use an explicitly exported files.glob list as the workflow roster")
+    dependencies.add(value["step"])
+
+
 def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
     tools = {step["tool"] for step in steps}
+    if any("for_each" in step for step in steps):
+        return 8
     if GLOB in tools:
         return 7
     if jobs > 1:
@@ -176,6 +210,13 @@ def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
     if REVIEW in tools:
         return 3
     return 2 if model else 1
+
+
+def mapped_call_limit(steps):
+    limit = sum("for_each" in step for step in steps) * MAX_MAPPED_ITEMS
+    if limit > MAX_MAPPED_CALLS:
+        raise ValueError(f"A workflow can reserve at most {MAX_MAPPED_CALLS} mapped calls")
+    return limit
 
 
 def compile_workflow(
@@ -203,6 +244,7 @@ def compile_workflow(
     if council is not None:
         schemas[COUNCIL] = COUNCIL_ARGUMENTS
     graph = _graph(ritual, schemas)
+    maximum_mapped_calls = mapped_call_limit(graph.values())
     discovery = any(step["tool"] == GLOB for step in graph.values())
     if discovery and not discovery_runtime:
         raise ValueError("File discovery requires a configured workflow search policy")
@@ -217,15 +259,19 @@ def compile_workflow(
     for step in graph.values():
         dependencies = set(step["needs"])
         schema = schemas[step["tool"]]
+        if "for_each" in step:
+            _discovery_roster(step["for_each"], graph, dependencies)
         for name, value in step["arguments"].items():
+            if "for_each" in step and name == "path":
+                continue
             if step["tool"] == REVIEW and name == "items":
                 if isinstance(value, list):
                     if not 2 <= len(value) <= MAX_REVIEW_MEMBERS or any(
                         _value_type(item, inputs, graph, dependencies) is not str for item in value
                     ):
                         raise ValueError("A fixed review roster needs 2 to 16 string items")
-                elif _value_type(value, inputs, graph, dependencies) is not list:
-                    raise ValueError("A dynamic review roster needs an exported files.glob list")
+                else:
+                    _discovery_roster(value, graph, dependencies)
                 continue
             if step["tool"] == COUNCIL and name == "options":
                 if (
@@ -296,6 +342,7 @@ def compile_workflow(
         **({"council": council} if council is not None else {}),
         **({"jobs": jobs} if jobs > 1 else {}),
         **({"discovery_runtime": discovery_runtime} if discovery else {}),
+        **({"maximum_mapped_calls": maximum_mapped_calls} if maximum_mapped_calls else {}),
     }
     if _size(plan) > MAX_DEFINITION_BYTES:
         raise ValueError("Workflow definition or inputs are too large")

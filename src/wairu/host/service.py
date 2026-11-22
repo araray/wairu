@@ -77,7 +77,7 @@ _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "q
             "swarm.peer_authority.apply", "workflow.approval.decide")
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_STEP = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+_STEP = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}(?::[1-9][0-9]?)?")
 _LIVE_BOUNDARY = """
     SELECT seq,kind,CASE WHEN kind='attempt.started'
         THEN json_extract(body,'$.completion.stream') END AS streaming

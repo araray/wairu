@@ -3,6 +3,7 @@
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
 from wairu.sessions.trace_timeline import inspect_timeline
+from wairu.sessions.workflow_maps import mapped_ids
 from wairu.sessions.workflow_plan import COUNCIL, REVIEW
 
 WORKFLOW_VIEW_SCHEMA = "wairu.workflow.view.v1"
@@ -10,9 +11,18 @@ WORKFLOW_VIEW_SCHEMA = "wairu.workflow.view.v1"
 
 def workflow_graph(store, run_id, *, shared=False):
     run = store.show(run_id)
+    steps = []
     # Native member state can advance at the same workflow cursor.
     for step in run["plan"]["steps"]:
+        steps.append(step)
         record = run["steps"][step["id"]]
+        if expansion := record.get("expansion"):
+            record["map_count"] = len(expansion["items"])
+            record["map_source"] = expansion["source"]
+            steps.extend(
+                {"id": child, "tool": step["tool"], "needs": []}
+                for child in mapped_ids(step["id"], record)
+            )
         if step["tool"] != REVIEW or record["state"] != "running":
             continue
         try:
@@ -21,6 +31,7 @@ def workflow_graph(store, run_id, *, shared=False):
             continue
         if roster.get("workflow") == {"run": run_id, "step": step["id"]}:
             record["live_roster"] = roster
+    run["plan"] = {**run["plan"], "steps": steps}
     return _shared_graph(run) if shared else run
 
 
@@ -46,7 +57,10 @@ def _shared_graph(run):
         sid = step["id"]
         steps.append({key: step[key] for key in ("id", "tool", "needs")})
         source = run["steps"][sid]
-        record = {key: source[key] for key in ("state", "call_id", "approval") if key in source}
+        record = {key: source[key] for key in (
+            "state", "call_id", "approval", "map_count", "map_source",
+            "map_step", "ordinal", "path", "bound_revision",
+        ) if key in source}
         for key in ("reason", "recovery"):
             if key in source:
                 record[key] = str(source[key])[:512]

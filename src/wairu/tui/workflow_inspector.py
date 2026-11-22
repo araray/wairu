@@ -71,6 +71,15 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append("Recovery " + recovery.replace("_", " "))
     if call := record.get("call_id"):
         lines.append(f"Call {call}")
+    if parent := record.get("map_step"):
+        lines.append(f"Item {record['ordinal']} of {parent} · {record['path']}")
+        if revision := record.get("bound_revision"):
+            lines.append(f"Pinned revision {revision}")
+    if source := record.get("map_source"):
+        lines.extend((
+            f"{record['map_count']} mapped items · roster from {source['step']}",
+            f"Roster SHA-256 {source['sha256']}",
+        ))
     if artifact := record.get("artifact"):
         lines.extend(
             (
@@ -187,6 +196,7 @@ class WorkflowInspector(AgentTaskActionService):
             if self.run_snapshot == run and not self.read_error:
                 return
         self.read_error = False
+        previous_steps = self.run_snapshot["steps"] if self.run_snapshot is not None else {}
         self.run_snapshot = run
         self.title.set_text(_visible(f"{run['plan']['ritual']} · {self.run_id}"))
         progress = f"{run['state'].replace('_', ' ').capitalize()} · journal #{run['through_seq']}"
@@ -216,10 +226,13 @@ class WorkflowInspector(AgentTaskActionService):
                 if record["state"] == "awaiting_approval" and run["state"] != "cancelled"
                 else ""
             )
+            parent = record.get("map_step")
+            label = f"{sid} · {record['path']}" if parent else f"{sid} · {step['tool']}"
             node = AgentGraphNode(
                 sid,
-                f"{sid} · {step['tool']}",
+                label,
                 state=_STATES[record["state"]],
+                delegated_by=parent,
                 dependencies=tuple(step["needs"]),
                 approval_id=approval,
                 log_link=artifact.get("artifact_id") or (review if step["tool"] == REVIEW else "") or council or "",
@@ -229,6 +242,9 @@ class WorkflowInspector(AgentTaskActionService):
                 self.graph.model.add_node(node)
             else:
                 self.graph.model.replace_node(node)
+        for sid, record in run["steps"].items():
+            if record.get("map_count") and not previous_steps.get(sid, {}).get("map_count"):
+                self.graph.tree_view.expand(sid)
 
     def _one_selected(self, node) -> bool:
         return (

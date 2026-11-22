@@ -23,10 +23,10 @@ from wairu.sessions.workflow_plan import READ
 SOURCE_LIMIT = 16 * 1024 * 1024
 
 
-def _read_source(path: Path) -> bytes:
+def read_workflow_source(path: Path) -> bytes:
     """Open a canonical workspace path without following replacements in its ancestry."""
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
-        raise ValueError("Artifact snapshots require filesystem support for no-follow opens")
+        raise ValueError("Workflow snapshots require filesystem support for no-follow opens")
     directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(path.anchor, directories)
     try:
@@ -43,7 +43,12 @@ def _read_source(path: Path) -> bytes:
             raise ValueError("Choose a regular workspace file up to 16 MiB")
         payload = stream.read(SOURCE_LIMIT + 1)
         if len(payload) > SOURCE_LIMIT:
-            raise ValueError("The artifact source exceeds 16 MiB")
+            raise ValueError("The workflow source exceeds 16 MiB")
+        final = os.fstat(stream.fileno())
+        if final.st_size != len(payload) or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+            final.st_size, final.st_mtime_ns, final.st_ctime_ns,
+        ):
+            raise ValueError("The workflow source changed during the snapshot")
     return payload
 
 
@@ -78,7 +83,7 @@ def prepare_present(host, arguments: dict) -> dict:
     label = arguments.get("label", path.name)
     if not label.strip() or not label.isprintable() or len(label.encode()) > 160:
         raise ValueError("An artifact label needs 1 to 160 printable UTF-8 bytes")
-    payload = _read_source(path)
+    payload = read_workflow_source(path)
     revision = byte_revision(payload)
     if arguments.get("expected_revision", revision) != revision:
         raise ValueError("The artifact source differs from its expected revision")
@@ -96,7 +101,7 @@ def _publish(writer, host, record: dict, metadata: dict, recovering: bool) -> di
     path = record["request"]["arguments"]["path"]
     if host.target(path) != path:
         raise ValueError("The approved artifact source path changed")
-    payload = _read_source(Path(path))
+    payload = read_workflow_source(Path(path))
     quota = WorkspaceOutputQuota(writer.journal, writer.workspace)
     publish_snapshot(directory, metadata, payload, quota)
     return {"recovery": "snapshot_published"} if recovering else {}

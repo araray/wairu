@@ -38,6 +38,16 @@ from wairu.sessions.workflow_discovery import (
     discover_files,
     pattern_parts,
 )
+from wairu.sessions.workflow_maps import (
+    artifact_scope,
+    child_plan,
+    collect_results,
+    expand_map,
+    freeze_items,
+    mapped_ids,
+    validate_child_event,
+    workflow_call_id,
+)
 from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model, run_model
 from wairu.sessions.workflow_plan import (
     ASK,
@@ -51,6 +61,7 @@ from wairu.sessions.workflow_plan import (
     REVIEW,
     bound_value,
     condition_matches,
+    mapped_call_limit,
     plan_version,
 )
 from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
@@ -157,7 +168,7 @@ class WorkflowTools:
 
     def validate_static_paths(self, plan: dict) -> None:
         for step in plan["steps"]:
-            if step["tool"] in (ASK, COUNCIL):
+            if step["tool"] in (ASK, COUNCIL) or "for_each" in step:
                 continue
             if step["tool"] == GLOB:
                 self.prepare(
@@ -248,7 +259,7 @@ class WorkflowTools:
         return result
 
 
-def _project(events: list[dict]) -> dict:
+def _project(events: list[dict], run_id: str, workspace: str) -> dict:
     opening = events[0]["body"]
     plan = opening["plan"]
     schedule = opening.get("schedule")
@@ -258,7 +269,10 @@ def _project(events: list[dict]) -> dict:
         {k: v for k, v in plan.items() if k != "sha256"}
     ):
         raise ValueError("Unknown or inconsistent workflow definition")
-    outcomes = {step["id"]: {"state": "pending"} for step in plan["steps"]}
+    if version == 8 and plan.get("maximum_mapped_calls") != mapped_call_limit(plan["steps"]):
+        raise ValueError("Inconsistent mapped workflow call limit")
+    specs = {step["id"]: step for step in plan["steps"]}
+    outcomes = {sid: {"state": "pending"} for sid in specs}
     cancelled = False
     claimed = False
     for event in events[1:]:
@@ -273,8 +287,18 @@ def _project(events: list[dict]) -> dict:
             continue
         if schedule and kind in {YIELDED, WORKER_BLOCKED}:
             continue
+        if kind == "step.expanded":
+            spec = specs.get(body["step"])
+            if spec is None or "for_each" not in spec:
+                raise ValueError("Unknown mapped workflow step")
+            expand_map(run_id, spec, outcomes, body)
+            continue
         if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished"}:
             raise ValueError("Unknown workflow receipt")
+        if (record := outcomes.get(body.get("step"))) is None:
+            raise ValueError("Unknown workflow step in receipt")
+        if "map_step" in record:
+            validate_child_event(run_id, workspace, kind, body, record)
         _apply(outcomes, body)
     last = events[-1]
     return {
@@ -360,12 +384,12 @@ class Workflows:
         return events
 
     def show(self, run_id: str) -> dict:
-        return {"id": run_id, **_project(self._events(run_id))}
+        return {"id": run_id, **_project(self._events(run_id), run_id, self.workspace)}
 
     def artifact_receipts(self, run_id: str):
         """Project only successfully published snapshots in committed order."""
         events = self._events(run_id)
-        run = _project(events)
+        run = _project(events, run_id, self.workspace)
         rows = []
         for event in events:
             body = event["body"]
@@ -374,7 +398,7 @@ class Workflows:
                 and (artifact := body.get("artifact")) and run["steps"][body["step"]]["state"] == "succeeded"
                 and run["steps"][body["step"]].get("artifact") == artifact
             ):
-                rows.append((event["seq"], {"step": body["step"], **artifact}))
+                rows.append((event["seq"], {**artifact_scope(body["step"], run["steps"][body["step"]]), **artifact}))
         return run["through_seq"], rows
 
     def list(self, limit: int) -> list[dict]:
@@ -390,7 +414,7 @@ class Workflows:
         return {
             "id": run["id"],
             "artifacts": [
-                {"step": step, **artifact, "state": artifact_state(directory, artifact)}
+                {**artifact_scope(step, record), **artifact, "state": artifact_state(directory, artifact)}
                 for step, record in run["steps"].items()
                 if record["state"] == "succeeded" and (artifact := record.get("artifact"))
             ],
@@ -407,19 +431,15 @@ class Workflows:
                 and artifact["artifact_id"] == artifact_id
             ):
                 directory = artifact_directory(self.journal.path, run_id)
-                return {"step": step, **artifact}, read_artifact(directory, artifact, offset, limit)
+                return {**artifact_scope(step, record), **artifact}, read_artifact(directory, artifact, offset, limit)
         raise ValueError("Unknown artifact in this workflow")
 
     def approval_status(self, run_id: str, approval: str, *, step: str | None = None, review=False) -> dict:
         events = self._events(run_id)
-        run = _project(events)
+        run = _project(events, run_id, self.workspace)
         _require_owner(run)
-        for spec in run["plan"]["steps"]:
-            if step is not None and spec["id"] != step:
-                continue
-            sid = spec["id"]
-            record = run["steps"][sid]
-            if record.get("approval") == approval:
+        for sid, record in run["steps"].items():
+            if (step is None or step == sid) and record.get("approval") == approval:
                 break
         else:
             raise WorkflowApprovalError("not_found", "No pending workflow step matches that approval")
@@ -427,15 +447,19 @@ class Workflows:
         for event in reversed(events):
             if event["kind"] == "step.decided" and event["body"]["step"] == sid and event["body"]["approval"] == approval:
                 return {**result, "state": event["body"]["decision"], "decision_seq": event["seq"]}
+        if record.get("reason") == "approval_expired":
+            return {**result, "state": "expired"}
         if run["state"] == "cancelled" or record["state"] != "awaiting_approval":
             return {**result, "state": "withdrawn"}
         if _expired(record, int(time.time())):
             return {**result, "state": "expired"}
         if review:
             request = record["request"]
-            if contract_digest({"call_id": record["call_id"], "tool": spec["tool"], "request": request}) != approval:
+            parent = record.get("map_step", sid)
+            tool = next(spec["tool"] for spec in run["plan"]["steps"] if spec["id"] == parent)
+            if contract_digest({"call_id": record["call_id"], "tool": tool, "request": request}) != approval:
                 raise WorkflowApprovalError("conflict", "The recorded request differs from the reviewed digest")
-            result.update(tool=spec["tool"], request=request, call_id=record["call_id"])
+            result.update(tool=tool, request=request, call_id=record["call_id"])
             if "approval_expires_at" in record:
                 result["approval_expires_at"] = record["approval_expires_at"]
         return {**result, "state": "pending"}
@@ -675,7 +699,7 @@ class Workflows:
             parallel.update((READ, GLOB, REVIEW))
         cohort = []
         for step in steps:
-            if step["tool"] in parallel:
+            if step["tool"] in parallel and "for_each" not in step:
                 cohort.append(step)
             else:
                 await self._drive_cohort(cohort, outcomes, drive, jobs)
@@ -736,6 +760,9 @@ class Workflows:
                 writer, outcomes, sid, "finished", state="skipped", reason="dependency_unsatisfied"
             )
             return
+        if "for_each" in step:
+            await self._drive_map(writer, host, plan, outcomes, step, service_step, approval_ttl=approval_ttl)
+            return
         if state == "running":
             if tool in _SERVICE_STEPS:
                 await self._execute_service(writer, outcomes, step, service_step, recovering=True)
@@ -747,12 +774,17 @@ class Workflows:
                 writer, outcomes, sid, "finished", state="skipped", reason="condition_false"
             )
             return
-        call_id = uuid.uuid5(uuid.UUID(writer.id), sid).hex
+        call_id = workflow_call_id(writer.id, sid)
+        mapped_target = str(host.root / record["path"]) if "map_step" in record else None
         try:
             arguments = {
                 key: bound_value(value, inputs, outcomes)
                 for key, value in step["arguments"].items()
             }
+            if mapped_target is not None:
+                if host.target(arguments["path"]) != mapped_target:
+                    raise ValueError("A mapped file changed its resolved path")
+                arguments["path"] = mapped_target
             if tool == ASK:
                 request = prepare_model(arguments, plan["model"], call_id)
             elif tool == COUNCIL:
@@ -783,6 +815,8 @@ class Workflows:
                 request = await asyncio.to_thread(prepare_present, host, arguments)
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
+            if mapped_target is not None and request["arguments"]["path"] != mapped_target:
+                raise ValueError("A mapped file changed its resolved path")
         except (OSError, ValueError, RuntimeError) as exc:
             await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
             return
@@ -832,6 +866,43 @@ class Workflows:
             await self._execute_service(writer, outcomes, step, service_step, recovering=False)
         else:
             await self._execute(writer, host, outcomes, step, request)
+
+    async def _drive_map(self, writer, host, plan, outcomes, step, service_step, *, approval_ttl):
+        sid = step["id"]
+        record = outcomes[sid]
+        if record["state"] == "pending":
+            if not condition_matches(step["when"], plan["inputs"], outcomes):
+                await self._save(writer, outcomes, sid, "finished", state="skipped", reason="condition_false")
+                return
+            try:
+                expansion = await asyncio.to_thread(freeze_items, host, step, outcomes)
+            except (OSError, ValueError) as exc:
+                await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
+                return
+            body = {"step": sid, "state": "running", "call_id": workflow_call_id(writer.id, sid), "expansion": expansion}
+            await writer.record(f"expanded:{sid}", "step.expanded", body)
+            expand_map(writer.id, step, outcomes, body)
+        children = [(child, outcomes[child]) for child in mapped_ids(sid, record)]
+
+        async def drive(child):
+            sub = outcomes[child["id"]]
+            if sub["state"] in _COMPLETE:
+                return
+            if reason := sub.get("map_error"):
+                await self._save(writer, outcomes, child["id"], "finished", state="failed", reason=reason)
+                return
+            await self._drive_step(
+                writer, host, plan, outcomes, child, service_step, approval_ttl=approval_ttl,
+            )
+
+        specs = [child_plan(step, child, outcome) for child, outcome in children]
+        if step["tool"] == READ and not host.has_tool_hooks and plan.get("jobs", 1) > 1:
+            await self._drive_cohort(specs, outcomes, drive, plan["jobs"])
+        else:
+            for child in specs:
+                await drive(child)
+        if all(outcome["state"] in _COMPLETE for _, outcome in children):
+            await self._save(writer, outcomes, sid, "finished", **collect_results(step, children))
 
     async def _execute_service(self, writer, outcomes, step, service_step, *, recovering):
         result = await service_step(step, outcomes[step["id"]], recovering)
@@ -886,6 +957,12 @@ class Workflows:
         result = await host.invoke(tool, request["arguments"])
         payload = result.get("result") or {}
         success = tool_outcome_ok(host.tools[tool].name, result)
+        if success and tool == READ and "map_step" in outcomes[sid] and (
+            payload.get("path") != request["arguments"]["path"]
+            or payload.get("revision") != request["arguments"]["expected_revision"]
+        ):
+            await self._save(writer, outcomes, sid, "finished", state="failed", reason="mapped_read_binding_changed")
+            return
         if proof := request.get("proof"):
             revision = await asyncio.to_thread(_observed_revision, proof["path"])
             if (
