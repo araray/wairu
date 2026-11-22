@@ -21,11 +21,9 @@ def validate_swarm_scope(scope, session):
     if not isinstance(scope, dict) or set(scope) - {"worktree_grants", "worker_compaction"} != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "worker_compaction" in scope:
-        from wairu.sessions.swarm_compaction import worker_compaction_policy
+        from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
 
-        policy = scope["worker_compaction"]
-        if not isinstance(policy, dict) or worker_compaction_policy(policy) != policy:
-            raise ValueError("Invalid recorded worker compaction grant")
+        validate_worker_compaction_policy(scope["worker_compaction"])
     if "worktree_grants" in scope:
         assignments = scope["worktree_grants"]
         if (

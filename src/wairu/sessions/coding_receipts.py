@@ -305,7 +305,11 @@ class CodingReceipts(JournalWriter):
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body
-            if version in _COMPACTION_VERSIONS or worker_context:
+            if worker_context:
+                from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
+
+                validate_worker_compaction_policy(body["compaction"])
+            elif version in _COMPACTION_VERSIONS:
                 from wairu.sessions.automatic_compaction import compaction_policy
 
                 policy = body.get("compaction")

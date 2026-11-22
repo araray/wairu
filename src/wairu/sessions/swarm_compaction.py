@@ -6,11 +6,28 @@ import re
 
 from wairu.sessions.automatic_compaction import compaction_policy
 
+HISTORICAL_EVIDENCE = 1
 
-def worker_compaction_policy(settings):
+
+def _base_policy(settings):
     policy = compaction_policy(settings)
     if policy is not None and (policy.get("reactive") or (policy["auto"] == "model" and not policy.get("summary_budget"))):
         raise ValueError("Swarm compaction is proactive and model mode needs an explicit summary budget")
+    return policy
+
+
+def worker_compaction_policy(settings):
+    policy = _base_policy(settings)
+    return {**policy, "history_evidence": HISTORICAL_EVIDENCE} if policy else None
+
+
+def validate_worker_compaction_policy(policy):
+    if not isinstance(policy, dict):
+        raise ValueError("Invalid recorded swarm compaction policy")
+    base = dict(policy)
+    version = base.pop("history_evidence", HISTORICAL_EVIDENCE)
+    if type(version) is not int or version != HISTORICAL_EVIDENCE or _base_policy(base) != base:
+        raise ValueError("Invalid recorded swarm compaction policy")
     return policy
 
 
@@ -38,10 +55,9 @@ def admit_worker_compaction(client, receipt, policy):
 def validate_worker_compaction(admission):
     from wairu.sessions.handoff_summary import OUTPUT_TOKENS
 
-    if not isinstance(admission, dict) or not isinstance(policy := admission.get("policy"), dict):
+    if not isinstance(admission, dict):
         raise ValueError("Invalid swarm compaction admission")
-    if worker_compaction_policy(policy) != policy:
-        raise ValueError("Invalid recorded swarm compaction policy")
+    policy = validate_worker_compaction_policy(admission.get("policy"))
     if policy["auto"] == "literal" and set(admission) == {"policy"}:
         return admission
     summary = admission.get("summary")

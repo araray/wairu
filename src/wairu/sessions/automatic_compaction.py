@@ -162,6 +162,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
 
     latest, head, previous, _ = state
     worker = receipts.worker if receipts.stream_category == "swarm-turn" else None
+    worker_evidence = worker is not None and "history_evidence" in policy
     closed = receipts
     if worker is None:
         closed = CodingReceipts(receipts.journal, receipts.workspace, latest["id"], parent=receipts.parent)
@@ -180,7 +181,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         )
         if worker is None and history_receipt(session.messages) != receipts.opened["history"]:
             raise JournalConflict("The saved llmcore history changed during compaction")
-        body, excerpts = await _literal_proposal(session, covered, review)
+        body, excerpts = await _literal_proposal(session, covered, review, worker_evidence=worker_evidence)
     except JournalConflict:
         raise
     except (ValueError, LLMCoreError):
@@ -192,6 +193,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
                 client, closed, session, covered, body, excerpts,
                 policy["summary_route"], policy.get("summary_budget"), admission=receipts,
                 binding=worker.compaction.get("summary") if worker else None,
+                worker_evidence=worker_evidence,
             )
         except JournalConflict:
             raise

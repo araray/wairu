@@ -12,6 +12,9 @@ from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, _pending_interactive
 from wairu.sessions.handoff_summary import (
     INPUT_BYTES,
+    SYSTEM,
+    WORKER_EVIDENCE,
+    WORKER_SYSTEM,
     ask_for_summary,
     json_line,
     render_summary,
@@ -107,11 +110,13 @@ def _review_state(db, turn, *, admission=None):
     return _event(db, turn.workspace, turn.parent, source_session)
 
 
-def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512):
+def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, worker_evidence=False):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
     ]
+    if worker_evidence:
+        lines.append(WORKER_EVIDENCE)
     excerpts = []
     remaining = byte_limit - len("\n".join(lines).encode())
     for message in sources:
@@ -279,6 +284,7 @@ def _check_review(db, turn, review, *, admission=None):
 
 async def _model_proposal(
     client, turn, session, covered, baseline, excerpts, route, budget, *, admission=None, binding=None,
+    worker_evidence=False,
 ):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
@@ -295,7 +301,8 @@ async def _model_proposal(
         guard = BudgetLedger(turn.journal, turn.workspace).bind(budget, f"handoff/{turn.id}", attempt_limit=1)
         destinations = {target.spec(): binding["destination"]}
     evidence = baseline["text"]
-    request = summary_request(target, cap, evidence, budget)
+    system = WORKER_SYSTEM if worker_evidence else SYSTEM
+    request = summary_request(target, cap, evidence, budget, system=system)
     if admission is not None:
         request["automatic"] = True
     if destinations is not None:
@@ -338,13 +345,16 @@ async def _model_proposal(
             result = await ask_for_summary(
                 client, target, cap, guard, evidence, excerpts, destinations=destinations,
                 check_dispatch=check_dispatch if binding is not None else None,
+                system=system,
             )
 
         candidate = baseline
         baseline_estimate = baseline["estimate"]
         original, literal = baseline_estimate["source_tokens"], baseline_estimate["handoff_tokens"]
         if result["outcome"] == "validated":
-            text = render_summary(result["entries"], excerpts, automatic=admission is not None)
+            text = render_summary(
+                result["entries"], excerpts, automatic=admission is not None, worker_evidence=worker_evidence,
+            )
             if len(text.encode()) > MAX_HANDOFF_BYTES:
                 result["outcome"] = "projection_limit_exceeded"
             else:
@@ -383,10 +393,10 @@ async def _model_proposal(
         return {"proposal": None, **body}
 
 
-async def _literal_proposal(session, covered, review):
+async def _literal_proposal(session, covered, review, *, worker_evidence=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
-    literal, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES)
+    literal, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES, worker_evidence=worker_evidence)
     estimate = await _local_estimate(covered, literal)
     body = {**review, "text": literal, "estimate": estimate}
     resolve_history_handoff(session, _handoff(body))
