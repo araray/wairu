@@ -75,6 +75,7 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
     monkeypatch.setattr(session, "PromptSession", Prompt)
     transcript = conversation()
     full_input = []
+    capture_http = provider == "deepseek" and file_scopes
     for parent in ("capture-active", "capture-inactive"):
         transcript.id = parent
         (store / f"{parent}.json").write_text(transcript.model_dump_json())
@@ -84,6 +85,8 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
         proposal = cli(command)
         cli([*command, "--commit", proposal["proposal"]])
         trace_args = ["--trace-dir", str(captures), "--trace-context"] if parent == "capture-active" else []
+        if trace_args and capture_http:
+            trace_args.append("--trace-http")
         result = CliRunner().invoke(app, [
             *owner, "run", "--engine", "lite", "--no-tui", "--record-turns", "--session", parent,
             "--provider", provider, "--model", model, *trace_args,
@@ -99,6 +102,16 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
     reports = [cli(["trace", "show", str(capture)]) for capture in captures.glob("*.jsonl")]
     assert len({report["turn_id"] for report in reports}) == len(reports) == 2
     assert all(report["closed"] and report["context_comparison"] for report in reports)
+    if capture_http:
+        from llmcore.routing.context_manifest import AttemptContextPolicy
+
+        assert all(report["schema"] == "wairu.trace.v4" for report in reports)
+        if "http_observer" in inspect.signature(AttemptContextPolicy).parameters:
+            assert all(attempt["http"]["exchanges"][0]["response"]["state"] == "eof"
+                       for report in reports for attempt in report["provider_attempts"])
+        else:
+            assert all(attempt["http"]["status"] == "unavailable"
+                       for report in reports for attempt in report["provider_attempts"])
     assert sorted(
         [event["context"]["native_pairs_observed"] for event in report["provider_attempts"]] for report in reports
     ) == [[0, 1], [1]]
@@ -127,8 +140,8 @@ def require_context_capture():
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-@pytest.mark.parametrize("capture_context", [False, True])
-def test_headless_trace_preserves_failed_and_serving_routes(routes, observations, monkeypatch, capture_context):
+@pytest.mark.parametrize(("capture_context", "capture_http"), [(False, False), (True, False), (False, True), (True, True)])
+def test_headless_trace_preserves_failed_and_serving_routes(routes, observations, monkeypatch, capture_context, capture_http):
     from llmcore.memory.manager import MemoryManager
     from llmcore.models import Message
     from llmcore.providers.deepseek_provider import DeepSeekProvider
@@ -170,7 +183,8 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     monkeypatch.setattr(DeepSeekProvider, "chat_completion", one_sdk_attempt)
     path = config.parent / "attempts.jsonl"
     args = ["--config", str(config), "-p", "pressure-first", "--output-format", "json"]
-    trace_on = cli([*args, "--trace-file", str(path), *(["--trace-context"] if capture_context else [])])
+    trace_on = cli([*args, "--trace-file", str(path), *(["--trace-context"] if capture_context else []),
+                    *(["--trace-http"] if capture_http else [])])
     observed_payloads = sends[:]
     sends.clear()
     trace_off = cli(args)
@@ -178,7 +192,7 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     assert sends == observed_payloads
     assert [body["model"] for _, body in sends] == ["deepseek-fixture", "kimi-fixture"]
     report = cli(["trace", "show", str(path)])
-    assert report["schema"] == "wairu.trace.v3" and report["closed"]
+    assert report["schema"] == ("wairu.trace.v4" if capture_http else "wairu.trace.v3") and report["closed"]
     failed, returned = report["provider_attempts"]
     assert failed["attempt"] == returned["attempt"] == 1
     assert failed["provider_request"] == returned["provider_request"]
@@ -209,13 +223,27 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
         assert tree.exit_code == 0 and "removed" in tree.stdout and "2048 tokens" in tree.stdout
     else:
         assert "context_comparison" not in report and "context" not in failed
+    if capture_http:
+        from llmcore.routing.context_manifest import AttemptContextPolicy
+
+        details = cli(["trace", "http", str(path), "1"])
+        if "http_observer" not in inspect.signature(AttemptContextPolicy).parameters:
+            assert details["status"] == "unavailable" and details["exchanges"] == []
+        else:
+            assert details["status"] == "observed" and details["missing_observations"] == 0
+            [exchange] = details["exchanges"]
+            assert exchange["request"]["byte_count"] > 0 and exchange["request"]["fingerprint"]
+            assert exchange["response"]["status_code"] == 429 and exchange["response"]["state"] == "eof"
+            assert returned["http"]["status"] == "unsupported"
+            tree = CliRunner().invoke(app, ["trace", "http", str(path), "1", "--tree"])
+            assert tree.exit_code == 0 and "Exchange 1 · HTTP 429" in tree.stdout
     capture = path.read_text()
     assert path.stat().st_mode & 0o777 == 0o600
     assert all(secret not in capture for secret in (
         "pressure-first", "Checked.", str(config), "offline-fixture",
         "fixture-read", "private earlier result", "earlier-private-source.txt",
     ))
-    if capture_context:
+    if capture_context or capture_http:
         output = config.parent / "shareable.jsonl"
         exported = cli(["trace", "export", str(path), "--profile", "shareable", "--output", str(output)])
         path.unlink()
@@ -227,6 +255,11 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
         assert (first["outcome"], second["outcome"]) == ("failed", "returned")
         assert first["directions"]["request"]["completeness"] == "partial"
         assert second["directions"]["response"]["boundary"] == "adapter_response"
+        if capture_http:
+            assert portable["schema"] == "wairu.trace.shareable.v2"
+            for event in [entry for entry in portable["events"] if entry["kind"] == "provider.transport"]:
+                assert event["provider_attempt"] == 1 and event["exchange"] == 1
+                assert all(field not in event for field in ("byte_count", "fragments", "elapsed_ns", "fingerprint"))
         assert all(secret not in output.read_text() for secret in (
             "pressure-first", "fixture-read", "earlier-private-source.txt", str(config),
             "deepseek", "kimi", "deepseek-fixture", "kimi-fixture-revision", "review",
@@ -665,7 +698,7 @@ def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observati
     ))
 
 
-def reviewing_process(root, budget, entered):
+def reviewing_process(root, budget, entered, stream_http=False):
     with pytest.MonkeyPatch.context() as patches:
         config, sends = routes.__wrapped__(root, patches, SimpleNamespace(param="budgeted"))
 
@@ -675,12 +708,18 @@ def reviewing_process(root, budget, entered):
                 await asyncio.Event().wait()
             return default
 
-        sends.scripted_reply = respond
+        if stream_http:
+            sends.hold_ballot = ("deepseek-fixture", entered, asyncio.Event())
+            seats = ["interrupted=deepseek/deepseek-fixture", "other=kimi/kimi-fixture"]
+        else:
+            sends.scripted_reply = respond
+            seats = ["interrupted=kimi/kimi-fixture", "other=deepseek/deepseek-fixture"]
         cli([
             "--config", str(config), "council", "run", "--question", "Interrupted private question",
             "--option", "A", "--option", "B",
-            "--seat", "interrupted=kimi/kimi-fixture", "--seat", "other=deepseek/deepseek-fixture",
+            "--seat", seats[0], "--seat", seats[1],
             "--budget", budget, "--record", "--trace-file", str(root / "killed.jsonl"),
+            *(["--guarded-stream", "--trace-http"] if stream_http else []),
         ])
 
 
@@ -729,3 +768,82 @@ def test_killed_council_leaves_a_provider_attempt_linked_to_the_held_reservation
     assert all(value not in output.read_text() for value in (
         "kimi", "deepseek", item["reservation_id"], result["council_id"], result["run"], budget,
     ))
+
+
+def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, observations):
+    import os
+    import sys
+    from importlib.util import find_spec
+
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    from wairu.sessions.trace import inspect_trace
+
+    if "http_observer" not in inspect.signature(AttemptContextPolicy).parameters:
+        pytest.skip("requires llmcore transport observation")
+    config, _ = routes
+    budget = create("0.0002")
+    context = multiprocessing.get_context("spawn")
+    entered = context.Event()
+    child = context.Process(target=reviewing_process, args=(config.parent, budget, entered, True))
+    path = config.parent / "killed.jsonl"
+    child.start()
+    try:
+        assert entered.wait(15) and child.is_alive()
+        deadline = time.monotonic() + 5
+        while True:
+            attempt = next((row for row in inspect_trace(path)["provider_attempts"]
+                            if row["seat"] == 1 and row["http"]["exchanges"]
+                            and row["http"]["exchanges"][0]["samples"]), None)
+            if attempt is not None:
+                break
+            assert time.monotonic() < deadline and child.is_alive()
+            time.sleep(0.01)
+    finally:
+        if child.is_alive():
+            child.kill()
+        child.join(10)
+    [row] = cli(["trace", "http", str(path), attempt["provider_attempt"]])["exchanges"]
+    assert row["request"]["state"] == "buffered" and row["response"]["status_code"] == 200
+    assert row["response"]["state"] == "unconfirmed" and row["response"]["byte_count"] > 0
+    assert "fingerprint" not in row["response"] and not inspect_trace(path)["closed"]
+    assert cli(["budget", "show", budget, "--attempts"])["held"] > 0
+    assert "Interrupted private question" not in path.read_text()
+
+    # A captured response prefix can survive loss of the outgoing file record.
+    reduced = config.parent / "lost-request.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    reduced.write_text("".join(json.dumps(event) + "\n" for event in records if not (
+        event.get("http_phase") == "request" and event.get("provider_attempt") == attempt["provider_attempt"]
+    )))
+    reduced_report = cli(["trace", "http", str(reduced), attempt["provider_attempt"]])
+    assert reduced_report["missing_observations"] == 1
+    assert reduced_report["exchanges"][0]["request"]["state"] == "unavailable"
+    assert reduced_report["exchanges"][0]["response"] == row["response"]
+    portable = config.parent / "interrupted-http-shareable.jsonl"
+    cli(["trace", "export", str(reduced), "--output", str(portable)])
+    share = cli(["trace", "show", str(portable)])
+    surviving = [event for event in share["events"] if event["kind"] == "provider.transport"]
+    assert [event["http_phase"] for event in surviving] == ["headers", "progress"]
+    assert share["capture"]["missing_file_events"] == 1
+
+    if find_spec("avui") is not None:
+        from tests.unit.test_avui_app import run_terminal_case
+
+        program = """import asyncio
+from wairu.tui.avui_app import WairuAvui
+
+class Session:
+    def get_transcript(self):
+        return []
+
+    def attach_ui(self, ui):
+        self.ui = ui
+
+asyncio.run(WairuAvui(Session()).run())
+"""
+        run_terminal_case(
+            [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color"},
+            [(b"Enter sends", f'/trace http "{path}" {attempt["provider_attempt"]}'.encode()),
+             (b"Response \xc2\xb7 unconfirmed", b"/quit")], cwd=config.parent, dimensions=(26, 92),
+        )

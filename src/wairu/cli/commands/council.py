@@ -242,6 +242,7 @@ async def consult_options(
     council_config: dict | None = None,
     trace_file: Path | None = None,
     trace_context: bool = False,
+    trace_http: bool = False,
     review_between_rounds: bool = False,
     cite: list[str] | None = None,
     cite_read: list[str] | None = None,
@@ -261,6 +262,8 @@ async def consult_options(
     policy = None
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
+    if trace_http and (trace_file is None or preview_only):
+        raise ValueError("--trace-http requires a traced council run")
     if worktree is not None:
         if swarm:
             raise ValueError("Choose either worktree or swarm evidence for the council")
@@ -384,9 +387,9 @@ async def consult_options(
     with writer.claim() if review_between_rounds or guarded_stream or worktree is not None else nullcontext():
         if not policy or not await asyncio.to_thread(_has_council, writer):
             return await _drive(session, config, grimoire, seats, writer, trace_file,
-                                trace_context=trace_context, **options_for_run)
+                                trace_context=trace_context, trace_http=trace_http, **options_for_run)
     return await _continue_council(
-        writer.id, None, None, trace_file, session, config, trace_context=trace_context, pinned_writer=writer,
+        writer.id, None, None, trace_file, session, config, trace_context=trace_context, trace_http=trace_http, pinned_writer=writer,
     )
 
 
@@ -407,7 +410,7 @@ def review_owner(session: REPLSession | None) -> str:
     return f"session/{identifier}"
 
 
-async def _drive(session, config, grimoire, seats, writer, trace_file, *, trace_context=False, **round_options) -> dict:
+async def _drive(session, config, grimoire, seats, writer, trace_file, *, trace_context=False, trace_http=False, **round_options) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     previous = round_options.get("previous")
@@ -434,7 +437,7 @@ async def _drive(session, config, grimoire, seats, writer, trace_file, *, trace_
         if trace_file is not None:
             trace = TraceRecorder(
                 trace_file, council_id=writer.id if writer else uuid.uuid4().hex, provider_attempts=True,
-                trace_context=trace_context,
+                trace_context=trace_context, trace_http=trace_http,
             )
         report = await deliberate(llm, runtime, seats, writer=writer, trace=trace, **round_options)
         exit_code = council_exit_code(report)
@@ -472,6 +475,7 @@ async def review_options(
     reason: str | None,
     trace_file: Path | None,
     trace_context: bool = False,
+    trace_http: bool = False,
     retry_unknown_at: int | None = None,
     comparison: str | None = None,
     against: str | None = None,
@@ -491,7 +495,7 @@ async def review_options(
             raise ValueError("Source comparison options belong to an owner refresh")
         control = pause_decision(action, pause_seq, operation, question, reason, retry_unknown_at)
         return await _continue_council(
-            council_id, None, None, trace_file, session, config, control, trace_context=trace_context,
+            council_id, None, None, trace_file, session, config, control, trace_context=trace_context, trace_http=trace_http,
         )
     if seal is None or revision is None:
         raise ValueError("Review requires --seal and --revision")
@@ -511,7 +515,7 @@ async def review_options(
     if action == "end" and retry_unknown_at is not None:
         raise ValueError("Retry requires a pass or redirect")
     return await _continue_council(
-        council_id, intent, retry_unknown_at, trace_file, session, config, trace_context=trace_context,
+        council_id, intent, retry_unknown_at, trace_file, session, config, trace_context=trace_context, trace_http=trace_http,
     )
 
 
@@ -521,6 +525,7 @@ async def resume_options(
     retry_unknown_at: int | None,
     trace_file: Path | None,
     trace_context: bool = False,
+    trace_http: bool = False,
     pause_seq: int | None = None,
     session=None,
     config=None,
@@ -529,13 +534,13 @@ async def resume_options(
     control = pause_decision("continue", pause_seq, retry=retry_unknown_at) if pause_seq is not None else None
     return await _continue_council(
         council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
-        trace_context=trace_context,
+        trace_context=trace_context, trace_http=trace_http,
     )
 
 
-async def _close_council(writer, report, trace_file, *, trace_context=False):
+async def _close_council(writer, report, trace_file, *, trace_context=False, trace_http=False):
     trace = TraceRecorder(
-        trace_file, council_id=writer.id, provider_attempts=True, trace_context=trace_context,
+        trace_file, council_id=writer.id, provider_attempts=True, trace_context=trace_context, trace_http=trace_http,
     ) if trace_file else None
     code = 1
     try:
@@ -555,11 +560,13 @@ async def _close_council(writer, report, trace_file, *, trace_context=False):
 
 
 async def _continue_council(
-    council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *, trace_context=False,
+    council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *, trace_context=False, trace_http=False,
     pinned_writer=None,
 ):
     if trace_context and trace_file is None:
         raise ValueError("--trace-context requires --trace-file")
+    if trace_http and trace_file is None:
+        raise ValueError("--trace-http requires --trace-file")
     parent = pinned_writer.parent if pinned_writer else review_owner(session)
     writer = pinned_writer or JournalWriter(
         default_journal(), str(Path.cwd().resolve()), parent, "council", council_id
@@ -599,7 +606,7 @@ async def _continue_council(
 
                             ledger = BudgetLedger(writer.journal, writer.workspace)
                             replay["budget"] = await asyncio.to_thread(ledger.status, budget)
-                        return await _close_council(writer, replay, trace_file, trace_context=trace_context)
+                        return await _close_council(writer, replay, trace_file, trace_context=trace_context, trace_http=trace_http)
                     return replay
                 accepted = next(
                     (event["body"] for event in saved.pending_events() if event["kind"] == "owner.decided"),
@@ -619,7 +626,7 @@ async def _continue_council(
                 report = saved.report(seals, awaiting=False)
                 if ending:
                     report["ended_by_owner"] = intent
-                return await _close_council(writer, report, trace_file, trace_context=trace_context)
+                return await _close_council(writer, report, trace_file, trace_context=trace_context, trace_http=trace_http)
             if saved.unconfirmed() and retry_unknown_at is None:
                 detail = (
                     "A council request has an unconfirmed outcome. Inspect it and use "
@@ -677,7 +684,7 @@ async def _continue_council(
                 seats,
                 writer,
                 trace_file,
-                trace_context=trace_context,
+                trace_context=trace_context, trace_http=trace_http,
                 question=redirect["body"]["request"]["question"] if redirect
                 else intent.get("question", last["decision"]["question"])
                 if intent
@@ -757,6 +764,7 @@ def resume(
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
     pause_seq: int | None = typer.Option(None, "--pause-seq", min=1,
                                         help="Continue the brief interrupted by this pause."),
 ) -> None:
@@ -806,6 +814,7 @@ def review(
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
 ) -> None:
     """Pass, redirect or end a recorded council at its displayed seal and revision."""
     try:
@@ -981,6 +990,7 @@ def run(
         None, "--trace-file", help="Write a new metadata-only council trace."
     ),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
     facilitator: str | None = typer.Option(
         None, "--facilitator", help="Nonvoting PROVIDER/MODEL or pool:NAME for later rounds."
     ),

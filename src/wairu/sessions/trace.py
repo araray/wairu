@@ -32,6 +32,13 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
+from wairu.sessions.trace_http import (
+    HTTP_KIND,
+    HttpProjection,
+    format_http,
+    http_fields,
+    inspect_http,
+)
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 
 logger = logging.getLogger(__name__)
@@ -39,6 +46,8 @@ _SCHEMA = "wairu.trace.v1"
 _TURN_SCHEMA = "wairu.trace.v2"
 _COUNCIL_SCHEMA = "wairu.trace.council.v1"
 _PROVIDER_SCHEMA = "wairu.trace.v3"
+_HTTP_SCHEMA = "wairu.trace.v4"
+_ATTEMPT_SCHEMAS = (_PROVIDER_SCHEMA, _HTTP_SCHEMA)
 _RECORD_LIMIT = 8192
 _PROVIDER_KINDS = frozenset({"provider.observation", "provider.unavailable"})
 _COUNCIL_KINDS = frozenset(
@@ -115,6 +124,7 @@ class TraceRecorder:
         council_id: str | None = None,
         provider_attempts: bool = False,
         trace_context: bool = False,
+        trace_http: bool = False,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
@@ -122,12 +132,13 @@ class TraceRecorder:
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
         self._turn = turn
         self._schema = (
-            _PROVIDER_SCHEMA if provider_attempts else
+            _HTTP_SCHEMA if trace_http else _PROVIDER_SCHEMA if provider_attempts else
             _COUNCIL_SCHEMA if self.council_id else _TURN_SCHEMA if turn else _SCHEMA
         )
-        if trace_context and not provider_attempts:
-            raise ValueError("Context comparison requires provider attempt tracing")
+        if (trace_context or trace_http) and not provider_attempts:
+            raise ValueError("Context comparison and HTTP capture require provider attempt tracing")
         self._context_key = secrets.token_bytes(32) if trace_context else None
+        self._http_key = secrets.token_bytes(32) if trace_http else None
         self._file = os.fdopen(
             os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
             "w",
@@ -250,7 +261,7 @@ class TraceRecorder:
         return self.council_id is not None and self._context_key is not None
 
     def provider_options(self, method, *, council_inputs=None, **scope):
-        if self._schema != _PROVIDER_SCHEMA:
+        if self._schema not in _ATTEMPT_SCHEMAS:
             return {}
         context = validate_scope(scope or {"attempt": self._attempt})
         try:
@@ -260,14 +271,23 @@ class TraceRecorder:
         if "attempt_observer" not in parameters:
             self._event("provider.unavailable", **context)
             return {}
+        def observe_http(observation):
+            try:
+                fields = http_fields(observation)
+            except ValueError:
+                return False
+            return self._event(HTTP_KIND, **context, **fields)
+
         policy = probe = None
-        if self._context_key is not None and "attempt_context" in parameters:
+        if (key := self._context_key or self._http_key) is not None and "attempt_context" in parameters:
             try:
                 from llmcore.routing.context_manifest import AttemptContextPolicy
             except ImportError:
                 pass
             else:
-                policy = AttemptContextPolicy(self._context_key, PUBLIC_TOOLS)
+                options = {}
+                if self._http_key is not None and "http_observer" in inspect.signature(AttemptContextPolicy).parameters:
+                    options = {"capture_manifest": self._context_key is not None, "http_observer": observe_http}
                 if council_inputs is not None:
                     try:
                         from llmcore.routing.context_manifest import (
@@ -282,7 +302,9 @@ class TraceRecorder:
                             system=prepared_text_identity(self._context_key, system),
                             query=prepared_text_identity(self._context_key, brief),
                         )
-                        policy = AttemptContextPolicy(self._context_key, PUBLIC_TOOLS, text_probe=probe)
+                        options["text_probe"] = probe
+                if self._context_key is not None or options:
+                    policy = AttemptContextPolicy(key, PUBLIC_TOOLS, **options)
 
         # The callback retains only the bounded basis and keyed expectations.
         basis = council_inputs[0] if council_inputs is not None else None
@@ -294,7 +316,7 @@ class TraceRecorder:
                 return False
             if basis is not None and fields["phase"] == "resolved":
                 fields["council_input_basis"] = basis
-            if policy is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
+            if self._context_key is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
                 try:
                     fields["context_manifest"] = manifest_fields(manifest)
                 except (AttributeError, TypeError, ValueError):
@@ -395,6 +417,7 @@ def inspect_trace(
     outcomes: Counter = Counter()
     participants: dict[tuple[int, int, int], dict] = {}
     provider_projection = ProviderProjection(include_context=include_context)
+    transport_projection = HttpProjection()
     context_comparison = False
     context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}, "context_retry": {}}
     history_bindings: dict[int, dict] = {}
@@ -413,16 +436,16 @@ def inspect_trace(
             if run_id is None:
                 run_id = row.get("run")
                 schema = row.get("schema")
-                if schema == _PROVIDER_SCHEMA and (
+                if schema in _ATTEMPT_SCHEMAS and (
                     row.get("kind") != "run.started" or ("turn" in row and "council" in row)
                 ):
                     raise ValueError("Invalid provider trace header")
-                context_comparison = schema == _PROVIDER_SCHEMA and row.get("context_comparison") is True
-                if schema == _TURN_SCHEMA or (schema == _PROVIDER_SCHEMA and "turn" in row):
+                context_comparison = schema in _ATTEMPT_SCHEMAS and row.get("context_comparison") is True
+                if schema == _TURN_SCHEMA or (schema in _ATTEMPT_SCHEMAS and "turn" in row):
                     turn_id = row.get("turn")
                     if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
                         raise ValueError("invalid trace turn identity")
-                elif schema == _COUNCIL_SCHEMA or (schema == _PROVIDER_SCHEMA and "council" in row):
+                elif schema == _COUNCIL_SCHEMA or (schema in _ATTEMPT_SCHEMAS and "council" in row):
                     council_id = row.get("council")
                     if (
                         row.get("kind") != "run.started"
@@ -431,7 +454,7 @@ def inspect_trace(
                     ):
                         raise ValueError("Invalid council trace identity")
             if (
-                schema not in (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, _PROVIDER_SCHEMA)
+                schema not in (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, *_ATTEMPT_SCHEMAS)
                 or row.get("schema") != schema
             ):
                 raise ValueError("invalid trace schema")
@@ -447,8 +470,10 @@ def inspect_trace(
                     outcomes[row["status"]] += 1
             else:
                 allowed_kinds = _KINDS | _RECEIPT_KINDS if turn_id else _KINDS
-            if schema == _PROVIDER_SCHEMA:
+            if schema in _ATTEMPT_SCHEMAS:
                 allowed_kinds = allowed_kinds | _PROVIDER_KINDS
+            if schema == _HTTP_SCHEMA:
+                allowed_kinds = allowed_kinds | {HTTP_KIND}
             if (
                 type(number) is not int
                 or number <= seq
@@ -490,11 +515,17 @@ def inspect_trace(
                     raise ValueError("Invalid provider trace host")
                 if "context_manifest" in row and (not context_comparison or kind != "provider.observation"):
                     raise ValueError("Context manifest requires an opted-in provider trace")
+                if "http_observation" in row and (schema != _HTTP_SCHEMA or kind != "provider.observation"):
+                    raise ValueError("HTTP observation requires an opted-in provider trace")
                 if ({"council_input_basis", "council_input_matches"} & row.keys()) and (
                     not context_comparison or not council_id or kind != "provider.observation"
                 ):
                     raise ValueError("Council inputs require an opted-in voting seat trace")
                 provider_projection.accept(row)
+            elif kind == HTTP_KIND:
+                if ("participant" in row) != bool(council_id):
+                    raise ValueError("Invalid HTTP observation host")
+                transport_projection.accept(row, validate_scope(row))
             if council_id and kind in {
                 "seat.started",
                 "seat.returned",
@@ -550,6 +581,8 @@ def inspect_trace(
                 raise ValueError("trace drop count disagrees with sequence gaps")
             if on_record is not None:
                 on_record(row)
+    attempt_report = provider_projection.result() if schema in _ATTEMPT_SCHEMAS else {}
+    orphans = transport_projection.attach(attempt_report["provider_attempts"]) if schema == _HTTP_SCHEMA else []
     return {
         "schema": schema,
         "run": run_id,
@@ -566,7 +599,8 @@ def inspect_trace(
         "closed": closed,
         "missing_events": gaps,
         "counts": dict(kinds),
-        **(provider_projection.result() if schema == _PROVIDER_SCHEMA else {}),
+        **attempt_report,
+        **({"unlinked_http_attempts": orphans} if orphans else {}),
         **({"context_comparison": True} if context_comparison else {}),
         **({"history_bindings": [{"attempt": key, "ancestry": value} for key, value in history_bindings.items()]}
            if history_bindings else {}),
@@ -596,7 +630,7 @@ def format_trace(summary: dict) -> str:
             host = f"Round {attempt['round']} · {role}{position} · attempt {attempt['attempt']}"
         else:
             host = f"Model call {attempt['attempt']}"
-        if summary.get("context_comparison"):
+        if summary.get("context_comparison") or "http" in attempt:
             host = f"Attempt {number} · {host}"
         instance = attempt["configured_instance"] or attempt["provider"] or "unknown provider"
         target = f"{instance}/{attempt['model']}" if attempt["model"] else instance
@@ -612,6 +646,9 @@ def format_trace(summary: dict) -> str:
             lines.append(f"  History ancestry · {history['coverage']} · trace ancestry FILE {number}")
         if attempt.get("council_inputs_available"):
             lines.append(f"  Council inputs · trace inputs FILE {number}")
+        if http := attempt.get("http"):
+            state = http["status"].replace("_", " ")
+            lines.append(f"  HTTP observation · {state} · {len(http['exchanges'])} exchanges · trace http FILE {number}")
         details = []
         if reported := attempt.get("reported_model"):
             if reported != attempt["model"]:
@@ -667,6 +704,9 @@ def inspect_trace_command(args: str) -> str:
     if len(parts) == 3 and parts[0] == "inputs":
         _, path, attempt = parts
         return format_council_inputs(inspect_council_inputs(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
+    if len(parts) == 3 and parts[0] == "http":
+        _, path, attempt = parts
+        return format_http(inspect_http(inspect_trace(Path(path).expanduser()), attempt))
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace ancestry FILE ATTEMPT or /trace inputs FILE ATTEMPT")
+        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, or /trace {ancestry,inputs,http} FILE ATTEMPT")
     return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

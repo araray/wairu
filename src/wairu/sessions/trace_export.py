@@ -8,25 +8,29 @@ import os
 import re
 import tempfile
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 
 from wairu.sessions.trace import (
+    _ATTEMPT_SCHEMAS,
     _COUNCIL_KINDS,
     _COUNCIL_SCHEMA,
     _COUNCIL_STATUSES,
+    _HTTP_SCHEMA,
     _KINDS,
     _PROVIDER_KINDS,
-    _PROVIDER_SCHEMA,
     _RECEIPT_KINDS,
     _SCHEMA,
     _TURN_SCHEMA,
     format_trace,
     inspect_trace,
 )
+from wairu.sessions.trace_http import END_STATES, HTTP_KIND, MAX_EXCHANGES, PHASES
 from wairu.sessions.trace_provider import _OUTCOMES, _PHASE_ORDER
 
 SHAREABLE_SCHEMA = "wairu.trace.shareable.v1"
-_PREFIX = f'{{"schema":"{SHAREABLE_SCHEMA}",'.encode("ascii")
+SHAREABLE_HTTP_SCHEMA = "wairu.trace.shareable.v2"
+_PREFIXES = tuple(f'{{"schema":"{schema}",'.encode("ascii") for schema in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA))
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _MAX_REPORT = 16 * 1024 * 1024
 _MAX_EVENTS = 50_000
@@ -57,6 +61,8 @@ def _event_keys(kind):
         return ("provider_attempt", "phase")
     if kind == "provider.unavailable":
         return ("host",)
+    if kind == HTTP_KIND:
+        return ("provider_attempt", "exchange", "http_phase", "status_code", "outcome")
     if kind in _COUNCIL_KINDS:
         return (*_COUNCIL_FIELDS, "status")
     if kind.startswith(("call.", "approval.", "effect.")) and kind in _KINDS:
@@ -107,6 +113,7 @@ def _directions(phases, outcome, status, streaming):
 
 def _project(source):
     events, attempt_ids = [], {}
+    transport = []
 
     def on_record(row):
         if len(events) >= _MAX_EVENTS:
@@ -119,11 +126,17 @@ def _project(source):
             event.update(provider_attempt=number, phase=row["phase"])
         elif kind == "provider.unavailable":
             event["host"] = _host(row)
+        elif kind == HTTP_KIND:
+            transport.append((event, row["provider_attempt"]))
+            event.update({key: row[key] for key in _event_keys(kind) if key in row and key != "provider_attempt"})
         else:
             event.update({key: row[key] for key in _event_keys(kind) if key in row})
         events.append(event)
 
     summary = inspect_trace(source, on_record=on_record)
+    for event, identifier in transport:
+        if identifier in attempt_ids:
+            event["provider_attempt"] = attempt_ids[identifier]
     capture = summary.get("provider_capture")
     attempts, request_ids = [], {}
     for item in summary.get("provider_attempts", ()):
@@ -159,7 +172,7 @@ def _validate_attempt(item, number, phases, kind):
     ))
     _valid(all(_number(item[key], 1) for key in ("number", "request", "route_ordinal")))
     _valid(item["number"] == number and phases and item["phases"] == phases)
-    _valid(all(_PHASE_ORDER[a] < _PHASE_ORDER[b] for a, b in zip(phases, phases[1:])))
+    _valid(all(_PHASE_ORDER[a] < _PHASE_ORDER[b] for a, b in pairwise(phases)))
     _validate_host(item["host"], kind)
     _valid(all(type(item[key]) is bool for key in ("streaming", "finished", "reservation_observed")))
     if item["streaming"]:
@@ -176,14 +189,14 @@ def _validate_attempt(item, number, phases, kind):
 def _validate_payload(payload):
     _exact(payload, ("source_schema", "kind", "closed", "capture", "attempts", "events"))
     source, kind = payload["source_schema"], payload["kind"]
-    _valid(_member(source, (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, _PROVIDER_SCHEMA)))
+    _valid(_member(source, (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, *_ATTEMPT_SCHEMAS)))
     _valid(_member(kind, ("lite", "council")) and type(payload["closed"]) is bool)
-    _valid(source == _PROVIDER_SCHEMA or (kind == "council") == (source == _COUNCIL_SCHEMA))
+    _valid(source in _ATTEMPT_SCHEMAS or (kind == "council") == (source == _COUNCIL_SCHEMA))
     capture, attempts, events = (payload[key] for key in ("capture", "attempts", "events"))
     _exact(capture, ("missing_file_events", "missing_provider_observations", "provider_unavailable_calls"))
     _valid(_number(capture["missing_file_events"]))
     _valid(isinstance(attempts, list) and isinstance(events, list) and 0 < len(events) <= _MAX_EVENTS)
-    observed_provider = source == _PROVIDER_SCHEMA
+    observed_provider = source in _ATTEMPT_SCHEMAS
     allowed = (_COUNCIL_KINDS | {"run.started", "run.closed"}) if kind == "council" else _KINDS
     if source == _TURN_SCHEMA or (observed_provider and kind == "lite"):
         allowed |= _RECEIPT_KINDS
@@ -193,6 +206,8 @@ def _validate_payload(payload):
     else:
         _valid(not attempts and capture["missing_provider_observations"] is None
                and capture["provider_unavailable_calls"] is None)
+    if source == _HTTP_SCHEMA:
+        allowed |= {HTTP_KIND}
     seq, unavailable = 0, 0
     phases = {}
     for index, event in enumerate(events):
@@ -211,6 +226,8 @@ def _validate_payload(payload):
         elif name == "provider.unavailable":
             _validate_host(event.get("host"), kind)
             unavailable += 1
+        elif name == HTTP_KIND:
+            _validate_transport_marker(event, len(attempts))
         else:
             for key in event.keys() - {"kind", "sequence", "status"}:
                 _valid(_number(event[key], 0 if key == "attempt" and kind == "lite" else 1))
@@ -226,6 +243,21 @@ def _validate_payload(payload):
         requests[request] = (route, host)
 
 
+def _validate_transport_marker(event, attempt_count):
+    phase, exchange = event.get("http_phase"), event.get("exchange")
+    attempt = event.get("provider_attempt")
+    _valid(_member(phase, PHASES) and _number(exchange, 1) and exchange <= MAX_EXCHANGES + 1)
+    _valid((phase == "exchange_limit") == (exchange == MAX_EXCHANGES + 1))
+    _valid("provider_attempt" not in event or (_number(attempt, 1) and attempt <= attempt_count))
+    if phase == "headers":
+        status = event.get("status_code")
+        _valid(_number(status, 100) and status <= 599 and "outcome" not in event)
+    elif phase == "end":
+        _valid(_member(event.get("outcome"), END_STATES) and "status_code" not in event)
+    else:
+        _valid("outcome" not in event and "status_code" not in event)
+
+
 def _json(data, *, sort_keys=False):
     return json.dumps(data, sort_keys=sort_keys, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
 
@@ -237,7 +269,8 @@ def export_shareable_trace(source: Path, destination: Path) -> dict:
     if len(data) > _MAX_REPORT:
         raise ValueError("Shareable trace report exceeds 16 MiB")
     checksum = hashlib.sha256(data).hexdigest()
-    header = {"schema": SHAREABLE_SCHEMA, "sha256": checksum}
+    header = {"schema": SHAREABLE_HTTP_SCHEMA if payload["source_schema"] == _HTTP_SCHEMA else SHAREABLE_SCHEMA,
+              "sha256": checksum}
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".wairu-trace-", delete=False) as stream:
@@ -270,7 +303,8 @@ def _read_shareable(stream):
     header = _load(stream.readline(256))
     _exact(header, ("schema", "sha256"))
     checksum = header["sha256"]
-    _valid(header["schema"] == SHAREABLE_SCHEMA and isinstance(checksum, str) and _DIGEST.fullmatch(checksum))
+    _valid(header["schema"] in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA)
+           and isinstance(checksum, str) and _DIGEST.fullmatch(checksum))
     data = stream.read(_MAX_REPORT + 1)
     if len(data) > _MAX_REPORT or not data.endswith(b"\n") or b"\n" in data[:-1]:
         raise ValueError("Invalid shareable trace length")
@@ -278,19 +312,20 @@ def _read_shareable(stream):
         raise ValueError("Shareable trace checksum mismatch")
     payload = _load(data)
     _validate_payload(payload)
+    _valid((header["schema"] == SHAREABLE_HTTP_SCHEMA) == (payload["source_schema"] == _HTTP_SCHEMA))
     return {**header, **payload}
 
 
 def read_trace_report(path: Path) -> dict:
     """Open a native trace or an exported report from the same entry point."""
     with path.open("rb") as stream:
-        if stream.peek(len(_PREFIX)).startswith(_PREFIX):
+        if stream.peek(max(map(len, _PREFIXES))).startswith(_PREFIXES):
             return _read_shareable(stream)
         return inspect_trace(stream)
 
 
 def format_trace_report(report: dict) -> str:
-    if report["schema"] != SHAREABLE_SCHEMA:
+    if report["schema"] not in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA):
         return format_trace(report)
     state = "closed" if report["closed"] else "open or interrupted"
     capture = report["capture"]
@@ -315,6 +350,8 @@ def format_trace_report(report: dict) -> str:
         reservation = " · reservation observed" if item["reservation_observed"] else ""
         lines.append(f"  Semantic evidence · request {request} · response {response}{reservation}")
     counts = Counter(event["kind"] for event in report["events"])
+    if counts[HTTP_KIND]:
+        lines.append(f"{counts[HTTP_KIND]} HTTP boundary observations · bytes withheld")
     for kind, label in (
         ("approval.denied", "denied approvals"), ("effect.succeeded", "completed tool effects"),
         ("effect.failed", "failed tool effects"), ("effect.reconciled", "reconciled effects"),

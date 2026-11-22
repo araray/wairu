@@ -1218,6 +1218,31 @@ use the indicated `seat.started` sequence and opening or revision in the origina
 council journal. Keep that journal in the original workspace. Shareable exports
 omit the admission pointers and input observations.
 
+### Inspect HTTP exchanges for a DeepSeek attempt
+
+Add `--trace-http` to a headless lite run or a council with `--trace-file`, or
+to a recorded interactive lite run with `--trace-dir`. Choose an attempt number
+from `trace show --tree` or use its provider attempt ID.
+
+```sh
+wairu -p 'Review the current diff' --trace-file review.jsonl --trace-http
+wairu trace http review.jsonl 1 --tree
+```
+
+Use `/trace http FILE ATTEMPT` in either terminal composer. Each SDK retry has
+its own HTTP exchange number under the same provider attempt. The report shows
+the buffered request size before transport, the HTTP status, observed response
+bytes and whether the HTTP reader reached end of body. It keeps a captured
+prefix visible when an interrupted attempt has no terminal observation.
+
+This option measures the DeepSeek native chat-completions HTTP path. Other
+adapters and the DeepSeek Responses API keep their normal semantic trace and
+report HTTP observation unavailable. The private file contains byte counts,
+timings and bounded keyed equality evidence. It stores no request or response
+body, header values or URLs. A new run uses a new key, so equality is confined
+to that recording. The shareable report keeps anonymous exchange phases and
+outcomes, with sizes and fingerprints withheld.
+
 ### Export a shareable trace
 
 ```sh

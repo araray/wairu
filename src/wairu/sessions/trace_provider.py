@@ -32,7 +32,7 @@ _NAMES = {
     "route_ordinal": "ordinal", "observation_sequence": "sequence", "observed_ns": "elapsed_ns",
     **{name: name for name in (
         "phase", "streaming", "dropped_before", "reservation_id", "status_code", "outcome", *_LABELS, _PREFLIGHT_SOURCE,
-        *_COUNTS, *_PREFLIGHT, _DESTINATION,
+        *_COUNTS, *_PREFLIGHT, _DESTINATION, "http_observation",
     )},
 }
 
@@ -113,6 +113,10 @@ def validate_provider_fields(row):
         not isinstance(destination, str) or not re.fullmatch(r"[0-9a-f]{64}", destination)
     ):
         raise ValueError("Invalid provider destination revision")
+    if (service := row.get("http_observation")) is not None and (
+        row["phase"] != "adapter_entered" or service not in ("enabled", "unsupported")
+    ):
+        raise ValueError("Invalid HTTP observer capability")
     required, available = (row.get(key) for key in _PREFLIGHT)
     if (required is not None or available is not None) and (
         not _integer(required, 1) or not _integer(available) or available >= required
@@ -189,7 +193,8 @@ class ProviderProjection:
             raise ValueError("Required feedback preflight followed adapter entry")
         if _DESTINATION in event and _DESTINATION in item and event[_DESTINATION] != item[_DESTINATION]:
             raise ValueError("Inconsistent provider destination revision")
-        for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code", _DESTINATION):
+        for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code",
+                    _DESTINATION, "http_observation"):
             if key in event:
                 item[key] = event[key]
         if "council_input_basis" in row:

@@ -1,0 +1,175 @@
+"""Private HTTP exchange evidence, independent of provider and host outcomes."""
+
+from __future__ import annotations
+
+import re
+
+from wairu.sessions.trace_context import _select_attempt
+
+HTTP_KIND = "provider.transport"
+PHASES = ("request", "headers", "progress", "end", "exchange_limit")
+END_STATES = ("eof", "closed", "cancelled", "failed", "unavailable")
+_MODE = ("raw_stream", "buffered", "unavailable")
+_IDENTITY = re.compile(r"[0-9a-f]{32}")
+MAX_EXCHANGES = 8
+_MAX_PROGRESS = 24
+_NAMES = {
+    "provider_request": "request_id", "provider_attempt": "attempt_id", "http_sequence": "sequence",
+    "http_dropped_before": "dropped_before", "http_elapsed_ns": "elapsed_ns",
+    "http_phase": "phase", **{name: name for name in (
+        "exchange", "byte_count", "fragments", "fingerprint", "status_code", "response_mode", "outcome",
+    )},
+}
+_BASE = frozenset({"provider_request", "provider_attempt", "http_sequence", "http_dropped_before",
+                   "http_elapsed_ns", "exchange", "http_phase"})
+_OPTIONAL = {
+    "request": {"byte_count", "fragments", "fingerprint"}, "headers": {"status_code", "response_mode"},
+    "end": {"byte_count", "fragments", "fingerprint", "outcome"}, "progress": {"byte_count", "fragments"},
+    "exchange_limit": set(),
+}
+
+
+def _integer(value, start=0):
+    return type(value) is int and start <= value <= 2**63 - 1
+
+
+def _identity(value):
+    return isinstance(value, str) and _IDENTITY.fullmatch(value) is not None
+
+
+def http_fields(observation):
+    return validate_http_fields({
+        field: value for field, name in _NAMES.items() if (value := getattr(observation, name, None)) is not None
+    })
+
+
+def validate_http_fields(row):
+    phase = row.get("http_phase")
+    if (
+        phase not in PHASES or not _identity(row.get("provider_request"))
+        or not _identity(row.get("provider_attempt"))
+        or not _integer(row.get("http_sequence"), 1) or not _integer(row.get("http_dropped_before"))
+        or row["http_dropped_before"] >= row["http_sequence"] or not _integer(row.get("http_elapsed_ns"))
+        or not _integer(row.get("exchange"), 1) or row["exchange"] > MAX_EXCHANGES + 1
+        or (phase == "exchange_limit") != (row["exchange"] == MAX_EXCHANGES + 1)
+        or (_NAMES.keys() & row.keys()) - (_BASE | _OPTIONAL[phase])
+    ):
+        raise ValueError("Invalid HTTP observation boundary")
+    count, fragments = row.get("byte_count"), row.get("fragments")
+    if (count is not None or fragments is not None) and (not _integer(count) or not _integer(fragments)):
+        raise ValueError("Invalid HTTP body measurement")
+    if "fingerprint" in row and (count is None or not _identity(row["fingerprint"])):
+        raise ValueError("Invalid HTTP body fingerprint")
+    if phase == "request" and count is not None and fragments != 1:
+        raise ValueError("Invalid buffered HTTP request")
+    if phase == "headers" and (row.get("response_mode") not in _MODE
+                              or not _integer(row.get("status_code"), 100) or row["status_code"] > 599):
+        raise ValueError("Invalid HTTP response metadata")
+    if phase == "progress" and (not _integer(fragments, 1) or fragments > _MAX_PROGRESS):
+        raise ValueError("Invalid HTTP response fragment sample")
+    if phase == "end" and (row.get("outcome") not in END_STATES or (count is None) != (row["outcome"] == "unavailable")):
+        raise ValueError("Invalid HTTP response terminal state")
+    return {key: row[key] for key in _NAMES if key in row}
+
+
+class HttpProjection:
+    def __init__(self):
+        self.attempts = {}
+
+    def accept(self, row, scope):
+        event = validate_http_fields(row)
+        attempt = self.attempts.setdefault(event["provider_attempt"], {
+            "request": event["provider_request"], "scope": scope, "sequence": 0, "elapsed_ns": 0,
+            "dropped": 0, "missing_observations": 0, "exchanges": {}, "exchange_limit": False,
+        })
+        sequence, elapsed, dropped = (event[key] for key in ("http_sequence", "http_elapsed_ns", "http_dropped_before"))
+        gap = sequence - attempt["sequence"] - 1
+        if (attempt["request"] != event["provider_request"] or attempt["scope"] != scope or gap < 0
+            or elapsed < attempt["elapsed_ns"] or not 0 <= dropped - attempt["dropped"] <= gap):
+            raise ValueError("Inconsistent HTTP attempt observation")
+        attempt.update(sequence=sequence, elapsed_ns=elapsed, dropped=dropped,
+                       missing_observations=attempt["missing_observations"] + gap)
+        number, phase = event["exchange"], event["http_phase"]
+        if attempt["exchange_limit"] or (attempt["exchanges"] and number < max(attempt["exchanges"])):
+            raise ValueError("Inconsistent HTTP exchange ordering")
+        if phase == "exchange_limit":
+            attempt["exchange_limit"] = True
+            return
+        exchange = attempt["exchanges"].setdefault(number, {"exchange": number, "response_samples": []})
+        if phase in exchange or "end" in exchange or (phase in ("request", "headers") and exchange["response_samples"]):
+            raise ValueError("Invalid HTTP exchange phase order")
+        if phase == "request" and "headers" in exchange:
+            raise ValueError("HTTP request observation followed response headers")
+        fields = {key: event[key] for key in _OPTIONAL[phase] if key in event}
+        fields["elapsed_ns"] = elapsed
+        samples = exchange["response_samples"]
+        if phase in ("progress", "end") and samples:
+            previous = samples[-1]
+            if (fields.get("byte_count", -1) < previous["byte_count"]
+                or fields.get("fragments", -1) < previous["fragments"] + int(phase == "progress")):
+                raise ValueError("Nonmonotonic HTTP response observations")
+        if phase == "progress":
+            samples.append(fields)
+        else:
+            exchange[phase] = fields
+
+    def attach(self, provider_attempts):
+        for provider in provider_attempts:
+            attempt = self.attempts.pop(provider["provider_attempt"], None)
+            scope = {key: provider[key] for key in ("attempt", "round", "brief_revision", "seat", "participant")
+                     if key in provider}
+            if attempt and (provider["provider_request"] != attempt["request"] or scope != attempt["scope"]
+                            or provider.get("http_observation") == "unsupported"):
+                raise ValueError("HTTP exchange differs from its provider attempt")
+            status = "observed" if attempt else {
+                "enabled": "exchange_unobserved", "unsupported": "unsupported",
+            }.get(provider.get("http_observation"), "unavailable")
+            provider["http"] = {"status": status, **_exchange_summary(attempt)}
+        return [{"provider_attempt": identifier, **_exchange_summary(attempt)}
+                for identifier, attempt in self.attempts.items()]
+
+
+def _exchange_summary(attempt):
+    if attempt is None:
+        return {"missing_observations": 0, "exchange_limit": False, "exchanges": []}
+    rows = []
+    for exchange in attempt["exchanges"].values():
+        request = exchange.get("request", {})
+        samples = exchange["response_samples"]
+        terminal = exchange.get("end", {})
+        headers = {"headers_elapsed_ns" if key == "elapsed_ns" else key: value
+                   for key, value in exchange.get("headers", {}).items()}
+        response = terminal or (samples[-1] if samples else {})
+        rows.append({
+            "exchange": exchange["exchange"],
+            "request": {**request, "state": "buffered" if "byte_count" in request else "unavailable"},
+            "response": {**headers, **response, "state": terminal.get("outcome", "unconfirmed")},
+            "samples": samples,
+        })
+    return {"missing_observations": attempt["missing_observations"], "exchange_limit": attempt["exchange_limit"],
+            "exchanges": rows}
+
+
+def inspect_http(report, selector):
+    number, attempt = _select_attempt(report.get("provider_attempts", ()), selector)
+    if "http" not in attempt:
+        raise ValueError("This trace does not contain opt-in HTTP observations")
+    return {"provider_attempt_number": number, **attempt["http"]}
+
+
+def format_http(report):
+    state = report["status"].replace("_", " ")
+    lines = [f"HTTP exchanges · attempt {report['provider_attempt_number']} · {state}"]
+    for row in report["exchanges"]:
+        response = row["response"]
+        status = f" · HTTP {response['status_code']}" if "status_code" in response else ""
+        lines.append(f"Exchange {row['exchange']}{status}")
+        for direction in ("request", "response"):
+            part = row[direction]
+            size = f" · {part['byte_count']} bytes" if "byte_count" in part else ""
+            lines.append(f"  {direction.capitalize()} · {part['state']}{size}")
+    if report["missing_observations"]:
+        lines.append(f"{report['missing_observations']} missing HTTP observations")
+    if report["exchange_limit"]:
+        lines.append("HTTP exchange capture limit reached")
+    return "\n".join(lines)

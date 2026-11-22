@@ -320,6 +320,7 @@ def main_callback(
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence."
     ),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
     output_format: str = typer.Option(
         "text",
         "--output-format",
@@ -397,6 +398,8 @@ def main_callback(
         raise typer.BadParameter("--trace-file requires --print.")
     if trace_context and trace_file is None:
         raise typer.BadParameter("--trace-context requires --trace-file.")
+    if trace_http and trace_file is None:
+        raise typer.BadParameter("--trace-http requires --trace-file.")
     if print_prompt is not None or resume_turn is not None:
         if ctx.invoked_subcommand is not None:
             console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
@@ -422,6 +425,7 @@ def main_callback(
                 early_config=ctx.obj["early_config"],
                 **({"trace_file": trace_file} if trace_file else {}),
                 **({"trace_context": True} if trace_context else {}),
+                **({"trace_http": True} if trace_http else {}),
             )
         )
 
@@ -466,6 +470,7 @@ def trace(
         format_trace_report,
         read_trace_report,
     )
+    from wairu.sessions.trace_http import format_http, inspect_http
 
     try:
         if action == "export" and left is None and right is None and not tree:
@@ -488,8 +493,11 @@ def trace(
         elif action == "inputs" and left is not None and right is None:
             inputs = inspect_council_inputs(inspect_trace(path, include_context=True), left)
             typer.echo(format_council_inputs(inputs) if tree else json.dumps(inputs, indent=2))
+        elif action == "http" and left is not None and right is None:
+            http = inspect_http(inspect_trace(path), left)
+            typer.echo(format_http(http) if tree else json.dumps(http, indent=2))
         else:
-            raise ValueError("Choose trace show, diff, ancestry, inputs, or export. See wairu trace --help.")
+            raise ValueError("Choose trace show, diff, ancestry, inputs, http, or export. See wairu trace --help.")
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -548,6 +556,7 @@ def run(
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence in these traces.",
     ),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -571,6 +580,8 @@ def run(
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
     if trace_context and trace_dir is None:
         raise typer.BadParameter("--trace-context requires --trace-dir")
+    if trace_http and trace_dir is None:
+        raise typer.BadParameter("--trace-http requires --trace-dir")
     if trace_dir is not None and not (record_turns or resume_turn):
         raise typer.BadParameter("--trace-dir requires --record-turns or --resume-turn")
     config_path = ctx.obj.get("config_path") if ctx.obj else None
@@ -590,6 +601,7 @@ def run(
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool is not None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
+        **({"trace_http": True} if trace_http else {}),
     )
 
 

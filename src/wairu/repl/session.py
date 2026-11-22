@@ -199,6 +199,7 @@ class REPLSession:
         pool: str | None = None,
         trace_dir: Path | None = None,
         trace_context: bool = False,
+        trace_http: bool = False,
     ):
         self.config_path = config_path
         self.provider = provider
@@ -230,6 +231,7 @@ class REPLSession:
         self._recorded_pool = resume_turn.pool if resume_turn is not None else None
         self._trace_dir = trace_dir
         self._trace_context = trace_context
+        self._trace_http = trace_http
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
@@ -751,6 +753,7 @@ class REPLSession:
         try:
             recorder = TraceRecorder(
                 path, turn_id=receipts.id, provider_attempts=True, trace_context=self._trace_context,
+                trace_http=self._trace_http,
             )
         except (OSError, RuntimeError) as exc:
             self._recorded_notice(f"Could not open the private trace in {escape(str(self._trace_dir))} "
