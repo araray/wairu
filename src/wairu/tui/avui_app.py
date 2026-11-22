@@ -355,8 +355,12 @@ class WairuAvui:
         from wairu.sessions.trace import inspect_trace_command
 
         try:
-            if args.split(maxsplit=1)[:1] in (["browse"], ["follow"]):
+            action = args.split(maxsplit=1)[:1]
+            if action in (["browse"], ["follow"]):
                 await self._open_trace_browser(args)
+                return
+            if action == ["timeline"]:
+                await self._open_trace_timeline(args)
                 return
             text = await asyncio.to_thread(inspect_trace_command, args)
         except (OSError, ValueError) as exc:
@@ -387,6 +391,18 @@ class WairuAvui:
         self.trace_browser = browser
         if follower is not None:
             browser.follow(follower)
+
+    async def _open_trace_timeline(self, args: str) -> None:
+        from wairu.sessions.trace_timeline import inspect_local_timeline
+        from wairu.tui.trace_timeline_view import TraceTimelineView
+
+        paths = [Path(path) for path in shlex.split(args)[1:]]
+        if not paths:
+            raise ValueError("Usage: /trace timeline FILE [FILE ...]")
+        report = await asyncio.to_thread(inspect_local_timeline, paths)
+        view = TraceTimelineView(report, self._close_trace_browser)
+        self._mount_view(view, view.selection)
+        self.trace_browser = view
 
     def _close_trace_browser(self):
         asyncio.get_running_loop().call_soon(self._finish_trace_browser, self.trace_browser)

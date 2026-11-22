@@ -1183,6 +1183,23 @@ own entry. Missing or mismatched receipts show as unavailable.
 one directly with `wairu trace effect FILE JOURNAL_SEQUENCE --tree`, or with
 `/trace effect FILE JOURNAL_SEQUENCE` in either terminal. Omit `--tree` for JSON.
 
+### Investigate a turn across captures
+
+From the original workspace, select the private captures for the same recorded
+coding turn. A timeline follows their verified receipt links through the local
+journal, including an interrupted invocation, its recovered result and a
+later replay of the settled answer.
+
+```sh
+wairu trace timeline interrupted.jsonl resumed.jsonl --capture replay.jsonl --tree
+```
+
+Omit `--tree` for JSON. Use `/trace timeline "interrupted.jsonl" "resumed.jsonl"`
+in AVUI or the classic terminal. In AVUI use ↑ and ↓ to choose a capture or
+journal entry, Enter to read it and Esc to return to the current turn. Capture
+numbers follow the input order and journal entries follow receipt order. Older
+captures can show provider routes without a verified journal start.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

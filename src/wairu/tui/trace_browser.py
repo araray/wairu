@@ -29,8 +29,8 @@ def read_browser_snapshot(path: Path) -> dict:
     return read_trace_report(path, include_context=True)
 
 
-class _Entries(ListView):
-    def __init__(self, activate, pin):
+class TraceEntryList(ListView):
+    def __init__(self, activate, pin=None):
         super().__init__(WidgetConfig("trace-entries", tab_index=1))
         self.set_selection_mode(ListSelectionMode.NONE)
         self.activate = activate
@@ -43,6 +43,8 @@ class _Entries(ListView):
         return True
 
     def toggle_selection(self):
+        if self.pin is None:
+            return False
         self.pin(self.cursor_key)
         return True
 
@@ -66,7 +68,7 @@ class TraceBrowser(Stack):
         self.router = None
         self.key_handler: int | None = None
         self.instructions = Label("")
-        self.selection = _Entries(self.activate, self.pin)
+        self.selection = TraceEntryList(self.activate, self.pin)
         self.details = TextView(WidgetConfig("trace-detail", focusable=True, tab_index=2), TextBuffer())
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)

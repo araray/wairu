@@ -243,6 +243,45 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     assert len(journal.events(str(workspace), "coding", "c" * 32)) == 7
 
 
+@pytest.mark.parametrize("in_scope", [True, False])
+def test_real_terminal_reads_cross_run_timeline_during_pending_approval(tmp_path, in_scope):
+    import os
+    import sys
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import TraceRecorder
+
+    home = tmp_path / "home"
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    first, second = tmp_path / "first capture.jsonl", tmp_path / "replayed capture.jsonl"
+    write_browser_trace(first, journal)
+    turn = "c" * 32
+    end = journal.append(stream=turn, workspace=str(tmp_path), parent="original-session", category="coding",
+                         expected_tail=7, command="closed", kind="turn.closed", body={"answer": "private body"})
+    recorder = TraceRecorder(second, turn_id=turn, provider_attempts=True)
+    recorder.receipt("turn.replayed", end)
+    recorder.close(0)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    program = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+    actions = [(b"Enter sends", b"review edit\r"), (b"/allow 1", f'/trace timeline "{first}" "{second}"\r'.encode())]
+    if in_scope:
+        actions.extend([(b"Enter inspect", b"\x1b[F\x1b[A\r"), (b"Saved answer replayed", b"\t\x1b"),
+                        (b"/allow 1", b"/allow 1\r")])
+    else:
+        actions.append((b"Unknown stream in this workspace", b"/allow 1\r"))
+    actions.append((b"Approved.", b"/quit\r"))
+    run_terminal_case(
+        [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": str(home)},
+        actions, cwd=tmp_path if in_scope else foreign, dimensions=(24, 80), line_input=False,
+    )
+
+
 @pytest.mark.parametrize("ending", ["closed", "interrupted"])
 def test_real_terminal_follows_live_trace_and_keeps_cursor_pin_and_approval(tmp_path, ending):
     import os
