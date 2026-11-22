@@ -20,7 +20,7 @@ from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_review import (
     LIVE_VERSION, POOLED_STREAM_TRANSPORT, POOLED_STREAM_VERSION, PROFILED_POOL_WORKTREE_VERSION,
     PROFILED_WORKTREE_VERSION, SCHEDULED_STREAM_TRANSPORT,
-    SCHEDULED_STREAM_VERSION, CouncilReview,
+    SCHEDULED_STREAM_VERSION, WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION, CouncilReview,
 )
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_search import check_search_grants
@@ -32,6 +32,9 @@ from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_c
 from wairu.sessions.swarm_routes import pool_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.workflow_council_binding import (
+    WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent,
+)
 from wairu.sessions.worktree_advice import WORKTREE_REVIEW_SCHEMA, reviewer_prompts_digest
 
 
@@ -477,6 +480,7 @@ async def deliberate(
     role_selectors: dict[str, str] | None = None,
     guarded_stream: bool = False,
     reviewer_prompts_sha256: str | None = None,
+    workflow_effect: dict | None = None,
 ) -> dict:
     if review_between_rounds and (writer is None or (not previous and rounds < 2)):
         raise ValueError("Owner review requires recording and at least two rounds")
@@ -486,9 +490,15 @@ async def deliberate(
     if pooled and not (previous or (guarded_stream and budget_id and writer)):
         raise ValueError("Council pools require --budget, --guarded-stream and a journal")
     profiled = bool(evidence and evidence.get("reviewer_profile_sha256"))
-    owner_review = review_between_rounds or pooled or profiled
+    workflow_owned = workflow_effect is not None
+    if workflow_owned and (
+        not guarded_stream or writer is None or expected_roster is None
+        or review_between_rounds or intent or source_packet
+    ):
+        raise ValueError("A workflow council requires its original guarded roster and brief")
+    owner_review = review_between_rounds or pooled or profiled or workflow_owned
     pause_between_rounds = (
-        False if profiled else previous.opened["pause_between_rounds"] if previous and previous.pooled
+        False if profiled or workflow_owned else previous.opened["pause_between_rounds"] if previous and previous.pooled
         else review_between_rounds
     )
     transport = previous.stream_transport if previous else (
@@ -502,6 +512,8 @@ async def deliberate(
         roles = previous.opened.get("voter_roles", {})
     else:
         system = runtime.render_system(BASE_SPELL)
+        if workflow_owned:
+            system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
             roles = voter_roles(runtime, role_selectors or {}, system)
         except ValueError as exc:
@@ -511,8 +523,13 @@ async def deliberate(
         facilitator_system = (
             runtime.render_system("wairu/council/facilitate") if facilitator else None
         )
-        if profiled and reviewer_prompts_digest(system, facilitator_system) != reviewer_prompts_sha256:
-            raise CouncilRosterChanged("The pinned worktree review instructions changed")
+        if workflow_owned and facilitator_system is not None:
+            facilitator_system += WORKFLOW_EVIDENCE_GUIDANCE
+        if (profiled or workflow_owned) and (
+            reviewer_prompts_digest(system, facilitator_system) != reviewer_prompts_sha256
+        ):
+            profile = "workflow" if workflow_owned else "worktree"
+            raise CouncilRosterChanged(f"The pinned {profile} review instructions changed")
     if guarded_stream and not budget_id:
         raise ValueError("Guarded council streaming requires a shared budget")
     if scheduled and writer is None:
@@ -554,7 +571,7 @@ async def deliberate(
             try:
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
-                    guarded_stream=guarded_stream, bind_destinations=bool(
+                    guarded_stream=guarded_stream, bind_destinations=workflow_owned or bool(
                         evidence and evidence.get("reviewer_profile_version") == 2
                     ),
                 )
@@ -695,6 +712,10 @@ async def deliberate(
                     command += f":attempt-{attempt}"
         if writer:
             before_insert = None
+            if workflow_effect and kind == "council.opened":
+                before_insert = partial(require_council_open, writer=writer, effect=workflow_effect, opened=body)
+            elif workflow_effect and kind == "council.closed":
+                before_insert = partial(require_parent, child=writer, effect=workflow_effect)
             if pooled and kind in {"seat.returned", "facilitator.returned"}:
                 record = body.get("record", body)
                 pool = voting_pools.get(record.get("seat")) if kind == "seat.returned" else facilitator.pool
@@ -746,7 +767,7 @@ async def deliberate(
                                           packet=source_packet),
                 )
             else:
-                await writer.record(command, kind, body)
+                await writer.record(command, kind, body, **({"before_insert": before_insert} if before_insert else {}))
         if trace:
             record = body.get("record", body)
             usage = record.get("usage") or {}
@@ -780,7 +801,9 @@ async def deliberate(
             review_version = 8 if source_packet["schema"] == MIXED_SCHEMA else 7
         if source_packet and source_packet.get("search_hits"):
             review_version = 9
-        if profiled:
+        if workflow_owned:
+            opening_version = WORKFLOW_POOL_COUNCIL_VERSION if pooled else WORKFLOW_COUNCIL_VERSION
+        elif profiled:
             opening_version = PROFILED_POOL_WORKTREE_VERSION if pooled else PROFILED_WORKTREE_VERSION
         elif owner_review:
             opening_version = POOLED_STREAM_VERSION if pooled else SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION
@@ -791,6 +814,7 @@ async def deliberate(
             "council.opened",
             {
                 "version": opening_version,
+                **({"workflow": workflow_effect} if workflow_owned else {}),
                 **({"transport": transport} if transport else {}),
                 **(
                     {

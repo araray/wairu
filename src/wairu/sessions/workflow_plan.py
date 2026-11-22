@@ -15,6 +15,7 @@ PATCH = "files.patch_file"
 ASK = "model.ask"
 REVIEW = "swarm.review"
 PRESENT = "artifacts.present"
+COUNCIL = "council.review"
 MAX_REVIEW_MEMBERS = 16
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
@@ -29,6 +30,7 @@ OUTPUT_TYPES = {
     },
     REVIEW: {"batch": str, "count": int, "text": str},
     PRESENT: {"artifact": str, "bytes": int, "revision": str, "media_type": str, "label": str},
+    COUNCIL: {"council": str, "rounds": int, "status": str, "recommendation": str, "text": str},
 }
 MODEL_ARGUMENTS = {
     "instruction": {"type": "string", "required": True},
@@ -43,6 +45,11 @@ PRESENT_ARGUMENTS = {
     "path": {"type": "string", "required": True},
     "label": {"type": "string"},
     "expected_revision": {"type": "string"},
+}
+COUNCIL_ARGUMENTS = {
+    "question": {"type": "string", "required": True},
+    "options": {"type": "array", "required": True},
+    "evidence": {"type": "string"},
 }
 _TYPES = {"string": str, "integer": int, "boolean": bool}
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -153,6 +160,8 @@ def _condition(condition, inputs: dict, graph: dict, dependencies: set[str]) -> 
 
 def plan_version(steps: list[dict], *, model: bool) -> int:
     tools = {step["tool"] for step in steps}
+    if COUNCIL in tools:
+        return 5
     if PRESENT in tools:
         return 4
     if REVIEW in tools:
@@ -161,7 +170,14 @@ def plan_version(steps: list[dict], *, model: bool) -> int:
 
 
 def compile_workflow(
-    ritual, inputs: dict, tools: dict, *, layer: str, runtime: str, model: dict | None = None
+    ritual,
+    inputs: dict,
+    tools: dict,
+    *,
+    layer: str,
+    runtime: str,
+    model: dict | None = None,
+    council: dict | None = None,
 ) -> dict:
     if not isinstance(inputs, dict) or any(
         not _name(key) or type(value) not in _TYPES.values() for key, value in inputs.items()
@@ -173,12 +189,16 @@ def compile_workflow(
         schemas[REVIEW] = REVIEW_ARGUMENTS
     if READ in tools:
         schemas[PRESENT] = PRESENT_ARGUMENTS
+    if council is not None:
+        schemas[COUNCIL] = COUNCIL_ARGUMENTS
     graph = _graph(ritual, schemas)
     review = any(step["tool"] == REVIEW for step in graph.values())
     if model is not None and not (review or any(step["tool"] == ASK for step in graph.values())):
         raise ValueError("Model authority requires a model.ask or swarm.review workflow step")
     if review and (READ not in tools or tools[READ].requires_approval):
         raise ValueError("Workflow reviews require the native file reader")
+    if council is not None and not any(step["tool"] == COUNCIL for step in graph.values()):
+        raise ValueError("Council authority requires a council.review workflow step")
     ranks = {name: index for index, name in enumerate(graph)}
     for step in graph.values():
         dependencies = set(step["needs"])
@@ -193,6 +213,20 @@ def compile_workflow(
                     )
                 ):
                     raise ValueError("A review needs a fixed roster of 2 to 16 string items")
+                continue
+            if step["tool"] == COUNCIL and name == "options":
+                if (
+                    not isinstance(value, list)
+                    or not 2 <= len(value) <= 8
+                    or any(
+                        (isinstance(option, dict) and "step" in option)
+                        or _value_type(option, inputs, graph, dependencies) is not str
+                        for option in value
+                    )
+                ):
+                    raise ValueError(
+                        "A council needs 2 to 8 string options from the ritual or inputs"
+                    )
                 continue
             if _value_type(value, inputs, graph, dependencies) is not _TYPES.get(
                 schema[name].get("type")
@@ -211,6 +245,13 @@ def compile_workflow(
                 raise ValueError(
                     "Review instructions must be declared directly or supplied by the operator"
                 )
+            if (
+                step["tool"] == COUNCIL
+                and name == "question"
+                and isinstance(value, dict)
+                and "step" in value
+            ):
+                raise ValueError("A council question must come from the ritual or operator inputs")
         _condition(step["when"], inputs, graph, dependencies)
         if not dependencies <= graph.keys():
             raise ValueError(f"Step {step['id']} has an unknown dependency")
@@ -235,6 +276,7 @@ def compile_workflow(
         "runtime": runtime,
         "steps": ordered,
         **({"model": model} if model is not None else {}),
+        **({"council": council} if council is not None else {}),
     }
     if _size(plan) > MAX_DEFINITION_BYTES:
         raise ValueError("Workflow definition or inputs are too large")

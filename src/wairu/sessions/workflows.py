@@ -28,9 +28,11 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
 from wairu.sessions.tool_dispatch import execute_tool, tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
+from wairu.sessions.workflow_councils import prepare_council, run_council
 from wairu.sessions.workflow_models import prepare_model, run_model
 from wairu.sessions.workflow_plan import (
     ASK,
+    COUNCIL,
     OUTPUT_TYPES,
     PATCH,
     PRESENT,
@@ -46,7 +48,7 @@ CATEGORY = "workflow"
 _OWNER = "local-operator"
 _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
-_SERVICE_STEPS = frozenset({ASK, REVIEW, PRESENT})
+_SERVICE_STEPS = frozenset({ASK, COUNCIL, REVIEW, PRESENT})
 _MAX_READ_CHARS = 8192
 _MAX_DIFF_BYTES = 64 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
@@ -121,7 +123,7 @@ class WorkflowTools:
 
     def validate_static_paths(self, plan: dict) -> None:
         for step in plan["steps"]:
-            if step["tool"] == ASK:
+            if step["tool"] in (ASK, COUNCIL):
                 continue
             values = (
                 step["arguments"]["items"]
@@ -329,7 +331,9 @@ class Workflows:
                 raise ValueError("This workflow has already settled")
         return self.show(run_id)
 
-    async def run(self, run_id: str, host: WorkflowTools, *, model_client=None) -> dict:
+    async def run(
+        self, run_id: str, host: WorkflowTools, *, model_client=None, grimoire_runtime=None
+    ) -> dict:
         writer = self._writer(run_id)
         with writer.claim():
             run = self.show(run_id)
@@ -352,6 +356,15 @@ class Workflows:
                         await task
                         raise
                 request = record["request"]
+                if step["tool"] == COUNCIL:
+                    return await run_council(
+                        model_client,
+                        grimoire_runtime,
+                        writer,
+                        step["id"],
+                        record["call_id"],
+                        request,
+                    )
                 if step["tool"] == REVIEW:
                     return await run_review(
                         model_client,
@@ -373,6 +386,10 @@ class Workflows:
 
             if "model" in plan and model_client is None:
                 raise ValueError("This workflow requires its configured guarded model client")
+            if "council" in plan and (model_client is None or grimoire_runtime is None):
+                raise ValueError(
+                    "This workflow requires its guarded council client and Grimoire runtime"
+                )
             for step in plan["steps"]:
                 await self._drive_step(writer, host, plan, run["steps"], step, service_step)
         return self.show(run_id)
@@ -410,6 +427,8 @@ class Workflows:
             }
             if tool == ASK:
                 request = prepare_model(arguments, plan["model"], call_id)
+            elif tool == COUNCIL:
+                request = prepare_council(arguments, plan["council"])
             elif tool == REVIEW:
                 request = await asyncio.to_thread(prepare_review, host, arguments, plan["model"])
             elif tool == PRESENT:

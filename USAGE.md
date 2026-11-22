@@ -2053,6 +2053,41 @@ An incomplete batch retains its member receipts for inspection. Dependent
 steps require a complete batch with a confirmed read of every assigned
 revision. A proposed edit still has its own diff approval.
 
+#### Convene a model council
+
+Use `council.review` to give several model seats the same decision brief.
+Choose the roster with `--council-preset` and attach a shared workspace
+budget with `--budget`. Inspect named presets with `wairu council presets`.
+
+```yaml
+- id: review
+  wairu:
+    tool: council.review
+    arguments:
+      question: Is this candidate ready for integration?
+      options: [accept, revise]
+      evidence: {step: inspect, output: text}
+    exports: [council, status, rounds, recommendation, text]
+```
+
+```sh
+wairu workflow plan team/review --council-preset release --budget "$budget"
+wairu workflow open team/review --council-preset release --budget "$budget" \
+  --expect "$plan_sha256"
+wairu workflow run "$run"
+wairu workflow decide "$run" "$approval" approve
+wairu workflow run "$run"
+wairu council show "$council"
+```
+
+The approval binds the question, choices, evidence and exact roster.
+The preset controls the round count, roles and optional facilitator.
+Each vote spends from the same ledger. Use `workflow run` to recover
+the original council. The native memo keeps every round, including
+minority opinions. A completed split exports `status: unresolved` and an
+empty recommendation. Use a `when` condition on `status` to act only on
+advisory outcomes. A later edit still needs its own approval.
+
 #### Present a deliverable
 
 Use `artifacts.present` to retain a local file under an immutable artifact

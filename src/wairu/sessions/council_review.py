@@ -67,13 +67,17 @@ POOLED_STREAM_VERSION = 13
 POOLED_STREAM_TRANSPORT = "guarded-pool-stream-v1"
 PROFILED_WORKTREE_VERSION = 14
 PROFILED_POOL_WORKTREE_VERSION = 15
+WORKFLOW_COUNCIL_VERSION = 16
+WORKFLOW_POOL_COUNCIL_VERSION = 17
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
     POOLED_STREAM_VERSION: POOLED_STREAM_TRANSPORT,
     PROFILED_WORKTREE_VERSION: SCHEDULED_STREAM_TRANSPORT,
     PROFILED_POOL_WORKTREE_VERSION: POOLED_STREAM_TRANSPORT,
+    WORKFLOW_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
+    WORKFLOW_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, PROFILED_POOL_WORKTREE_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, WORKFLOW_POOL_COUNCIL_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -171,6 +175,15 @@ class CouncilReview:
                 or self.opened.get("source_packet") is not None or self.opened.get("owner_parent") != "local-cli"
             ):
                 raise ValueError("Recorded council has an invalid pinned worktree admission")
+        if self.workflow_owned:
+            effect = self.opened.get("workflow")
+            if (
+                not isinstance(effect, dict)
+                or set(effect) != {"workflow", "step", "call_id", "request_sha256"}
+                or effect["call_id"] != self.council_id
+                or self.opened.get("owner_parent") != f"workflow-{effect['workflow']}"
+            ):
+                raise ValueError("Recorded council has an invalid workflow admission")
         if self.pooled:
             from wairu.sessions.council import Seat
 
@@ -235,8 +248,14 @@ class CouncilReview:
         return self.opened["version"] in {PROFILED_WORKTREE_VERSION, PROFILED_POOL_WORKTREE_VERSION}
 
     @property
+    def workflow_owned(self) -> bool:
+        return self.opened["version"] in {WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION}
+
+    @property
     def automatic(self) -> bool:
-        return self.profiled_worktree or (self.pooled and not self.opened["pause_between_rounds"])
+        return self.workflow_owned or self.profiled_worktree or (
+            self.pooled and not self.opened["pause_between_rounds"]
+        )
 
     @property
     def pause(self) -> dict | None:
@@ -401,7 +420,7 @@ class CouncilReview:
         last = seals[-1]
         history = [e["body"]["decision"] for e in seals]
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
-        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport"):
+        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport", "workflow"):
             if key in self.opened:
                 result[key] = self.opened[key]
         if "budget" in last["body"]:

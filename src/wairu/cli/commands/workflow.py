@@ -22,7 +22,10 @@ ModelRoute = Annotated[
     str | None, typer.Option(help="Exact INSTANCE/MODEL for model and swarm steps.")
 ]
 ModelBudget = Annotated[
-    str | None, typer.Option(help="Workspace spending budget for model and swarm steps.")
+    str | None, typer.Option(help="Shared workspace budget for model, swarm and council steps.")
+]
+CouncilPreset = Annotated[
+    str | None, typer.Option(help="Configured NAME or NAME@SHA256 for council steps.")
 ]
 ModelTokens = Annotated[
     int | None,
@@ -79,6 +82,7 @@ async def _prepare(
     model_route: str | None,
     budget: str | None,
     model_tokens: int | None,
+    council_preset: str | None,
 ) -> dict:
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.spending import BudgetLedger
@@ -95,17 +99,24 @@ async def _prepare(
             raise ValueError("The workflow input file exceeds the size limit")
         values = json.loads(raw, object_pairs_hook=_unique_json_fields)
     config = _config(ctx)
-    grimoire = build_grimoire_runtime(
-        config.get("wairu", {}).get("grimoire", {}), validate=False
-    ).grimoire
+    section = config.get("wairu", {})
+    runtime = build_grimoire_runtime(section.get("grimoire", {}), validate=False)
+    grimoire = runtime.grimoire
     host = await WorkflowTools.load(Path.cwd().resolve(), config)
-    model = None
-    if model_route is not None or budget is not None or model_tokens is not None:
-        if not model_route or not budget:
-            raise ValueError("Model steps require both --model-route and --budget")
-        instance, model_name = route_parts(model_route)
+    model = council = None
+    if any(value is not None for value in (model_route, council_preset, budget, model_tokens)):
+        if (
+            not budget
+            or not (model_route or council_preset)
+            or (model_tokens is not None and not model_route)
+        ):
+            raise ValueError(
+                "Use --budget with --model-route or --council-preset. --model-tokens needs --model-route."
+            )
         store = _store()
         ledger = BudgetLedger(store.journal, store.workspace)
+    if model_route:
+        instance, model_name = route_parts(model_route)
         async with _model_client(ctx, instance, model_name) as client:
             model = await asyncio.to_thread(
                 enroll_model,
@@ -115,6 +126,16 @@ async def _prepare(
                 budget,
                 model_tokens or DEFAULT_OUTPUT_TOKENS,
             )
+    if council_preset:
+        from wairu.sessions.council_presets import resolve_preset
+        from wairu.sessions.workflow_councils import enroll_council
+
+        selected = resolve_preset(section.get("council", {}), council_preset)
+        first = selected.seats[0]
+        async with _model_client(ctx, first.provider, first.model) as client:
+            council = await asyncio.to_thread(
+                enroll_council, client, ledger, selected, runtime, budget
+            )
     plan = compile_workflow(
         grimoire.get_ritual(ritual),
         values,
@@ -122,6 +143,7 @@ async def _prepare(
         layer=grimoire.resolve_layer(ritual, "ritual"),
         runtime=host.digest,
         model=model,
+        council=council,
     )
     await asyncio.to_thread(host.validate_static_paths, plan)
     return plan
@@ -135,9 +157,10 @@ def plan(
     model_route: ModelRoute = None,
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
+    council_preset: CouncilPreset = None,
 ) -> None:
     """Validate and show the graph without creating a workflow or executing tools."""
-    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens)
+    _operate(_prepare, ctx, ritual, inputs, model_route, budget, model_tokens, council_preset)
 
 
 @app.command("open")
@@ -151,11 +174,14 @@ def open_workflow(
     model_route: ModelRoute = None,
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
+    council_preset: CouncilPreset = None,
 ) -> None:
     """Pin a validated plan and return its durable run ID before executing tools."""
 
     async def admit():
-        definition = await _prepare(ctx, ritual, inputs, model_route, budget, model_tokens)
+        definition = await _prepare(
+            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset
+        )
         if expect is not None and definition["sha256"] != expect:
             raise ValueError("Workflow plan changed since preview")
         return await asyncio.to_thread(_store().open, definition)
@@ -168,11 +194,18 @@ def run(ctx: typer.Context, workflow: str) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
     async def drive():
+        from wairu.integrations.grimoire_runtime import build_grimoire_runtime
         from wairu.sessions.workflows import WorkflowTools
 
-        host = await WorkflowTools.load(Path.cwd().resolve(), _config(ctx))
+        config = _config(ctx)
+        host = await WorkflowTools.load(Path.cwd().resolve(), config)
         return await _store().run(
-            workflow, host, model_client=lambda instance, model: _model_client(ctx, instance, model)
+            workflow,
+            host,
+            model_client=lambda instance, model: _model_client(ctx, instance, model),
+            grimoire_runtime=lambda: build_grimoire_runtime(
+                config.get("wairu", {}).get("grimoire", {}), validate=False
+            ),
         )
 
     report = _operate(drive)

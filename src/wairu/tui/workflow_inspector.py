@@ -93,6 +93,14 @@ def _step_detail(step: dict, record: dict, roster: dict | None) -> str:
                 lines.append(summary[:512])
     if service.get("attempt"):
         lines.append(f"Provider attempt {service['attempt']}")
+    if council := service.get("council"):
+        lines.append(f"Council {council}")
+        if seal := service.get("seal_seq"):
+            lines.append(f"Seal #{seal} · {service['status']}")
+        if votes := service.get("votes"):
+            lines.append(
+                "Votes · " + ", ".join(f"{option}: {count}" for option, count in votes.items())
+            )
     if outputs := record.get("outputs"):
         shown = dict(outputs)
         if "batch" in service:

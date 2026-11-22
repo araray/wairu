@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID
+from wairu.sessions.workflow_parent import require_workflow_effect, workflow_effect
 
 
 def validate_swarm_scope(scope, session):
@@ -51,37 +52,13 @@ def swarm_effect(turn, step, call, batch=None):
 
 
 def workflow_swarm_effect(run, step, call_id, request):
-    return {"workflow": run, "step": step, "batch": call_id, "call_id": call_id,
-            "request_sha256": contract_digest(request), "review": request["review"]}
+    return {**workflow_effect(run, step, call_id, request), "batch": call_id, "review": request["review"]}
 
 
 def _require_workflow_effect(db, receipt, effect, opened):
     run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
-    if receipt.parent != f"workflow-{run}" or effect["batch"] != receipt.id:
-        raise ValueError("Swarm batch differs from the workflow's recorded parent")
-    row = db.execute(
-        """SELECT opening.body AS opening, started.body AS started, decision.body AS decision
-           FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-           JOIN events started ON started.stream=s.id AND started.command=? AND started.kind='step.started'
-           JOIN events decision ON decision.stream=s.id AND decision.command=? AND decision.kind='step.decided'
-           WHERE s.id=? AND s.workspace=? AND s.category='workflow' AND opening.kind='workflow.opened'""",
-        (f"started:{step}", f"decision:{step}", run, receipt.workspace),
-    ).fetchone()
-    if row is None or db.execute(
-        "SELECT 1 FROM events WHERE stream=? AND (kind='workflow.cancelled' OR command=?)",
-        (run, f"finished:{step}"),
-    ).fetchone() is not None:
-        raise ValueError("Swarm batch has no live workflow approval")
-    plan, started, decision = (json.loads(row[key]) for key in ("opening", "started", "decision"))
-    request = started["request"]
-    if (
-        plan["plan"]["version"] not in (3, 4)
-        or not any(node["id"] == step and node["tool"] == "swarm.review" for node in plan["plan"]["steps"])
-        or started["call_id"] != call_id
-        or decision["state"] != "approved"
-        or decision["approval"] != contract_digest({"call_id": call_id, "tool": "swarm.review", "request": request})
-        or effect != workflow_swarm_effect(run, step, call_id, request)
-    ):
+    request = require_workflow_effect(db, receipt, effect, tool="swarm.review")
+    if effect != workflow_swarm_effect(run, step, call_id, request):
         raise ValueError("Swarm batch differs from the approved workflow request")
     if opened is not None and (
         any(opened.get(key) != value for key, value in request["arguments"].items())
