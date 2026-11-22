@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import JournalConflict, SessionJournal
 
 # Task.cancel preserves this identity in CancelledError.args. Parent shutdown
 # and whole-batch cancellation must continue to propagate independently.
@@ -39,7 +39,7 @@ def request_member_stop(
         body = json.loads(admission["body"])
         current = body["generation"]
         if generation is not None and generation != current:
-            raise ValueError(
+            raise JournalConflict(
                 f"Stale generation {generation}. This swarm is on generation {current}"
             )
         if body.get("member_control") != 1:

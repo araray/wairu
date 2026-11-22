@@ -1151,7 +1151,9 @@ class RecordedOutputReader:
         }
 
 
-def decide_interactive_approval(journal, workspace, turn_id, parent, request_id, cursor, approved):
+def decide_interactive_approval(
+    journal, workspace, turn_id, parent, request_id, cursor, approved, *, arguments_sha256=None,
+):
     turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
     turn.load()
     if not turn.interactive or turn.opened["parent_session"] != parent:
@@ -1163,6 +1165,8 @@ def decide_interactive_approval(journal, workspace, turn_id, parent, request_id,
     if not match:
         raise ValueError("Stale approval request")
     key, request = match
+    if arguments_sha256 is not None and request["arguments_sha256"] != arguments_sha256:
+        raise JournalConflict("The approval differs from the reviewed proposal")
     body = {field: request[field] for field in ("request_id", "step", "call_id", "file")}
     body.update(approved=approved, reviewed_at=cursor)
     if key in turn.approvals:

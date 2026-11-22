@@ -1274,6 +1274,27 @@ def init(
         raise typer.Exit(1)
 
 
+@app.command("host")
+def host_command(read_only: bool = typer.Option(False, help="Disable approvals and swarm controls.")) -> None:
+    """Serve the workspace companion protocol on inherited stdin and stdout."""
+    from wairu.host.protocol import serve_stdio
+    from wairu.host.service import HostService
+    from wairu.sessions.journal import default_journal
+
+    try:
+        service = HostService(default_journal(), str(Path.cwd().resolve()), read_only=read_only)
+        serve_stdio(sys.stdin.buffer, sys.stdout.buffer, service)
+    except BrokenPipeError:
+        # Prevent a second flush of the closed response pipe on interpreter exit.
+        with open(os.devnull, "wb") as discard:
+            os.dup2(discard.fileno(), sys.stdout.fileno())
+    except KeyboardInterrupt:
+        raise typer.Exit(130)
+    except Exception:
+        typer.echo("Wairu host stopped after an internal error.", err=True)
+        raise typer.Exit(1)
+
+
 def main() -> None:
     """
     Main entry point for the CLI.
