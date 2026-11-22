@@ -22,7 +22,7 @@ from wairu.sessions.council_index import register_index
 from wairu.sessions.council_search import revoke_search, search_index
 from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.schedule_rules import ScheduleRule
-from wairu.sessions.workflow_plan import INDEX_RANKED, PATCH, READ, REVIEW
+from wairu.sessions.workflow_plan import ASK, INDEX_RANKED, PATCH, READ, REVIEW
 from wairu.sessions.workflow_schedules import WorkflowSchedules
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
@@ -276,6 +276,42 @@ async def test_scheduled_ranked_workflow_wakes_on_revocation_before_expiry(ranke
     (settled,) = [report async for report in schedule.run_due(drive)]
     assert settled["steps"]["patch:1"]["reason"] == "ranked_search_revoked"
     assert (fixture.root / "docs/z.md").read_text().startswith("Draft")
+
+
+@pytest.mark.parametrize("phase", ["evidence_started", "approval_requested", "started"])
+async def test_ranked_model_map_checks_revocation_before_each_admission(ranked_workspace, monkeypatch, phase):
+    fixture = ranked_workspace
+    host, store = fixture.host, fixture.workflows
+    definition = plan(host, [ranked_step(fixture, limit=1), step(
+        "ask", ASK, {"instruction": "Summarize this file.", "evidence": {"item": True}},
+        for_each=SOURCE, item_budget_nusd=1000,
+    )], model={"budget": "fixture"})
+    run = store.open(definition)["id"]
+    writer, invoke = JournalWriter.record, host.invoke
+    reads = []
+
+    def no_model(*args):
+        pytest.fail("A revoked item reached the model provider")
+
+    async def observe_read(tool, arguments, **kwargs):
+        if tool == READ:
+            reads.append(arguments["path"])
+        return await invoke(tool, arguments, **kwargs)
+
+    async def revoke_at_boundary(self, command, kind, body, **kwargs):
+        if kind == f"step.{phase}" and body["step"] == "ask:1":
+            await asyncio.to_thread(revoke_search, fixture.search["search_id"])
+        return await writer(self, command, kind, body, **kwargs)
+
+    monkeypatch.setattr(host, "invoke", observe_read)
+    monkeypatch.setattr(JournalWriter, "record", revoke_at_boundary)
+    report = await store.run(run, host, model_client=no_model)
+    if phase == "started":
+        await store.decide(run, report["steps"]["ask:1"]["approval"], True)
+        report = await store.run(run, host, model_client=no_model)
+    assert reads == ([] if phase == "evidence_started" else [str(fixture.root / "docs/z.md")])
+    assert report["steps"]["ask:1"]["reason"] == "ranked_search_revoked"
+    assert report["steps"]["ranked"]["state"] == "succeeded"
 
 
 async def test_native_review_retains_search_rank_and_fences_an_approved_offer(ranked_workspace):
