@@ -124,8 +124,8 @@ def open_args():
     ]
 
 
-def open_council():
-    first = invoke(open_args())
+def open_council(trace_file=None):
+    first = invoke([*open_args(), *(["--trace-file", str(trace_file)] if trace_file else [])])
     command = [
         "council",
         "review",
@@ -170,10 +170,28 @@ def sent(directory):
     return [json.loads(line)[0] for line in (directory / "calls").read_text().splitlines()]
 
 
+def wait_for_trace(path, kind):
+    from wairu.sessions.trace import inspect_trace
+
+    deadline = time.monotonic() + 8
+    while True:
+        matches = []
+        if path.exists():
+            inspect_trace(path, on_record=matches.append)
+        if any(row["kind"] == kind and "journal_seq" in row for row in matches):
+            return
+        assert time.monotonic() < deadline, kind
+        time.sleep(0.02)
+
+
 def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
-    first, cmd = open_council()
+    opening = workspace / "original council.jsonl"
+    first_cut = workspace / "first killed facilitator.jsonl"
+    second_cut = workspace / "second killed facilitator.jsonl"
+    first, cmd = open_council(opening)
     show = ["council", "show", first["council_id"]]
-    with stopped_command(workspace, cmd, "moderator"):
+    with stopped_command(workspace, [*cmd, "--trace-file", str(first_cut)], "moderator"):
+        wait_for_trace(first_cut, "facilitator.started")
         assert invoke(cmd)["status"] == "running"
         invoke(
             [*cmd[:3], "redirect", *cmd[4:8], "--question", "Wait?", "--reason", "Check"],
@@ -190,7 +208,8 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
     assert " ".join(retry) in format_memo(state)
     invoke(cmd, error="unconfirmed")
     invoke([*cmd, "--retry-unknown-at", "1"], error="Stale retry cursor")
-    with stopped_command(workspace, cmd + retry, "moderator"):
+    with stopped_command(workspace, [*cmd, *retry, "--trace-file", str(second_cut)], "moderator"):
+        wait_for_trace(second_cut, "facilitator.started")
         assert len(sent(workspace)) == 4
     next_state = invoke(show)
     assert next_state["unconfirmed"][0]["attempt"] == 2
@@ -221,6 +240,25 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
     assert trace["counts"]["owner.retry_authorized"] == 1
     assert [r["attempt"] for r in trace["participants"] if r["role"] == "facilitator"] == [3]
     assert "owner-pass" not in trace_path.read_text() and "Ship?" not in trace_path.read_text()
+    timeline = invoke(["trace", "timeline", str(opening), str(first_cut), str(second_cut), "--capture", str(trace_path)])
+    assert timeline["council_id"] == first["council_id"]
+    assert [row["closed"] for row in timeline["captures"]] == [True, False, False, True]
+    assert all(not row["unavailable_links"] for row in timeline["captures"])
+    events = timeline["events"]
+    starts = [row for row in events if row["kind"] == "facilitator.started"]
+    retries = [row for row in events if row["kind"] == "owner.retry_authorized"]
+    assert [row["attempt"] for row in starts] == [1, 2, 3]
+    assert [row["observed_in"][0]["capture"] for row in starts] == [2, 3, 4]
+    assert [row["prior_start_sequence"] for row in starts[1:]] == [row["sequence"] for row in starts[:-1]]
+    assert [row["retry_sequence"] for row in starts[1:]] == [row["sequence"] for row in retries]
+    assert [row["authorized_starts"] for row in retries] == [[row["sequence"]] for row in starts[:-1]]
+    assert all("return_sequence" not in row for row in starts[:2])
+    seals = [row for row in events if row["kind"] == "round.sealed"]
+    assert [len(row["sealed_seat_sequences"]) for row in seals] == [2, 2]
+    assert seals[-1]["facilitator_result_sequence"] == starts[-1]["return_sequence"]
+    rendered = json.dumps(timeline)
+    assert all(value not in rendered for value in ("Ship?", "owner-pass", "Can we revert?", "rationale", "reviewer"))
+    assert list(default_journal().replay(str(workspace), "council", first["council_id"])) == actual
 
 
 @pytest.mark.parametrize(
@@ -568,11 +606,12 @@ if __name__ == "__main__":
 
     async def record(self, key, kind, body, **kwargs):
         global count
-        await original(self, key, kind, body, **kwargs)
+        sequence = await original(self, key, kind, body, **kwargs)
         if kind == "seat.returned":
             count += 1
         if kind == boundary or (boundary == "votes-complete" and count == 2):
             await pause()
+        return sequence
 
     JournalWriter.record = record
     result = CliRunner().invoke(app, command)

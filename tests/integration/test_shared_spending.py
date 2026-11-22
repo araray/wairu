@@ -2587,7 +2587,7 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
         return {"role": "assistant", "content": json.dumps(ballot)}
 
     calls.scripted_reply = respond
-    first = cli(base + args)
+    first = cli([*base, *args, "--trace-file", "first-source.jsonl"])
     identifier = first["council_id"]
     sources = [*base, "sources", identifier]
     refresh = [*base, "review", identifier, "refresh"]
@@ -2643,6 +2643,14 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     assert cli(accepted) == second
     assert cli(["trace", "show", "refresh.jsonl"])["counts"]["seat.carried"] == 1
     assert "replacement-only-marker" not in Path("refresh.jsonl").read_text()
+    timeline = cli(["trace", "timeline", "first-source.jsonl", "refresh.jsonl"])
+    assert all(not source["unavailable_links"] for source in timeline["captures"])
+    seals = [row for row in timeline["events"] if row["kind"] == "round.sealed"]
+    [carry] = [row for row in timeline["events"] if row["kind"] == "seat.carried"]
+    assert carry["source_seal_sequence"] == seals[0]["sequence"]
+    assert carry["sequence"] in seals[1]["sealed_seat_sequences"]
+    assert [len(seal["sealed_seat_sequences"]) for seal in seals] == [2, 2]
+    assert "legacy-only-marker" not in json.dumps(timeline) and "replacement-only-marker" not in json.dumps(timeline)
     historical = cli([*sources, "--round", "1", "--against", new, *selection, *path_grants])
     assert historical == preview
     assert cli([*sources, "--against", new, *path_grants])["review_seats"] == []

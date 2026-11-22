@@ -1200,6 +1200,22 @@ journal entry, Enter to read it and Esc to return to the current turn. Capture
 numbers follow the input order and journal entries follow receipt order. Older
 captures can show provider routes without a verified journal start.
 
+### Investigate a recorded council across captures
+
+Use the same timeline command with private captures for one recorded council.
+Create the captures with `--trace-file` when opening, reviewing, or resuming the
+council. From the original workspace, run:
+
+```sh
+wairu trace timeline opening.jsonl interrupted.jsonl recovered.jsonl --tree
+```
+
+Seat and facilitator attempts retain their round and brief revision. The
+timeline shows the original request behind each authorized retry, any result
+that arrived after a pause, and the receipts that match a round's seal.
+Carried seats point to their source seal. Use `/trace timeline FILE [FILE ...]`
+in AVUI to inspect the same entries while a turn waits for approval.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

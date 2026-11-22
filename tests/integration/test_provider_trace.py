@@ -748,6 +748,13 @@ def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observati
     assert all(secret not in path.read_text() for secret in (
         "private-voter", "other-voter", "private council question", "Reader verified", "offline-fixture",
     ))
+    timeline = cli(["trace", "timeline", str(path)])
+    [capture] = timeline["captures"]
+    assert not capture["unavailable_links"] and not capture["unlinked_routes"]
+    starts = sorted((row for row in timeline["events"] if row["kind"] == "seat.started"), key=lambda row: row["ordinal"])
+    assert [[route["model"] for route in row["observed_in"][0]["routes"]] for row in starts] == [
+        ["kimi-fixture"], ["deepseek-fixture"],
+    ]
 
 
 def reviewing_process(root, budget, entered, stream_http=None):

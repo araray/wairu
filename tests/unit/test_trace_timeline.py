@@ -82,3 +82,38 @@ def test_capture_snapshot_preserves_the_complete_opened_prefix(tmp_path, scoped_
     assert not snapshot["closed"]
     assert snapshot["counts"]["provider.observation"] == 1
     assert read_trace_report(path)["closed"]
+
+
+@pytest.mark.parametrize("wrong", ["ordinal", "brief_revision", "attempt"])
+def test_council_timeline_does_not_bind_a_route_to_a_mismatched_slot(tmp_path, wrong):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, council = str(tmp_path.resolve()), "a" * 32
+    scope = {"stream": council, "workspace": workspace, "parent": "parent", "category": "council"}
+    journal.append(**scope, expected_tail=0, command="open", kind="council.opened", body={
+        "roster": [{"seat": "private lead"}, {"seat": "private other"}],
+    })
+    start = journal.append(**scope, expected_tail=1, command="start", kind="seat.started", body={
+        "round": 1, "brief_revision": 1, "attempt": 1, "seat": "private lead",
+    })
+    trace = tmp_path / "council.jsonl"
+    recorder = TraceRecorder(trace, council_id=council, provider_attempts=True)
+    try:
+        coords = {"round": 1, "brief_revision": 1, "ordinal": 1, "attempt": 1, wrong: 2}
+        recorder._event("seat.started", **coords, journal_seq=start)
+        recorder._event("provider.observation", participant="seat", round=1, brief_revision=1, seat=1, attempt=1,
+                        phase="resolved", provider="fixture", provider_request="1" * 32, provider_attempt="2" * 32,
+                        observation_sequence=1, route_ordinal=1, observed_ns=1, dropped_before=0, streaming=False)
+    finally:
+        recorder.close(0)
+    report = inspect_timeline([trace], journal=journal, workspace=workspace)
+    [source] = report["captures"]
+    assert source["unavailable_links"][0]["journal_sequence"] == start
+    assert source["unlinked_routes"][0]["seat"] == 1
+    assert "observed_in" not in report["events"][-1]
+    assert "private lead" not in json.dumps(report)
+    with pytest.raises(ValueError, match="Unknown stream in this workspace"):
+        inspect_timeline([trace], journal=journal, workspace=str(tmp_path / "other-workspace"))
+    another = tmp_path / "coding.jsonl"
+    _capture(another, council, 2)
+    with pytest.raises(ValueError, match="same recorded council"):
+        inspect_timeline([trace, another], journal=journal, workspace=workspace)

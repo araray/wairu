@@ -11,6 +11,7 @@ from tests.integration.test_council_owner import (
     open_args,
     sent,
     stopped_command,
+    wait_for_trace,
 )
 from tests.integration.test_council_owner import (
     workspace as owner_workspace,
@@ -68,8 +69,9 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
 
     monkeypatch.setattr(print_cmd, "_create_llmcore", make_client)
     seats = [f"{name}=alpha/{name}" for name in ["one", "two", "three", "four", "five"]]
+    first_trace, second_trace, third_trace = (workspace / f"pause capture {n}.jsonl" for n in range(1, 4))
     async with asyncio.TaskGroup() as group:
-        initial = group.create_task(consult(seats, workspace / "live.jsonl"))
+        initial = group.create_task(consult(seats, first_trace))
         await asyncio.wait_for(first_wave.wait(), 10)
         [stream] = council.recorded_councils()
         identifier = stream["id"]
@@ -87,13 +89,13 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
         assert {r["late_at"] for r in late} == {pause["pause_seq"]}
         assert not any(e["kind"] == "round.sealed" for e in first["events"])
         assert "late after pause" in council.format_memo(first)
-        trace = inspect_trace(workspace / "live.jsonl")
+        trace = inspect_trace(first_trace)
         assert trace["counts"]["owner.paused"] == 1
         assert [p["late_at"] for p in trace["participants"] if "late_at" in p] == [pause["pause_seq"]] * 3
         assert await council.resume_options(council_id=identifier, retry_unknown_at=None, trace_file=None) == first
 
         resume = group.create_task(council.resume_options(
-            council_id=identifier, pause_seq=pause["pause_seq"], retry_unknown_at=None, trace_file=None,
+            council_id=identifier, pause_seq=pause["pause_seq"], retry_unknown_at=None, trace_file=second_trace,
         ))
         await asyncio.wait_for(second_wave.wait(), 10)
         continued = council.recorded_memo(identifier)["active"]["resume_seq"]
@@ -105,7 +107,7 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
         assert (await resume)["pause"] == again
 
     result = await council.resume_options(
-        council_id=identifier, pause_seq=again["pause_seq"], retry_unknown_at=None, trace_file=None,
+        council_id=identifier, pause_seq=again["pause_seq"], retry_unknown_at=None, trace_file=third_trace,
     )
     assert result["status"] == "awaiting_owner"
     by_seat = {r["seat"]: r["attempt"] for r in result["seats"]}
@@ -113,6 +115,15 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
     assert calls.count("one") == 1
     assert calls.count("two") == 3
     assert [r["seat"] for r in result["seats"]] == ["one", "two", "three", "four", "five"]
+    timeline = invoke(["trace", "timeline", str(first_trace), str(second_trace), str(third_trace)])
+    assert all(not source["unavailable_links"] for source in timeline["captures"])
+    late_rows = [row for row in timeline["events"] if "late_at" in row]
+    assert {row["late_at"] for row in late_rows} == {pause["pause_seq"], again["pause_seq"]}
+    [seal] = [row for row in timeline["events"] if row["kind"] == "round.sealed"]
+    assert len(seal["sealed_seat_sequences"]) == 5
+    assert {row["sequence"] for row in late_rows}.isdisjoint(seal["sealed_seat_sequences"])
+    assert len({mark["capture"] for row in timeline["events"] if row["sequence"] in seal["sealed_seat_sequences"]
+                for mark in row["observed_in"]}) > 1
 
 
 def test_live_pause_survives_process_death_and_closes_without_voting(workspace, monkeypatch):
@@ -147,7 +158,8 @@ def test_live_pause_survives_process_death_and_closes_without_voting(workspace, 
 
 
 def test_seal_wins_against_a_stale_pause_and_first_round_redirect_can_recover(workspace):
-    with stopped_command(workspace, open_args(), "council.opened"):
+    before, redirected = workspace / "opening cut.jsonl", workspace / "revised capture.jsonl"
+    with stopped_command(workspace, [*open_args(), "--trace-file", str(before)], "council.opened"):
         [opened] = council.recorded_councils()
         identifier = opened["id"]
         command = [
@@ -161,7 +173,8 @@ def test_seal_wins_against_a_stale_pause_and_first_round_redirect_can_recover(wo
     ]
     with stopped_command(workspace, redirect, "owner.pause_resolved"):
         assert not (workspace / "calls").exists()
-    with stopped_command(workspace, ["council", "resume", identifier], "round.sealed"):
+    with stopped_command(workspace, ["council", "resume", identifier, "--trace-file", str(redirected)], "round.sealed"):
+        wait_for_trace(redirected, "seat.returned")
         # A new operation against the unsealed incarnation is stale. The old receipt replays.
         invoke([*command, "--operation", "after-seal"], error="Stale council round")
         assert invoke(command) == pause
@@ -170,6 +183,15 @@ def test_seal_wins_against_a_stale_pause_and_first_round_redirect_can_recover(wo
     assert final["question"] == "Defer?" and final["brief_revision"] == 2
     receipts = [json.loads(row) for row in (workspace / "calls").read_text().splitlines()]
     assert len(receipts) == 2 and all(row[1] == "Defer?" for row in receipts)
+    timeline = invoke(["trace", "timeline", str(before), str(redirected)])
+    [decision] = [row for row in timeline["events"] if row["kind"] == "owner.pause_resolved"]
+    assert decision["action"] == "redirect" and decision["pause_sequence"] == pause["pause_seq"]
+    assert decision["brief_revision"] == 2 and decision["observed_in"][0]["capture"] == 2
+    starts = [row for row in timeline["events"] if row["kind"] == "seat.started"]
+    assert len(starts) == 2 and all(row["owner_boundary_sequence"] == decision["sequence"] for row in starts)
+    assert all(row["brief_revision"] == 2 and row["round"] == 1 for row in starts)
+    assert all(not source["unavailable_links"] for source in timeline["captures"])
+    assert "Defer?" not in json.dumps(timeline) and "New check" not in json.dumps(timeline)
 
 
 def test_pause_accepts_the_observed_unknown_retry_as_part_of_continuation(workspace):

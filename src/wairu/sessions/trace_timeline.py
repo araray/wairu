@@ -1,4 +1,4 @@
-"""Join observations from explicitly selected captures to one coding journal."""
+"""Join observations from explicitly selected captures to one recorded stream."""
 
 from __future__ import annotations
 
@@ -9,6 +9,13 @@ from pathlib import Path
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
+from wairu.sessions.trace_council_timeline import (
+    COUNCIL_LABELS,
+    CouncilTimeline,
+    council_mark,
+    council_route_scope,
+    verify_council_mark,
+)
 from wairu.sessions.trace_export import read_trace_report
 from wairu.sessions.trace_follow import open_capture
 from wairu.sessions.trace_links import effect_link, model_start_link, verify_effect_link
@@ -19,7 +26,7 @@ _RECEIPT_TARGETS = {
     "turn.suspended": "recovery.blocked",
     "turn.replayed": "turn.closed",
 }
-_LABELS = {
+_CODING_LABELS = {
     "turn.opened": "Turn admitted",
     "attempt.started": "Model request started",
     "attempt.not_sent": "Model request refused before send",
@@ -38,6 +45,7 @@ _LABELS = {
     "turn.closed": "Turn settled",
     "turn.archived": "Turn archived",
 }
+_LABELS = {**_CODING_LABELS, **COUNCIL_LABELS}
 _OBSERVATIONS = {
     **_LABELS,
     "effect.started": "Invocation start observed",
@@ -54,7 +62,7 @@ def _read_capture(path):
     def observe(row):
         if "journal_seq" not in row:
             return
-        link = model_start_link(row, turn_bound=True) or effect_link(row, turn_bound=True)
+        link = council_mark(row) or model_start_link(row, turn_bound=True) or effect_link(row, turn_bound=True)
         if link is None and row["kind"] in _RECEIPT_TARGETS:
             link = {"kind": row["kind"], "journal_seq": row["journal_seq"]}
         if link is not None:
@@ -67,8 +75,8 @@ def _read_capture(path):
         raise ValueError("Could not expand the trace path") from exc
     with open_capture(path) as (stream, info):
         report = read_trace_report(stream, on_record=observe, extent=info.st_size)
-    if "turn_id" not in report:
-        raise ValueError("Timeline requires private traces of a recorded coding turn")
+    if "turn_id" not in report and "council_id" not in report:
+        raise ValueError("Timeline requires private traces of a recorded coding turn or council")
     return report, marks
 
 
@@ -76,14 +84,20 @@ def _tool_label(name):
     return name if isinstance(name, str) and name in PUBLIC_TOOLS else "other"
 
 
-def _journal_timeline(journal, workspace, turn, needed):
+def _journal_timeline(journal, workspace, stream, category, needed):
     """Project rows in one read snapshot, retaining bodies only for selected links."""
-    entries, receipts, proposals, effect_starts, decisions = {}, {}, {}, {}, {}
+    council = CouncilTimeline() if category == "council" else None
+    entries = council.entries if council is not None else {}
+    receipts, proposals, effect_starts, decisions = {}, {}, {}, {}
+    labels = COUNCIL_LABELS if council is not None else _CODING_LABELS
     tail = 0
     try:
-        for row in journal.replay(workspace, "coding", turn):
+        for row in journal.replay(workspace, category, stream):
             tail, kind, body = row["seq"], row["kind"], row["body"]
-            if kind not in _LABELS or not isinstance(body, dict):
+            if kind not in labels or not isinstance(body, dict):
+                continue
+            if council is not None:
+                council.accept(tail, kind, body)
                 continue
             if tail in needed:
                 receipts[tail] = (kind, body)
@@ -107,7 +121,7 @@ def _journal_timeline(journal, workspace, turn, needed):
                 if _same_model_start(entries, source, step):
                     entry["original_attempt_sequence"] = source
     except (FileNotFoundError, sqlite3.Error) as exc:
-        raise ValueError("Recorded coding journal unavailable in this workspace") from exc
+        raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc
     return entries, receipts, tail
 
 
@@ -159,12 +173,16 @@ def _project_capture(number, report, marks, entries, receipts):
             raise ValueError("Receipt outside the captured journal snapshot")
         return receipts[sequence]
 
+    council = "council_id" in report
     routes = defaultdict(list)
     for index, attempt in enumerate(report.get("provider_attempts", ()), 1):
-        routes[attempt["attempt"]].append({
+        key = council_route_scope(attempt) if council else attempt["attempt"]
+        routes[key].append({
             "number": index, "route": attempt["route_ordinal"],
             "instance": attempt["configured_instance"] or attempt["provider"],
             "model": attempt["model"], "outcome": attempt["outcome"],
+            **({key: attempt[key] for key in ("round", "brief_revision", "participant", "seat", "attempt")
+                if key in attempt} if council else {}),
             **({"status_code": attempt["status_code"]} if "status_code" in attempt else {}),
         })
     unavailable, model_attempts, model_cursors = [], set(), set()
@@ -172,8 +190,17 @@ def _project_capture(number, report, marks, entries, receipts):
         kind, sequence = mark["kind"], mark["journal_seq"]
         observation = {"capture": number, "kind": kind, "trace_sequence": mark["trace_sequence"]}
         try:
-            actual, _ = event(sequence)
-            if kind == "attempt.started":
+            if council:
+                entry = entries.get(sequence)
+                if entry is None:
+                    raise ValueError("Council receipt outside the captured journal snapshot")
+                scope = verify_council_mark(entry, mark)
+                if scope is not None:
+                    if scope in model_attempts:
+                        raise ValueError("Duplicate council participant start in this capture")
+                    model_attempts.add(scope)
+                    observation["routes"] = routes.pop(scope, [])
+            elif kind == "attempt.started":
                 if (mark["attempt"] in model_attempts or sequence in model_cursors
                     or not _same_model_start(entries, sequence, mark["step"])):
                     raise ValueError("Model start link differs from the recorded step")
@@ -181,6 +208,7 @@ def _project_capture(number, report, marks, entries, receipts):
                 model_cursors.add(sequence)
                 observation["routes"] = routes.pop(mark["attempt"], [])
             elif kind in _RECEIPT_TARGETS:
+                actual, _ = event(sequence)
                 if actual != _RECEIPT_TARGETS[kind] or (
                     kind == "attempt.reconciled" and "original_attempt_sequence" not in entries[sequence]
                 ):
@@ -207,19 +235,22 @@ def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: s
     if not paths:
         raise ValueError("Choose at least one private trace file")
     captures = [_read_capture(path) for path in paths]
-    turn = captures[0][0]["turn_id"]
-    if any(report["turn_id"] != turn for report, _ in captures):
-        raise ValueError("Every trace must identify the same recorded coding turn")
+    category = "council" if "council_id" in captures[0][0] else "coding"
+    field = "council_id" if category == "council" else "turn_id"
+    stream = captures[0][0][field]
+    if any(report.get(field) != stream for report, _ in captures):
+        kind = "council" if category == "council" else "coding turn"
+        raise ValueError(f"Every trace must identify the same recorded {kind}")
     if len({report["run"] for report, _ in captures}) != len(captures):
         raise ValueError("Choose each trace capture once")
     needed = {
         mark[field] for _, marks in captures for mark in marks
         for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence") if field in mark
     }
-    entries, receipts, tail = _journal_timeline(journal, workspace, turn, needed)
+    entries, receipts, tail = _journal_timeline(journal, workspace, stream, category, needed)
     sources = [_project_capture(index, report, marks, entries, receipts)
                for index, (report, marks) in enumerate(captures, 1)]
-    return {"schema": "wairu.trace.timeline.v1", "turn_id": turn, "journal_tail": tail,
+    return {"schema": "wairu.trace.timeline.v1", field: stream, "journal_tail": tail,
             "captures": sources, "events": list(entries.values())}
 
 
@@ -234,7 +265,8 @@ def _format_route(route):
 
 
 def timeline_title(report):
-    return f"Coding turn timeline · {len(report['captures'])} captures · journal through #{report['journal_tail']}"
+    subject = "Council" if "council_id" in report else "Coding turn"
+    return f"{subject} timeline · {len(report['captures'])} captures · journal through #{report['journal_tail']}"
 
 
 def format_timeline_capture(capture):
@@ -248,7 +280,12 @@ def format_timeline_capture(capture):
                      f"{capture['unavailable_provider_calls']} calls without provider observation")
     if capture["unlinked_routes"]:
         lines.append(f"  {len(capture['unlinked_routes'])} provider routes without a verified journal start")
-        lines.extend(f"    {_format_route(route)}" for route in capture["unlinked_routes"])
+        for route in capture["unlinked_routes"]:
+            if "participant" in route:
+                participant = f"seat {route['seat']}" if "seat" in route else "facilitator"
+                lines.append(f"    Round {route['round']} · brief {route['brief_revision']} · "
+                             f"{participant} · attempt {route['attempt']}")
+            lines.append(f"    {_format_route(route)}")
     if capture["unavailable_links"]:
         lines.append(f"  {len(capture['unavailable_links'])} unavailable journal links")
         for link in capture["unavailable_links"]:
@@ -262,13 +299,33 @@ def format_timeline_entry(entry):
     for key, label in (("step", "step "), ("invocation", "call "), ("tool", ""), ("outcome", "")):
         if key in entry:
             title += f" · {label}{entry[key]}"
+    for key, label in (("round", "round "), ("brief_revision", "brief "), ("ordinal", "seat "),
+                       ("attempt", "attempt "), ("action", "")):
+        if key in entry:
+            title += f" · {label}{entry[key]}"
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
     for key, label in (("proposal_sequence", "Model proposal"), ("approval_sequence", "Approval decision"),
-                       ("effect_start_sequence", "Invocation start"), ("original_attempt_sequence", "Original model start")):
+                       ("effect_start_sequence", "Invocation start"), ("original_attempt_sequence", "Original model start"),
+                       ("source_seal_sequence", "Source seal"), ("pause_sequence", "Pause resolved"),
+                       ("previous_resolution_sequence", "Previous pause resolution"),
+                       ("late_at", "Late after pause"), ("owner_boundary_sequence", "Owner boundary"),
+                       ("retry_sequence", "Retry authorization"), ("prior_start_sequence", "Prior request start"),
+                       ("retry_authorized_sequence", "Retry authorized at"),
+                       ("start_sequence", "Request start"), ("return_sequence", "Request result"),
+                       ("facilitator_result_sequence", "Sealed facilitator receipt")):
         if key in entry:
             lines.append(f"  {label} · journal #{entry[key]}")
+    if "sealed_seats" in entry:
+        lines.append(f"  Verified seat receipts · {len(entry['sealed_seat_sequences'])} of {entry['sealed_seats']}")
+    if "seats" in entry:
+        lines.append(f"  Roster · {entry['seats']} seats")
+    if entry["kind"] in ("seat.started", "facilitator.started") and "return_sequence" not in entry:
+        lines.append("  Council result unconfirmed")
+    for key, label in (("authorized_starts", "Authorized starts"), ("sealed_seat_sequences", "Sealed seat receipts")):
+        if entry.get(key):
+            lines.append(f"  {label} · " + ", ".join(f"#{sequence}" for sequence in entry[key]))
     for observation in entry.get("observed_in", ()):
         label = _OBSERVATIONS[observation["kind"]]
         line = f"  Capture {observation['capture']} · {label}"

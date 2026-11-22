@@ -469,7 +469,7 @@ def trace(
     limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum bytes to write from a retained body."),
     captures: list[Path] = typer.Option(None, "--capture", help="Additional private timeline capture. Repeat to add more."),
 ) -> None:
-    """Inspect one trace, join captures of a recorded turn, or export shareable evidence."""
+    """Inspect a trace, join captures of a recorded turn or council, or export shareable evidence."""
     import json
 
     from wairu.sessions.trace import inspect_trace
