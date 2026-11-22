@@ -161,6 +161,18 @@ class BudgetLedger:
             output = self._budget(db, budget)["output_limit"]
         return BudgetGuard(self, budget, owner, output, attempt_limit=attempt_limit)
 
+    def attempt_state(self, budget: str, owner: str, attempt: str) -> str | None:
+        """Read one admission from a consistent workspace budget snapshot."""
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self._budget(db, budget)
+            row = db.execute(
+                "SELECT owner,state FROM spend_attempts WHERE budget=? AND attempt=?", (budget, attempt),
+            ).fetchone()
+            if row is not None and row["owner"] != owner:
+                raise ValueError("The spending attempt belongs to another operation")
+            return row["state"] if row is not None else None
+
     def reserve(self, budget, owner, attempt, quote, *, dispatch=False):
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:

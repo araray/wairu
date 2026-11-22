@@ -12,9 +12,22 @@ MAX_STEPS = 32
 MAX_DEFINITION_BYTES = 128 * 1024
 READ = "files.read_file_lines"
 PATCH = "files.patch_file"
+ASK = "model.ask"
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
     PATCH: {"path": str, "revision": str},
+    ASK: {
+        "text": str,
+        "provider": str,
+        "instance": str,
+        "model": str,
+        "prompt_tokens": int,
+        "completion_tokens": int,
+    },
+}
+MODEL_ARGUMENTS = {
+    "instruction": {"type": "string", "required": True},
+    "evidence": {"type": "string"},
 }
 _TYPES = {"string": str, "integer": int, "boolean": bool}
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -36,7 +49,7 @@ def _size(value: dict) -> int:
     return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
 
 
-def _graph(ritual, tools: dict) -> dict[str, dict]:
+def _graph(ritual, schemas: dict) -> dict[str, dict]:
     if not 1 <= len(ritual.steps) <= MAX_STEPS:
         raise ValueError(f"A workflow needs between 1 and {MAX_STEPS} steps")
     graph = {}
@@ -62,14 +75,14 @@ def _graph(ritual, tools: dict) -> dict[str, dict]:
         }:
             raise ValueError(f"Step {step.id} has an invalid wairu block")
         tool = spec.get("tool")
-        if not isinstance(tool, str) or tool not in tools:
+        if not isinstance(tool, str) or tool not in schemas:
             raise ValueError(f"Step {step.id} uses an unavailable workflow tool")
         arguments, exports, needs = (
             spec.get("arguments"),
             spec.get("exports", []),
             spec.get("needs", []),
         )
-        schema = tools[tool].parameters
+        schema = schemas[tool]
         if (
             not isinstance(arguments, dict)
             or not arguments.keys() <= schema.keys()
@@ -123,21 +136,37 @@ def _condition(condition, inputs: dict, graph: dict, dependencies: set[str]) -> 
     raise ValueError("A condition needs a boolean, typed equality, or text containment")
 
 
-def compile_workflow(ritual, inputs: dict, tools: dict, *, layer: str, runtime: str) -> dict:
+def compile_workflow(
+    ritual, inputs: dict, tools: dict, *, layer: str, runtime: str, model: dict | None = None
+) -> dict:
     if not isinstance(inputs, dict) or any(
         not _name(key) or type(value) not in _TYPES.values() for key, value in inputs.items()
     ):
         raise ValueError("Workflow inputs must name scalar strings, integers, or booleans")
-    graph = _graph(ritual, tools)
+    schemas = {name: tool.parameters for name, tool in tools.items()}
+    if model is not None:
+        schemas[ASK] = MODEL_ARGUMENTS
+    graph = _graph(ritual, schemas)
+    if model is not None and not any(step["tool"] == ASK for step in graph.values()):
+        raise ValueError("Model authority requires a model.ask workflow step")
     ranks = {name: index for index, name in enumerate(graph)}
     for step in graph.values():
         dependencies = set(step["needs"])
-        schema = tools[step["tool"]].parameters
+        schema = schemas[step["tool"]]
         for name, value in step["arguments"].items():
             if _value_type(value, inputs, graph, dependencies) is not _TYPES.get(
                 schema[name].get("type")
             ):
                 raise ValueError(f"Step {step['id']} has an invalid type for {name}")
+            if (
+                step["tool"] == ASK
+                and name == "instruction"
+                and isinstance(value, dict)
+                and "step" in value
+            ):
+                raise ValueError(
+                    "A model instruction must be declared directly or supplied by the operator"
+                )
         _condition(step["when"], inputs, graph, dependencies)
         if not dependencies <= graph.keys():
             raise ValueError(f"Step {step['id']} has an unknown dependency")
@@ -154,13 +183,14 @@ def compile_workflow(ritual, inputs: dict, tools: dict, *, layer: str, runtime: 
         ordered.extend(graph[name] for name in ready)
         sorter.done(*ready)
     plan = {
-        "version": 1,
+        "version": 2 if model is not None else 1,
         "ritual": ritual.id,
         "ritual_version": ritual.version,
         "layer": layer,
         "inputs": inputs,
         "runtime": runtime,
         "steps": ordered,
+        **({"model": model} if model is not None else {}),
     }
     if _size(plan) > MAX_DEFINITION_BYTES:
         raise ValueError("Workflow definition or inputs are too large")

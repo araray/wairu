@@ -1984,6 +1984,42 @@ list`, `show` or `cancel` from the original workspace. After interruption,
 use `workflow run` with the same ID. A started patch without a matching
 approved post-image is reported as unconfirmed.
 
+#### Add a model step
+
+Add `model.ask` to have one configured model work from saved evidence.
+Declare the instruction in the ritual or bind it to a scalar input. Use
+`evidence` for information from an upstream step.
+
+```yaml
+- id: summarize
+  wairu:
+    tool: model.ask
+    arguments:
+      instruction: Summarize the note in one sentence.
+      evidence: {step: inspect, output: text}
+    exports: [text, model, completion_tokens]
+```
+
+```sh
+wairu budget create --usd 1 --max-output-tokens 400
+wairu workflow plan team/update-note --inputs inputs.json \
+  --model-route "$instance/$model" --budget "$budget"
+wairu workflow open team/update-note --inputs inputs.json --expect "$plan_sha256" \
+  --model-route "$instance/$model" --budget "$budget"
+```
+
+Use an exact configured route that supports saved guarded streams and
+persistent llmcore session storage. `--model-tokens` limits the output of
+each step within the budget's token cap. On `workflow run`, inspect the
+pending model approval before sending the evidence. Use `workflow decide`
+with its digest, then run again. A later patch based on the response still
+requires its own diff approval.
+
+A resumed run verifies the saved response against its original provider
+destination and spending receipt. An admitted attempt with no matching
+reply stays unconfirmed and keeps its hold or charge. A request interrupted
+before spending admission can resume with the original approval.
+
 ### init
 
 ```bash

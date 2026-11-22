@@ -1,0 +1,220 @@
+"""Qualify typed model steps through the installed CLI, ledger and native SDK."""
+
+import json
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+import wairu
+
+RITUAL = """\
+id: team/summarize
+steps:
+  - id: read
+    wairu:
+      tool: files.read_file_lines
+      arguments: {path: evidence.txt}
+      exports: [text]
+  - id: ask
+    wairu:
+      tool: model.ask
+      arguments:
+        instruction: Summarize the supplied evidence in one sentence.
+        evidence: {step: read, output: text}
+      exports: [text, model, completion_tokens]
+  - id: write
+    wairu:
+      tool: files.patch_file
+      arguments:
+        path: note.txt
+        old_string: Pending
+        new_string: {step: ask, output: text}
+"""
+
+CLI = """\
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.spending import BudgetGuard
+
+record = JournalWriter.record
+async def observed(self, command, kind, body, **kwargs):
+    await record(self, command, kind, body, **kwargs)
+    if os.getenv("MODEL_CUT") == "before_admission" and kind == "step.started" and body.get("step") == "ask":
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+async def cut_reply(self, command, kind, body, **kwargs):
+    if os.getenv("MODEL_CUT") == "after_reply" and kind == "step.finished" and body.get("step") == "ask":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    await observed(self, command, kind, body, **kwargs)
+
+admit = BudgetGuard.admit
+async def cut_after_admission(self, attempt, quote):
+    await admit(self, attempt, quote)
+    if os.getenv("MODEL_CUT") == "after_admission":
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+JournalWriter.record = cut_reply
+BudgetGuard.admit = cut_after_admission
+main()
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
+def test_workflow_model_binds_spend_saved_response_destination_and_patch_approval(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            user = next(
+                message["content"] for message in body["messages"] if message["role"] == "user"
+            )
+            if (
+                not body.get("stream")
+                or not body.get("stream_options", {}).get("include_usage")
+                or body.get("tools")
+                or body.get("model") != fixture.MODEL
+                or body.get("max_tokens") != 80
+                or '"evidence":"The gate passed."' not in user
+                or '"instruction":' not in user
+            ):
+                raise ValueError("The workflow did not send the approved bounded text request")
+            return "Verified gate."
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "evidence.txt").write_text("The gate passed.\n")
+    note = root / "note.txt"
+    note.write_text("Pending\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "summarize.ritual.yaml").write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + CLI)
+    harness.chmod(0o700)
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+        enrolled_config = config.read_text()
+
+        def cli(*args, status=0, cut=None):
+            child = {**env, **({"MODEL_CUT": cut} if cut else {})}
+            code, expired, stdout, stderr = fixture.invoke(
+                harness, ["--config", str(config), *args], child, root, 45
+            )
+            assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            return json.loads(stdout) if stdout else None
+
+        def open_model(budget, **kwargs):
+            return cli(
+                "workflow",
+                "open",
+                "team/summarize",
+                "--model-route",
+                f"deepseek/{fixture.MODEL}",
+                "--budget",
+                budget,
+                **kwargs,
+            )
+
+        def approve_model(budget):
+            run = open_model(budget)["id"]
+            pending = cli("workflow", "run", run)
+            record = pending["steps"]["ask"]
+            assert (
+                record["state"] == "awaiting_approval"
+                and pending["steps"]["write"]["state"] == "pending"
+            )
+            assert record["request"]["arguments"]["evidence"] == "The gate passed."
+            assert record["request"]["model"]["budget"] == budget
+            cli("workflow", "decide", run, record["approval"], "approve")
+            return run, record
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "80")["budget_id"]
+        cli("workflow", "plan", "team/summarize", status=2)
+        run, record = approve_model(budget)
+        assert not script.requests and note.read_text() == "Pending\n"
+        cli("workflow", "run", run, cut="after_reply", status=-signal.SIGKILL)
+        [attempt] = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert (
+            attempt["id"] == record["call_id"]
+            and attempt["state"] == "settled"
+            and len(script.requests) == 1
+        )
+        assert attempt["owner"] == f"workflow/{run}/{record['call_id']}"
+
+        # A shifted endpoint prevents new sends but cannot erase already proved bytes.
+        drift_run, _ = approve_model(budget)
+        config.write_text(enrolled_config.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
+        recovered = cli("workflow", "run", run)
+        model = recovered["steps"]["ask"]
+        assert (
+            model["recovery"] == "saved_completion" and model["outputs"]["text"] == "Verified gate."
+        )
+        assert (
+            model["service"]["destination_revision"]
+            == record["request"]["model"]["destination_revision"]
+        )
+        assert (
+            model["outputs"]["completion_tokens"] == 5
+            and model["service"]["attempt"] == attempt["id"]
+        )
+        assert len(script.requests) == 1 and cli("budget", "show", budget, "--attempts")[
+            "attempts"
+        ] == [attempt]
+        drift = cli("workflow", "run", drift_run, status=1)
+        assert (
+            drift["steps"]["ask"]["reason"] == "model_destination_changed"
+            and len(script.requests) == 1
+        )
+
+        config.write_text(enrolled_config)
+        patch = recovered["steps"]["write"]
+        assert (
+            patch["state"] == "awaiting_approval" and "+Verified gate." in patch["request"]["diff"]
+        )
+        assert note.read_text() == "Pending\n"
+        cli("workflow", "decide", run, patch["approval"], "approve")
+        completed = cli("workflow", "run", run)
+        assert completed["state"] == "completed" and note.read_text() == "Verified gate.\n"
+
+        note.write_text("Pending\n")
+        fresh, fresh_offer = approve_model(budget)
+        cli("workflow", "run", fresh, cut="before_admission", status=-signal.SIGKILL)
+        assert len(script.requests) == 1
+        resumed = cli("workflow", "run", fresh)
+        assert resumed["steps"]["ask"]["recovery"] == "unadmitted_request_dispatched"
+        assert (
+            resumed["steps"]["ask"]["service"]["attempt"] == fresh_offer["call_id"]
+            and len(script.requests) == 2
+        )
+
+        held, held_offer = approve_model(budget)
+        cli("workflow", "run", held, cut="after_admission", status=-signal.SIGKILL)
+        blocked = cli("workflow", "run", held, status=1)
+        assert blocked["steps"]["ask"]["state"] == "unconfirmed"
+        assert blocked["steps"]["write"]["reason"] == "dependency_unsatisfied"
+        attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert [row["state"] for row in attempts] == ["settled", "settled", "started"]
+        assert attempts[-1]["id"] == held_offer["call_id"] and len(script.requests) == 2
+        assert not script.failures and note.read_text() == "Pending\n"
