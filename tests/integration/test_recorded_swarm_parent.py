@@ -97,6 +97,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         worker_traces.mkdir()
         trace_workers = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-http")
     question = "Which recovered check should govern release?"
+    fork_warmup = int(cut == "fork-slot")
+    seed_prompt = "Record the settled baseline for this workspace."
+    seed_reply = "Q06_PARENT_BASELINE_RECORDED"
     voters = dict(zip((fixture.MODEL, f"{fixture.MODEL}-review"), PENDING, strict=True))
 
     class ParentSwarm(SwarmScript):
@@ -104,6 +107,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
 
         def answer(self, body):
             message = body["messages"][-1]["content"]
+            if fork_warmup and message == seed_prompt:
+                return seed_reply
             if not council or question not in message:
                 return super().answer(body)
             path = voters[body["model"]]
@@ -129,6 +134,12 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             if cut == "fork-slot" and isinstance(answer, tuple) and answer[0] == "q06_delegate":
                 answer[2]["fork"] = True
             return answer
+
+        def answer_worker(self, path, messages, advertised):
+            if fork_warmup:
+                contents = [row["content"] for row in messages]
+                assert seed_prompt in contents and seed_reply in contents
+            return super().answer_worker(path, messages, advertised)
 
     script = InterruptedSwarm("wairu", timeout) if partial and not saved_replies else ParentSwarm("wairu", timeout, "fresh")
     with fixture.serve(script) as base:
@@ -182,9 +193,12 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             peer.terminal(b"Enter sends")
             peer.send(b"/swarm on --fork\r" if cut == "fork-slot" else b"/swarm on\r")
             peer.terminal(b"Local swarm on.")
+            if fork_warmup:
+                peer.send(seed_prompt.encode() + b"\r")
+                peer.terminal(seed_reply.encode())
             peer.send(PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
-            assert len(script.requests) == 1
+            assert len(script.requests) == 1 + fork_warmup
             if cut == "pending":
                 peer.kill()
             else:
@@ -207,7 +221,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 else:
                     assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
 
-        [turn_row] = cli("turn", "list")
+        [turn_row] = cli("turn", "list", "--limit", "1") if fork_warmup else cli("turn", "list")
         turn = turn_row["id"]
         [call] = cli("turn", "show", turn)["calls"]
         batch = call.get("swarm_batch")
@@ -218,7 +232,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             if not saved_replies:
                 script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
         else:
-            assert requests_at_death == (7 if cut == "sealed" else 1)
+            assert requests_at_death == (7 if cut == "sealed" else 1 + fork_warmup)
 
         if council:
             reads = {row["source"]: row for row in cli("council", "reads", batch)}
@@ -374,7 +388,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 original = next(row for row in joined["worker_events"] if row["sequence"] == adopted["original_attempt_sequence"])
                 assert original["generation"] == 1 and original["observed_in"][0]["routes"]
         resumed_requests = 1 if saved_replies else 4 if cut == "partial-changed" else 3
-        expected = requests_at_death + resumed_requests if partial else 8
+        expected = requests_at_death + resumed_requests if partial else 8 + fork_warmup
         assert len(script.requests) == expected and not script.failures
         if partial:
             assert roster["members"][0] == prior[0]
