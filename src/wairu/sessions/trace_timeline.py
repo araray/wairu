@@ -1,0 +1,285 @@
+"""Join observations from explicitly selected captures to one coding journal."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from pathlib import Path
+
+from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.trace_context import PUBLIC_TOOLS
+from wairu.sessions.trace_export import read_trace_report
+from wairu.sessions.trace_follow import open_capture
+from wairu.sessions.trace_links import effect_link, model_start_link, verify_effect_link
+
+_RECEIPT_TARGETS = {
+    "attempt.reconciled": "attempt.reconciled",
+    "feedback.compacted": "feedback.compacted",
+    "turn.suspended": "recovery.blocked",
+    "turn.replayed": "turn.closed",
+}
+_LABELS = {
+    "turn.opened": "Turn admitted",
+    "attempt.started": "Model request started",
+    "attempt.not_sent": "Model request refused before send",
+    "attempt.context_rejected": "Provider rejected context",
+    "attempt.owner_retry": "Owner authorized provider retry",
+    "attempt.settled": "Model response settled",
+    "attempt.reconciled": "Saved model response adopted",
+    "feedback.compacted": "Feedback compacted",
+    "context.retry.prepared": "Context retry prepared",
+    "context.retry.stopped": "Context retry stopped",
+    "approval.requested": "Approval requested",
+    "approval.decided": "Approval decided",
+    "effect.started": "Invocation start recorded",
+    "tool.result": "Tool result recorded",
+    "recovery.blocked": "Turn suspended",
+    "turn.closed": "Turn settled",
+    "turn.archived": "Turn archived",
+}
+_OBSERVATIONS = {
+    **_LABELS,
+    "effect.started": "Invocation start observed",
+    "effect.succeeded": "Tool completed",
+    "effect.failed": "Tool failed",
+    "effect.reconciled": "Effect reconciled",
+    "approval.denied": "Approval denied",
+    "turn.suspended": "Suspension observed",
+    "turn.replayed": "Saved answer replayed",
+}
+
+
+def _read_capture(path):
+    def observe(row):
+        if "journal_seq" not in row:
+            return
+        link = model_start_link(row, turn_bound=True) or effect_link(row, turn_bound=True)
+        if link is None and row["kind"] in _RECEIPT_TARGETS:
+            link = {"kind": row["kind"], "journal_seq": row["journal_seq"]}
+        if link is not None:
+            marks.append({**link, "trace_sequence": row["seq"]})
+
+    marks = []
+    try:
+        path = path.expanduser()
+    except RuntimeError as exc:
+        raise ValueError("Could not expand the trace path") from exc
+    with open_capture(path) as (stream, info):
+        report = read_trace_report(stream, on_record=observe, extent=info.st_size)
+    if "turn_id" not in report:
+        raise ValueError("Timeline requires private traces of a recorded coding turn")
+    return report, marks
+
+
+def _tool_label(name):
+    return name if isinstance(name, str) and name in PUBLIC_TOOLS else "other"
+
+
+def _journal_timeline(journal, workspace, turn, needed):
+    """Project rows in one read snapshot, retaining bodies only for selected links."""
+    entries, receipts, proposals, effect_starts, decisions = {}, {}, {}, {}, {}
+    tail = 0
+    try:
+        for row in journal.replay(workspace, "coding", turn):
+            tail, kind, body = row["seq"], row["kind"], row["body"]
+            if kind not in _LABELS or not isinstance(body, dict):
+                continue
+            if tail in needed:
+                receipts[tail] = (kind, body)
+            entry = entries[tail] = {"sequence": tail, "kind": kind}
+            step = body.get("step")
+            if type(step) is int and step >= 0:
+                entry["step"] = step
+            if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
+                calls = body.get("calls")
+                if isinstance(calls, list):
+                    identifiers = defaultdict(list)
+                    for ordinal, call in enumerate(calls, 1):
+                        if isinstance(call, dict) and isinstance(wire := call.get("id"), str):
+                            identifiers[wire].append((ordinal, _tool_label(call.get("name"))))
+                    proposals[step] = (tail, identifiers)
+                    entry["proposed_tools"] = len(calls)
+            elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
+                _project_tool(entry, body, proposals, effect_starts, decisions)
+            if kind == "attempt.reconciled":
+                source = body.get("attempt_sequence")
+                if _same_model_start(entries, source, step):
+                    entry["original_attempt_sequence"] = source
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        raise ValueError("Recorded coding journal unavailable in this workspace") from exc
+    return entries, receipts, tail
+
+
+def _same_model_start(entries, sequence, step):
+    if type(sequence) is not int:
+        return False
+    original = entries.get(sequence, {})
+    return original.get("kind") == "attempt.started" and type(step) is int and original.get("step") == step
+
+
+def _project_tool(entry, body, proposals, effect_starts, decisions):
+    kind = entry["kind"]
+    result = body.get("result") if kind == "tool.result" else None
+    wire = result.get("call_id") if isinstance(result, dict) else body.get("call_id")
+    if isinstance(wire, str) and entry.get("step") in proposals:
+        source, calls = proposals[entry["step"]]
+        candidates = calls.get(wire, ())
+        if len(candidates) == 1:
+            entry["proposal_sequence"] = source
+            entry["invocation"], entry["tool"] = candidates[0]
+            identity = (source, entry["invocation"])
+            if kind == "approval.decided":
+                decisions[identity] = entry["sequence"]
+            elif kind == "effect.started":
+                effect_starts[identity] = entry["sequence"]
+            if kind in ("effect.started", "tool.result") and identity in decisions:
+                entry["approval_sequence"] = decisions[identity]
+            if kind == "tool.result" and identity in effect_starts:
+                entry["effect_start_sequence"] = effect_starts[identity]
+    if kind == "approval.decided" and type(body.get("approved")) is bool:
+        entry["outcome"] = "granted" if body["approved"] else "denied"
+    if kind != "tool.result" or not isinstance(result, dict):
+        return
+    tool = result.get("tool_name")
+    entry.setdefault("tool", _tool_label(tool))
+    if body.get("executed") is False:
+        entry["outcome"] = "skipped"
+    elif body.get("executed") is True and isinstance(tool, str):
+        entry["outcome"] = "succeeded" if tool_outcome_ok(tool, result) else "failed"
+        payload = result.get("result")
+        if tool == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
+            entry["exit_code"] = payload["returncode"]
+            entry["timed_out"] = payload.get("timed_out") is True
+
+
+def _project_capture(number, report, marks, entries, receipts):
+    def event(sequence):
+        if sequence not in receipts:
+            raise ValueError("Receipt outside the captured journal snapshot")
+        return receipts[sequence]
+
+    routes = defaultdict(list)
+    for index, attempt in enumerate(report.get("provider_attempts", ()), 1):
+        routes[attempt["attempt"]].append({
+            "number": index, "route": attempt["route_ordinal"],
+            "instance": attempt["configured_instance"] or attempt["provider"],
+            "model": attempt["model"], "outcome": attempt["outcome"],
+            **({"status_code": attempt["status_code"]} if "status_code" in attempt else {}),
+        })
+    unavailable, model_attempts, model_cursors = [], set(), set()
+    for mark in marks:
+        kind, sequence = mark["kind"], mark["journal_seq"]
+        observation = {"capture": number, "kind": kind, "trace_sequence": mark["trace_sequence"]}
+        try:
+            actual, _ = event(sequence)
+            if kind == "attempt.started":
+                if (mark["attempt"] in model_attempts or sequence in model_cursors
+                    or not _same_model_start(entries, sequence, mark["step"])):
+                    raise ValueError("Model start link differs from the recorded step")
+                model_attempts.add(mark["attempt"])
+                model_cursors.add(sequence)
+                observation["routes"] = routes.pop(mark["attempt"], [])
+            elif kind in _RECEIPT_TARGETS:
+                if actual != _RECEIPT_TARGETS[kind] or (
+                    kind == "attempt.reconciled" and "original_attempt_sequence" not in entries[sequence]
+                ):
+                    raise ValueError("Receipt does not identify the observed boundary")
+            else:
+                detail = verify_effect_link(event, mark)
+                observation["disposition"] = detail["disposition"]
+        except ValueError:
+            unavailable.append({**observation, "journal_sequence": sequence})
+        else:
+            entries[sequence].setdefault("observed_in", []).append(observation)
+    counts = report.get("provider_capture")
+    return {
+        "number": number, "run": report["run"], "closed": report["closed"],
+        "missing_file_events": report["missing_events"],
+        "missing_provider_observations": counts["missing_observations"] if counts is not None else None,
+        "unavailable_provider_calls": len(counts["unavailable_calls"]) if counts is not None else None,
+        "unlinked_routes": [route for group in routes.values() for route in group],
+        "unavailable_links": unavailable,
+    }
+
+
+def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: str) -> dict:
+    if not paths:
+        raise ValueError("Choose at least one private trace file")
+    captures = [_read_capture(path) for path in paths]
+    turn = captures[0][0]["turn_id"]
+    if any(report["turn_id"] != turn for report, _ in captures):
+        raise ValueError("Every trace must identify the same recorded coding turn")
+    if len({report["run"] for report, _ in captures}) != len(captures):
+        raise ValueError("Choose each trace capture once")
+    needed = {
+        mark[field] for _, marks in captures for mark in marks
+        for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence") if field in mark
+    }
+    entries, receipts, tail = _journal_timeline(journal, workspace, turn, needed)
+    sources = [_project_capture(index, report, marks, entries, receipts)
+               for index, (report, marks) in enumerate(captures, 1)]
+    return {"schema": "wairu.trace.timeline.v1", "turn_id": turn, "journal_tail": tail,
+            "captures": sources, "events": list(entries.values())}
+
+
+def inspect_local_timeline(paths: list[Path]) -> dict:
+    return inspect_timeline(paths, journal=default_journal(), workspace=str(Path.cwd().resolve()))
+
+
+def _format_route(route):
+    target = "/".join(part for part in (route["instance"], route["model"]) if part) or "unknown provider"
+    status = f" · HTTP {route['status_code']}" if "status_code" in route else ""
+    return f"Route {route['route']} · {target} · {route['outcome']}{status}"
+
+
+def timeline_title(report):
+    return f"Coding turn timeline · {len(report['captures'])} captures · journal through #{report['journal_tail']}"
+
+
+def format_timeline_capture(capture):
+    state = "closed" if capture["closed"] else "open or interrupted"
+    lines = [f"Capture {capture['number']} · {state} · {capture['missing_file_events']} missing file events"]
+    missing = capture["missing_provider_observations"]
+    if missing is None:
+        lines.append("  Provider observations unavailable in source schema")
+    elif missing or capture["unavailable_provider_calls"]:
+        lines.append(f"  {missing} missing provider observations · "
+                     f"{capture['unavailable_provider_calls']} calls without provider observation")
+    if capture["unlinked_routes"]:
+        lines.append(f"  {len(capture['unlinked_routes'])} provider routes without a verified journal start")
+        lines.extend(f"    {_format_route(route)}" for route in capture["unlinked_routes"])
+    if capture["unavailable_links"]:
+        lines.append(f"  {len(capture['unavailable_links'])} unavailable journal links")
+        for link in capture["unavailable_links"]:
+            lines.append(f"    Trace #{link['trace_sequence']} · journal #{link['journal_sequence']} · "
+                         f"{_OBSERVATIONS[link['kind']]}")
+    return "\n".join(lines)
+
+
+def format_timeline_entry(entry):
+    title = f"Journal #{entry['sequence']} · {_LABELS[entry['kind']]}"
+    for key, label in (("step", "step "), ("invocation", "call "), ("tool", ""), ("outcome", "")):
+        if key in entry:
+            title += f" · {label}{entry[key]}"
+    if "exit_code" in entry:
+        title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
+    lines = [title]
+    for key, label in (("proposal_sequence", "Model proposal"), ("approval_sequence", "Approval decision"),
+                       ("effect_start_sequence", "Invocation start"), ("original_attempt_sequence", "Original model start")):
+        if key in entry:
+            lines.append(f"  {label} · journal #{entry[key]}")
+    for observation in entry.get("observed_in", ()):
+        label = _OBSERVATIONS[observation["kind"]]
+        line = f"  Capture {observation['capture']} · {label}"
+        if "disposition" in observation and observation["kind"] == "effect.reconciled":
+            line += f" · {observation['disposition']}"
+        lines.append(line)
+        lines.extend(f"    {_format_route(route)}" for route in observation.get("routes", ()))
+    return "\n".join(lines)
+
+
+def format_timeline(report: dict) -> str:
+    return "\n".join((timeline_title(report),
+                      *(format_timeline_capture(capture) for capture in report["captures"]),
+                      *(format_timeline_entry(entry) for entry in report["events"])))

@@ -20,6 +20,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace, inspect_trace_command
 from wairu.sessions.trace_export import export_shareable_trace
 from wairu.sessions.trace_links import format_effect_link, inspect_effect_link, select_effect_link
+from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
 PROMPT = "Read the file, update the value, and run the verifier."
 WIDE_ROW = "pad" + "word " * 102 + "😀é " + "word " * 7000
@@ -796,7 +797,7 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
-def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(workspace):
+def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(workspace, monkeypatch):
     from llmcore.usage import ChatUsage
 
     if "assistant_message_id" not in ChatUsage.__dataclass_fields__:
@@ -815,7 +816,7 @@ def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(wo
     ]
     result = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", "repeated.jsonl"])
     assert result[0] == 0 and result[1]["response"] == "Verified the edit.", result
-    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == result[:2]
+    assert run_host(workspace, ["--resume-turn", turn.id, "--trace-file", "replay.jsonl"])[:2] == result[:2]
     turn.load()
     assert [c["step"] for c in turn.status()["calls"]] == [0, 1, 2]
     assert all(c["state"] == "settled" for c in turn.status()["calls"])
@@ -823,6 +824,36 @@ def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(wo
     assert len({s["request_id"] for s in turn.steps.values() if s["calls"]}) == 3
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+    from wairu.cli.main import app
+
+    successor, replay = workspace / "repeated.jsonl", workspace / "replay.jsonl"
+    paths = [first_trace, successor, replay]
+    original_captures = [path.read_bytes() for path in paths]
+    original_events = list(turn.journal.replay(turn.workspace, turn.category, turn.id))
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    output = CliRunner().invoke(app, ["trace", "timeline", str(first_trace), str(successor), "--capture", str(replay)])
+    assert output.exit_code == 0, output.output
+    timeline = json.loads(output.stdout)
+    assert [capture["closed"] for capture in timeline["captures"]] == [False, True, True]
+    assert all(not capture["unavailable_links"] and not capture["unlinked_routes"] for capture in timeline["captures"])
+    entries = timeline["events"]
+    [started] = [e for e in entries if e.get("step") == 1 and e["kind"] == "effect.started"]
+    [recovered] = [e for e in entries if e.get("step") == 1 and e["kind"] == "tool.result"]
+    assert (started["proposal_sequence"], started["invocation"], started["tool"]) == (
+        recovered["proposal_sequence"], recovered["invocation"], "patch_file",
+    )
+    assert recovered["effect_start_sequence"] == started["sequence"]
+    assert recovered["approval_sequence"] == started["approval_sequence"]
+    assert [(mark["capture"], mark["kind"]) for mark in started["observed_in"]] == [(1, "effect.started")]
+    assert [(mark["capture"], mark["kind"]) for mark in recovered["observed_in"]] == [(2, "effect.reconciled")]
+    assert entries[-1]["observed_in"][0]["kind"] == "turn.replayed" and entries[-1]["observed_in"][0]["capture"] == 3
+    assert any(mark["routes"] for e in entries for mark in e.get("observed_in", ()) if mark["kind"] == "attempt.started")
+    assert inspect_trace_command("timeline " + shlex.join(map(str, paths))) == format_timeline(timeline)
+    assert all(secret not in output.stdout for secret in (PROMPT, "wire/id", "answer.py", "verify.py", "file checked"))
+    assert [path.read_bytes() for path in paths] == original_captures
+    assert list(turn.journal.replay(turn.workspace, turn.category, turn.id)) == original_events
 
 
 @pytest.mark.parametrize(
@@ -925,12 +956,13 @@ def test_recover_a_saved_model_reply_without_resending_or_repeating_tools(worksp
     from llmcore.api import LLMCore
     from llmcore.models import ChatSession
 
-    from wairu.sessions.trace import inspect_trace
-    from wairu.sessions.trace_export import export_shareable_trace
-
     if not hasattr(LLMCore, "get_saved_chat_completion"):
         pytest.skip("requires llmcore saved completions")
-    turn = interrupted(workspace, f"response-saved/{step}")
+    initial = workspace / "before model recovery.jsonl"
+    run_host(workspace, ["--record-turn", "-p", PROMPT, "--trace-file", str(initial)], crash=f"response-saved/{step}")
+    initial_report = inspect_trace(initial)
+    turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), initial_report["turn_id"])
+    turn.load()
     assert turn.inflight == step and step not in turn.steps
     assert len((workspace / "requests").read_text().splitlines()) == step + 1
     session_file = workspace / "sessions" / f"headless-{turn.id}.json"
@@ -959,12 +991,24 @@ def test_recover_a_saved_model_reply_without_resending_or_repeating_tools(worksp
     assert turn.closed == settled and turn.pending_provider_retry is None
     assert run_host(workspace, resume)[:2] == (0, settled)
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    trace = workspace / "resume.jsonl"
     if step:
-        trace = workspace / "resume.jsonl"
         assert inspect_trace(trace)["counts"]["attempt.reconciled"] == 1
         export = export_shareable_trace(trace, workspace / "share.jsonl")
         [adopted] = [event for event in export["events"] if event["kind"] == "attempt.reconciled"]
         assert set(adopted) == {"kind", "sequence"}
+    captures = [initial, trace] if step else [initial, workspace / "after-adoption.jsonl", trace]
+    timeline = inspect_timeline(captures, journal=turn.journal, workspace=turn.workspace)
+    by_sequence = {event["sequence"]: event for event in timeline["events"]}
+    source = by_sequence[receipt["attempt_sequence"]]
+    successor = by_sequence[receipt["sequence"]]
+    assert source["step"] == successor["step"] == step
+    assert source["observed_in"][0]["capture"] == 1
+    assert successor["original_attempt_sequence"] == source["sequence"]
+    if step:
+        assert successor["observed_in"][0]["capture"] == 2
+    else:
+        assert "observed_in" not in successor
 
 
 @pytest.mark.parametrize("change", ["unmarked", "edited", "advanced"])

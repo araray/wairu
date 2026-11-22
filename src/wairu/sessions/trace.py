@@ -46,6 +46,7 @@ from wairu.sessions.trace_links import (
     effect_link,
     format_effect_link,
     inspect_local_effect,
+    model_start_link,
 )
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
@@ -236,7 +237,10 @@ class TraceRecorder:
                         failed = True
 
     @contextmanager
-    def bind_context_sequences(self, instructions: int | None, pressure: int | None, retry: int | None = None, *, ancestry: dict | None = None):
+    def bind_context_sequences(
+        self, instructions: int | None, pressure: int | None, retry: int | None = None,
+        *, ancestry: dict | None = None, model_start: tuple[int, int] | None = None,
+    ):
         previous = self._context_bindings
         self._context_bindings = {
             f"{kind}_sequence": at
@@ -245,6 +249,8 @@ class TraceRecorder:
         }
         if ancestry is not None:
             self._context_bindings["history_ancestry"] = ancestry
+        if model_start is not None:
+            self._context_bindings.update(step=model_start[0], journal_seq=model_start[1])
         try:
             yield
         finally:
@@ -547,7 +553,9 @@ class TraceProjection:
             kind in _RECEIPT_KINDS or (self.council_id and "journal_seq" in row)
         ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
             raise ValueError("invalid trace journal cursor")
-        if link := effect_link(row, turn_bound=self.turn_id is not None):
+        model_start_link(row, turn_bound=self.turn_id is not None)
+        link = effect_link(row, turn_bound=self.turn_id is not None)
+        if link and kind != "effect.started":
             if self.effect_links.setdefault(link["journal_seq"], link) != link:
                 raise ValueError("Conflicting tool links at the same journal sequence")
         for source, bindings in self.context_bindings.items():
@@ -680,11 +688,17 @@ def inspect_trace(
     *,
     include_context: bool = False,
     on_record: Callable[[dict], None] | None = None,
+    extent: int | None = None,
 ) -> dict:
     """Summarize a partial or closed run without echoing untrusted file contents."""
     projection = TraceProjection(include_context=include_context)
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
-        while line := stream.readline(_RECORD_LIMIT + 1):
+        while extent is None or extent > 0:
+            bound = _RECORD_LIMIT + 1 if extent is None else min(extent, _RECORD_LIMIT + 1)
+            if not (line := stream.readline(bound)):
+                break
+            if extent is not None:
+                extent -= len(line)
             row = projection.accept_line(line)
             if row is None:
                 break
@@ -781,6 +795,10 @@ def inspect_trace_command(args: str) -> str:
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
+    if len(parts) >= 2 and parts[0] == "timeline":
+        from wairu.sessions.trace_timeline import format_timeline, inspect_local_timeline
+
+        return format_timeline(inspect_local_timeline([Path(path) for path in parts[1:]]))
     if len(parts) == 4 and parts[0] == "diff":
         _, path, left, right = parts
         return format_context_diff(compare_contexts(inspect_trace(Path(path).expanduser(), include_context=True), left, right))
@@ -806,5 +824,6 @@ def inspect_trace_command(args: str) -> str:
         return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
     if len(parts) != 1:
         raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace {ancestry,inputs,http} FILE ATTEMPT, "
-                         "/trace effect FILE JOURNAL_SEQUENCE, or /trace body FILE ATTEMPT EXCHANGE DIRECTION")
+                         "/trace effect FILE JOURNAL_SEQUENCE, /trace timeline FILE [FILE ...], "
+                         "or /trace body FILE ATTEMPT EXCHANGE DIRECTION")
     return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

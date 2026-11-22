@@ -459,16 +459,17 @@ def main_callback(
 def trace(
     action: str,
     path: Path | None = typer.Argument(None, exists=True, dir_okay=False),
-    left: str | None = typer.Argument(None, help="Attempt selector or a linked journal sequence for effect."),
-    right: str | None = typer.Argument(None, help="Second attempt number or ID for a comparison."),
+    left: str | None = typer.Argument(None, help="Attempt selector, effect journal sequence, or second timeline capture."),
+    right: str | None = typer.Argument(None, help="Second comparison attempt or third timeline capture."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
     direction: str | None = typer.Option(None, "--direction", help="Request or response for a retained body."),
     offset: int | None = typer.Option(None, "--offset", min=0, help="Zero-based byte offset for a body range."),
     limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum bytes to write from a retained body."),
+    captures: list[Path] = typer.Option(None, "--capture", help="Additional private timeline capture. Repeat to add more."),
 ) -> None:
-    """Show a trace, compare attempts, inspect inputs or effects, or export shareable evidence."""
+    """Inspect one trace, join captures of a recorded turn, or export shareable evidence."""
     import json
 
     from wairu.sessions.trace import inspect_trace
@@ -485,6 +486,8 @@ def trace(
     from wairu.sessions.trace_links import format_effect_link, inspect_local_effect
 
     try:
+        if captures and action != "timeline":
+            raise ValueError("--capture applies to trace timeline.")
         if action == "prune-bodies" and all(value is None for value in (
             path, left, right, output, profile, direction, offset, limit,
         )) and not tree:
@@ -530,8 +533,14 @@ def trace(
         elif action == "effect" and left is not None and right is None:
             effect = inspect_local_effect(read_trace_report(path), left)
             typer.echo(format_effect_link(effect) if tree else json.dumps(effect, indent=2))
+        elif action == "timeline":
+            from wairu.sessions.trace_timeline import format_timeline, inspect_local_timeline
+
+            paths = [path, *(Path(part) for part in (left, right) if part is not None), *(captures or ())]
+            timeline = inspect_local_timeline(paths)
+            typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose trace show, diff, ancestry, inputs, http, effect, or export. See wairu trace --help.")
+            raise ValueError("Choose trace show, diff, ancestry, inputs, http, effect, timeline, or export.")
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

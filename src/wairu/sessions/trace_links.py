@@ -10,6 +10,7 @@ from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TITLES = {
+    "effect.started": "Tool invocation reached start",
     "effect.succeeded": "Tool effect completed",
     "effect.failed": "Tool effect failed",
     "approval.denied": "Approval denied",
@@ -20,6 +21,15 @@ _CURSOR_LIMIT = 2**63 - 1
 
 def _cursor(value):
     return type(value) is int and 0 < value <= _CURSOR_LIMIT
+
+
+def model_start_link(row, *, turn_bound):
+    if row["kind"] != "attempt.started" or "journal_seq" not in row:
+        return None
+    step, sequence, attempt = row.get("step"), row["journal_seq"], row.get("attempt")
+    if not turn_bound or not _cursor(sequence) or not _cursor(attempt) or type(step) is not int or step < 0:
+        raise ValueError("Invalid model start link")
+    return {"kind": "attempt.started", "journal_seq": sequence, "attempt": attempt, "step": step}
 
 
 def effect_link(row, *, turn_bound):
@@ -46,7 +56,8 @@ def effect_link(row, *, turn_bound):
     for field in ("approval_sequence", "effect_sequence"):
         if field in row:
             prior = row[field]
-            if kind == "approval.denied" or not _cursor(prior) or not proposal < prior < sequence:
+            if (kind == "approval.denied" or (kind == "effect.started" and field == "effect_sequence")
+                or not _cursor(prior) or not proposal < prior < sequence):
                 raise ValueError("Invalid predecessor cursor for a tool link")
             link[field] = prior
     if link.get("approval_sequence", 0) >= link.get("effect_sequence", sequence):
@@ -93,13 +104,18 @@ def _reconciled(kind, body, sequence):
 
 
 def inspect_effect_link(journal: SessionJournal, workspace: str, turn: str, link: dict) -> dict:
+    return verify_effect_link(lambda sequence: _event(journal, workspace, turn, sequence), link)
+
+
+def verify_effect_link(event, link):
+    """Apply the same link checks to an exact cursor reader or an ordered journal snapshot."""
     sequence = link["journal_seq"]
-    kind, body = _event(journal, workspace, turn, sequence)
+    kind, body = event(sequence)
     if link["kind"] == "effect.reconciled":
         return {**link, **_reconciled(kind, body, sequence)}
     if type(body.get("step")) is not int or body["step"] != link["step"]:
         raise ValueError("Tool link points to a different model step")
-    proposal_kind, proposal = _event(journal, workspace, turn, link["proposal_sequence"])
+    proposal_kind, proposal = event(link["proposal_sequence"])
     calls = proposal.get("calls")
     if (
         proposal_kind not in ("attempt.settled", "attempt.reconciled")
@@ -113,6 +129,14 @@ def inspect_effect_link(journal: SessionJournal, workspace: str, turn: str, link
         _check_proposal(calls, body.get("call_id"), link["tool"])
         return {**link, "disposition": "Denied before execution"}
 
+    if link["kind"] == "effect.started":
+        if kind != "effect.started":
+            raise ValueError("Tool link does not identify the invocation start")
+        wire = body.get("call_id")
+        _check_proposal(calls, wire, link["tool"])
+        _check_predecessors(event, link, wire)
+        return {**link, "disposition": "Invocation start observed"}
+
     result = body.get("result")
     if (
         kind != "tool.result" or body.get("executed") is not True or body.get("pending") is not None
@@ -123,20 +147,24 @@ def inspect_effect_link(journal: SessionJournal, workspace: str, turn: str, link
     name = _check_proposal(calls, wire, link["tool"])
     if result.get("tool_name") != name or tool_outcome_ok(name, result) != (link["kind"] == "effect.succeeded"):
         raise ValueError("Tool link does not match the settled result")
+    _check_predecessors(event, link, wire)
+    detail = {**link, "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
+    payload = result.get("result")
+    if name == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
+        detail.update(exit_code=payload["returncode"], timed_out=payload.get("timed_out") is True)
+    return detail
+
+
+def _check_predecessors(event, link, wire):
     for field, expected in (("approval_sequence", "approval.decided"), ("effect_sequence", "effect.started")):
         if field in link:
-            prior_kind, prior = _event(journal, workspace, turn, link[field])
+            prior_kind, prior = event(link[field])
             if (
                 prior_kind != expected or type(prior.get("step")) is not int
                 or prior["step"] != link["step"] or prior.get("call_id") != wire
                 or (field == "approval_sequence" and prior.get("approved") is not True)
             ):
                 raise ValueError("Tool link predecessor belongs to a different invocation")
-    detail = {**link, "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
-    payload = result.get("result")
-    if name == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
-        detail.update(exit_code=payload["returncode"], timed_out=payload.get("timed_out") is True)
-    return detail
 
 
 def _check_proposal(calls, wire, label):

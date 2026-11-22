@@ -2095,8 +2095,10 @@ class ToolDispatcher:
             )
             try:
                 with (
-                    self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence, retry_sequence, ancestry=ancestry)
-                    if self._recorder and (receipts.tracks_file_instructions or pressure_sequence or retry_sequence or ancestry) else nullcontext()
+                    self._recorder.bind_context_sequences(
+                        receipts.instruction_sequence, pressure_sequence, retry_sequence,
+                        ancestry=ancestry, model_start=(step, receipts.tail),
+                    ) if self._recorder else nullcontext()
                 ):
                     answer = await self._chat(
                         attempt_text, system_prompt,
@@ -2817,7 +2819,16 @@ class ToolDispatcher:
                 continue
 
             if recorder:
-                recorder.tool_event("effect.started", ref)
+                link = {}
+                if receipts and receipts.step_scoped:
+                    key = receipts.call_key(step, call["id"])
+                    if sequence := receipts.effect_sequences.get(key):
+                        link = {
+                            "journal_seq": sequence, "step": step, "tool": call["name"],
+                            "proposal_sequence": receipts.step_sequences[step],
+                            "approval_sequence": receipts.approval_sequences.get(key),
+                        }
+                recorder.tool_event("effect.started", ref, **link)
             logger.info("Executing tool %s", tool_def.name)
             await self._emit_tool_activity(call["name"], call["arguments"], "start")
             # R-1: only tools that declare themselves idempotent may be

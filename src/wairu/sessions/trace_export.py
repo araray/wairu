@@ -9,6 +9,8 @@ import re
 import tempfile
 from collections import Counter
 from collections.abc import Callable
+from contextlib import nullcontext
+from io import BufferedReader
 from itertools import pairwise
 from pathlib import Path
 
@@ -318,13 +320,14 @@ def _read_shareable(stream):
 
 
 def read_trace_report(
-    path: Path, *, include_context: bool = False, on_record: Callable[[dict], None] | None = None
+    path: Path | BufferedReader, *, include_context: bool = False, on_record: Callable[[dict], None] | None = None,
+    extent: int | None = None,
 ) -> dict:
     """Open a native trace or an exported report from the same entry point."""
-    with path.open("rb") as stream:
+    with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         if stream.peek(max(map(len, _PREFIXES))).startswith(_PREFIXES):
             return _read_shareable(stream)
-        return inspect_trace(stream, include_context=include_context, on_record=on_record)
+        return inspect_trace(stream, include_context=include_context, on_record=on_record, extent=extent)
 
 
 def format_trace_report(report: dict) -> str:

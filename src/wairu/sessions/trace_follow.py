@@ -20,12 +20,12 @@ class TraceSourceChanged(ValueError):
 
 
 @contextmanager
-def _open_regular(path):
+def open_capture(path):
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Live trace following requires a regular file")
+            raise ValueError("Choose a regular trace file")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
             yield stream, info
     finally:
@@ -60,7 +60,7 @@ class TraceFollower:
         self.published_sequence: int | None = None
 
     def poll(self) -> TraceFollowUpdate:
-        with _open_regular(self.path) as (stream, info):
+        with open_capture(self.path) as (stream, info):
             identity = (info.st_dev, info.st_ino)
             if self.identity is None:
                 self.identity = identity
