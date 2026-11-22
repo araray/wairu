@@ -31,7 +31,8 @@ from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
 from wairu.sessions.tool_artifacts import ArtifactExpired
-from wairu.sessions.workflow_plan import PATCH, REVIEW
+from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
+from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
 from wairu.sessions.workflows import Workflows
 
 _STATES = {
@@ -58,7 +59,7 @@ def _visible(text: str) -> str:
     )
 
 
-def _step_detail(step: dict, record: dict, roster: dict | None) -> str:
+def _step_detail(step: dict, record: dict, roster: dict | None, council: str | None = None) -> str:
     state = record["state"].replace("_", " ")
     lines = [f"{step['tool']} · {state}"]
     if step["needs"]:
@@ -96,8 +97,9 @@ def _step_detail(step: dict, record: dict, roster: dict | None) -> str:
                 lines.append(summary[:512])
     if service.get("attempt"):
         lines.append(f"Provider attempt {service['attempt']}")
-    if council := service.get("council"):
+    if council:
         lines.append(f"Council {council}")
+        lines.append("Press l to preview the council timeline.")
         if seal := service.get("seal_seq"):
             lines.append(f"Seal #{seal} · {service['status']}")
         if votes := service.get("votes"):
@@ -209,7 +211,13 @@ class WorkflowInspector(AgentTaskActionService):
             record = run["steps"][sid]
             artifact = record.get("artifact") or {}
             roster = record.get("live_roster")
-            review = (roster or {}).get("batch_id") or (record.get("service") or {}).get("batch")
+            service = record.get("service") or {}
+            review = (roster or {}).get("batch_id") or service.get("batch")
+            council = None
+            if step["tool"] == COUNCIL and (
+                record["state"] == "running" or service.get("council") == record.get("call_id")
+            ):
+                council = record.get("call_id")
             approval = (
                 record["approval"]
                 if record["state"] == "awaiting_approval" and run["state"] != "cancelled"
@@ -221,8 +229,8 @@ class WorkflowInspector(AgentTaskActionService):
                 state=_STATES[record["state"]],
                 dependencies=tuple(step["needs"]),
                 approval_id=approval,
-                log_link=artifact.get("artifact_id") or (review if step["tool"] == REVIEW else "") or "",
-                detail=_step_detail(step, record, roster),
+                log_link=artifact.get("artifact_id") or (review if step["tool"] == REVIEW else "") or council or "",
+                detail=_step_detail(step, record, roster, council),
             )
             if self.graph.model.node(sid) is None:
                 self.graph.model.add_node(node)
@@ -331,9 +339,15 @@ class WorkflowInspector(AgentTaskActionService):
         if not self.can_open_log(node, context):
             return CommandResult.failed("Select one step with an available preview")
         self.graph.focus_graph()
-        record = self.run_snapshot["steps"][node.task_id]
-        preview = (self._open_artifact(node.log_link) if record.get("artifact")
-                   else self._open_review(node.task_id, node.log_link))
+        run = self.run_snapshot
+        record = run["steps"][node.task_id]
+        tool = next(step["tool"] for step in run["plan"]["steps"] if step["id"] == node.task_id)
+        if record.get("artifact"):
+            preview = self._open_artifact(node.log_link)
+        elif tool == COUNCIL:
+            preview = self._open_council(node.task_id, node.log_link)
+        else:
+            preview = self._open_review(node.task_id, node.log_link)
         self.operation = asyncio.create_task(preview)
         return CommandResult.pending()
 
@@ -348,6 +362,21 @@ class WorkflowInspector(AgentTaskActionService):
             self._open_dialog("Review timeline", _visible(format_swarm_timeline(report)), [_BACK])
         except _LOCAL_ERRORS as exc:
             self.feedback.set_text(_visible(f"Cannot inspect review · {exc}"))
+        finally:
+            self.operation = None
+
+    async def _open_council(self, step: str, council: str) -> None:
+        try:
+            report = await asyncio.to_thread(
+                inspect_timeline, self.captures, journal=self.store.journal,
+                workspace=self.store.workspace, council_id=council,
+            )
+            parent = report.get("workflow") or {}
+            if (parent.get("run"), parent.get("step")) != (self.run_id, step):
+                raise ValueError("The council belongs to another workflow step")
+            self._open_dialog("Council timeline", _visible(format_timeline(report)), [_BACK])
+        except _LOCAL_ERRORS as exc:
+            self.feedback.set_text(_visible(f"Cannot inspect council · {exc}"))
         finally:
             self.operation = None
 

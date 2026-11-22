@@ -2500,6 +2500,27 @@ minority opinions. A completed split exports `status: unresolved` and an
 empty recommendation. Use a `when` condition on `status` to act only on
 advisory outcomes. A later edit still needs its own approval.
 
+#### Trace a council launched by a workflow
+
+Give the process that executes or recovers the approved step an existing
+private directory. The same option works on `workflow run`,
+`workflow schedule worker` and `daemon start --workflow-schedules`.
+Add `--trace-context` for prepared input checks and `--trace-http` for
+exchange metadata. Each invocation can choose independently.
+
+```sh
+wairu workflow run "$run" --council-trace-dir ./private-traces --trace-context
+wairu trace timeline ORIGINAL.jsonl --capture RECOVERED.jsonl --tree
+wairu trace inputs ORIGINAL.jsonl ATTEMPT --tree
+wairu workflow attach "$run" --capture ORIGINAL.jsonl --capture RECOVERED.jsonl
+```
+
+In AVUI, select the council step and press `l`. Use captures from that
+council. The timeline verifies the original workflow approval and step start
+in the original workspace. The prepared input inspector can open a private
+capture offline. A running or interrupted capture may cover only part of
+the council, so include the earlier files when investigating a resumed vote.
+
 #### Present a deliverable
 
 Use `artifacts.present` to retain a local file under an immutable artifact

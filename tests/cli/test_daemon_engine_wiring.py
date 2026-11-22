@@ -1,6 +1,10 @@
 from unittest.mock import patch
 
+from typer.testing import CliRunner
+
 from wairu.cli.commands.daemon import daemon_command
+from wairu.cli.main import app
+from wairu.sessions.trace_capture import CouncilCapture, WorkerCapture
 
 
 def test_daemon_start_uses_configured_execution_engine():
@@ -47,3 +51,18 @@ def test_daemon_start_cli_warm_up_overrides_config():
         )
 
     assert start.call_args.kwargs["warm_up"] is False
+
+
+def test_scheduled_daemon_can_capture_workers_and_councils_independently(tmp_path):
+    workers, councils = tmp_path / "workers", tmp_path / "councils"
+    workers.mkdir()
+    councils.mkdir()
+    args = ["daemon", "start", "--council-trace-dir", str(councils), "--trace-context", "--trace-http"]
+    with patch("wairu.cli.commands.daemon._start_daemon") as start:
+        disabled = CliRunner().invoke(app, args)
+        assert disabled.exit_code == 2 and "requires daemon start" in disabled.output
+        start.assert_not_called()
+        result = CliRunner().invoke(app, [*args, "--workflow-schedules", "--worker-trace-dir", str(workers)])
+        assert result.exit_code == 0, (result.output, result.exception)
+    assert start.call_args.kwargs["worker_capture"] == WorkerCapture(workers, context=True, http=True)
+    assert start.call_args.kwargs["council_capture"] == CouncilCapture(councils, context=True, http=True)

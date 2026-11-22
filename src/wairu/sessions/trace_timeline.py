@@ -111,16 +111,30 @@ def _tool_label(name):
 
 def _journal_timeline(journal, workspace, stream, category, needed):
     try:
-        rows = journal.replay(workspace, category, stream)
         if category != "council":
-            return project_coding_timeline(rows, needed)
+            return (*project_coding_timeline(journal.replay(workspace, category, stream), needed), None)
+        from wairu.sessions.council_review import WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION
+        from wairu.sessions.journal import JournalWriter
+        from wairu.sessions.workflow_council_binding import council_workflow_receipts
+
         council = CouncilTimeline()
         tail = 0
-        for row in rows:
-            tail, kind, body = row["seq"], row["kind"], row["body"]
-            if kind in COUNCIL_LABELS and isinstance(body, dict):
+        workflow = None
+        workflow_versions = (WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION)
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            for row in journal.replay_in(db, workspace, category, stream):
+                tail, kind, body = row["seq"], row["kind"], row["body"]
+                if kind not in COUNCIL_LABELS or not isinstance(body, dict):
+                    continue
+                if tail == 1 and kind == "council.opened" and (
+                    "workflow" in body or body.get("version") in workflow_versions
+                ):
+                    parent = db.execute("SELECT parent FROM streams WHERE id=?", (stream,)).fetchone()["parent"]
+                    writer = JournalWriter(journal, workspace, parent, category, stream)
+                    workflow = council_workflow_receipts(db, writer, body)
                 council.accept(tail, kind, body)
-        return council.entries, {}, tail
+        return council.entries, {}, tail, workflow
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc
 
@@ -326,26 +340,27 @@ def _worker_http(http):
     }
 
 
-def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: str) -> dict:
-    if not paths:
+def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: str, council_id: str | None = None) -> dict:
+    if not paths and council_id is None:
         raise ValueError("Choose at least one private trace file")
     captures = [read_timeline_capture(path) for path in paths]
     if any("worker" in report for report, _ in captures):
         raise ValueError("Use swarm timeline BATCH --capture FILE for recorded worker captures")
-    category = "council" if "council_id" in captures[0][0] else "coding"
+    category = "council" if council_id is not None or "council_id" in captures[0][0] else "coding"
     field = "council_id" if category == "council" else "turn_id"
-    stream = captures[0][0][field]
+    stream = council_id if council_id is not None else captures[0][0][field]
     if any(report.get(field) != stream for report, _ in captures):
         kind = "council" if category == "council" else "coding turn"
         raise ValueError(f"Every trace must identify the same recorded {kind}")
     if len({report["run"] for report, _ in captures}) != len(captures):
         raise ValueError("Choose each trace capture once")
     needed = set().union(*(timeline_sequences(marks) for _, marks in captures))
-    entries, receipts, tail = _journal_timeline(journal, workspace, stream, category, needed)
+    entries, receipts, tail, workflow = _journal_timeline(journal, workspace, stream, category, needed)
     sources = [project_timeline_capture(index, report, marks, entries, receipts)
                for index, (report, marks) in enumerate(captures, 1)]
     return {"schema": "wairu.trace.timeline.v1", field: stream, "journal_tail": tail,
-            "captures": sources, "events": list(entries.values())}
+            "captures": sources, "events": list(entries.values()),
+            **({"workflow": workflow} if workflow is not None else {})}
 
 
 def inspect_local_timeline(paths: list[Path]) -> dict:
@@ -465,6 +480,11 @@ def format_timeline_entry(entry):
 
 
 def format_timeline(report: dict) -> str:
-    return "\n".join((timeline_title(report),
+    workflow = report.get("workflow")
+    parent = (
+        f"Workflow step {workflow['step']} · approval #{workflow['approval_sequence']} · start #{workflow['started_sequence']}",
+        f"Workflow run {workflow['run']}",
+    ) if workflow else ()
+    return "\n".join((timeline_title(report), *parent,
                       *(format_timeline_capture(capture) for capture in report["captures"]),
                       *(format_timeline_entry(entry) for entry in report["events"])))

@@ -437,6 +437,7 @@ class Workflows:
         grimoire_runtime=None,
         worker_cursor: int | None = None,
         worker_capture=None,
+        council_capture=None,
     ) -> dict:
         writer = self._writer(run_id)
         with writer.claim():
@@ -521,6 +522,7 @@ class Workflows:
                         step["id"],
                         record["call_id"],
                         request,
+                        capture=council_capture,
                     )
                 if step["tool"] == REVIEW:
                     return await run_review(

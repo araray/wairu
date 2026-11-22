@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from contextlib import nullcontext
 from functools import partial
 
 from wairu.sessions.council import CouncilRosterChanged, Seat, council_roster, deliberate
@@ -92,7 +93,7 @@ def _load(writer, effect):
     return previous
 
 
-async def run_council(client_factory, runtime_factory, workflow_writer, step, call_id, request):
+async def run_council(client_factory, runtime_factory, workflow_writer, step, call_id, request, *, capture=None):
     from llmcore.exceptions import LLMCoreError
 
     run_id = workflow_writer.id
@@ -104,57 +105,63 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
     roster = authority["roster"]
     with writer.claim():
         previous = await asyncio.to_thread(_load, writer, effect)
-        if previous:
-            if previous.events[-1]["kind"] == "council.closed":
-                return _result(previous, recovered=True)
-            if previous.seals and previous.seals[-1]["body"]["round"] == roster["rounds"]:
-                await writer.record(
-                    "memo",
-                    "council.closed",
-                    previous.report(previous.seals, awaiting=False),
-                    before_insert=partial(require_parent, child=writer, effect=effect),
-                )
-                return _result(await asyncio.to_thread(_load, writer, effect), recovered=True)
-            if unresolved := previous.unconfirmed():
-                return {
-                    "state": "unconfirmed",
-                    "reason": "council_request_unconfirmed",
-                    "service": {
-                        "council": call_id,
-                        "through_seq": writer.tail,
-                        "unconfirmed": unresolved,
-                    },
-                }
-        preset = restore_preset(authority["preset"])
-        seats, facilitator = list(preset.seats), preset.facilitator
-        if previous:
-            seats = [Seat.from_record(pin) for pin in previous.opened["pinned_seats"]]
-            pin = previous.opened["pinned_facilitator"]
-            facilitator = Seat.from_record(pin) if pin else None
-        drive = partial(
-            deliberate,
-            seats=seats,
-            facilitator=facilitator,
-            writer=writer,
-            budget_id=roster["budget_id"],
-            rounds=roster["rounds"],
-            seat_seconds=authority["seat_seconds"],
-            preset=authority["preset"],
-            expected_roster=roster["sha256"],
-            reviewer_prompts_sha256=authority["prompts_sha256"],
-            role_selectors=preset.roles,
-            guarded_stream=True,
-            previous=previous,
-            workflow_effect=effect,
-            **request["arguments"],
-        )
+        sealed = previous and previous.seals and previous.seals[-1]["body"]["round"] == roster["rounds"]
+        if previous and previous.events[-1]["kind"] == "council.closed":
+            return _result(previous, recovered=True)
+        if previous and not sealed and (unresolved := previous.unconfirmed()):
+            return {
+                "state": "unconfirmed",
+                "reason": "council_request_unconfirmed",
+                "service": {
+                    "council": call_id,
+                    "through_seq": writer.tail,
+                    "unconfirmed": unresolved,
+                },
+            }
         try:
-            if previous and previous.needs_no_provider():
-                await drive(None, None)
-            else:
-                first = preset.seats[0]
-                async with client_factory(first.provider, first.model) as client:
-                    await drive(client, None if previous else runtime_factory())
+            async with capture(call_id) if capture else nullcontext() as trace:
+                if sealed:
+                    memo = previous.report(previous.seals, awaiting=False)
+                    sequence = await writer.record(
+                        "memo", "council.closed", memo,
+                        before_insert=partial(require_parent, child=writer, effect=effect),
+                    )
+                    if trace:
+                        trace.council_event(
+                            "council.closed", revision=memo["brief_revision"],
+                            status=memo["status"], journal_seq=sequence,
+                        )
+                else:
+                    preset = restore_preset(authority["preset"])
+                    seats, facilitator = list(preset.seats), preset.facilitator
+                    if previous:
+                        seats = [Seat.from_record(pin) for pin in previous.opened["pinned_seats"]]
+                        pin = previous.opened["pinned_facilitator"]
+                        facilitator = Seat.from_record(pin) if pin else None
+                    drive = partial(
+                        deliberate,
+                        seats=seats,
+                        facilitator=facilitator,
+                        writer=writer,
+                        budget_id=roster["budget_id"],
+                        rounds=roster["rounds"],
+                        seat_seconds=authority["seat_seconds"],
+                        preset=authority["preset"],
+                        expected_roster=roster["sha256"],
+                        reviewer_prompts_sha256=authority["prompts_sha256"],
+                        role_selectors=preset.roles,
+                        guarded_stream=True,
+                        previous=previous,
+                        workflow_effect=effect,
+                        trace=trace,
+                        **request["arguments"],
+                    )
+                    if previous and previous.needs_no_provider():
+                        await drive(None, None)
+                    else:
+                        first = preset.seats[0]
+                        async with client_factory(first.provider, first.model) as client:
+                            await drive(client, None if previous else runtime_factory())
         except CouncilRosterChanged as exc:
             return {
                 "state": "unconfirmed" if previous else "failed",

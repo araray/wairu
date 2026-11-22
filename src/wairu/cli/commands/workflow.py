@@ -55,8 +55,11 @@ PollSeconds = Annotated[int, typer.Option(min=1, max=300, help="Seconds between 
 WorkerTraceDir = Annotated[
     Path | None, typer.Option(exists=True, file_okay=False, resolve_path=True, help="Capture private review worker traces here.")
 ]
-WorkerTraceHttp = Annotated[bool, typer.Option(help="Include native HTTP metadata in worker traces.")]
-WorkerTraceContext = Annotated[bool, typer.Option(help="Include private prepared worker input evidence.")]
+CouncilTraceDir = Annotated[
+    Path | None, typer.Option(exists=True, file_okay=False, resolve_path=True, help="Capture private council traces here.")
+]
+WorkflowTraceHttp = Annotated[bool, typer.Option(help="Include native HTTP metadata in selected traces.")]
+WorkflowTraceContext = Annotated[bool, typer.Option(help="Include private prepared inputs in selected traces.")]
 
 
 class Decision(str, Enum):
@@ -230,20 +233,25 @@ def _require_preview(definition, expect):
         raise ValueError("Workflow plan changed since preview")
 
 
-def workflow_worker_capture(directory, trace_http, trace_context=False):
-    if directory is None:
-        if trace_http:
-            raise typer.BadParameter("--trace-http requires --worker-trace-dir")
-        if trace_context:
-            raise typer.BadParameter("--trace-context requires --worker-trace-dir")
-        return None
+def workflow_captures(worker_dir, council_dir, trace_http, trace_context):
+    if worker_dir is None and council_dir is None:
+        if trace_http or trace_context:
+            flag = "--trace-http" if trace_http else "--trace-context"
+            raise typer.BadParameter(f"{flag} requires --worker-trace-dir or --council-trace-dir")
+        return {}
 
-    from wairu.sessions.trace_capture import WorkerCapture
+    from wairu.sessions.trace_capture import CouncilCapture, WorkerCapture
 
-    return WorkerCapture(directory, context=trace_context, http=trace_http)
+    options = {"context": trace_context, "http": trace_http}
+    captures = {}
+    if worker_dir is not None:
+        captures["worker_capture"] = WorkerCapture(worker_dir, **options)
+    if council_dir is not None:
+        captures["council_capture"] = CouncilCapture(council_dir, **options)
+    return captures
 
 
-async def drive_workflow(workflows, workflow, config, config_path, *, cursor=None, worker_capture=None):
+async def drive_workflow(workflows, workflow, config, config_path, *, cursor=None, **captures):
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
     from wairu.sessions.workflows import WorkflowTools
 
@@ -256,27 +264,28 @@ async def drive_workflow(workflows, workflow, config, config_path, *, cursor=Non
             config.get("wairu", {}).get("grimoire", {}), validate=False
         ),
         worker_cursor=cursor,
-        **({"worker_capture": worker_capture} if worker_capture else {}),
+        **captures,
     )
 
 
-async def step_scheduled_workflow(workflows, workflow, cursor, config_path, *, worker_capture=None):
+async def step_scheduled_workflow(workflows, workflow, cursor, config_path, **captures):
     from wairu.cli.main import _load_toml_config
 
     config = await asyncio.to_thread(_load_toml_config, config_path)
-    return await drive_workflow(workflows, workflow, config, config_path, cursor=cursor, worker_capture=worker_capture)
+    return await drive_workflow(workflows, workflow, config, config_path, cursor=cursor, **captures)
 
 
 @app.command()
 def run(
-    ctx: typer.Context, workflow: str, worker_trace_dir: WorkerTraceDir = None, trace_http: WorkerTraceHttp = False,
-    trace_context: WorkerTraceContext = False,
+    ctx: typer.Context, workflow: str, worker_trace_dir: WorkerTraceDir = None,
+    council_trace_dir: CouncilTraceDir = None, trace_http: WorkflowTraceHttp = False,
+    trace_context: WorkflowTraceContext = False,
 ) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
     report = _operate(
         drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path"),
-        worker_capture=workflow_worker_capture(worker_trace_dir, trace_http, trace_context),
+        **workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context),
     )
     if report["state"] in ("failed", "partial", "cancelled"):
         raise typer.Exit(1)
@@ -291,7 +300,7 @@ def show(workflow: str) -> None:
 @app.command("attach")
 def attach(
     workflow: str,
-    capture: list[Path] | None = typer.Option(None, "--capture", help="Private worker captures for a review preview."),
+    capture: list[Path] | None = typer.Option(None, "--capture", help="Private captures of the selected review or council."),
 ) -> None:
     """Inspect a live workflow, review exact approvals and preview deliverables in AVUI."""
     try:
@@ -459,17 +468,18 @@ def schedule_worker(
     once: Annotated[bool, typer.Option(help="Process one bounded batch.")] = False,
     poll_seconds: PollSeconds = 5,
     worker_trace_dir: WorkerTraceDir = None,
-    trace_http: WorkerTraceHttp = False,
-    trace_context: WorkerTraceContext = False,
+    council_trace_dir: CouncilTraceDir = None,
+    trace_http: WorkflowTraceHttp = False,
+    trace_context: WorkflowTraceContext = False,
 ) -> None:
     """Run due workflows or advance occurrences after an operator decides."""
     config_path = (ctx.obj or {}).get("config_path")
-    worker_capture = workflow_worker_capture(worker_trace_dir, trace_http, trace_context)
+    captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context)
     schedules = local_schedules()
 
     async def drive(workflow, cursor):
         return await step_scheduled_workflow(
-            schedules.workflows, workflow, cursor, config_path, worker_capture=worker_capture,
+            schedules.workflows, workflow, cursor, config_path, **captures,
         )
 
     async def serve():

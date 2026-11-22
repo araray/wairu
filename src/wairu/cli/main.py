@@ -1156,8 +1156,12 @@ def daemon(
         None, "--worker-trace-dir", exists=True, file_okay=False, resolve_path=True,
         help="Capture private workflow review worker traces here.",
     ),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Include native HTTP metadata in workflow worker traces."),
-    trace_context: bool = typer.Option(False, "--trace-context", help="Include private prepared workflow worker inputs."),
+    council_trace_dir: Path | None = typer.Option(
+        None, "--council-trace-dir", exists=True, file_okay=False, resolve_path=True,
+        help="Capture private workflow council traces here.",
+    ),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Include native HTTP metadata in selected workflow traces."),
+    trace_context: bool = typer.Option(False, "--trace-context", help="Include private prepared inputs in selected workflow traces."),
     provider: Optional[str] = typer.Option(
         None,
         "--provider",
@@ -1247,6 +1251,7 @@ def daemon(
         workflow_schedules=workflow_schedules,
         **({"worker_trace_dir": worker_trace_dir, "trace_http": trace_http} if worker_trace_dir or trace_http else {}),
         **({"trace_context": True} if trace_context else {}),
+        **({"council_trace_dir": council_trace_dir} if council_trace_dir else {}),
     )
 
 

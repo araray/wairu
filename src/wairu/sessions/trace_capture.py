@@ -1,4 +1,4 @@
-"""Opt-in private trace production for leased coding turns and swarm worker turns."""
+"""Opt-in private trace production for leased native execution."""
 
 from __future__ import annotations
 
@@ -73,3 +73,35 @@ class WorkerCapture:
             receipts, self.directory, worker=receipts.trace_scope(),
             context=self.context, http=self.http, notice=self.notice,
         )
+
+
+@dataclass(frozen=True)
+class CouncilCapture:
+    directory: Path
+    context: bool = False
+    http: bool = False
+
+    @asynccontextmanager
+    async def __call__(self, council_id):
+        from wairu.sessions.trace import TraceRecorder
+
+        path = self.directory / f"council-{council_id}-{uuid.uuid4().hex}.jsonl"
+        try:
+            recorder = TraceRecorder(
+                path, council_id=council_id, provider_attempts=True,
+                trace_context=self.context, trace_http=self.http,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Could not open private council trace (%s)", type(exc).__name__)
+            yield None
+            return
+        exit_code = 1
+        try:
+            yield recorder
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            exit_code = 130
+            raise
+        else:
+            exit_code = 0
+        finally:
+            await asyncio.to_thread(recorder.close, exit_code)

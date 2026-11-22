@@ -58,6 +58,7 @@ def daemon_command(
     worker_trace_dir: Path | None = None,
     trace_http: bool = False,
     trace_context: bool = False,
+    council_trace_dir: Path | None = None,
 ) -> None:
     """Dispatch daemon subcommand.
 
@@ -89,13 +90,13 @@ def daemon_command(
         raise typer.BadParameter("--worktree-handoffs applies to daemon start")
     if workflow_schedules and action != "start":
         raise typer.BadParameter("--workflow-schedules applies to daemon start")
-    worker_capture = None
-    if worker_trace_dir is not None or trace_http or trace_context:
+    captures = {}
+    if worker_trace_dir is not None or council_trace_dir is not None or trace_http or trace_context:
         if action != "start" or not workflow_schedules:
-            raise typer.BadParameter("Worker tracing requires daemon start --workflow-schedules")
-        from wairu.cli.commands.workflow import workflow_worker_capture
+            raise typer.BadParameter("Workflow tracing requires daemon start --workflow-schedules")
+        from wairu.cli.commands.workflow import workflow_captures
 
-        worker_capture = workflow_worker_capture(worker_trace_dir, trace_http, trace_context)
+        captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context)
     if action == "start":
         if not goal and not (worktree_handoffs or workflow_schedules):
             raise typer.BadParameter("Supply --goal, --worktree-handoffs or --workflow-schedules")
@@ -114,7 +115,7 @@ def daemon_command(
             handoff_poll_seconds=daemon_cfg.get("handoff_poll_seconds", 5),
             workflow_schedules=workflow_schedules,
             workflow_poll_seconds=daemon_cfg.get("workflow_poll_seconds", 5),
-            **({"worker_capture": worker_capture} if worker_capture else {}),
+            **captures,
         )
 
     elif action == "stop":
@@ -165,6 +166,7 @@ def _start_daemon(
     workflow_schedules: bool = False,
     workflow_poll_seconds: int = 5,
     worker_capture=None,
+    council_capture=None,
 ) -> None:
     """Start the daemon server."""
     from wairu.daemon.server import DaemonServer, is_daemon_running
@@ -208,7 +210,8 @@ def _start_daemon(
 
             async def run_workflow(run, cursor):
                 return await step_scheduled_workflow(
-                    schedules.workflows, run, cursor, worker_config, worker_capture=worker_capture,
+                    schedules.workflows, run, cursor, worker_config,
+                    worker_capture=worker_capture, council_capture=council_capture,
                 )
 
             workflow_worker = (schedules, run_workflow)

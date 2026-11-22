@@ -3,7 +3,7 @@
 from functools import partial
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.workflow_parent import require_workflow_effect
+from wairu.sessions.workflow_parent import require_workflow_effect, workflow_effect_receipts
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
 
 require_parent = partial(require_workflow_effect, tool="council.review")
@@ -14,7 +14,26 @@ WORKFLOW_EVIDENCE_GUIDANCE = (
 
 
 def require_council_open(db, writer, effect, opened):
-    request = require_parent(db, writer, effect)
+    _check_council_open(opened, require_parent(db, writer, effect))
+
+
+def council_workflow_receipts(db, writer, opened):
+    """Verify and project the original workflow authority after the child settles."""
+    try:
+        effect = opened["workflow"]
+        if opened["owner_parent"] != writer.parent:
+            raise ValueError("Council opening differs from its recorded workflow parent")
+        request, start, approval = workflow_effect_receipts(db, writer, effect, tool="council.review")
+        _check_council_open(opened, request)
+        return {
+            "run": effect["workflow"], "step": effect["step"],
+            "approval_sequence": approval, "started_sequence": start,
+        }
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("Invalid council workflow admission") from exc
+
+
+def _check_council_open(opened, request):
     arguments, authority = request["arguments"], request["council"]
     roster = authority["roster"]
     pins = [*opened["pinned_seats"]]
