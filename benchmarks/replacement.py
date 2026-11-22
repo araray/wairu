@@ -226,7 +226,7 @@ def completion(body, answer):
         } for call_id, name, args in calls]
         finish = "tool_calls"
     usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
-    envelope = {"id": "q01", "created": 1, "model": MODEL}
+    envelope = {"id": "q01", "created": 1, "model": body.get("model", MODEL)}
     if not body.get("stream"):
         return "application/json", json.dumps({
             **envelope, "object": "chat.completion", "usage": usage,
@@ -279,17 +279,26 @@ def messages_response(answer):
     )
 
 
+class HttpFailure:
+    def __init__(self, code, error, *, headers=None):
+        self.code = code
+        self.error = error
+        self.headers = headers or {}
+
+
 @contextlib.contextmanager
 def serve(script):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def send(self, status, mime, content):
+        def send(self, status, mime, content, headers=None):
             encoded = content.encode()
             self.send_response(status)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(encoded)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(encoded)
@@ -318,6 +327,9 @@ def serve(script):
                 if callable(answer):
                     answer = answer()
                 if answer is None:
+                    return
+                if isinstance(answer, HttpFailure):
+                    self.send(answer.code, "application/json", json.dumps({"error": answer.error}), answer.headers)
                     return
                 response = completion(body, answer) if chat_completions else messages_response(answer)
             except (KeyError, TypeError, ValueError) as exc:

@@ -44,19 +44,6 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
     import replacement as fixture
     from replacement_interactive import Peer
 
-    complete = fixture.completion
-
-    def completion(body, answer):
-        mime, payload = complete(body, answer)
-        if body.get("stream"):
-            payload = payload.replace(f'"model": {json.dumps(fixture.MODEL)}', f'"model": {json.dumps(body["model"])}')
-        else:
-            result = json.loads(payload)
-            result["model"] = body["model"]
-            payload = json.dumps(result)
-        return mime, payload
-
-    monkeypatch.setattr(fixture, "completion", completion)
     origin = tmp_path / "origin"
     origin.mkdir()
     items = ("left.txt", "right.txt")
