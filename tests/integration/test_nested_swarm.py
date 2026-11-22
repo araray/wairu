@@ -4,6 +4,7 @@ import json
 import sys
 import threading
 import time
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -25,12 +26,20 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 record = SwarmReceipts.record
 add = RecordedWorkerTurn.add
 cut = os.environ['WAIRU_FIXTURE_NESTED_CUT']
+competing = 0
+ready = asyncio.Event()
 
 async def stop_after_receipt():
     Path('nested-cut-recorded').touch()
     await asyncio.Future()
 
 async def pause(self, command, kind, body, **kwargs):
+    global competing
+    if cut == 'race' and kind == 'batch.opened' and body.get('parent_effect', {}).get('root_batch'):
+        competing += 1
+        if competing == 2:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 20)
     await record(self, command, kind, body, **kwargs)
     if cut == 'sealed' and kind == 'batch.closed' and body.get('coding_result'):
         [opening] = self.journal.events(self.workspace, 'swarm', self.id, limit=1)
@@ -53,7 +62,7 @@ ORIGINAL = "Original sample content."
 
 
 class NestedScript:
-    def __init__(self, cut):
+    def __init__(self, cut, depth):
         self.lock = threading.Lock()
         self.requests = []
         self.failures = []
@@ -61,6 +70,7 @@ class NestedScript:
         self.child_sends = 0
         self.cap_refusals = 0
         self.cut = cut
+        self.depth = depth
         self.leaf_entered = threading.Event()
         self.release_leaf = threading.Event()
         self.original_request = None
@@ -84,13 +94,22 @@ class NestedScript:
                 assert report["ok"]
             return FINAL
         assert body["stream"]
-        if query.endswith("Review sibling"):
+        if query.endswith("Review sibling") and self.cut != "race":
             return "Independent review complete. GOAL_COMPLETE"
-        if query.endswith("Review lead"):
+        if query.endswith(("Review lead", "Review sibling")):
             assert "delegate_review" in tools and "agent_swarm" not in tools
             self.lead_system = messages[0]["content"]
             return "child", "delegate_review", {
-                "description": "Confirm file sample", "prompt_template": "Inspect {{item}}", "items": ["leaf"],
+                "description": "Confirm file sample", "prompt_template": "Inspect {{item}}",
+                "items": ["branch 1" if self.depth > 1 else "leaf"],
+            }
+        if query.endswith(("Inspect branch 1", "Inspect branch 2")):
+            layer = int(query[-1])
+            assert "delegate_review" in tools and messages[0]["content"] == self.lead_system
+            assert "Review lead" not in json.dumps(messages)
+            return f"branch-{layer}", "delegate_review", {
+                "description": "Review only the sample", "prompt_template": "Inspect {{item}}",
+                "items": [f"branch {layer + 1}" if layer + 1 < self.depth else "leaf"],
             }
         if query.endswith("Inspect leaf"):
             self.child_sends += 1
@@ -114,9 +133,23 @@ class NestedScript:
             self.child_sends += 1
             assert ORIGINAL in last["content"]
             return "Leaf confirmed original sample. GOAL_COMPLETE"
+        if last["tool_call_id"].startswith("branch-"):
+            result = json.loads(last["content"])
+            assert result["ok"] and result["members"][0]["summary"] in {
+                "Leaf confirmed original sample.", "Branch confirmed the leaf.",
+            }
+            return "Branch confirmed the leaf. GOAL_COMPLETE"
         if last["tool_call_id"] == "child":
             result = json.loads(last["content"])
-            assert result["ok"] and result["members"][0]["summary"] == "Leaf confirmed original sample."
+            if self.cut == "race":
+                if result["ok"]:
+                    assert result["members"][0]["summary"] == "Leaf confirmed original sample."
+                    return "The branch used the last slot. GOAL_COMPLETE"
+                assert "Nested reviewer capacity exhausted" in result["error"]
+                self.cap_refusals += 1
+                return "The other branch used the last slot. GOAL_COMPLETE"
+            summary = "Branch confirmed the leaf." if self.depth > 1 else "Leaf confirmed original sample."
+            assert result["ok"] and result["members"][0]["summary"] == summary
             return "overflow", "delegate_review", {
                 "description": "Another opinion", "prompt_template": "Inspect {{item}}", "items": ["overflow leaf"],
             }
@@ -126,8 +159,11 @@ class NestedScript:
         return "Lead retained the exact original review. GOAL_COMPLETE"
 
 
-@pytest.mark.parametrize("cut", ["sealed", "undispatched", "sent", "stop"])
-def test_recovers_one_native_nested_review_without_repeating_its_effect(tmp_path, monkeypatch, cut):
+@pytest.mark.parametrize(
+    ("cut", "depth"), [("sealed", None), ("undispatched", None), ("sent", None), ("stop", None),
+                       ("sent", 3), ("stop", 3), ("race", 1)],
+)
+def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut, depth):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -138,7 +174,7 @@ def test_recovers_one_native_nested_review_without_repeating_its_effect(tmp_path
     workspace.mkdir()
     sample = workspace / "sample.txt"
     sample.write_text(ORIGINAL + "\n")
-    script = NestedScript(cut)
+    script = NestedScript(cut, depth or 1)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -156,17 +192,38 @@ def test_recovers_one_native_nested_review_without_repeating_its_effect(tmp_path
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
                   {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 40, tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
+            if depth == 3 and cut == "sent":
+                peer.send(b"/swarm on --nested-depth 4\r")
+                peer.terminal(b"Nested depth must be between 1 and 3")
+                peer.send(b"/swarm on --nested-depth 2\r")
+                peer.terminal(b"Nested depth requires --nested-reviewers")
+            depth_flag = f" --nested-depth {depth}" if depth is not None else ""
             peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
-                       "--nested-reviewers 1\r").encode())
+                       f"--nested-reviewers {depth or 1}{depth_flag}\r").encode())
             peer.terminal(b"Local swarm on.")
             peer.send(START.encode() + b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
+            if cut == "race":
+                peer.terminal(FINAL.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+                [nested, root] = journal.streams(str(workspace), "swarm")
+                assert script.child_sends == 2 and script.cap_refusals == 1 and not script.failures
+                report = inspect_swarm_timeline(journal, str(workspace), root["id"])
+                [link] = [row for row in report["worker_events"] if row.get("nested_batch")]
+                assert link["nested_batch"] == nested["id"]
+                states = cli("swarm", "status", root["id"])["members"]
+                assert all(row["state"] == "completed" for row in states)
+                status = cli("budget", "show", budget, "--attempts")
+                assert len(status["attempts"]) == 6 and all(row["state"] == "settled" for row in status["attempts"])
+                return
             deadline = time.monotonic() + 25
             while not ((workspace / "nested-cut-recorded").exists() or script.leaf_entered.is_set()):
                 assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
                 time.sleep(.025)
-            [nested, root] = journal.streams(str(workspace), "swarm")
+            nested, *intermediate, root = journal.streams(str(workspace), "swarm")
+            assert len(intermediate) == (depth or 1) - 1
             while read_swarm(journal, str(workspace), root["id"])["members"][1]["state"] != "completed":
                 assert peer.process.poll() is None and time.monotonic() < deadline
                 time.sleep(.025)
@@ -182,14 +239,21 @@ def test_recovers_one_native_nested_review_without_repeating_its_effect(tmp_path
         report = inspect_swarm_timeline(journal, str(workspace), nested["id"])
         original = cli("swarm", "status", nested["id"])
         assert original["budget_id"] == budget and report["parent"]["root_batch"] == root["id"]
-        assert report["parent"]["kind"] == "worker" and report["parent"]["member"] == 1
-        root_timeline = inspect_swarm_timeline(journal, str(workspace), root["id"], 1)
-        [link] = [row for row in root_timeline["worker_events"] if row.get("nested_batch")]
-        assert link["nested_batch"] == nested["id"] and link["sequence"] == report["parent"]["start_sequence"]
+        chain = [root, *reversed(intermediate), nested]
+        for layer, (source, child) in enumerate(pairwise(chain), 1):
+            source_timeline = inspect_swarm_timeline(journal, str(workspace), source["id"], 1)
+            [link] = [row for row in source_timeline["worker_events"] if row.get("nested_batch")]
+            child_parent = inspect_swarm_timeline(journal, str(workspace), child["id"])["parent"]
+            assert child_parent["kind"] == "worker" and child_parent["member"] == 1
+            assert child_parent["root_batch"] == root["id"]
+            assert link["nested_batch"] == child["id"] and link["sequence"] == child_parent["start_sequence"]
+            if depth is not None:
+                assert child_parent["depth"] == layer and child_parent["parent_batch"] == source["id"]
         if cut == "stop":
             roster = cli("swarm", "status", root["id"])
             assert [item["state"] for item in roster["members"]] == ["cancelled", "completed"]
-            assert original["state"] == "cancelled" and script.child_sends == 1
+            assert all(cli("swarm", "status", child["id"])["state"] == "cancelled" for child in chain[1:])
+            assert script.child_sends == 1
             assert cli("budget", "show", budget, "--attempts")["held"] > 0 and not script.failures
             return
         if cut == "sealed":
@@ -240,6 +304,6 @@ def test_recovers_one_native_nested_review_without_repeating_its_effect(tmp_path
         assert root_result["members"][0]["result"]["summary"] == "Lead retained the exact original review."
         status = cli("budget", "show", budget, "--attempts")
         states = sorted(row["state"] for row in status["attempts"])
-        assert states == ["settled"] * 6 + (["started"] if cut == "sent" else [])
+        assert states == ["settled"] * (6 + 2 * len(intermediate)) + (["started"] if cut == "sent" else [])
         assert (status["held"] > 0) == (cut == "sent")
-        assert len(journal.streams(str(workspace), "swarm")) == 2
+        assert len(journal.streams(str(workspace), "swarm")) == len(chain)

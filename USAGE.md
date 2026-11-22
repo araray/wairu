@@ -563,16 +563,17 @@ Open a recorded lite turn. Enable the guarded swarm and set the total number
 of nested reviewers each approved root batch can admit.
 
 ```text
-/swarm on --guarded-stream --budget BUDGET --route INSTANCE/MODEL --nested-reviewers 4
+/swarm on --guarded-stream --budget BUDGET --route INSTANCE/MODEL --nested-reviewers 4 --nested-depth 2
 ```
 
 When you approve the root `agent_swarm` call, its read-only reviewers can use
-`delegate_review` for one extra level. Nested reviewers inherit the delegating
-worker's reader grants, review system, route or pool, and workspace budget.
-Each admitted child uses one slot, shared by every reviewer in the root batch.
+`delegate_review`. Set `--nested-depth` to 1, 2, or 3 extra levels. The default
+is one. Nested reviewers inherit the delegating worker's reader grants, review
+system, route or pool, and workspace budget. Each admitted child uses one slot
+from the same 1–16 reviewer allowance across the whole tree.
 
 `wairu swarm timeline BATCH` links the delegating worker's request to the child
-batch. Inspect the child timeline for the originating worker and receipt.
+batch. The child timeline shows its immediate parent and original root.
 Recover an interrupted child through the original root reviewer with
 `/swarm recover ROOT --generation G --member N`. Inspect an unconfirmed child
 request before authorizing the root retry with `--retry-unknown`.
