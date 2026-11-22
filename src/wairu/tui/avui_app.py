@@ -371,8 +371,8 @@ class WairuAvui:
         if len(parts) != 2:
             raise ValueError("Usage: /trace browse FILE")
         workspace = str(Path.cwd().resolve())
-        report, effects = await asyncio.to_thread(read_browser_snapshot, Path(parts[1]))
-        browser = TraceBrowser(report, effects, workspace, self._close_trace_browser)
+        report = await asyncio.to_thread(read_browser_snapshot, Path(parts[1]))
+        browser = TraceBrowser(report, workspace, self._close_trace_browser)
         self._mount_view(browser, browser.selection)
         self.trace_browser = browser
 

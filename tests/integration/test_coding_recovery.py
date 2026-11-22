@@ -17,7 +17,9 @@ from typer.testing import CliRunner
 
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.trace_links import inspect_effect_link
+from wairu.sessions.trace import inspect_trace, inspect_trace_command
+from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_links import format_effect_link, inspect_effect_link, select_effect_link
 
 PROMPT = "Read the file, update the value, and run the verifier."
 WIDE_ROW = "pad" + "word " * 102 + "😀é " + "word " * 7000
@@ -184,6 +186,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 name = "patch_file"
                 args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
             elif names[-1] == "patch_file":
+                if Path("deny-patch").exists():
+                    assert "denied" in last.content
+                    return {"message": {"role": "assistant", "content": "Edit was denied."}}
                 assert "post_image_observed" in last.content or '"replaced": 1' in last.content
                 assert names == ["read_file_lines", "patch_file"]
                 if crash == "provider-feedback":
@@ -380,6 +385,60 @@ def interrupted(workspace, name, *, legacy_feedback=False):
     return turn
 
 
+@pytest.mark.parametrize("denied", [False, True])
+def test_recorded_tool_effects_join_their_own_journal_and_export_without_private_links(workspace, monkeypatch, denied):
+    (workspace / "reuse-ids").touch()
+    trace = workspace / "tool trace.jsonl"
+    flags = ["--record-turn", "-p", PROMPT, "--trace-file", str(trace)]
+    if denied:
+        (workspace / "deny-patch").touch()
+        flags.extend(["--permission-mode", "deny-all"])
+    else:
+        (workspace / "shell-nonzero").touch()
+        with (workspace / "verify.py").open("a") as script:
+            script.write("raise SystemExit(7)\n")
+    code, response, stderr = run_host(workspace, flags)
+    assert code == 0, (response, stderr)
+    report = inspect_trace(trace)
+    links = report["effect_links"]
+    assert report["closed"] and report["missing_events"] == 0
+    expected = ["effect.succeeded", "approval.denied"] if denied else ["effect.succeeded"] * 2 + ["effect.failed"]
+    assert [link["kind"] for link in links] == expected
+    assert [link["call"] for link in links] == list(range(1, len(expected) + 1))
+    assert [link["step"] for link in links] == list(range(len(expected)))
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    from wairu.cli.main import app
+
+    for link in links:
+        sequence = str(link["journal_seq"])
+        result = CliRunner().invoke(app, ["trace", "effect", str(trace), sequence])
+        assert result.exit_code == 0, result.output
+        detail = json.loads(result.stdout)
+        assert detail["step"] == link["step"]
+        assert inspect_trace_command(f'effect "{trace}" {sequence}') == format_effect_link(detail)
+        assert not any(secret in result.stdout for secret in ("wire/id", "verify.py", "answer.py", "file checked"))
+    if denied:
+        assert detail["tool"] == "patch_file" and detail["disposition"] == "Denied before execution"
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+    else:
+        assert detail["tool"] == "run_command" and detail["disposition"] == "Failed"
+        assert detail["exit_code"] == 7 and detail["timed_out"] is False
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        wrong_step = {**links[-1], "proposal_sequence": links[1]["proposal_sequence"]}
+        with pytest.raises(ValueError, match="settled proposal"):
+            inspect_effect_link(journal, str(workspace), report["turn_id"], wrong_step)
+    assert not any(secret in trace.read_text() for secret in ("wire/id", "verify.py", "answer.py", "file checked"))
+    portable_path = workspace / "shareable.jsonl"
+    portable = export_shareable_trace(trace, portable_path)
+    assert [event["kind"] for event in portable["events"] if event["kind"] in expected] == expected
+    withheld = {"journal_seq", "step", "tool", "proposal_sequence", "approval_sequence", "effect_sequence"}
+    assert all(event.keys().isdisjoint(withheld) for event in portable["events"])
+    with pytest.raises(ValueError, match="linked journal sequence"):
+        inspect_trace_command(f'effect "{portable_path}" {links[-1]["journal_seq"]}')
+
+
 def test_shell_spill_read_is_scoped_to_the_settled_turn(workspace, monkeypatch):
     from wairu.cli.main import app
 
@@ -481,7 +540,8 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, ret
         event.get("kind") == "effect.reconciled" and event.get("journal_seq") == saved["sequence"]
         for event in map(json.loads, trace.read_text().splitlines())
     )
-    detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, saved["sequence"])
+    link = select_effect_link(inspect_trace(trace), str(saved["sequence"]))
+    detail = format_effect_link(inspect_effect_link(turn.journal, turn.workspace, turn.id, link))
     assert "run_command · Saved shell completion reused" in detail and "file checked" not in detail
 
 
@@ -688,8 +748,6 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
         0,
         payload,
     )
-    from wairu.sessions.trace import inspect_trace
-
     trace = workspace / "resume.jsonl"
     assert inspect_trace(trace)["turn_id"] == turn.id
     (row,) = [
@@ -703,7 +761,8 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     assert (
         original["kind"] == "tool.result" and original["body"]["result"]["call_id"] == "patch_file"
     )
-    detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, row["journal_seq"])
+    link = select_effect_link(inspect_trace(trace), str(row["journal_seq"]))
+    detail = format_effect_link(inspect_effect_link(turn.journal, turn.workspace, turn.id, link))
     assert "patch_file · Approved post-image observed" in detail and "answer.py" not in detail
     assert not any(private in trace.read_text() for private in [PROMPT, "answer.py", "value ="])
     replay = inspect_trace(workspace / "closed.jsonl")
@@ -743,7 +802,13 @@ def test_repeated_wire_id_has_an_independent_effect_and_approval_in_each_step(wo
     if "assistant_message_id" not in ChatUsage.__dataclass_fields__:
         pytest.skip("requires the call-local assistant message ID")
     (workspace / "reuse-ids").touch()
-    turn = interrupted(workspace, "patch_file")
+    first_trace = workspace / "before crash.jsonl"
+    run_host(workspace, ["--record-turn", "-p", PROMPT, "--trace-file", str(first_trace)], crash="patch_file")
+    before = inspect_trace(first_trace)
+    assert not before["closed"] and before["counts"]["effect.started"] == 2
+    assert [link["tool"] for link in before["effect_links"]] == ["read_file_lines"]
+    turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), before["turn_id"])
+    turn.load()
     assert turn.status()["calls"] == [
         {"step": 0, "id": "wire/id", "name": "read_file_lines", "state": "settled"},
         {"step": 1, "id": "wire/id", "name": "patch_file", "state": "started"},

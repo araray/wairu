@@ -1157,7 +1157,7 @@ In AVUI or the classic terminal, use `/trace FILE` to inspect a saved trace.
 ### Browse a trace in AVUI
 
 Enter `/trace browse "FILE"` to open the saved capture. Use ↑ and ↓ to move and
-Enter to inspect the highlighted provider attempt or reconciled effect. For a
+Enter to inspect the highlighted provider attempt, tool effect or denied approval. For a
 context comparison, press Space on the first attempt, move to the second and
 press Enter. Space on the pinned attempt clears it. Tab moves between the list
 and the scrollable detail. Esc or **Return to chat** restores the composer and
@@ -1166,9 +1166,15 @@ at the ends of the list.
 
 The browser opens both private and shareable traces. In a shareable report the
 routes have anonymous numbers and prepared-context comparisons are unavailable.
-A private effect link shows the receipt sequence, model step, built-in tool
-and recovery disposition when the exact receipt exists in the current
-workspace journal. A missing or mismatched receipt shows as unavailable.
+A private effect link opens the exact receipt in the current workspace journal.
+For a recorded tool invocation, the detail shows the model step, tool outcome
+and linked proposal, approval and effect-start cursors where available. A shell
+result can include its exit code and timeout status. A denied approval has its
+own entry. Missing or mismatched receipts show as unavailable.
+
+`wairu trace show FILE --tree` lists the journal sequence for each link. Open
+one directly with `wairu trace effect FILE JOURNAL_SEQUENCE --tree`, or with
+`/trace effect FILE JOURNAL_SEQUENCE` in either terminal. Omit `--tree` for JSON.
 
 ### Compare prepared context
 

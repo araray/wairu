@@ -99,6 +99,7 @@ from wairu.sessions.tool_artifacts import (
     WorkspaceOutputQuota,
     read_artifact,
 )
+from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.usage import UsageTally
 
 try:
@@ -159,26 +160,6 @@ def default_tool_results_continuation() -> str:
 #: is hidden from the advertised list, but a model that calls it anyway
 #: (hallucination, replayed history) is stopped here with this typed error.
 TOOL_NOT_ALLOWED_ERROR = "Tool {name!r} is not permitted by the active persona"
-
-
-def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
-    """Interpret a completed invocation using Wairu's built-in tool result contracts."""
-    if not execution.get("success"):
-        return False
-    payload = execution.get("result")
-    if not isinstance(payload, dict):
-        return True
-    if payload.get("error") or payload.get("status") == "error":
-        return False
-    if tool_name in {"task", "agent_swarm"} and "ok" in payload:
-        return payload["ok"] is True
-    if tool_name == "batch_task" and isinstance(payload.get("results"), list):
-        return all(isinstance(member, dict) and member.get("ok") is True for member in payload["results"])
-    if tool_name == "run_command":
-        return payload.get("returncode", 0) == 0 and not payload.get("timed_out", False)
-    if tool_name == "edit_file":
-        return payload.get("failed", 0) == 0
-    return True
 
 
 def _mutation_succeeded(exec_result: dict[str, Any]) -> bool:
@@ -2469,6 +2450,8 @@ class ToolDispatcher:
 
         executed: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
+        recorder = self._recorder
+        ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
         if (
             isinstance(receipts, RecordedWorkerTurn) and receipts.worker.peer_effects
@@ -2505,6 +2488,8 @@ class ToolDispatcher:
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
         else:
+            if recorder:
+                ref = recorder.propose(call["name"])
             (result,) = await self._execute_tool_round(
                 [call],
                 tool_entries,
@@ -2513,6 +2498,7 @@ class ToolDispatcher:
                 pending_approvals=pending,
                 receipts=receipts,
                 step=step,
+                trace_ref=ref,
             )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
@@ -2531,8 +2517,20 @@ class ToolDispatcher:
                 pending=pending[0] if pending else None,
                 **instruction_target,
             )
-        if self._recorder and result.get("recovery") == "post_image_observed":
-            self._recorder.receipt("effect.reconciled", receipts.tail)
+        if recorder and ref is not None and executed:
+            link = {}
+            if receipts.step_scoped:
+                link = {
+                    "journal_seq": receipts.result_sequences[key], "step": step, "tool": call["name"],
+                    "proposal_sequence": receipts.step_sequences[step],
+                    "effect_sequence": receipts.effect_sequences.get(key),
+                    "approval_sequence": receipts.approval_sequences.get(key),
+                }
+            recorder.tool_event(
+                "effect.succeeded" if tool_outcome_ok(call["name"], result) else "effect.failed", ref, **link,
+            )
+        if recorder and result.get("recovery") == "post_image_observed":
+            recorder.receipt("effect.reconciled", receipts.result_sequences[key])
         tools_executed.extend(executed)
         pending_approvals.extend(pending)
         return result
@@ -2621,6 +2619,7 @@ class ToolDispatcher:
         pending_approvals: list[dict[str, Any]],
         receipts: CodingReceipts | None = None,
         step: int = 0,
+        trace_ref: int | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -2634,7 +2633,7 @@ class ToolDispatcher:
         round_results: list[dict[str, Any]] = []
         recorder = self._recorder
         for call in tool_calls:
-            ref = recorder.propose(call["name"]) if recorder else 0
+            ref = (trace_ref if trace_ref is not None else recorder.propose(call["name"])) if recorder else 0
             tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
             if tool_def is None:
                 if recorder:
@@ -2710,7 +2709,14 @@ class ToolDispatcher:
                     if receipts:
                         await receipts.approval(call["id"], approved, preview, step=step)
                 if recorder:
-                    recorder.tool_event("approval.granted" if approved else "approval.denied", ref)
+                    link = {}
+                    if not approved and receipts and receipts.step_scoped:
+                        key = receipts.call_key(step, call["id"])
+                        link = {
+                            "journal_seq": receipts.approval_sequences[key], "step": step,
+                            "tool": call["name"], "proposal_sequence": receipts.step_sequences[step],
+                        }
+                    recorder.tool_event("approval.granted" if approved else "approval.denied", ref, **link)
                 if not approved:
                     await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
@@ -2872,9 +2878,10 @@ class ToolDispatcher:
                 await asyncio.to_thread(self._undo_manager.discard_if_unchanged, undo_snapshot)
             # F3: post_tool hook gets a result summary; exit ignored.
             await self._run_post_tool_hook(tool_def, exec_result)
-            if recorder:
-                recorder.tool_event("effect.succeeded" if tool_outcome_ok(call["name"], exec_result) else "effect.failed", ref)
-            if tool_outcome_ok(call["name"], exec_result):
+            ok = tool_outcome_ok(call["name"], exec_result)
+            if recorder and receipts is None:
+                recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref)
+            if ok:
                 logger.info("Tool %s succeeded", tool_def.name)
                 await self._emit_tool_activity(call["name"], call["arguments"], "success")
             else:

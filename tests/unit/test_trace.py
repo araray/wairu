@@ -51,6 +51,26 @@ def test_interrupted_trace_exposes_incomplete_capture(tmp_path):
         inspect_trace(path)
 
 
+@pytest.mark.parametrize("surplus", [{"proposal_sequence": 11}, {"tool": "private-tool"}, {"effect_sequence": 4}])
+def test_tool_links_require_safe_labels_and_ordered_journal_cursors(tmp_path, surplus):
+    path = tmp_path / "trace"
+    recorder = TraceRecorder(path, turn_id="a" * 32, provider_attempts=True)
+    try:
+        call = recorder.propose("private-tool")
+        recorder.tool_event("effect.failed", call, journal_seq=11, step=0, tool="private-tool",
+                            proposal_sequence=4, approval_sequence=6, effect_sequence=7)
+    finally:
+        recorder.close(0)
+    [link] = inspect_trace(path)["effect_links"]
+    assert link["tool"] == "other"
+    assert "private-tool" not in path.read_text()
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    next(row for row in rows if row["kind"] == "effect.failed").update(surplus)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="cursor for a tool link|tool link label"):
+        inspect_trace(path)
+
+
 def write_provider_trace(path):
     recorder = TraceRecorder(path, provider_attempts=True)
 

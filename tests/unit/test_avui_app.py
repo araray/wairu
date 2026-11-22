@@ -168,14 +168,31 @@ def write_browser_trace(path, journal):
     journal.append(**common, expected_tail=2, command="later-approval", kind="approval.requested", body={
         "step": 2, "call_id": "private-approval-id",
     })
+    verifier = {"step": 2, "call_id": "private-verifier-id"}
+    journal.append(**common, expected_tail=3, command="proposal", kind="attempt.settled", body={
+        "step": 2, "calls": [{"id": verifier["call_id"], "name": "run_command"}],
+    })
+    journal.append(**common, expected_tail=4, command="approved", kind="approval.decided",
+                   body={**verifier, "approved": True})
+    journal.append(**common, expected_tail=5, command="started", kind="effect.started", body=verifier)
+    journal.append(**common, expected_tail=6, command="exited", kind="tool.result", body={
+        "step": 2, "executed": True, "pending": None, "shell_completion": 6,
+        "result": {"tool_name": "run_command", "call_id": verifier["call_id"], "success": True,
+                   "result": {"returncode": 7, "stdout": "private-verifier-output", "timed_out": False}},
+    })
     write_context_trace(path)
     records = [json.loads(line) for line in path.read_text().splitlines()]
     records[0]["turn"] = turn
     for row, name, model in zip(records[1:3], ("primary", "fallback"), ("reviewer", "verifier"), strict=True):
         row.update(configured_instance=name, model=model)
-    for sequence in (2, 9, 3):
-        records.insert(-1, {"schema": records[0]["schema"], "run": records[0]["run"],
-                            "kind": "effect.reconciled", "journal_seq": sequence})
+    for linked in (
+        {"kind": "effect.reconciled", "journal_seq": 2},
+        {"kind": "effect.failed", "journal_seq": 7, "step": 2, "call": 3, "attempt": 2,
+         "tool": "run_command", "proposal_sequence": 4, "approval_sequence": 5, "effect_sequence": 6},
+        {"kind": "effect.reconciled", "journal_seq": 9},
+        {"kind": "effect.reconciled", "journal_seq": 3},
+    ):
+        records.insert(-1, {"schema": records[0]["schema"], "run": records[0]["run"], **linked})
     path.write_text("".join(json.dumps({**row, "seq": number}) + "\n" for number, row in enumerate(records, 1)))
 
 
@@ -212,6 +229,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     if in_scope:
         actions.extend([
             (b"Approved post-image observed", down + b"\r"),
+            (b"Shell exit code 7", down + b"\r"),
             (b"Effect receipt #9 unavailable", b"\t\x1b"),
         ])
     else:
@@ -222,7 +240,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
         actions, cwd=workspace if in_scope else other, dimensions=(24, 80), line_input=False,
     )
     assert path.read_bytes() == trace_bytes
-    assert len(journal.events(str(workspace), "coding", "c" * 32)) == 3
+    assert len(journal.events(str(workspace), "coding", "c" * 32)) == 7
 
 
 async def test_browser_effect_details_follow_only_matching_receipts(tmp_path, monkeypatch):
@@ -246,6 +264,11 @@ async def test_browser_effect_details_follow_only_matching_receipts(tmp_path, mo
         browser.selection.activate_cursor()
         await wait_for(lambda: "Approved post-image observed" in backend.plain_text())
         assert "Model step 1" in browser.details.export_text
+        assert "private-" not in browser.details.export_text
+        browser.selection.move_cursor(1)
+        browser.selection.activate_cursor()
+        await wait_for(lambda: "Shell exit code 7" in backend.plain_text())
+        assert "Approval granted · journal #5" in browser.details.export_text
         assert "private-" not in browser.details.export_text
         browser.selection.move_cursor(2)
         browser.selection.activate_cursor()

@@ -1,0 +1,23 @@
+"""Shared interpretation of Wairu's tool results."""
+
+from typing import Any
+
+
+def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
+    """Interpret a completed invocation using Wairu's built-in tool result contracts."""
+    if not execution.get("success"):
+        return False
+    payload = execution.get("result")
+    if not isinstance(payload, dict):
+        return True
+    if payload.get("error") or payload.get("status") == "error":
+        return False
+    if tool_name in {"task", "agent_swarm"} and "ok" in payload:
+        return payload["ok"] is True
+    if tool_name == "batch_task" and isinstance(payload.get("results"), list):
+        return all(isinstance(member, dict) and member.get("ok") is True for member in payload["results"])
+    if tool_name == "run_command":
+        return payload.get("returncode", 0) == 0 and not payload.get("timed_out", False)
+    if tool_name == "edit_file":
+        return payload.get("failed", 0) == 0
+    return True

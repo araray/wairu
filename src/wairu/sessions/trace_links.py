@@ -1,29 +1,81 @@
-"""Read the public fields of a private trace's local effect link."""
+"""Project and verify workspace-scoped tool links from a private trace."""
 
 from __future__ import annotations
 
-from wairu.sessions.journal import SessionJournal
+import sqlite3
+from pathlib import Path
+
+from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.trace_context import PUBLIC_TOOLS
+
+_TITLES = {
+    "effect.succeeded": "Tool effect completed",
+    "effect.failed": "Tool effect failed",
+    "approval.denied": "Approval denied",
+    "effect.reconciled": "Reconciled effect",
+}
+_CURSOR_LIMIT = 2**63 - 1
 
 
-def inspect_effect_link(journal: SessionJournal, workspace: str, turn: str, sequence: int) -> str:
-    if not 1 <= sequence <= 2**63 - 1:
+def _cursor(value):
+    return type(value) is int and 0 < value <= _CURSOR_LIMIT
+
+
+def effect_link(row, *, turn_bound):
+    """Accept new links on existing trace events and preserve older recovery pointers."""
+    kind, sequence = row["kind"], row.get("journal_seq")
+    if kind == "effect.reconciled":
+        return {"kind": kind, "journal_seq": sequence}
+    if kind not in _TITLES or "journal_seq" not in row:
+        return None
+    step = row.get("step")
+    if not turn_bound or not _cursor(sequence) or type(step) is not int or not 0 <= step <= _CURSOR_LIMIT:
+        raise ValueError("Invalid tool link scope or cursor")
+    call = row.get("call")
+    if not _cursor(call):
+        raise ValueError("Invalid tool link call ordinal")
+    proposal = row.get("proposal_sequence")
+    if not _cursor(proposal) or proposal >= sequence:
+        raise ValueError("Invalid proposal cursor for a tool link")
+    tool = row.get("tool")
+    if not isinstance(tool, str) or (tool != "other" and tool not in PUBLIC_TOOLS):
+        raise ValueError("Invalid tool link label")
+    link = {"kind": kind, "journal_seq": sequence, "call": call, "step": step,
+            "proposal_sequence": proposal, "tool": tool}
+    for field in ("approval_sequence", "effect_sequence"):
+        if field in row:
+            prior = row[field]
+            if kind == "approval.denied" or not _cursor(prior) or not proposal < prior < sequence:
+                raise ValueError("Invalid predecessor cursor for a tool link")
+            link[field] = prior
+    if link.get("approval_sequence", 0) >= link.get("effect_sequence", sequence):
+        raise ValueError("Tool link approval follows its effect start")
+    return link
+
+
+def _event(journal, workspace, turn, sequence):
+    if not _cursor(sequence):
         raise ValueError("Invalid journal sequence")
-    rows = journal.events(workspace, "coding", turn, after=sequence - 1, limit=1)
-    if not rows or rows[0]["seq"] != sequence:
-        raise ValueError("Missing effect receipt")
-    row = rows[0]
-    body = row["body"]
-    if not isinstance(body, dict):
-        raise ValueError("Invalid effect receipt")
+    try:
+        rows = journal.events(workspace, "coding", turn, after=sequence - 1, limit=1)
+    except sqlite3.Error as exc:
+        raise ValueError("Could not read the local effect receipt") from exc
+    if not rows or rows[0]["seq"] != sequence or not isinstance(rows[0]["body"], dict):
+        raise ValueError("Effect receipt unavailable in this workspace")
+    return rows[0]["kind"], rows[0]["body"]
+
+
+def _reconciled(kind, body, sequence):
     step = body.get("step")
     if step is not None and (type(step) is not int or step < 0):
         raise ValueError("Invalid effect step")
     if (
-        row["kind"] == "effect.started" and isinstance(body.get("proof"), dict)
+        kind == "effect.started" and isinstance(body.get("proof"), dict)
         and isinstance(body["proof"].get("swarm"), dict) and step is not None
     ):
         tool, disposition = "agent_swarm", "Saved swarm effect start"
-    elif row["kind"] == "tool.result" and body.get("executed") is True:
+    elif kind == "tool.result" and body.get("executed") is True:
         result = body.get("result")
         if not isinstance(result, dict) or result.get("success") is not True:
             raise ValueError("Invalid recovered tool result")
@@ -37,5 +89,97 @@ def inspect_effect_link(journal: SessionJournal, workspace: str, turn: str, sequ
             raise ValueError("Receipt does not identify a reconciled effect")
     else:
         raise ValueError("Receipt does not identify a reconciled effect")
-    position = f"\nModel step {step}" if step is not None else ""
-    return f"Reconciled effect · journal #{sequence}{position}\n{tool} · {disposition}"
+    return {**({"step": step} if step is not None else {}), "tool": tool, "disposition": disposition}
+
+
+def inspect_effect_link(journal: SessionJournal, workspace: str, turn: str, link: dict) -> dict:
+    sequence = link["journal_seq"]
+    kind, body = _event(journal, workspace, turn, sequence)
+    if link["kind"] == "effect.reconciled":
+        return {**link, **_reconciled(kind, body, sequence)}
+    if type(body.get("step")) is not int or body["step"] != link["step"]:
+        raise ValueError("Tool link points to a different model step")
+    proposal_kind, proposal = _event(journal, workspace, turn, link["proposal_sequence"])
+    calls = proposal.get("calls")
+    if (
+        proposal_kind not in ("attempt.settled", "attempt.reconciled")
+        or type(proposal.get("step")) is not int or proposal["step"] != link["step"]
+        or not isinstance(calls, list)
+    ):
+        raise ValueError("Tool link does not identify the settled proposal")
+    if link["kind"] == "approval.denied":
+        if kind != "approval.decided" or body.get("approved") is not False:
+            raise ValueError("Tool link does not identify a denied approval")
+        _check_proposal(calls, body.get("call_id"), link["tool"])
+        return {**link, "disposition": "Denied before execution"}
+
+    result = body.get("result")
+    if (
+        kind != "tool.result" or body.get("executed") is not True or body.get("pending") is not None
+        or not isinstance(result, dict)
+    ):
+        raise ValueError("Tool link does not match the settled result")
+    wire = result.get("call_id")
+    name = _check_proposal(calls, wire, link["tool"])
+    if result.get("tool_name") != name or tool_outcome_ok(name, result) != (link["kind"] == "effect.succeeded"):
+        raise ValueError("Tool link does not match the settled result")
+    for field, expected in (("approval_sequence", "approval.decided"), ("effect_sequence", "effect.started")):
+        if field in link:
+            prior_kind, prior = _event(journal, workspace, turn, link[field])
+            if (
+                prior_kind != expected or type(prior.get("step")) is not int
+                or prior["step"] != link["step"] or prior.get("call_id") != wire
+                or (field == "approval_sequence" and prior.get("approved") is not True)
+            ):
+                raise ValueError("Tool link predecessor belongs to a different invocation")
+    detail = {**link, "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
+    payload = result.get("result")
+    if name == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
+        detail.update(exit_code=payload["returncode"], timed_out=payload.get("timed_out") is True)
+    return detail
+
+
+def _check_proposal(calls, wire, label):
+    names = [call.get("name") for call in calls if isinstance(call, dict) and call.get("id") == wire]
+    if not isinstance(wire, str) or len(names) != 1 or not isinstance(name := names[0], str):
+        raise ValueError("Tool link does not identify a unique proposed call")
+    if (name if name in PUBLIC_TOOLS else "other") != label:
+        raise ValueError("Tool link label differs from the proposed call")
+    return name
+
+
+def describe_effect_link(link):
+    call = f" · call {link['call']}" if "call" in link else ""
+    tool = f" · {link['tool']}" if "tool" in link and call else ""
+    return f"{_TITLES[link['kind']]}{tool}{call} · journal #{link['journal_seq']}"
+
+
+def format_effect_link(detail):
+    lines = [describe_effect_link(detail)]
+    if "step" in detail:
+        lines.append(f"Model step {detail['step']}")
+    lines.append(f"{detail.get('tool', 'Approval')} · {detail['disposition']}")
+    if "proposal_sequence" in detail:
+        lines.append(f"Model proposal · journal #{detail['proposal_sequence']}")
+    if "approval_sequence" in detail:
+        lines.append(f"Approval granted · journal #{detail['approval_sequence']}")
+    if "effect_sequence" in detail:
+        lines.append(f"Effect start · journal #{detail['effect_sequence']}")
+    if "exit_code" in detail:
+        timeout = " · timed out" if detail["timed_out"] else ""
+        lines.append(f"Shell exit code {detail['exit_code']}{timeout}")
+    return "\n".join(lines)
+
+
+def select_effect_link(report: dict, selector: str) -> dict:
+    if selector.isascii() and selector.isdecimal() and len(selector) <= 19:
+        sequence = int(selector)
+        for link in report.get("effect_links", ()):
+            if link["journal_seq"] == sequence:
+                return link
+    raise ValueError("Choose a linked journal sequence from this private trace")
+
+
+def inspect_local_effect(report: dict, selector: str) -> dict:
+    link = select_effect_link(report, selector)
+    return inspect_effect_link(default_journal(), str(Path.cwd().resolve()), report["turn_id"], link)

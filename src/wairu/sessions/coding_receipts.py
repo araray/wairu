@@ -218,7 +218,9 @@ class CodingReceipts(JournalWriter):
         self.tail = 0
         self.opened: dict[str, Any] = {}
         self.steps: dict[int, dict[str, Any]] = {}
+        self.step_sequences: dict[int, int] = {}
         self.results: dict[str, dict[str, Any]] = {}
+        self.result_sequences: dict[str, int] = {}
         self.approvals: dict[str, dict[str, Any]] = {}
         self.requests: dict[str, dict[str, Any]] = {}
         self.approval_sequences: dict[str, int] = {}
@@ -595,6 +597,7 @@ class CodingReceipts(JournalWriter):
                 }
                 self.pending_provider_retry = None
             self.steps[body["step"]] = body
+            self.step_sequences[body["step"]] = sequence
             self.inflight = None
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
@@ -651,6 +654,7 @@ class CodingReceipts(JournalWriter):
                     "tool": result["tool_name"], "sequence": sequence,
                 }
             self.results[key] = {**body, "sequence": sequence} if "shell_completion" in body else body
+            self.result_sequences[key] = sequence
         elif kind == "instructions.activated" and self.tracks_file_instructions:
             key = self.call_key(body["step"], body["call_id"])
             target = self.file_instruction_targets.get(key)

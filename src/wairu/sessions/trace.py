@@ -41,6 +41,12 @@ from wairu.sessions.trace_http import (
     http_fields,
     inspect_http,
 )
+from wairu.sessions.trace_links import (
+    describe_effect_link,
+    effect_link,
+    format_effect_link,
+    inspect_local_effect,
+)
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 
 logger = logging.getLogger(__name__)
@@ -370,8 +376,21 @@ class TraceRecorder:
         )
         return self._call
 
-    def tool_event(self, kind: str, call: int):
-        self._event(kind, attempt=self._attempt, call=call)
+    def tool_event(
+        self, kind: str, call: int, *, journal_seq: int | None = None, step: int | None = None,
+        tool: str | None = None, proposal_sequence: int | None = None, approval_sequence: int | None = None,
+        effect_sequence: int | None = None,
+    ):
+        fields = {}
+        if self._turn and journal_seq is not None:
+            fields = {"journal_seq": journal_seq, "step": step, "proposal_sequence": proposal_sequence}
+            if tool is not None:
+                fields["tool"] = tool if tool in PUBLIC_TOOLS else "other"
+            if approval_sequence is not None:
+                fields["approval_sequence"] = approval_sequence
+            if effect_sequence is not None:
+                fields["effect_sequence"] = effect_sequence
+        self._event(kind, attempt=self._attempt, call=call, **fields)
 
     def receipt(self, kind: str, journal_seq: int) -> None:
         """Link to the durable event without copying any of its contents."""
@@ -445,6 +464,7 @@ def inspect_trace(
     retention = None
     context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}, "context_retry": {}}
     history_bindings: dict[int, dict] = {}
+    effect_links: dict[int, dict] = {}
     schema = _SCHEMA
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         while line := stream.readline(_RECORD_LIMIT + 1):
@@ -516,6 +536,9 @@ def inspect_trace(
                 kind in _RECEIPT_KINDS or (council_id and "journal_seq" in row)
             ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
                 raise ValueError("invalid trace journal cursor")
+            if link := effect_link(row, turn_bound=turn_id is not None):
+                if effect_links.setdefault(link["journal_seq"], link) != link:
+                    raise ValueError("Conflicting tool links at the same journal sequence")
             for source, bindings in context_bindings.items():
                 if (field := f"{source}_sequence") not in row:
                     continue
@@ -627,6 +650,7 @@ def inspect_trace(
         "closed": closed,
         "missing_events": gaps,
         "counts": dict(kinds),
+        **({"effect_links": list(effect_links.values())} if effect_links else {}),
         **attempt_report,
         **({"http_bodies": retention} if retention else {}),
         **({"unlinked_http_attempts": orphans} if orphans else {}),
@@ -719,6 +743,7 @@ def format_trace(summary: dict) -> str:
             lines.append(f"Provider observation unavailable for {len(capture['unavailable_calls'])} calls")
         if not summary["provider_attempts"] and not capture["unavailable_calls"]:
             lines.append("No provider attempts recorded.")
+    lines.extend(describe_effect_link(link) for link in summary.get("effect_links", ()))
     return "\n".join(lines)
 
 
@@ -739,6 +764,9 @@ def inspect_trace_command(args: str) -> str:
     if len(parts) == 3 and parts[0] == "http":
         _, path, attempt = parts
         return format_http(inspect_http(inspect_trace(Path(path).expanduser()), attempt))
+    if len(parts) == 3 and parts[0] == "effect":
+        _, path, sequence = parts
+        return format_effect_link(inspect_local_effect(read_trace_report(Path(path).expanduser()), sequence))
     if len(parts) == 5 and parts[0] == "body":
         _, path, attempt, exchange, direction = parts
         if not exchange.isascii() or not exchange.isdecimal() or len(exchange) > 2:
@@ -749,5 +777,5 @@ def inspect_trace_command(args: str) -> str:
         return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
     if len(parts) != 1:
         raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace {ancestry,inputs,http} FILE ATTEMPT, "
-                         "or /trace body FILE ATTEMPT EXCHANGE DIRECTION")
+                         "/trace effect FILE JOURNAL_SEQUENCE, or /trace body FILE ATTEMPT EXCHANGE DIRECTION")
     return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

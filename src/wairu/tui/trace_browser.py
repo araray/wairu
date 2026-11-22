@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from pathlib import Path
 
 from avui.layout import Length
@@ -16,24 +15,17 @@ from wairu.sessions.trace_context import compare_contexts, format_context_diff
 from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_http import format_http, inspect_http
-from wairu.sessions.trace_links import inspect_effect_link
+from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
 
 _PAGE_SIZE = 256
 
 
-def read_browser_snapshot(path: Path) -> tuple[dict, tuple[int, ...]]:
-    effects: dict[int, None] = {}
-
-    def record(row):
-        if row["kind"] == "effect.reconciled":
-            effects[row["journal_seq"]] = None
-
+def read_browser_snapshot(path: Path) -> dict:
     try:
         path = path.expanduser()
     except RuntimeError as exc:
         raise ValueError("Could not expand the trace path") from exc
-    report = read_trace_report(path, include_context=True, on_record=record)
-    return report, tuple(effects)
+    return read_trace_report(path, include_context=True)
 
 
 class _Entries(ListView):
@@ -60,12 +52,12 @@ class _Entries(ListView):
 
 
 class TraceBrowser(Stack):
-    def __init__(self, report, effects, workspace, close):
+    def __init__(self, report, workspace, close):
         self.report = report
         self.portable = report["schema"] in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA)
         self.attempts = report["attempts"] if self.portable else report.get("provider_attempts", ())
-        self.effects = effects
-        self.row_count = len(self.attempts) + len(effects)
+        self.effects = report.get("effect_links", ())
+        self.row_count = len(self.attempts) + len(self.effects)
         self.workspace = workspace
         self.close = close
         self.page_start = 0
@@ -84,7 +76,7 @@ class TraceBrowser(Stack):
         if self.attempts:
             self._set_detail(self._attempt_detail(0))
         elif self.effects:
-            self._set_detail("Select a reconciled effect to look up its local receipt.")
+            self._set_detail("Select a tool effect or approval decision to look up its local receipt.")
         else:
             self._set_detail("The capture has no selectable provider attempts or effect links.")
 
@@ -138,7 +130,7 @@ class TraceBrowser(Stack):
             if index < len(self.attempts):
                 label = f"{self._route(index)} · {self.attempts[index]['outcome']}"
             else:
-                label = f"Reconciled effect · journal #{self.effects[index - len(self.attempts)]}"
+                label = describe_effect_link(self.effects[index - len(self.attempts)])
             rows.append({"id": index, "label": label})
         if end < self.row_count:
             rows.append({"id": "next", "label": "Next entries"})
@@ -210,9 +202,9 @@ class TraceBrowser(Stack):
         elif type(key) is int and key < len(self.attempts):
             self._set_detail(self._compare(key) if self.base not in (None, key) else self._attempt_detail(key))
         elif type(key) is int:
-            sequence = self.effects[key - len(self.attempts)]
-            self._set_detail(f"Looking up effect receipt #{sequence}…")
-            self.lookup = asyncio.create_task(self._open_effect(sequence))
+            link = self.effects[key - len(self.attempts)]
+            self._set_detail(f"Looking up effect receipt #{link['journal_seq']}…")
+            self.lookup = asyncio.create_task(self._open_effect(link))
 
     def _compare(self, index):
         routes = f"Before · {self._route(self.base)}\nAfter · {self._route(index)}"
@@ -225,11 +217,12 @@ class TraceBrowser(Stack):
                 comparison = str(exc)
         return f"{routes}\n\n{comparison}"
 
-    async def _open_effect(self, sequence):
+    async def _open_effect(self, link):
         try:
             detail = await asyncio.to_thread(
-                inspect_effect_link, default_journal(), self.workspace, self.report["turn_id"], sequence
+                inspect_effect_link, default_journal(), self.workspace, self.report["turn_id"], link
             )
-        except (OSError, ValueError, sqlite3.Error):
-            detail = f"Effect receipt #{sequence} unavailable. Open the trace in its original workspace and journal."
-        self._set_detail(detail)
+        except (OSError, ValueError):
+            self._set_detail(f"Effect receipt #{link['journal_seq']} unavailable in the local journal for this workspace.")
+        else:
+            self._set_detail(format_effect_link(detail))
