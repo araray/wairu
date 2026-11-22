@@ -87,6 +87,11 @@ async def test_discovery_exports_only_a_complete_workspace_roster(tmp_path, monk
         "count": 2,
     }
 
+    trailing = await host.invoke(GLOB, {"path": str(root), "pattern": "src/**"})
+    assert trailing["result"]["files"] == ["src/deep/b.py", "src/deep/b.txt", "src/z.txt"]
+    non_directory = await host.invoke(GLOB, {"path": str(root), "pattern": "src/z.txt/**"})
+    assert non_directory["result"] == {"files": [], "count": 0}
+
     limited_run = store.open(plan(limited, [step_spec]))["id"]
     overflow = (await store.run(limited_run, limited))["steps"]["find"]
     assert overflow["state"] == "failed" and "roster limit" in overflow["reason"]

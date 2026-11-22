@@ -48,22 +48,22 @@ def discover_files(host, *, path: str, pattern: str) -> dict:
                     raise ValueError(f"Workflow discovery exceeded {MAX_SCAN_ENTRIES} entries")
                 if entry.name.startswith("."):
                     continue
-                advanced = _close(
-                    parts,
-                    {
-                        pos if parts[pos] == "**" else pos + 1
-                        for pos in positions
-                        if pos < len(parts)
-                        and (parts[pos] == "**" or fnmatchcase(entry.name, parts[pos]))
-                    },
-                )
-                if not advanced:
+                matching = {
+                    pos
+                    for pos in positions
+                    if pos < len(parts)
+                    and (parts[pos] == "**" or fnmatchcase(entry.name, parts[pos]))
+                }
+                if not matching:
                     continue
                 candidate = Path(entry.path)
                 if entry.is_dir(follow_symlinks=False):
+                    advanced = _close(
+                        parts, {pos if parts[pos] == "**" else pos + 1 for pos in matching}
+                    )
                     if any(pos < len(parts) for pos in advanced):
                         pending.append((candidate, advanced))
-                elif len(parts) in advanced and entry.is_file(follow_symlinks=False):
+                elif len(parts) - 1 in matching and entry.is_file(follow_symlinks=False):
                     if host.target(str(candidate)) != str(candidate):
                         raise ValueError("A discovered file path changed during the scan")
                     item = candidate.relative_to(host.root).as_posix()
