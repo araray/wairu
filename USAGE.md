@@ -2688,6 +2688,38 @@ post-image. Keep decisions that govern later calls deterministic across
 restarts. The planner reports the worker as unavailable if it cannot
 establish the isolation profile.
 
+#### Let a recorded coding turn propose a program
+
+Enable program tools in the active configuration.
+
+```toml
+[wairu.protocol]
+program_tools = true
+```
+
+```sh
+wairu run --engine lite --record-turns --tui-backend avui
+```
+
+On a host that passes the isolation probe, the coding model can propose
+`run_program` with a Python function body and a directory relative to
+the workspace. Its available bindings come from the active persona
+and native file tools. Review the exact program first. A proposed
+patch then opens the ordinary path and diff approval.
+
+`wairu turn show TURN_ID` lists the linked workflow as
+`calls[].program_workflow`. Open it with `wairu workflow attach WORKFLOW_ID`
+to inspect its children or decide a pending offer in another terminal.
+Resume an interrupted program from its owning turn.
+
+```sh
+wairu run --engine lite --resume-turn TURN_ID --tui-backend avui
+```
+
+The resumed turn reuses the saved model proposal, program result and
+native effect receipts where available. A cancelled or archived turn
+withdraws its remaining program offers.
+
 #### Schedule a typed ritual
 
 Preview the ritual, then enroll its exact plan with a one-shot `--at`,

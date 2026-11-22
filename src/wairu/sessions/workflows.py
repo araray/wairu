@@ -16,6 +16,7 @@ from wairu.plugins.registry import workspace_plugin_config
 from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.text_edits import file_revision
 from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.coding_program_contract import program_id, require_live_program
 from wairu.sessions.coding_receipts import UnsettledTurn, reconcile_edit
 from wairu.sessions.council_search import (
     SearchGrantRevoked,
@@ -318,7 +319,8 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
     plan = opening["plan"]
     schedule = opening.get("schedule")
     jobs = plan.get("jobs", 1)
-    version = plan_version(plan["steps"], model="model" in plan, jobs=jobs)
+    owner = plan.get("program_owner")
+    version = plan_version(plan["steps"], model="model" in plan, jobs=jobs, program_owner=owner)
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
         {k: v for k, v in plan.items() if k != "sha256"}
     ):
@@ -329,6 +331,8 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         not plan.get("program_runtime") or plan.get("maximum_program_calls") != program_call_limit(plan["steps"])
     ):
         raise ValueError("Inconsistent workflow program limits")
+    if owner and (schedule or run_id != program_id(owner)):
+        raise ValueError("Program workflow differs from its original coding call")
     specs = {step["id"]: step for step in plan["steps"]}
     outcomes = {sid: {"state": "pending"} for sid in specs}
     cancelled = False
@@ -429,6 +433,22 @@ class _ProgramPaused(Exception):
     """The worker is awaiting a native decision and will replay its receipts."""
 
 
+class _WorkflowWriter(JournalWriter):
+    program_plan = None
+
+    async def record(self, command, kind, body, *, before_insert=None):
+        hook = before_insert
+        if self.program_plan is not None and kind in {
+            "step.started", "step.program_call", "step.approval_requested", "step.decided",
+        }:
+            def before_insert(db):
+                require_live_program(db, self.workspace, self.id, self.program_plan)
+                if hook is not None:
+                    hook(db)
+
+        return await super().record(command, kind, body, before_insert=before_insert)
+
+
 class Workflows:
     """One private event stream per admitted, workspace-bound workflow."""
 
@@ -437,7 +457,7 @@ class Workflows:
         self.workspace = str(workspace)
 
     def _writer(self, run_id: str | None = None) -> JournalWriter:
-        return JournalWriter(self.journal, self.workspace, _OWNER, CATEGORY, run_id)
+        return _WorkflowWriter(self.journal, self.workspace, _OWNER, CATEGORY, run_id)
 
     def open(self, plan: dict) -> dict:
         run_id = uuid.uuid4().hex
@@ -537,6 +557,13 @@ class Workflows:
             return {**result, "state": "expired"}
         if run["state"] == "cancelled" or record["state"] != "awaiting_approval":
             return {**result, "state": "withdrawn"}
+        if run["plan"].get("program_owner"):
+            try:
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    require_live_program(db, self.workspace, run_id, run["plan"])
+            except JournalConflict:
+                return {**result, "state": "withdrawn"}
         if _expired(record, int(time.time())):
             return {**result, "state": "expired"}
         if review:
@@ -570,6 +597,9 @@ class Workflows:
             if state != "pending":
                 raise WorkflowApprovalError("conflict", "The matching approval has already been decided")
             writer.tail = status["through_seq"]
+            plan = self.show(run_id)["plan"]
+            if plan.get("program_owner"):
+                writer.program_plan = plan
             sequence = await writer.record(
                 f"decision:{sid}", "step.decided",
                 {"step": sid, "state": decision, "decision": decision, "approval": approval},
@@ -609,11 +639,17 @@ class Workflows:
         worker_cursor: int | None = None,
         worker_capture=None,
         council_capture=None,
+        program_owner=None,
     ) -> dict:
         writer = self._writer(run_id)
         with writer.claim():
             run = self.show(run_id)
             _require_owner(run)
+            plan = run["plan"]
+            if plan.get("program_owner") != program_owner:
+                raise ValueError("Resume this program from its owning coding turn")
+            if program_owner is not None:
+                writer.program_plan = plan
             writer.tail = run["through_seq"]
             if worker_cursor is not None and worker_cursor != writer.tail:
                 return run
@@ -625,7 +661,6 @@ class Workflows:
                     await self._yield_occurrence(writer, run["steps"])
                     return self.show(run_id)
                 return run
-            plan = run["plan"]
             if plan["runtime"] != host.digest or (
                 "discovery_runtime" in plan and plan["discovery_runtime"] != host.discovery_digest
             ):

@@ -1077,11 +1077,13 @@ class ToolDispatcher:
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
         coding_pool: CodingPool | None = None,
+        program_config: dict | None = None,
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
         self._member_route = member_route
         self._coding_pool = coding_pool
+        self._program_config = program_config
         self._observe_result_ids: tuple[str, ...] = ()
         self._observed_results: tuple = ()
         self.last_service: dict | None = None
@@ -1421,6 +1423,26 @@ class ToolDispatcher:
 
         return RecordedOutputReader(receipts, allowed) if allowed() else None
 
+    async def _program_host(self, workspace, entries):
+        if (
+            self._program_config is None or not self.coding_loop
+            or self.editor_buffer_check is not None or self.editor_handoff is not None
+            or not self._retains_tool_requests()
+        ):
+            return None
+        from wairu.sessions.coding_program import prepare_program_host
+
+        return await prepare_program_host(self._program_config, workspace, entries, self._is_tool_allowed, self._hooks)
+
+    async def program_admission(self, workspace):
+        if self._program_config is None:
+            return None
+        from wairu.sessions.coding_program import enroll_program_profile
+
+        entries = await asyncio.to_thread(self._aggregate_tools)
+        host = await self._program_host(workspace, entries)
+        return await enroll_program_profile(host) if host else None
+
     async def run_turn(
         self,
         message: str,
@@ -1552,6 +1574,17 @@ class ToolDispatcher:
         output_reader = self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
+        if receipts and (profile := receipts.opened.get("program_profile")):
+            from wairu.sessions.coding_program import (
+                CodingProgram,
+                enroll_program_profile,
+                program_definition,
+            )
+
+            host = await self._program_host(receipts.workspace, tool_entries)
+            if host is None or await enroll_program_profile(host) != profile:
+                raise UnsettledTurn("contract_changed", "The recorded program sandbox or native binding policy changed")
+            tool_entries.append((program_definition(profile["bindings"]), CodingProgram(host)))
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         # F7: hide tools the active persona disallows from the advertised list
@@ -2634,7 +2667,39 @@ class ToolDispatcher:
         definition, source = self._resolve_tool(call["name"], tool_entries)
         from wairu.plugins.swarm import NestedReviewSource
 
-        if any(definition is tool for tool in (QUESTION_TOOL, QUESTION_FORM_TOOL, BACKGROUND_QUESTION_TOOL)) and (
+        program = None
+        if receipts.opened.get("program_profile"):
+            from wairu.sessions.coding_program import CodingProgram
+
+            if type(source) is CodingProgram:
+                program = source
+        if program and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ()):
+            if moderation_reason is not None:
+                if key in receipts.effects:
+                    raise UnsettledTurn("policy_blocked", "Current moderation blocks the recorded program")
+                (result,) = await self._moderation_blocked_round([call], moderation_reason)
+            else:
+                from wairu.sessions.coding_program import execute_coding_program
+
+                if receipts.budget_id:
+                    await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+                if recorder:
+                    ref = recorder.propose(call["name"])
+
+                async def approve(tool, arguments, preview):
+                    return await self._request_approval(
+                        tool, arguments, ApprovalContext(tool.name, str(tool.risk_level), preview),
+                    )
+
+                ok, payload, error = await execute_coding_program(
+                    receipts, step, call, program.host, definition, approve, self._is_tool_allowed,
+                )
+                result = {"tool_name": call["name"], "call_id": call_id, "success": ok, "result": payload}
+                if error is not None:
+                    result["error"] = error
+                if payload is not None:
+                    executed.append(result)
+        elif any(definition is tool for tool in (QUESTION_TOOL, QUESTION_FORM_TOOL, BACKGROUND_QUESTION_TOOL)) and (
             self._is_tool_allowed(call["name"])
         ) and (
             advertised_names is None or call["name"] in advertised_names

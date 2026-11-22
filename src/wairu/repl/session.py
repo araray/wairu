@@ -807,6 +807,8 @@ class REPLSession:
                     ) and self._tool_dispatcher.supports_interactive_questions():
                 questions = {"interactive_questions": True,
                              "question_version": BACKGROUND_QUESTION_VERSION if background else QUESTION_FORM_VERSION}
+            editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
+            program_profile = None if editor_guard else await self._tool_dispatcher.program_admission(receipts.workspace)
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -819,7 +821,7 @@ class REPLSession:
                 **({"attached_steering": True} if self.accepts_attached_prompts
                    and self._tool_dispatcher.supports_attached_steering() else {}),
                 **questions,
-                **({"editor_buffer_guard": True} if getattr(self._ui, "requires_editor_buffer_check", False) is True else {}),
+                **({"editor_buffer_guard": True} if editor_guard else {}),
                 **({"editor_edit_handoff": EDITOR_HANDOFF_VERSION}
                    if getattr(self._ui, "requires_editor_edit_handoff", False) is True else {}),
                 **({"compaction": compaction} if compaction else {}),
@@ -827,6 +829,7 @@ class REPLSession:
                 **instruction_options,
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
+                **({"program_profile": program_profile} if program_profile else {}),
             )
             if submission is not None:
                 from wairu.sessions.background_questions import (
@@ -1266,6 +1269,7 @@ class REPLSession:
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
+                program_config=self._config if self._wairu_config_section("protocol").get("program_tools") is True else None,
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
                 moderation=self._moderation_guard,
                 # Interactive chat: answer the user directly with the tool
@@ -1621,9 +1625,9 @@ class REPLSession:
         try:
             risk = getattr(tool_def, "risk_level", "unknown")
             console.print(
-                f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]\n"
-                f"  [dim]{arguments}[/dim]"
+                f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]"
             )
+            console.print(f"  {arguments}", markup=False, highlight=False)
             preview = getattr(context, "preview", None)
             if preview is not None and getattr(preview, "diff", ""):
                 console.print(

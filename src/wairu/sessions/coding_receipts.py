@@ -12,6 +12,13 @@ from typing import Any
 
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.text_edits import file_revision
+from wairu.sessions.coding_program_contract import (
+    PROGRAM_TOOL,
+    PROGRAM_TURN_VERSION,
+    owner_scope,
+    valid_effect,
+    valid_profile,
+)
 from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
@@ -304,6 +311,17 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
+            if version == PROGRAM_TURN_VERSION:
+                version = body.get("program_profile_version")
+                if (
+                    self.stream_category != "coding"
+                    or version not in (*_INTERACTIVE_VERSIONS, SWARM_INTERACTIVE_RECEIPT_VERSION)
+                    or body.get("editor_buffer_guard") or "editor_edit_handoff" in body
+                    or not valid_profile(body.get("program_profile"))
+                ):
+                    raise ValueError("Invalid recorded coding program profile")
+            elif {"program_profile_version", "program_profile"} & body.keys():
+                raise ValueError("Unsupported coding program profile")
             if version == SWARM_INTERACTIVE_RECEIPT_VERSION:
                 version = body.get("swarm_profile")
                 if version not in _INTERACTIVE_VERSIONS:
@@ -774,11 +792,29 @@ class CodingReceipts(JournalWriter):
                     or not isinstance(effect, dict) or not _valid_identifier(effect.get("batch"))
                     or effect != swarm_effect(self, body["step"], call, effect["batch"])):
                     raise ValueError("Invalid recorded swarm effect binding")
+            if isinstance(proof, dict) and "program" in proof:
+                call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
+                             if call["id"] == body["call_id"] and call["name"] == PROGRAM_TOOL), None)
+                if (
+                    not self.opened.get("program_profile") or call is None or key in self.effects or key in self.results
+                    or set(proof) != {"program"}
+                    or not valid_effect(proof["program"], owner_scope(self.id, body["step"], call))
+                ):
+                    raise ValueError("Invalid recorded coding program link")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if effect := (self.effects.get(key, {}).get("proof") or {}).get("program"):
+                payload = result.get("result")
+                if (
+                    key in self.results or result.get("tool_name") != PROGRAM_TOOL or body.get("pending") is not None
+                    or body.get("executed") is not True or not isinstance(payload, dict)
+                    or payload.get("workflow") != effect["workflow"]
+                    or type(payload.get("through_seq")) is not int or payload["through_seq"] < 1
+                ):
+                    raise ValueError("Coding program result differs from its workflow link")
             if offer := (self.effects.get(key, {}).get("proof") or {}).get("editor_handoff"):
                 request = self.requests[key]
                 if (
@@ -1070,6 +1106,11 @@ class CodingReceipts(JournalWriter):
             validate_swarm_scope(body["swarm_scope"], current)
             body["swarm_profile"] = version
             version = SWARM_INTERACTIVE_RECEIPT_VERSION
+        if "program_profile" in body:
+            if not valid_profile(body["program_profile"]) or body.get("editor_buffer_guard"):
+                raise ValueError("Invalid coding program admission")
+            body["program_profile_version"] = version
+            version = PROGRAM_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         if followup is not None:
@@ -1120,7 +1161,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def version(self) -> int | None:
-        return self.opened.get("swarm_profile", self.opened.get("version"))
+        return self.opened.get("swarm_profile", self.opened.get("program_profile_version", self.opened.get("version")))
 
     @property
     def interactive(self) -> bool:
@@ -1400,10 +1441,12 @@ class CodingReceipts(JournalWriter):
                 item = {"id": call["id"], "name": call["name"], "state": state}
                 if self.step_scoped:
                     item["step"] = step["step"]
-                effect = (self.effects.get(key, {}).get("proof") or {}).get("swarm")
-                if effect:
-                    item["swarm_batch"] = effect["batch"]
-                if offer := (self.effects.get(key, {}).get("proof") or {}).get("editor_handoff"):
+                proof = self.effects.get(key, {}).get("proof") or {}
+                if swarm := proof.get("swarm"):
+                    item["swarm_batch"] = swarm["batch"]
+                if program := proof.get("program"):
+                    item["program_workflow"] = program["workflow"]
+                if offer := proof.get("editor_handoff"):
                     item["editor_handoff"] = {"request_id": offer["request_id"],
                                               "state": "settled" if key in self.results else "awaiting_acknowledgment"}
                 saved = self.results.get(key, {})

@@ -101,6 +101,8 @@ def _shared_graph(run):
     }
     if schedule := run.get("schedule"):
         view["schedule"] = {"revision": schedule["revision"]}
+    if owner := plan.get("program_owner"):
+        view["coding_turn"] = {"id": owner["turn"], "model_step": owner["step"]}
     if "worker" in run:
         view["worker"] = True
     return view
