@@ -1,12 +1,25 @@
 """Drive the real ACP entry point with the independent official client."""
 
 import asyncio
+import json
 import os
 import sys
 
 import pytest
 
-from tests.integration.test_interactive_coding import NEXT_PROMPT, PROMPT
+from tests.integration.test_interactive_coding import (
+    FORM_FIRST,
+    FORM_LAST,
+    FORM_NOTE,
+    NEXT_PROMPT,
+    PROMPT,
+    QUESTION_PROMPT,
+    QUESTION_TEXT,
+    _eventually,
+    _question_profile,
+    _start,
+    _stop,
+)
 from tests.integration.test_interactive_coding import workspace as coding_workspace
 from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import CodingReceipts
@@ -24,16 +37,20 @@ _ENTRY = (
 
 
 class EditorClient:
-    def __init__(self, workspace, *, dirty=False, hold=False):
+    def __init__(self, workspace, *, dirty=False, hold=False, form_reply=None):
         self.workspace = workspace
         self.dirty = dirty
         self.hold = hold
         self.updates = []
         self.permissions = []
         self.buffer_reads = []
+        self.form_reply = form_reply
+        self.elicitations = []
         self.patch_ready = asyncio.Event()
         self.allow = asyncio.Event()
         self.streaming = asyncio.Event()
+        self.question_ready = asyncio.Event()
+        self.answer = asyncio.Event()
 
     async def session_update(self, session_id, update, **kwargs):
         self.updates.append((session_id, update))
@@ -56,23 +73,31 @@ class EditorClient:
         assert path == str(self.workspace / "answer.py")
         return {"content": "value = 'dirty editor buffer'\n" if self.dirty else (self.workspace / "answer.py").read_text()}
 
+    async def create_elicitation(self, message, mode, **kwargs):
+        self.elicitations.append((message, mode, kwargs["wairu.dev/question"]))
+        self.question_ready.set()
+        if self.hold:
+            await self.answer.wait()
+        return self.form_reply
+
 
 def _connection(workspace, client):
     return acp.spawn_agent_process(client, sys.executable, "-c", _ENTRY, cwd=workspace,
-                                   env={**os.environ, "HOME": str(workspace)})
+                                   env={**os.environ, "HOME": str(workspace)}, use_unstable_protocol=True)
 
 
-async def _initialize(connection):
+async def _initialize(connection, *, forms=False):
     init = await asyncio.wait_for(connection.initialize(
         protocol_version=1, client_capabilities=schema.ClientCapabilities(
             fs=schema.FileSystemCapabilities(read_text_file=True),
+            elicitation=schema.ElicitationCapabilities(form=schema.ElicitationFormCapabilities()) if forms else None,
         ),
     ), timeout=10)
     assert init.protocol_version == 1 and init.agent_capabilities.load_session
 
 
-async def _new(connection, workspace):
-    await _initialize(connection)
+async def _new(connection, workspace, *, forms=False):
+    await _initialize(connection, forms=forms)
     result = await connection.new_session(cwd=str(workspace), mcp_servers=[])
     return result.session_id
 
@@ -213,3 +238,214 @@ async def test_acp_streams_live_text_before_committing_the_final_response(worksp
     expected = "Response in progress. Another visible fragment. Final saved answer."
     assert _turn(workspace, session_id).closed["response"] == expected
     assert _messages(client, "agent_message_chunk") == expected
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["single", "grouped"])
+async def test_acp_recovers_the_original_elicitation_after_a_process_kill(workspace, grouped):
+    _question_profile(workspace)
+    if grouped:
+        (workspace / "question-form").touch()
+    content = {"q1": ["intro", "checks"], "q2_text": FORM_NOTE} if grouped else {"q1": "brief"}
+    reply = {"action": "accept", "content": content}
+    first = EditorClient(workspace, hold=True, form_reply=reply)
+    async with _connection(workspace, first) as (connection, process):
+        session_id = await _new(connection, workspace, forms=True)
+        work = asyncio.create_task(_prompt(connection, session_id, QUESTION_PROMPT))
+        try:
+            await asyncio.wait_for(first.question_ready.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            [question] = turn.questions.values()
+            assert not turn.question_resolutions and turn.closed is None
+            assert (workspace / "requests").read_text().splitlines() == ["ask"]
+            process.kill()
+            await process.wait()
+        finally:
+            first.answer.set()
+            await asyncio.gather(work, return_exceptions=True)
+
+    resumed = EditorClient(workspace, form_reply=reply)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection, forms=True)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert not resumed.elicitations
+        text = _messages(resumed, "agent_message_chunk")
+        assert question["question_id"][:12] in text and (FORM_FIRST if grouped else QUESTION_TEXT) in text
+        result = await _prompt(connection, session_id, "/resume")
+        assert result.stop_reason == "end_turn" and "wairu.dev/pendingQuestion" not in result.field_meta
+
+    assert resumed.elicitations == first.elicitations
+    [(message, mode, address)] = resumed.elicitations
+    assert mode.session_id == session_id
+    assert address == {"turnId": turn.id, "questionId": question["question_id"],
+                       "at": question["sequence"], "deadlineMs": question["deadline_ms"]}
+    fields = mode.requested_schema.model_dump(by_alias=True, exclude_none=True)["properties"]
+    if grouped:
+        assert fields["q1"]["type"] == "array" and fields["q2_text"]["title"] == FORM_LAST
+        assert [choice["const"] for choice in fields["q1"]["items"]["anyOf"]] == ["intro", "checks"]
+        assert FORM_NOTE not in _messages(resumed, "user_message_chunk")
+    else:
+        assert message == QUESTION_TEXT
+        assert [choice["title"] for choice in fields["q1"]["oneOf"]] == ["Brief", "Full"]
+    assert any(update.session_update == "tool_call" and update.status == "pending"
+               and update.tool_call_id == mode.tool_call_id for _, update in resumed.updates)
+    assert any(update.session_update == "tool_call_update" and update.status == "completed"
+               and update.tool_call_id == mode.tool_call_id for _, update in resumed.updates)
+    turn.load()
+    assert turn.closed and len(turn.question_resolutions) == 1
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+    assert not first.permissions and not resumed.permissions
+
+
+@pytest.mark.parametrize("form_reply", [None, {"action": "decline"}, {"action": "accept", "content": {"q1": "invalid"}}],
+                         ids=["unsupported", "declined", "invalid-form"])
+async def test_acp_text_answer_continues_the_same_parked_question(workspace, form_reply):
+    _question_profile(workspace)
+    client = EditorClient(workspace, form_reply=form_reply)
+    async with _connection(workspace, client) as (connection, _):
+        session_id = await _new(connection, workspace, forms=form_reply is not None)
+        parked = await _prompt(connection, session_id, QUESTION_PROMPT)
+        assert parked.stop_reason == "end_turn"
+        address = parked.field_meta["wairu.dev/pendingQuestion"]
+        turn = _turn(workspace, session_id)
+        [question] = turn.questions.values()
+        assert address["questionId"] == question["question_id"]
+        assert bool(client.elicitations) == (form_reply is not None)
+        assert not turn.closed and not turn.question_resolutions
+        token = address["questionId"][:12]
+        assert QUESTION_TEXT in _messages(client, "agent_message_chunk")
+        for invalid in (
+            '/answer wrong {"choice_id":"brief"}',
+            f'/answer {token} {{"choice_id":"invalid"}}',
+            f'/answer {token} not-json',
+            "A new task while a question is pending",
+        ):
+            with pytest.raises(acp.RequestError) as rejected:
+                await _prompt(connection, session_id, invalid)
+            assert rejected.value.code == -32602
+        assert (workspace / "requests").read_text().splitlines() == ["ask"]
+        result = await _prompt(connection, session_id, f'/answer {token} {{"choice_id":"brief"}}')
+        assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/turnId"] == turn.id
+    turn.load()
+    [resolution] = turn.question_resolutions.values()
+    assert resolution["answer"] == {"choice_id": "brief"}
+    assert turn.closed["response"] == "Prepared the brief summary."
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+    assert len([update for _, update in client.updates if update.session_update == "tool_call"]) == 1
+
+
+async def test_acp_grouped_text_answer_reopens_after_the_editor_exits(workspace):
+    _question_profile(workspace)
+    (workspace / "question-form").touch()
+    async with _connection(workspace, EditorClient(workspace)) as (connection, _):
+        session_id = await _new(connection, workspace)
+        parked = await _prompt(connection, session_id, QUESTION_PROMPT)
+        address = parked.field_meta["wairu.dev/pendingQuestion"]
+    resumed = EditorClient(workspace)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        answer = {"answers": [
+            {"id": "sections", "answer": {"choice_ids": ["intro", "checks"]}},
+            {"id": "note", "answer": {"text": FORM_NOTE}},
+        ]}
+        text = _messages(resumed, "agent_message_chunk")
+        assert FORM_FIRST in text and FORM_LAST in text and address["questionId"][:12] in text
+        result = await _prompt(connection, session_id, f'/answer {address["questionId"]} {json.dumps(answer)}')
+        assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/turnId"] == address["turnId"]
+    assert _turn(workspace, session_id).closed["response"] == "Prepared the selected sections and note."
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+
+async def test_acp_form_races_the_companion_answer_on_the_same_receipt(workspace):
+    _question_profile(workspace)
+    editor = EditorClient(workspace, hold=True, form_reply={"action": "accept", "content": {"q1": "full"}})
+    async with _connection(workspace, editor) as (connection, _):
+        session_id = await _new(connection, workspace, forms=True)
+        work = asyncio.create_task(_prompt(connection, session_id, QUESTION_PROMPT))
+        try:
+            await asyncio.wait_for(editor.question_ready.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            [question] = turn.questions.values()
+            host = HostService(turn.journal, turn.workspace)
+            companion = host.call("question.answer", {"turn_id": turn.id, "question_id": question["question_id"],
+                                                       "at": question["sequence"], "command_id": "c" * 32,
+                                                       "answer": {"choice_id": "brief"}})
+            editor.answer.set()
+            assert (await work).stop_reason == "end_turn"
+        finally:
+            editor.answer.set()
+    turn.load()
+    [resolution] = turn.question_resolutions.values()
+    assert resolution["command_id"] == companion["command_id"]
+    assert resolution["answer"] == {"choice_id": "brief"}
+    assert turn.closed["response"] == "Prepared the brief summary."
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["parked-composer", "native-form"])
+async def test_acp_stops_a_turn_at_the_original_question(workspace, native):
+    _question_profile(workspace)
+    editor = EditorClient(workspace, hold=True, form_reply={"action": "accept", "content": {"q1": "brief"}})
+    async with _connection(workspace, editor) as (connection, _):
+        session_id = await _new(connection, workspace, forms=native)
+        if native:
+            work = asyncio.create_task(_prompt(connection, session_id, QUESTION_PROMPT))
+            try:
+                await asyncio.wait_for(editor.question_ready.wait(), timeout=15)
+                await connection.cancel(session_id)
+                assert (await work).stop_reason == "cancelled"
+            finally:
+                editor.answer.set()
+        else:
+            parked = await _prompt(connection, session_id, QUESTION_PROMPT)
+            token = parked.field_meta["wairu.dev/pendingQuestion"]["questionId"][:12]
+            stopped = await _prompt(connection, session_id, f"/cancel {token}")
+            assert stopped.stop_reason == "cancelled"
+    turn = _turn(workspace, session_id)
+    assert turn.cancelled and turn.archived and not turn.question_resolutions and not turn.closed
+    assert (workspace / "requests").read_text().splitlines() == ["ask"]
+
+
+async def test_acp_expiry_completes_while_the_editor_holds_the_form(workspace):
+    _question_profile(workspace)
+    (workspace / "expire-question").touch()
+    editor = EditorClient(workspace, hold=True, form_reply={"action": "accept", "content": {"q1": "brief"}})
+    async with _connection(workspace, editor) as (connection, _):
+        session_id = await _new(connection, workspace, forms=True)
+        work = asyncio.create_task(_prompt(connection, session_id, QUESTION_PROMPT))
+        try:
+            await asyncio.wait_for(editor.question_ready.wait(), timeout=15)
+            assert (await work).stop_reason == "end_turn"
+        finally:
+            editor.answer.set()
+    turn = _turn(workspace, session_id)
+    [resolution] = turn.question_resolutions.values()
+    assert resolution["state"] == "expired" and "answer" not in resolution
+    assert turn.closed["response"] == "The format question expired."
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+
+async def test_acp_composer_answers_the_live_terminal_owner(workspace, monkeypatch):
+    monkeypatch.setenv("HOME", str(workspace))
+    profile = [*_question_profile(workspace), "--no-tui"]
+    owner, _, output = _start(workspace, profile, initial=QUESTION_PROMPT)
+    try:
+        await asyncio.to_thread(_eventually, owner, output, (workspace / "question-displayed").exists)
+        turn = _turn(workspace, "owner")
+        [question] = turn.questions.values()
+        token = question["question_id"][:12]
+        editor = EditorClient(workspace)
+        async with _connection(workspace, editor) as (connection, _):
+            await _initialize(connection)
+            await connection.load_session(session_id="owner", cwd=str(workspace), mcp_servers=[])
+            assert token in _messages(editor, "agent_message_chunk")
+            result = await _prompt(connection, "owner", f'/answer {token} {{"choice_id":"brief"}}')
+            assert result.field_meta["wairu.dev/questionCommand"]["state"] == "answered"
+            assert result.field_meta["wairu.dev/turnId"] == turn.id
+        code, text, error = await asyncio.to_thread(output.get, timeout=20)
+        assert code == 0 and "Prepared the brief summary" in text, (text, error)
+    finally:
+        await asyncio.to_thread(_stop, owner, output)
+    turn.load()
+    assert turn.closed and len(turn.question_resolutions) == 1
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]

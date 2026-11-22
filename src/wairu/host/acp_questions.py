@@ -1,0 +1,85 @@
+"""Project recorded Wairu questions onto ACP form and text inputs."""
+
+import json
+
+from acp.schema import ElicitationSchema
+
+from wairu.sessions.user_questions import ANSWER_BYTES, validate_answer
+
+
+def question_address(question):
+    return {
+        "turnId": question["turn_id"], "questionId": question["question_id"],
+        "at": question["at"] if "at" in question else question["sequence"],
+        "deadlineMs": question["deadline_ms"],
+    }
+
+
+def elicitation_schema(question):
+    properties, required = {}, []
+    for number, item in enumerate(question.get("questions", [question]), 1):
+        key = f"q{number}"
+        choices, allow_text = item["choices"], item["allow_text"]
+        title = item["question"]
+        if choices:
+            options = [{"const": choice["id"], "title": choice["label"],
+                        **({"description": choice["description"]} if choice.get("description") else {})}
+                       for choice in choices]
+            select = ({"type": "array", "items": {"anyOf": options},
+                       "minItems": 1, "maxItems": len(options)}
+                      if item.get("multi_select") else {"type": "string", "oneOf": options})
+            properties[key] = {**select, "title": title}
+            if not allow_text:
+                required.append(key)
+        if allow_text:
+            text_key = f"{key}_text"
+            properties[text_key] = {"type": "string", "minLength": 1, "maxLength": ANSWER_BYTES,
+                                    "title": f"{title} (write-in)" if choices else title}
+            if not choices:
+                required.append(text_key)
+    return ElicitationSchema.model_validate({"type": "object", "properties": properties, "required": required})
+
+
+def elicitation_answer(question, content):
+    remaining = dict(content or {})
+    answers = []
+    for number, item in enumerate(question.get("questions", [question]), 1):
+        key = f"q{number}"
+        choice = remaining.pop(key, None)
+        text = remaining.pop(f"{key}_text", None)
+        if (choice is None) == (text is None):
+            raise ValueError("Supply one answer per question")
+        field = "choice_ids" if item.get("multi_select") else "choice_id"
+        answer = {"text": text} if text is not None else {field: choice}
+        answers.append({"id": item.get("id"), "answer": answer})
+    if remaining:
+        raise ValueError("The form included an unknown field")
+    result = {"answers": answers} if "questions" in question else answers[0]["answer"]
+    validate_answer(question, result)
+    return result
+
+
+def question_notice(question):
+    lines = ["Wairu is waiting for an answer to the recorded question."]
+    answers = []
+    for item in question.get("questions", [question]):
+        label = f"{item['id']} · " if "id" in item else ""
+        lines.extend(("", label + item["question"]))
+        for choice in item["choices"]:
+            detail = f" · {choice['description']}" if choice.get("description") else ""
+            lines.append(f"- {choice['id']} · {choice['label']}{detail}")
+        if item["allow_text"]:
+            lines.append("- Free text is accepted.")
+        if item.get("multi_select"):
+            example = {"choice_ids": ["CHOICE_ID"]}
+        elif item["choices"]:
+            example = {"choice_id": "CHOICE_ID"}
+        else:
+            example = {"text": "YOUR_ANSWER"}
+        answers.append({"id": item.get("id"), "answer": example})
+    example = {"answers": answers} if "questions" in question else answers[0]["answer"]
+    token = question["question_id"][:12]
+    lines.extend(("", "Replace the placeholders and send this command to answer and continue the same turn.",
+                  "", "```text", f"/answer {token} {json.dumps(example)}", "```",
+                  "", f"Send `/cancel {token}` to stop the recorded turn."))
+    return "\n".join(lines)

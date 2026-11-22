@@ -19,6 +19,7 @@ from acp.schema import (
     AvailableCommand,
     AvailableCommandsUpdate,
     ContentToolCallContent,
+    ElicitationFormSessionMode,
     Implementation,
     InitializeResponse,
     LoadSessionResponse,
@@ -34,6 +35,13 @@ from acp.schema import (
 )
 
 from wairu import __version__
+from wairu.host.acp_questions import (
+    elicitation_answer,
+    elicitation_schema,
+    question_address,
+    question_notice,
+)
+from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.repl.session import REPLSession
@@ -43,6 +51,7 @@ from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.turn_cancellation import queue_cancel
 from wairu.sessions.turn_submissions import validate_prompt
+from wairu.sessions.user_questions import validate_answer
 
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _ACP_BUFFER = 16 * 1024 * 1024
@@ -77,11 +86,12 @@ class EditorTurn:
 
     requires_editor_buffer_check = True
 
-    def __init__(self, connection, session_id, workspace, read_buffer):
+    def __init__(self, connection, session_id, workspace, read_buffer, *, elicit_form=False):
         self.connection = connection
         self.session_id = session_id
         self.workspace = workspace
         self.read_buffer = read_buffer
+        self.elicit_form = elicit_form
         self.receipts = None
         self.cancel_id = None
         self.tools = {}
@@ -89,6 +99,8 @@ class EditorTurn:
         self.stream_id = None
         self.visible = VisibleResponse()
         self.error_message = None
+        self.parked_question = None
+        self.question_command = None
 
     async def recorded_turn_started(self, receipts):
         self.receipts = receipts
@@ -185,6 +197,31 @@ class EditorTurn:
             return False
         return decision.outcome.option_id == "allow-once"
 
+    async def prompt_question(self, question):
+        if "answer_window_seconds" in question:
+            await self.send_text("Wairu has a background question. An attached terminal can answer it.")
+            return None
+        await self.sync_tools()
+        if self.elicit_form:
+            mode = ElicitationFormSessionMode(
+                session_id=self.session_id, tool_call_id=_tool_id(
+                    question["turn_id"], question["step"], question["call_id"],
+                ),
+                requested_schema=elicitation_schema(question),
+            )
+            try:
+                response = await self.connection.create_elicitation(
+                    question.get("question", "Answer each item in the recorded question form."),
+                    mode, **{"wairu.dev/question": question_address(question)},
+                )
+                if response.action == "accept":
+                    return elicitation_answer(question, response.content)
+            except (RequestError, ValueError):
+                # A client can reject the RPC or accept invalid contents. Keep the question pending.
+                pass
+        self.parked_question = question["question_id"]
+        raise UnsettledTurn("awaiting_editor_answer", "Answer the recorded question from the editor composer")
+
     async def check_editor_buffer(self, preview):
         path = Path(preview.path)
         if not path.is_relative_to(self.workspace):
@@ -222,6 +259,7 @@ class WairuAcp:
         self.host = HostService(self.journal, self.workspace)
         self.initialized = False
         self.read_buffer = False
+        self.elicit_form = False
         self.sessions = set()
         self.loading = set()
         self.active = {}
@@ -236,6 +274,8 @@ class WairuAcp:
         self.initialized = True
         fs = client_capabilities.fs if client_capabilities else None
         self.read_buffer = bool(fs and fs.read_text_file)
+        elicitation = client_capabilities.elicitation if client_capabilities else None
+        self.elicit_form = elicitation is not None and elicitation.form is not None
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(load_session=True),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__))
@@ -272,6 +312,8 @@ class WairuAcp:
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
             AvailableCommand(name="resume", description="Resume the pending recorded Wairu turn"),
+            AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
+            AvailableCommand(name="cancel", description="Stop the recorded turn at its pending question"),
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
@@ -296,6 +338,10 @@ class WairuAcp:
             self.replayed_tools.pop(session_id, None)
             if anchor:
                 self.replayed_tools[session_id] = await self._replay(session_id, anchor)
+                pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
+                if pending and (question := await self._pending_question(pending)) and question["state"] == "pending":
+                    bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
+                    await bridge.send_text(question_notice(question))
             await self._command_palette(session_id)
             self.sessions.add(session_id)
             return LoadSessionResponse()
@@ -339,6 +385,46 @@ class WairuAcp:
             offset = part["next_offset"]
         return content.decode()
 
+    async def _pending_question(self, turn):
+        for method in ("question.pending", "question.form.pending"):
+            result = await asyncio.to_thread(self.host.call, method, {"turn_id": turn})
+            if result["question"]:
+                return result["question"]
+        return None
+
+    async def _question_command(self, turn, text):
+        parts = text.split(maxsplit=2)
+        answering = parts[0] == "/answer"
+        if len(parts) != (3 if answering else 2):
+            raise _invalid("Use /answer QUESTION_ID JSON_ANSWER" if answering else "Use /cancel QUESTION_ID")
+        token = parts[1]
+        target = None
+        if not answering and turn:
+            # Inspect the turn cursor before reading the question. The park
+            # receipt can advance it beyond the immutable question revision.
+            target = await asyncio.to_thread(self.host.call, "turn.cancel.target", {"turn_id": turn})
+        question = await self._pending_question(turn) if turn else None
+        if question is None or token not in {question["question_id"], question["question_id"][:12]}:
+            raise _invalid("The question is no longer pending or its ID differs from the recorded question")
+        params = {"turn_id": turn, "at": target["at"] if target else question["at"], "command_id": uuid4().hex}
+        method = "turn.cancel"
+        if answering:
+            if question["state"] != "pending":
+                raise _invalid("The question deadline passed. Use /resume to settle the expiry.")
+            try:
+                answer = json.loads(parts[2])
+                validate_answer(question, answer)
+            except json.JSONDecodeError as exc:
+                raise _invalid("The recorded question needs a valid JSON answer") from exc
+            except ValueError as exc:
+                raise _invalid(str(exc)) from exc
+            method = "question.form.answer" if "questions" in question else "question.answer"
+            params.update(question_id=question["question_id"], answer=answer)
+        try:
+            return await asyncio.to_thread(self.host.call, method, params)
+        except HostError as exc:
+            raise _invalid(str(exc)) from exc
+
     async def prompt(self, session_id, prompt, **kwargs):
         if session_id not in self.sessions or session_id in self.active:
             raise _invalid("Load or create an idle Wairu session before prompting")
@@ -349,12 +435,15 @@ class WairuAcp:
             validate_prompt(text)
         except ValueError as exc:
             raise _invalid(str(exc)) from exc
-        bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
+        bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer, elicit_form=self.elicit_form)
         self.active[session_id] = bridge
         session = None
         try:
             pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
-            resume = text.strip() == "/resume"
+            question_command = text.split(maxsplit=1)[0] in ("/answer", "/cancel")
+            if question_command:
+                bridge.question_command = await self._question_command(pending, text)
+            resume = question_command or text.strip() == "/resume"
             if bool(pending) != resume:
                 raise _invalid("Use /resume for the pending recorded turn" if pending else "There is no pending turn to resume")
             bridge.tools = self.replayed_tools.pop(session_id, {})
@@ -362,6 +451,7 @@ class WairuAcp:
             if pending:
                 receipt = CodingReceipts(self.journal, self.workspace, pending, parent=session_id)
                 await asyncio.to_thread(receipt.load)
+                bridge.receipts = receipt
             opening = receipt.opened if receipt else {}
             session = REPLSession(config_path=self.config, session_id=session_id, engine="lite", record_turns=True,
                                   resume_turn=receipt, provider=opening.get("provider"), model=opening.get("model"),
@@ -390,9 +480,28 @@ class WairuAcp:
         await asyncio.to_thread(receipts.load)
         await bridge.sync_tools()
         meta = {"wairu.dev/turnId": receipts.id}
+        if bridge.question_command:
+            meta["wairu.dev/questionCommand"] = bridge.question_command
         if receipts.cancelled:
             return PromptResponse(stop_reason="cancelled", field_meta=meta)
         if not receipts.closed:
+            if bridge.parked_question:
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                question = await self._pending_question(receipts.id)
+                if question and question["question_id"] == bridge.parked_question and question["state"] == "pending":
+                    await bridge.send_text(question_notice(question))
+                    meta["wairu.dev/pendingQuestion"] = question_address(question)
+                else:
+                    await bridge.send_text("Use /resume to continue the recorded turn.")
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
+            if bridge.question_command and bridge.question_command["state"] == "answered":
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                await bridge.send_text("Answer recorded. Use /resume if the recorded turn still needs to continue.")
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
+            if bridge.question_command and bridge.question_command["state"] == "queued":
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                await bridge.send_text("Stop requested. Use /resume if the recorded turn still needs to finish stopping.")
+                return PromptResponse(stop_reason="cancelled", field_meta=meta)
             raise RequestError.internal_error({**meta, "message": "The turn remains pending. Use /resume to recover it.",
                                                "state": (receipts.blocked or {}).get("state", "pending")})
         response = receipts.closed["response"]
