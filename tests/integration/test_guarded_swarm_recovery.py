@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -27,13 +28,14 @@ add = RecordedWorkerTurn.add
 cut = os.environ['WAIRU_TEST_WORKER_CUT']
 
 async def pause():
-    journal = default_journal()
-    workspace = str(Path.cwd())
-    while True:
-        [batch] = journal.streams(workspace, 'swarm')
-        if read_swarm(journal, workspace, batch['id'])['members'][0]['state'] == 'completed':
-            break
-        await asyncio.sleep(.02)
+    if cut != 'before-compacted-dispatch':
+        journal = default_journal()
+        workspace = str(Path.cwd())
+        while True:
+            [batch] = journal.streams(workspace, 'swarm')
+            if read_swarm(journal, workspace, batch['id'])['members'][0]['state'] == 'completed':
+                break
+            await asyncio.sleep(.02)
     Path('saved-worker-feedback').touch()
     await asyncio.Future()
 
@@ -78,8 +80,9 @@ class Prompts:
         except StopIteration:
             raise EOFError from None
 
-session.PromptSession = Prompts
-if cut == 'before-dispatch':
+if cut != 'before-compacted-dispatch':
+    session.PromptSession = Prompts
+if cut in ('before-dispatch', 'before-compacted-dispatch'):
     RecordedWorkerTurn.add = journal_attempt
 else:
     SessionManager.save_session = save
@@ -87,16 +90,18 @@ main()
 """
 
 
-@pytest.mark.parametrize(("cut", "pool"), [
-    ("after-save", False), ("before-save", False), ("before-dispatch", False),
-    ("after-save", True), ("before-save", True), ("before-dispatch", True),
+@pytest.mark.parametrize(("cut", "pool", "compact"), [
+    ("after-save", False, False), ("before-save", False, False), ("before-dispatch", False, False),
+    ("after-save", True, False), ("before-save", True, False), ("before-dispatch", True, False),
+    ("after-save", True, True),
 ], ids=["exact-after-save", "exact-before-save", "exact-before-dispatch",
-        "pool-after-save", "pool-before-save", "pool-before-dispatch"])
-def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypatch, cut, pool):
+        "pool-after-save", "pool-before-save", "pool-before-dispatch", "pool-compacted-continuation"])
+def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypatch, cut, pool, compact):
     from llmcore.api import LLMCore
 
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.sessions.council_sources import freeze_sources
+    from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
     from wairu.sessions.journal import default_journal
     from wairu.sessions.swarm_reads import read_receipts
     from wairu.sessions.swarm_receipts import read_swarm
@@ -129,9 +134,16 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
     calls = []
     proposing_read = threading.Event()
     release_read = threading.Event()
+    proposing_continuation = threading.Event()
+    release_continuation = threading.Event()
+    summaries = []
     candidate_failures = []
     first_instruction = 'Check the "café" row before replying.'
     late_instruction = "Apply the latest correction."
+    current_instruction = "Confirm the current file evidence."
+    older_reply = "Read verified. GOAL_COMPLETE"
+    if compact:
+        older_reply = "Archived observation. " * 90 + older_reply
     role_id = (
         "reviews/reader"
         if pool and cut == "after-save" and "defer_grimoire_rune_requirement" in inspect.signature(LLMCore.create).parameters
@@ -155,8 +167,34 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             def function(name, arguments):
                 return {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
+            def fail_candidate():
+                candidate_failures.append(wire)
+                body = b'{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Retry-After", "1")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def verify_handoff():
+                contents = [message["content"] or "" for message in messages]
+                assert all(older_reply not in content for content in contents)
+                [handoff] = [content for content in contents if content.startswith("Automatic handoff from settled")]
+                assert "Archived observation." in handoff
+                assert any(late_instruction in content for content in contents[:-1])
+
             if not wire["stream"]:
-                if messages[-1].get("tool_call_id") == "agent_swarm" or query.startswith("Use the tool results above"):
+                if compact and query.endswith(SUMMARY_QUERY):
+                    assert not tools and late_instruction not in query and current_instruction not in query
+                    [cited] = [json.loads(line) for line in query.splitlines()
+                               if line.startswith('{"source":') and "Archived observation." in line]
+                    summaries.append(cited["source"])
+                    reply, finish = {"content": json.dumps({"entries": [{
+                        "kind": "verification", "text": "The earlier review finished.",
+                        "citations": [{"source": cited["source"], "quote": "Archived observation."}],
+                    }]})}, "stop"
+                elif messages[-1].get("tool_call_id") == "agent_swarm" or query.startswith("Use the tool results above"):
                     reply, finish = {"content": "Comparison complete."}, "stop"
                 elif query == "Continue the fixture review.":
                     assert "agent_swarm" in tools
@@ -183,7 +221,24 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 feedback = [message for message in messages if message["role"] == "tool"]
                 if role_id and not query.endswith("sibling"):
                     assert "Compare only the saved file." in messages[0]["content"]
-                if "Compare the saved row." in query:
+                if compact and current_instruction in query:
+                    verify_handoff()
+                    [read] = feedback
+                    assert read["tool_call_id"] == "read_file_lines"
+                    assert json.loads(read["content"])["lines"] == ["1|current café"]
+                    assert json.loads(query.split("Operator instruction:\n", 1)[1])["text"] == current_instruction
+                    if self.path.startswith("/primary/"):
+                        fail_candidate()
+                        return
+                    delta, finish = {"content": "Verified after compaction. GOAL_COMPLETE"}, "stop"
+                elif compact and "Compare the saved row." in query:
+                    verify_handoff()
+                    assert not feedback and "read_file_lines" in tools
+                    proposing_continuation.set()
+                    assert release_continuation.wait(25)
+                    delta = {"tool_calls": [{"index": 0, **function("read_file_lines", {"path": "evidence.py"})}]}
+                    finish = "tool_calls"
+                elif "Compare the saved row." in query:
                     [read] = [message for message in feedback if message["tool_call_id"] == "read_file_lines"]
                     assert json.loads(read["content"])["lines"] == ["1|verified café"]
                     delta, finish = {"content": "Retained the earlier read. GOAL_COMPLETE"}, "stop"
@@ -197,16 +252,9 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                     assert len(feedback) == 1 and json.loads(feedback[0]["content"])["lines"] == ["1|verified café"]
                     assert json.loads(query.split("Operator instruction:\n", 1)[1])["text"] == first_instruction
                     if pool and self.path.startswith("/primary/"):
-                        candidate_failures.append(wire)
-                        body = b'{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
-                        self.send_response(429)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.send_header("Retry-After", "1")
-                        self.end_headers()
-                        self.wfile.write(body)
+                        fail_candidate()
                         return
-                    delta, finish = {"content": "Read verified. GOAL_COMPLETE"}, "stop"
+                    delta, finish = {"content": older_reply}, "stop"
                 elif query.endswith("sibling"):
                     delta, finish = {"content": "Sibling finished. GOAL_COMPLETE"}, "stop"
                 else:
@@ -506,7 +554,95 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 and request not in candidate_failures
             ]
             assert original == retried
-        if pool and cut == "after-save":
+        if compact:
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+            from replacement_interactive import Peer
+
+            source.write_text("current café\n")
+            instructions = tmp_path / "WAIRU.md"
+            instructions.write_text("Keep the recorded project instructions.\n")
+            with config.open("a") as stream:
+                stream.write(
+                    '\n[wairu.swarm_compaction]\nauto="model"\nthreshold=0.0001\nkeep_recent=2\n'
+                    f'summary_route="deepseek:deepseek-chat"\nsummary_budget="{budget}"\n'
+                )
+            (tmp_path / "saved-worker-feedback").unlink()
+            before_continuation = len(calls)
+            with Peer([sys.executable, "-c", CUT, *resume[3:]],
+                      {**env, "WAIRU_TEST_WORKER_CUT": "before-compacted-dispatch"},
+                      tmp_path, 40, tmp_path / "compacted-first.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"{enable}\r".encode())
+                peer.terminal(b"Local swarm on.")
+                peer.send(b"Continue the fixture review.\r")
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                assert proposing_continuation.wait(20)
+                [new_batch, old_batch] = journal.streams(workspace, "swarm")
+                assert old_batch["id"] == ident
+                batch = new_batch["id"]
+                queued = cli("swarm", "steer", batch, current_instruction, "--member", "1", "--generation", "1",
+                             "--parent", "owner", "--message-id", "compacted-current")
+                release_continuation.set()
+                deadline = time.monotonic() + 15
+                while not (tmp_path / "saved-worker-feedback").exists():
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+                peer.kill()
+            assert len(calls) == before_continuation + 3 and len(summaries) == 1
+            [turn] = journal.streams(workspace, "coding")
+            reopen_parent = [*base, *launch, "--tui-backend", "avui", "--resume-turn", turn["id"], *trace_profile[1:]]
+            saved_instructions = instructions.read_text()
+            instructions.write_text("A replacement instruction requires a new admission.\n")
+            try:
+                run_terminal_case(reopen_parent, env, [(b"contract_changed", b"/quit\r")],
+                                  cwd=tmp_path, dimensions=(28, 105), line_input=False)
+                assert len(calls) == before_continuation + 3
+            finally:
+                instructions.write_text(saved_instructions)
+            run_terminal_case(reopen_parent, env, [
+                (b"swarm_pending", f"/swarm recover {batch} --generation 1\r".encode()),
+                (b"Comparison complete.", b"/quit\r"),
+            ], cwd=tmp_path, dimensions=(28, 105), line_input=False)
+            [continued] = cli("swarm", "status", batch)["members"]
+            assert continued["agent_id"] == resumed["agent_id"] and continued["requested_route"] == requested
+            assert continued["result"]["summary"] == "Verified after compaction."
+            assert [(m["sequence"], m["state"]) for m in continued["messages"]] == [(queued["sequence"], "delivered")]
+            assert len(calls) == before_continuation + 6 and len(summaries) == 1
+            capture_flags = [arg for path in sorted(worker_traces.glob(f"swarm-{batch}-1-*.jsonl"))
+                             for arg in ("--capture", str(path))]
+            joined = cli("swarm", "timeline", batch, "--member", "1", *capture_flags)
+            assert joined["parent"]["turn_id"] == turn["id"]
+            [pressure] = [row for row in joined["worker_events"] if row["kind"] == "context.pressure"]
+            assert pressure["outcome"] == "compacted" and pressure["summary_outcome"] == "validated"
+            [retry] = [row for row in joined["worker_events"] if row["kind"] == "attempt.undispatched_retry"]
+            [settled] = [row for row in joined["worker_events"] if row["kind"] == "attempt.started"
+                         and row["generation"] == 2 and row["step"] == 1]
+            assert settled["pressure_sequence"] == pressure["sequence"] < retry["original_attempt_sequence"]
+            [observation] = settled["observed_in"]
+            assert observation["input_basis"]["inbox_sequences"] == [queued["sequence"]]
+            assert observation["input_basis"]["prefix"]["source"] == "continued_worker"
+            [primary, fallback] = observation["routes"]
+            assert [route["instance"] for route in (primary, fallback)] == ["deepseek-primary", "kimi"]
+            statuses = [{exchange["status_code"] for exchange in route["http"]["exchanges"]} for route in (primary, fallback)]
+            assert statuses == [{429}, {200}]
+            [effect] = [row for row in joined["worker_events"] if row["kind"] == "tool.result"]
+            for route in (primary, fallback):
+                inputs = route["prepared_inputs"]
+                assert inputs["system"]["status"] == inputs["query"]["status"] == "matched"
+                [feedback] = inputs["feedback"]
+                assert feedback["status"] == "matched" and feedback["result_sequence"] == effect["sequence"]
+                assert [item["status"] for item in inputs["history"]] == ["replaced"] * 5 + ["matched"] * 2
+            final_ledger = cli("budget", "show", budget, "--attempts")
+            old_attempts = ledger_after["attempts"]
+            assert final_ledger["attempts"][:len(old_attempts)] == old_attempts
+            new_attempts = final_ledger["attempts"][len(old_attempts):]
+            assert [item["state"] for item in new_attempts] == ["settled", "settled", "unknown", "settled"]
+            [matched_summary] = [item for item in new_attempts if item["owner"].startswith("handoff/")]
+            assert matched_summary["state"] == "settled"
+            [current_read] = read_receipts(journal, workspace, batch)
+            assert current_read["confirmation"]["spend_attempt"] == new_attempts[-1]["id"]
+        elif pool and cut == "after-save":
             run_terminal_case(resume, env, [
                 (b"Enter sends", f"{enable}\r".encode()),
                 (b"Local swarm on.", b"Continue the fixture review.\r"),
@@ -522,6 +658,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 assert continuation["role"] == resumed["role"] == initial["members"][1]["role"]
             assert continuation["result"]["summary"] == "Retained the earlier read."
     finally:
+        release_continuation.set()
         server.shutdown()
         server.server_close()
         thread.join()
