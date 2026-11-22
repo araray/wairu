@@ -1,0 +1,61 @@
+"""Owner admission for scheduled worker history compaction."""
+
+from __future__ import annotations
+
+import re
+
+from wairu.sessions.automatic_compaction import compaction_policy
+
+
+def worker_compaction_policy(settings):
+    policy = compaction_policy(settings)
+    if policy is not None and (policy.get("reactive") or (policy["auto"] == "model" and not policy.get("summary_budget"))):
+        raise ValueError("Swarm compaction is proactive and model mode needs an explicit summary budget")
+    return policy
+
+
+def admit_worker_compaction(client, receipt, policy):
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.sessions.coding_handoff import supports_handoff
+    from wairu.sessions.handoff_summary import resolve_summary_route
+
+    if not supports_handoff(client):
+        raise ValueError("Swarm compaction requires native llmcore history preparation")
+    admission = {"policy": policy}
+    if policy["auto"] == "model":
+        try:
+            route, cap, _ = resolve_summary_route(client, receipt, policy["summary_route"], policy["summary_budget"])
+            destination = client.preview_chat_destination(route.spec())
+        except (AttributeError, LLMCoreError) as exc:
+            raise ValueError("The swarm summary route cannot pin its native destination") from exc
+        if destination.status != "resolved" or not destination.revision:
+            raise ValueError("The swarm summary route cannot pin its native destination")
+        admission["summary"] = {"target": route.spec(), "cap": cap, "destination": destination.revision}
+    return validate_worker_compaction(admission)
+
+
+def validate_worker_compaction(admission):
+    from wairu.sessions.handoff_summary import OUTPUT_TOKENS
+
+    if not isinstance(admission, dict) or not isinstance(policy := admission.get("policy"), dict):
+        raise ValueError("Invalid swarm compaction admission")
+    if worker_compaction_policy(policy) != policy:
+        raise ValueError("Invalid recorded swarm compaction policy")
+    if policy["auto"] == "literal" and set(admission) == {"policy"}:
+        return admission
+    summary = admission.get("summary")
+    if (
+        policy["auto"] != "model" or set(admission) != {"policy", "summary"}
+        or not isinstance(summary, dict) or set(summary) != {"target", "cap", "destination"}
+        or not isinstance(summary["target"], str) or not 0 < len(summary["target"]) <= 256
+        or type(summary["cap"]) is not int or not 0 < summary["cap"] <= OUTPUT_TOKENS
+        or not isinstance(summary["destination"], str) or not re.fullmatch(r"[0-9a-f]{64}", summary["destination"])
+    ):
+        raise ValueError("Invalid recorded swarm summary destination")
+    from llmcore.routing.models import Target
+
+    target = Target.parse(summary["target"])
+    if not (target.provider and target.instance and target.model) or target.params or target.spec() != summary["target"]:
+        raise ValueError("Invalid recorded swarm summary target")
+    return admission

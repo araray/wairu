@@ -19,7 +19,7 @@ from wairu.sessions.coding_receipts import (
     CodingReceipts,
     UnsettledTurn,
 )
-from wairu.sessions.journal import SessionJournal, contract_digest
+from wairu.sessions.journal import JournalConflict, SessionJournal, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, message_source
@@ -58,6 +58,7 @@ class RecordedWorker:
     wake_inputs: bool = False
     checkout: WorkerCheckout | None = None
     capture: Callable[[RecordedWorkerTurn], AbstractAsyncContextManager[TraceRecorder | None]] | None = None
+    compaction: dict | None = None
 
     @property
     def guarded(self) -> bool:
@@ -116,6 +117,7 @@ class RecordedWorker:
             != (self.route.record() if self.route else None)
             or admission.get("pool_binding") != manifest.get("pool_binding")
             or admission.get("worktree_binding") != manifest.get("worktree_binding")
+            or manifest.get("worker_compaction") != self.compaction
             or worktree != (self.checkout.binding if self.checkout else None)
             or (not self.guarded and manifest.get("worker_checkpoint", {}).get("version") != BUFFERED_WORKER_CHECKPOINT)
         ):
@@ -156,6 +158,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("budget_id") != self.worker.budget
                 or body.get("llmcore_session_id") != self.worker.session
                 or body.get("worker") != self._identity()
+                or body.get("compaction") != (self.worker.compaction or {}).get("policy")
             ):
                 raise ValueError("The recorded worker turn differs from its admitted identity")
         if kind == "turn.pool_admitted" and (pool is None or body.get("pool") != asdict(pool)):
@@ -254,6 +257,26 @@ class RecordedWorkerTurn(CodingReceipts):
 
     async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
+        context = {}
+        if self.worker.compaction:
+            from wairu.sessions.coding_handoff import handoff_pin
+
+            def read_pin(db):
+                return handoff_pin(db, self.workspace, self.parent, self.worker.session)
+
+            def read():
+                with self.journal.transaction() as db:
+                    return read_pin(db)
+
+            pin = await asyncio.to_thread(read)
+
+            def admit(db):
+                if read_pin(db) != pin:
+                    raise JournalConflict("The worker handoff changed during turn admission")
+
+            context = {"compaction": self.worker.compaction["policy"], "before_insert": admit}
+            if pin:
+                context["history_handoff"] = pin
         await self.add(
             "turn.opened", "", version=self._receipt_version(),
             **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
@@ -261,6 +284,7 @@ class RecordedWorkerTurn(CodingReceipts):
             **({"pool_name": pool.name} if pool else {}),
             prompt=prompt, system_prompt=system_prompt, rounds=rounds,
             input_pin=input_pin, send_system=send_system,
+            **context,
         )
 
     async def admit_pool(self):

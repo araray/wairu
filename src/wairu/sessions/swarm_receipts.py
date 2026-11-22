@@ -13,7 +13,6 @@ from wairu.sessions.swarm_continuations import claim_sources, continuation_recor
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_parent import require_parent_effect
-from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, worktree_progress
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peer_wakes import (
     BUFFERED_WAKE_TOOLS,
@@ -34,6 +33,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WORKER_TRANSPORT,
 )
 from wairu.sessions.swarm_wake import admit_wake
+from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, worktree_progress
 from wairu.subagents import SubagentResult
 
 
@@ -69,6 +69,7 @@ class SwarmReceipts(JournalWriter):
             if body.get("worker_transport") and body.get("steering") and "guarded_inputs" not in body:
                 raise ValueError("Guarded worker steering requires an input binding")
             _buffered_checkpoint(body)
+            _worker_compaction(body)
             _guarded_peer_protocol(body)
             _guarded_wake_protocol(body)
             _wake_tool_protocol(body)
@@ -214,6 +215,16 @@ def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
     return checkpoint
 
 
+def _worker_compaction(body):
+    if "worker_compaction" not in body:
+        return None
+    from wairu.sessions.swarm_compaction import validate_worker_compaction
+
+    if not (body.get("worker_transport") or body.get("worker_checkpoint")):
+        raise ValueError("Worker compaction requires recorded native transport")
+    return validate_worker_compaction(body["worker_compaction"])
+
+
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:
     marker = body.get("guarded_peer_effects")
     has_peers = bool(body.get("peer_messages") or body.get("peer_group"))
@@ -277,6 +288,7 @@ def read_swarm(
     opened = events[0]["body"]
     transport = opened.get("worker_transport")
     checkpoint = _buffered_checkpoint(opened)
+    compaction = _worker_compaction(opened)
     guarded_inputs = opened.get("guarded_inputs")
     guarded_peers = _guarded_peer_protocol(opened)
     guarded_wake = _guarded_wake_protocol(opened)
@@ -437,6 +449,7 @@ def read_swarm(
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         **({"worker_transport": transport} if transport else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
+        **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
         **({"guarded_inputs": guarded_inputs} if guarded_inputs else {}),
         **({"guarded_peer_effects": guarded_peers} if guarded_peers else {}),
         **({"guarded_wake_inputs": guarded_wake} if guarded_wake else {}),

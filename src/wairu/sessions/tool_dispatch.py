@@ -1456,7 +1456,7 @@ class ToolDispatcher:
         if receipts and (receipts.active_handoff or receipts.opened.get("compaction")):
             from wairu.sessions.coding_handoff import attached_handoff
 
-            if self._context_window is not None or worker_inbox is not None:
+            if self._context_window is not None or (worker_inbox is not None and not worker_turn):
                 raise UnsettledTurn("handoff_unavailable", "The recorded handoff requires native session preparation")
             if receipts.active_handoff:
                 handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
@@ -1633,11 +1633,14 @@ class ToolDispatcher:
             from wairu.sessions.coding_handoff import attached_handoff
 
             old_pin = receipts.active_handoff
-            await record_context_pressure(
-                self._llmcore, receipts, handoff, provider=provider or self._provider,
-                model=model or self._model, tools=llmcore_tools, prompt=request_text,
-                guidance=guidance, attachments=attachment_messages,
-            )
+            try:
+                await record_context_pressure(
+                    self._llmcore, receipts, handoff, provider=provider or self._provider,
+                    model=model or self._model, tools=llmcore_tools, prompt=request_text,
+                    guidance=guidance, attachments=attachment_messages,
+                )
+            except StopBeforeDispatch:
+                raise asyncio.CancelledError(MEMBER_STOP) from None
             if receipts.active_handoff != old_pin:
                 handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
 

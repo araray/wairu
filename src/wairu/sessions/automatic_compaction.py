@@ -18,6 +18,7 @@ from wairu.sessions.coding_handoff import (
     _review_source,
     handoff_stream,
     supports_handoff,
+    verify_worker_source,
 )
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, history_receipt
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
@@ -147,32 +148,37 @@ def _previous_state(receipts):
     source = receipts.opened["llmcore_session_id"]
     with receipts.journal.transaction() as db:
         db.execute("BEGIN")
-        latest = _latest_closed(db, receipts.workspace, receipts.parent)
+        latest = None if receipts.stream_category == "swarm-turn" else _latest_closed(db, receipts.workspace, receipts.parent)
         head, previous = _event(db, receipts.workspace, receipts.parent, source)
     pin = {"sequence": head, "proposal": contract_digest(previous)} if previous is not None else None
     return latest, head, previous, pin
 
 
-async def _automatic_candidate(client, receipts, policy, measure, source, state):
+async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.exceptions import LLMCoreError
     from llmcore.tokens import LocalMessageCounter
 
     latest, head, previous, _ = state
-    closed = CodingReceipts(receipts.journal, receipts.workspace, latest["id"], parent=receipts.parent)
-    await asyncio.to_thread(closed.load)
-    if (
-        not closed.interactive or not closed.closed or closed.archived
-        or closed.opened.get("llmcore_session_id") != source or closed.tail != latest["tail"]
-    ):
-        return {"outcome": "no_closed_source", **measure}
+    worker = receipts.worker if receipts.stream_category == "swarm-turn" else None
+    closed = receipts
+    if worker is None:
+        closed = CodingReceipts(receipts.journal, receipts.workspace, latest["id"], parent=receipts.parent)
+        await asyncio.to_thread(closed.load)
+        if (
+            not closed.interactive or not closed.closed or closed.archived
+            or closed.opened.get("llmcore_session_id") != source or closed.tail != latest["tail"]
+        ):
+            return {"outcome": "no_closed_source", **measure}
     try:
         store = storage_binding(client)
         if previous is not None and previous["storage"] != store:
             raise JournalConflict("The previous handoff belongs to a different store")
-        session, covered, review = await _review_source(client, closed, policy["keep_recent"], head, previous, store)
-        if history_receipt(session.messages) != receipts.opened["history"]:
+        session, covered, review = await _review_source(
+            client, closed, policy["keep_recent"], head, previous, store, session=session,
+        )
+        if worker is None and history_receipt(session.messages) != receipts.opened["history"]:
             raise JournalConflict("The saved llmcore history changed during compaction")
         body, excerpts = await _literal_proposal(session, covered, review)
     except JournalConflict:
@@ -185,6 +191,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state)
             draft = await _model_proposal(
                 client, closed, session, covered, body, excerpts,
                 policy["summary_route"], policy.get("summary_budget"), admission=receipts,
+                binding=worker.compaction.get("summary") if worker else None,
             )
         except JournalConflict:
             raise
@@ -235,6 +242,7 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
     source = receipts.opened["llmcore_session_id"]
     state = await asyncio.to_thread(_previous_state, receipts)
     latest, head, previous, pin = state
+    worker = receipts.worker if receipts.stream_category == "swarm-turn" else None
     initial = receipts.opened.get("history_handoff")
     automatic = (previous or {}).get("automatic", {})
     if automatic.get("turn") == receipts.id:
@@ -245,14 +253,18 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
         raise UnsettledTurn("handoff_changed", "The admitted history handoff changed before compaction")
     elif not supports_handoff(client) or not hasattr(client, "routing"):
         decision = {"outcome": "compaction_unavailable"}
-    elif latest is None or not receipts.opened["history"]["count"]:
+    elif (worker and receipts.opened["input_pin"]["session"]["digest"] is None) or (
+        worker is None and (latest is None or not receipts.opened["history"]["count"])
+    ):
         decision = {"outcome": "no_closed_source"}
     else:
         try:
             session = await client.get_session(source)
         except LLMCoreError as exc:
             raise UnsettledTurn("history_unavailable", "Could not reread the admitted history before compaction") from exc
-        if history_receipt(session.messages) != receipts.opened["history"]:
+        if worker:
+            verify_worker_source(receipts, session, storage_binding(client))
+        elif history_receipt(session.messages) != receipts.opened["history"]:
             raise UnsettledTurn("history_changed", "The admitted history changed before compaction")
         try:
             route_options = {}
@@ -265,6 +277,8 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
                 from wairu.sessions.swarm_routes import MemberRoute
 
                 route_options["target"] = MemberRoute(**route).target
+            elif worker and worker.route:
+                route_options["target"] = worker.route.target
             measure = await _measure(
                 client, session, before_handoff, provider=provider, model=model, tools=tools,
                 prompt=prompt, guidance=guidance, attachments=attachments,
@@ -283,5 +297,5 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
             ):
                 decision = {"outcome": "below_watermark", **measure}
             else:
-                decision = await _automatic_candidate(client, receipts, policy, measure, source, state)
+                decision = await _automatic_candidate(client, receipts, policy, measure, source, state, session=session)
     await receipts.add("context.pressure", "launch", **decision)

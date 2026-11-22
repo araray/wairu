@@ -18,8 +18,14 @@ def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
-    if not isinstance(scope, dict) or set(scope) - {"worktree_grants"} != flags | grants | selectors | {"history"}:
+    if not isinstance(scope, dict) or set(scope) - {"worktree_grants", "worker_compaction"} != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
+    if "worker_compaction" in scope:
+        from wairu.sessions.swarm_compaction import worker_compaction_policy
+
+        policy = scope["worker_compaction"]
+        if not isinstance(policy, dict) or worker_compaction_policy(policy) != policy:
+            raise ValueError("Invalid recorded worker compaction grant")
     if "worktree_grants" in scope:
         assignments = scope["worktree_grants"]
         if (
@@ -81,7 +87,7 @@ def _check_workflow_batch(effect, opened, request):
         or opened.get("member_routes") != [request["review"]["route"]] * len(opened["items"])
         or any(
             key in opened for key in (
-                "steering", "peer_messages", "peer_group", "worktree_binding", "fork", "continuations",
+                "steering", "peer_messages", "peer_group", "worktree_binding", "fork", "continuations", "worker_compaction",
             )
         )
     ):
@@ -94,6 +100,11 @@ def require_parent_effect(db, receipt, effect, *, opened=None):
         _require_workflow_effect(db, receipt, effect, opened)
         return
     coding_parent_start(db, receipt, effect)
+    if opened is not None:
+        row = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (effect["turn"],)).fetchone()
+        granted = json.loads(row["body"])["swarm_scope"].get("worker_compaction")
+        if (opened.get("worker_compaction") or {}).get("policy") != granted:
+            raise ValueError("Worker compaction differs from the recorded parent grant")
     call_key = f"{effect['step']}/{effect['call_id']}"
     if db.execute(
         "SELECT 1 FROM events WHERE stream=? AND (kind IN ('archive.requested','turn.closed') OR command=?)",

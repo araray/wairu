@@ -1190,6 +1190,7 @@ class REPLSession:
                 self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal"),
                 runtime=self._require_grimoire_runtime(),
                 worker_capture=worker_capture,
+                worker_compaction_config=self._wairu_config_section("swarm_compaction"),
             )
             self._tool_dispatcher.add_source(self._swarm)
         except Exception as e:

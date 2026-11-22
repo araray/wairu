@@ -287,6 +287,15 @@ warn_usd = 0.0
 # keep_recent = 8        # minimum recent messages outside the cut
 # summary_budget = "<workspace-budget-id>"  # optional, for model mode
 
+# Opt in separately for recorded swarm workers. A model summary uses one
+# pinned native destination and the explicitly selected workspace budget.
+# [wairu.swarm_compaction]
+# auto = "model"         # or "literal" for a local, extractive handoff
+# threshold = 0.8
+# keep_recent = 8
+# summary_route = "review-deepseek:deepseek-chat"
+# summary_budget = "<workspace-budget-id>"
+
 # -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------

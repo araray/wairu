@@ -42,6 +42,7 @@ _CODING_LABELS = {
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
     "feedback.compacted": "Feedback compacted",
+    "context.pressure": "History compaction decision",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",
     "approval.requested": "Approval requested",
@@ -146,7 +147,22 @@ def project_coding_timeline(rows, needed=()):
             source = body.get("attempt_sequence")
             if _same_model_start(entries, source, step):
                 entry["original_attempt_sequence"] = source
+        if kind == "context.pressure":
+            for field in ("outcome", "summary_outcome"):
+                if body.get(field) in (
+                    "compacted", "below_watermark", "no_closed_source", "no_eligible_cut", "budget_unavailable",
+                    "compaction_unavailable", "no_reduction", "still_over_budget", "validated", "interrupted",
+                    "summary_unavailable", "timed_out", "provider_error", "input_limit_exceeded", "invalid_output",
+                    "no_additional_reduction", "projection_limit_exceeded", "context_refused",
+                ):
+                    entry[field] = body[field]
+            for field in ("before_tokens", "after_tokens", "watermark_tokens"):
+                if type(body.get(field)) is int and 0 <= body[field] <= 2**63 - 1:
+                    entry[field] = body[field]
         if kind == "attempt.started":
+            pressure = body.get("pressure_sequence")
+            if type(pressure) is int and entries.get(pressure, {}).get("kind") == "context.pressure":
+                entry["pressure_sequence"] = pressure
             retry_sequence = body.get("owner_retry_sequence")
             if type(retry_sequence) is int:
                 retry = entries.get(retry_sequence, {})
@@ -389,6 +405,12 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if entry["kind"] == "context.pressure":
+        if "summary_outcome" in entry:
+            lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")
+        for field, label in (("watermark_tokens", "Watermark"), ("before_tokens", "Before"), ("after_tokens", "After")):
+            if field in entry:
+                lines.append(f"  {label} · {entry[field]} estimated tokens")
     for key, label in (("proposal_sequence", "Model proposal"), ("approval_sequence", "Approval decision"),
                        ("effect_start_sequence", "Invocation start"), ("original_attempt_sequence", "Original model start"),
                        ("source_seal_sequence", "Source seal"), ("pause_sequence", "Pause resolved"),
@@ -396,6 +418,7 @@ def format_timeline_entry(entry):
                        ("late_at", "Late after pause"), ("owner_boundary_sequence", "Owner boundary"),
                        ("retry_sequence", "Retry authorization"), ("prior_start_sequence", "Prior request start"),
                        ("retry_authorized_sequence", "Retry authorized at"),
+                       ("pressure_sequence", "History compaction decision"),
                        ("start_sequence", "Request start"), ("return_sequence", "Request result"),
                        ("facilitator_result_sequence", "Sealed facilitator receipt")):
         if key in entry:

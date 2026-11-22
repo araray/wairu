@@ -303,7 +303,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported budgeted interactive receipt")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
-            if version in _COMPACTION_VERSIONS:
+            worker_context = self.stream_category == "swarm-turn" and "compaction" in body
+            if version in _COMPACTION_VERSIONS or worker_context:
                 from wairu.sessions.automatic_compaction import compaction_policy
 
                 policy = body.get("compaction")
@@ -321,7 +322,7 @@ class CodingReceipts(JournalWriter):
             elif "context_retry_target" in body:
                 raise ValueError("Unsupported context recovery target receipt version")
             if version == HANDOFF_RECEIPT_VERSION or (
-                version in (*_INSTRUCTION_VERSIONS, *_COMPACTION_VERSIONS) and "history_handoff" in body
+                (version in (*_INSTRUCTION_VERSIONS, *_COMPACTION_VERSIONS) or worker_context) and "history_handoff" in body
             ):
                 if not _valid_handoff_pin(body.get("history_handoff")):
                     raise ValueError("An admitted handoff requires a valid journal pointer")

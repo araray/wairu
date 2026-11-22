@@ -140,9 +140,12 @@ class LocalSwarm:
         journal: SessionJournal | None = None,
         runtime=None,
         worker_capture=None,
+        worker_compaction_config=None,
     ) -> None:
         self.runtime = runtime
         self.worker_capture = worker_capture
+        self._worker_compaction_config = worker_compaction_config or {}
+        self.worker_compaction = None
         self.role_grants: tuple[str, ...] = ()
         self.worktree_grants: tuple[str, ...] = ()
         self.dispatcher = dispatcher
@@ -216,6 +219,9 @@ class LocalSwarm:
         guarded_streams: bool = False,
         worktree_grants: list[str] | None = None,
     ) -> None:
+        from wairu.sessions.swarm_compaction import worker_compaction_policy
+
+        compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
         if enabled and worktree_grants:
             if any(not isinstance(key, str) or not ASSIGNMENT_ID.fullmatch(key) for key in worktree_grants):
                 raise ValueError("Supply managed worktree assignment IDs")
@@ -247,6 +253,7 @@ class LocalSwarm:
             receipt, _ = self._active_batch
             revoke_peers(self.journal, receipt.workspace, receipt.parent, receipt.id, receipt.generation)
         self.allow_peers = enabled and allow_peers
+        self.worker_compaction = compaction
         self.peer_group = peer_group if enabled else None
         self.accept_attached_retries = enabled and accept_attached_retries
         self.accept_worker_wakes = enabled and accept_worker_wakes
@@ -488,11 +495,13 @@ class LocalSwarm:
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
+            **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
         }
 
     def restore_recorded_scope(self, scope: dict) -> None:
         validate_swarm_scope(scope, self.dispatcher.session_id)
-        self.set_enabled(True, **{key: value for key, value in scope.items() if key != "history"})
+        self.set_enabled(True, **{key: value for key, value in scope.items() if key not in {"history", "worker_compaction"}})
+        self.worker_compaction = scope.get("worker_compaction")
         if history := scope["history"]:
             self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
         if self.recorded_scope() != scope:
@@ -841,6 +850,15 @@ class LocalSwarm:
                         "readers": reader_catalog(scoped),
                     }
                 schedule = self._can_schedule()
+                compaction = None
+                if self.worker_compaction and (_parent_effect or guarded or worker_checkpoint):
+                    from wairu.sessions.swarm_compaction import admit_worker_compaction
+
+                    if not (guarded or worker_checkpoint):
+                        raise ValueError("Swarm compaction requires recorded native workers")
+                    compaction = await asyncio.to_thread(
+                        admit_worker_compaction, self.dispatcher._llmcore, receipt, self.worker_compaction,
+                    )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
                 pooled = any(isinstance(route, CodingPool) for route in routes)
@@ -897,6 +915,7 @@ class LocalSwarm:
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
+                        **({"worker_compaction": compaction} if compaction else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
@@ -931,6 +950,7 @@ class LocalSwarm:
                     budget_id=budget_id,
                     stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
                     buffered_checkpoint=bool(worker_checkpoint),
+                    worker_compaction=compaction,
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
                     workflow_review=workflow_review,
@@ -1210,6 +1230,7 @@ class LocalSwarm:
                         for m in selected
                     } if guarded or checkpoint else None,
                     buffered_checkpoint=bool(checkpoint),
+                    worker_compaction=manifest.get("worker_compaction"),
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
@@ -1438,6 +1459,7 @@ class LocalSwarm:
         budget_id: str | None = None,
         stream_origins: dict[int, int] | None = None,
         buffered_checkpoint: bool = False,
+        worker_compaction=None,
         retry_unknown: bool = False,
         guarded_steering: bool = False,
         guarded_peers: bool = False,
@@ -1512,6 +1534,7 @@ class LocalSwarm:
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
                     checkout=(checkouts or {}).get(ordinal),
                     capture=self.worker_capture,
+                    compaction=worker_compaction,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

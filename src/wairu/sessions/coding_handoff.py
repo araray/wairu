@@ -11,7 +11,12 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, _pending_interactive
 from wairu.sessions.handoff_summary import (
-    INPUT_BYTES, ask_for_summary, json_line, render_summary, resolve_summary_route, summary_request,
+    INPUT_BYTES,
+    ask_for_summary,
+    json_line,
+    render_summary,
+    resolve_summary_route,
+    summary_request,
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
@@ -73,6 +78,15 @@ def _latest_closed(db, workspace, parent):
 
 def _review_state(db, turn, *, admission=None):
     source_session = turn.opened["llmcore_session_id"]
+    if turn.stream_category == "swarm-turn":
+        turn.worker.require_current(db)
+        active = db.execute("SELECT tail FROM streams WHERE id=? AND category='swarm-turn'", (turn.id,)).fetchone()
+        if (
+            admission is not turn or active is None or active["tail"] != turn.tail
+            or turn.context_pressure is not None or turn.steps or turn.inflight is not None or turn.rejections
+        ):
+            raise JournalConflict("The recorded worker turn changed during compaction")
+        return _event(db, turn.workspace, turn.parent, source_session)
     pending = _pending_interactive(db, turn.workspace, turn.parent)
     if admission is not None:
         active = db.execute("SELECT tail FROM streams WHERE id=?", (pending,)).fetchone()
@@ -142,14 +156,15 @@ def _select_sources(messages, keep_recent):
     return messages[start:end], len(messages) - end
 
 
-async def _review_source(client, turn, keep_recent, head, previous, store):
+async def _review_source(client, turn, keep_recent, head, previous, store, *, session=None):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.context.messages import sanitize_tool_message_pairs
     from llmcore.models import Role
 
     source = turn.opened["llmcore_session_id"]
-    session = await client.get_session(source)
+    if session is None:
+        session = await client.get_session(source)
     messages = session.messages
     if (
         not messages or sanitize_tool_message_pairs(messages) != messages
@@ -161,7 +176,12 @@ async def _review_source(client, turn, keep_recent, head, previous, store):
         raise ValueError("The saved history does not end at the reviewed settled turn")
     # Verify the historical prefix against the receipt rather than relying on
     # a matching session ID in the configured store.
-    verified_prefix(messages, turn.opened)
+    if turn.stream_category == "swarm-turn":
+        verify_worker_source(turn, session, store)
+        if session.context_items or messages[-1].role != Role.ASSISTANT or messages[-1].tool_calls:
+            raise ValueError("The saved worker prefix does not end at a settled response")
+    else:
+        verified_prefix(messages, turn.opened)
     covered, retained = _select_sources(messages, keep_recent)
     if not covered:
         raise ValueError("No settled text precedes the retained history")
@@ -172,13 +192,22 @@ async def _review_source(client, turn, keep_recent, head, previous, store):
             raise ValueError("A new handoff must extend the previously reviewed cut")
         resolve_history_handoff(session, _handoff(previous))
     review = {
-        "policy": POLICY, "source_turn": turn.id, "through_seq": turn.tail, "source_session": source,
+        "policy": POLICY, "source_turn": turn.id,
+        "through_seq": 1 if turn.stream_category == "swarm-turn" else turn.tail, "source_session": source,
         "storage": store, "previous": contract_digest(previous) if previous else None,
         "previous_sequence": head, "reviewed_history": history_handoff_digest(messages),
         "source_ids": list(ids), "source_digest": history_handoff_digest(covered),
         "keep_recent": keep_recent, "retained_messages": retained,
     }
     return session, covered, review
+
+
+def verify_worker_source(turn, session, store):
+    from llmcore.sessions import SessionInputPin
+
+    pin = turn.opened["input_pin"]
+    if (pin["store"] != store or SessionInputPin(**pin["session"]) != SessionInputPin.from_session(session.id, session)):
+        raise JournalConflict("The admitted worker conversation changed during compaction")
 
 
 async def _local_estimate(covered, text, *, source_tokens=None):
@@ -248,21 +277,40 @@ def _check_review(db, turn, review, *, admission=None):
         raise JournalConflict("Stale handoff preview. Review the current conversation again.")
 
 
-async def _model_proposal(client, turn, session, covered, baseline, excerpts, route, budget, *, admission=None):
+async def _model_proposal(
+    client, turn, session, covered, baseline, excerpts, route, budget, *, admission=None, binding=None,
+):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
-    target, cap, guard = resolve_summary_route(client, turn, route, budget)
+    destinations = None
+    if binding is None:
+        target, cap, guard = resolve_summary_route(client, turn, route, budget)
+    else:
+        from llmcore.routing.models import Target
+
+        from wairu.sessions.spending import BudgetLedger
+
+        target, cap = Target.parse(binding["target"]), binding["cap"]
+        guard = BudgetLedger(turn.journal, turn.workspace).bind(budget, f"handoff/{turn.id}", attempt_limit=1)
+        destinations = {target.spec(): binding["destination"]}
     evidence = baseline["text"]
     request = summary_request(target, cap, evidence, budget)
     if admission is not None:
         request["automatic"] = True
+    if destinations is not None:
+        request["destinations"] = destinations
     key = contract_digest({"cut": contract_digest(baseline), "request": request})
     scope = uuid5(NAMESPACE_URL, json_line([REVIEW_CATEGORY, turn.workspace, turn.parent, key])).hex
     writer = JournalWriter(turn.journal, turn.workspace, turn.parent, REVIEW_CATEGORY, scope)
 
     def check(db):
         _check_review(db, turn, baseline, admission=admission)
+
+    def check_dispatch():
+        with turn.journal.transaction() as db:
+            db.execute("BEGIN")
+            check(db)
 
     with writer.claim():
         with turn.journal.transaction() as db:
@@ -287,7 +335,10 @@ async def _model_proposal(client, turn, session, covered, baseline, excerpts, ro
             await writer.record("start", "summary.started", {
                 "source_turn": turn.id, "source_digest": baseline["source_digest"], "request": request,
             }, before_insert=check)
-            result = await ask_for_summary(client, target, cap, guard, evidence, excerpts)
+            result = await ask_for_summary(
+                client, target, cap, guard, evidence, excerpts, destinations=destinations,
+                check_dispatch=check_dispatch if binding is not None else None,
+            )
 
         candidate = baseline
         baseline_estimate = baseline["estimate"]

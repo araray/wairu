@@ -72,12 +72,25 @@ def validate_ancestry(value):
 
 def _row(db, receipts, scope, sequence, body):
     source, through = body["source_turn"], body["through_seq"]
+    category = receipts.stream_category
     event = db.execute(
-        """SELECT e.kind FROM streams s JOIN events e ON e.stream=s.id AND e.seq=?
-           WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='coding'""",
-        (through, source, receipts.workspace, receipts.parent),
+        """SELECT e.kind, e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=?
+           WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=?""",
+        (through, source, receipts.workspace, receipts.parent, category),
     ).fetchone()
-    if event is None or event["kind"] not in ("turn.closed", "attempt.context_rejected"):
+    if category == "swarm-turn" and event is not None:
+        import json
+
+        opening = json.loads(event["body"])
+        if (
+            event["kind"] != "turn.opened" or through != 1 or scope != "handoff" or not body.get("automatic")
+            or opening.get("llmcore_session_id") != receipts.worker.session
+            or any(opening.get("worker", {}).get(field) != receipts.opened["worker"][field]
+                   for field in ("batch", "member", "origin"))
+            or opening.get("compaction") != receipts.opened.get("compaction")
+        ):
+            raise ValueError("The handoff refers to another worker or admission")
+    elif event is None or event["kind"] not in ("turn.closed", "attempt.context_rejected"):
         raise ValueError("The source journal receipt is unavailable")
     if body["source_session"] != receipts.opened["llmcore_session_id"]:
         raise ValueError("The handoff refers to another conversation")

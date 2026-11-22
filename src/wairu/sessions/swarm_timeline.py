@@ -134,6 +134,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         if (
             row["id"] != worker.turn_id(iteration) or opening.get("llmcore_session_id") != worker.session
             or opening.get("budget_id") != worker.budget or binding != worker.turn_identity(iteration, worktree)
+            or opening.get("compaction") != (manifest.get("worker_compaction") or {}).get("policy")
         ):
             raise ValueError("Worker turn differs from its recorded identity")
         trace_inputs = worker_input_origin(
