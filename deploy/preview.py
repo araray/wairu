@@ -34,7 +34,7 @@ SOURCES = {
     "avui": Source("1d64f26e74a560647ef4cd87a0c6ea2e06091013", "python"),
     "confy": Source("0a58bd81b7a019e9a152cd01fe59bdd15c7e5333"),
     "grimoire": Source("2b817614e1d24272c2568073048c8794bf274d69"),
-    "llmcore": Source("11876560e7391065d0c0a3be166df664337a8dea", extras="chromadb,kimi"),
+    "llmcore": Source("33f54ad67cbdc8d2cb7bb163122c0a25dcbeb6a5", extras="chromadb,kimi"),
     "semantiscan": Source("fe0dd13591e9ca5edf14a136d37c25e3482e1a6d"),
     "wairu": Source("HEAD", extras="index-evidence,mcp"),
 }

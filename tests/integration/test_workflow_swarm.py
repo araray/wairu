@@ -1,5 +1,6 @@
 """Qualify workflow review batches through the installed CLI and native SDK."""
 
+import inspect
 import json
 import os
 import signal
@@ -149,7 +150,7 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
     harness.chmod(0o700)
     trace_dir = tmp_path / "workflow captures"
     trace_dir.mkdir()
-    tracing = ("--worker-trace-dir", str(trace_dir), "--trace-http")
+    tracing = ("--worker-trace-dir", str(trace_dir), "--trace-http", "--trace-context")
 
     script = Script()
     with fixture.serve(script) as endpoint, tempfile.TemporaryDirectory(prefix="wf-review-") as ipc:
@@ -260,11 +261,31 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         assert all("http_bodies" not in read_trace_report(path) for path in paths)
         requests = [entry for entry in joined["worker_events"] if entry["kind"] == "attempt.started"]
         assert len(requests) == 2 and all(entry["generation"] == 1 for entry in requests)
+        from llmcore.routing.context_manifest import AttemptContextPolicy
+
         for entry in requests:
             [observation] = entry["observed_in"]
             [route] = observation["routes"]
             assert observation["capture"] == 1
             assert [exchange["status_code"] for exchange in route["http"]["exchanges"]] == [200]
+            assert observation["input_basis"]["system_source"] == "approved_workflow_review"
+            prepared = route["prepared_inputs"]
+            assert prepared["system"] == {"status": "matched", "position": 1}
+            if entry["step"] == 0:
+                assert prepared["query"] == {"status": "matched", "position": 2}
+                assert prepared["feedback"] == []
+            else:
+                assert prepared["query"] == {"status": "matched", "position": 6}
+                feedback = prepared["feedback"]
+                if "feedback_probes" in inspect.signature(AttemptContextPolicy).parameters:
+                    assert [row["status"] for row in feedback] == ["matched", "matched"]
+                    assert [row["position"] for row in feedback] == [4, 5]
+                    assert [row["request_position"] for row in feedback] == [3, 3]
+                    assert [row["result_sequence"] for row in feedback] == [
+                        event["sequence"] for event in joined["worker_events"] if event["kind"] == "tool.result"
+                    ]
+                else:
+                    assert feedback is None
         if cut == "saved_reply":
             assert [capture["closed"] for capture in joined["captures"]] == [False, True]
             [adopted] = [entry for entry in joined["worker_events"] if entry["kind"] == "attempt.reconciled"]

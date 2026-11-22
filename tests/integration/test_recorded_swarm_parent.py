@@ -159,6 +159,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             if browse_effect:
                 traces.mkdir()
                 args = ("--trace-dir", str(traces))
+            if cut == "fork-slot":
+                worker_traces.mkdir(exist_ok=True)
+                args = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-context")
             with tty("reopened", "--resume-turn", turn, *args) as peer:
                 if approve:
                     peer.terminal(b"/allow 1")
@@ -298,6 +301,16 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert timeline["journal_tail"] == roster["through_seq"]
         assert timeline["batch_events"][-1]["parent_result_sealed"]
         assert timeline["batch_events"][-1]["generation"] == expected_generation
+        if cut == "fork-slot":
+            [path] = list(worker_traces.glob(f"swarm-{batch}-3-*.jsonl"))
+            joined = cli("swarm", "timeline", batch, "--member", "3", "--capture", str(path))
+            first = next(row for row in joined["worker_events"] if row["kind"] == "attempt.started")
+            [observation] = first["observed_in"]
+            assert observation["input_basis"]["prefix"]["source"] == "parent_fork"
+            assert observation["input_basis"]["prefix"]["messages"] == roster["fork"]["messages"]
+            [route] = observation["routes"]
+            assert route["prepared_inputs"]["system"]["status"] == "matched"
+            assert route["prepared_inputs"]["query"]["status"] == "matched"
         if partial:
             batch_events = {entry["sequence"]: entry for entry in timeline["batch_events"]}
             first_resume = next(entry for entry in batch_events.values() if entry["kind"] == "batch.resumed")

@@ -353,9 +353,12 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
 
         resume = [*base, *launch, "--tui-backend", "avui"]
         worker_traces = tmp_path / "guarded worker traces"
-        if pool and cut == "before-dispatch":
+        trace_profile = ()
+        if pool and (cut == "before-dispatch" or role_id):
             worker_traces.mkdir()
-            resume.extend(("--record-turns", "--trace-dir", str(worker_traces), "--trace-workers", "--trace-http"))
+            trace_profile = ("--record-turns", "--trace-dir", str(worker_traces),
+                             "--trace-workers", "--trace-http", "--trace-context")
+            resume.extend(trace_profile)
         enable = "/swarm on --route deepseek/deepseek-chat"
         if pool:
             enable += f" --budget {budget} --guarded-stream --route pool:review"
@@ -419,7 +422,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             followup_env = {
                 **env, "WAIRU_TEST_WORKER_CUT": "after-followup", "WAIRU_TEST_BATCH": ident, "WAIRU_TEST_BUDGET": budget,
             }
-            with subprocess.Popen(command, cwd=tmp_path, env=followup_env, stdout=subprocess.PIPE,
+            with subprocess.Popen([*command, *trace_profile], cwd=tmp_path, env=followup_env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT) as worker:
                 try:
                     wait_for_cut(worker, time.monotonic() + 25)
@@ -456,18 +459,24 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             assert original["step"] == cause["step"]
             assert batch_events[original["batch_start_sequence"]]["generation"] == original["generation"]
         assert all(secret not in json.dumps(timeline) for secret in (first_instruction, late_instruction, "verified café"))
-        if worker_traces.is_dir():
+        if trace_profile:
             captures = [argument for path in sorted(worker_traces.glob("swarm-*.jsonl"))
                         for argument in ("--capture", str(path))]
             joined = cli("swarm", "timeline", ident, "--member", "2", *captures)
-            assert joined["captures"] and all(capture["closed"] for capture in joined["captures"])
-            routes = [observation["routes"] for entry in joined["worker_events"]
-                      for observation in entry.get("observed_in", ()) if len(observation.get("routes", [])) > 1]
-            [fallback] = routes
-            assert [candidate["instance"] for candidate in fallback] == ["deepseek-primary", "kimi"]
-            assert [{exchange["status_code"] for exchange in candidate["http"]["exchanges"]} for candidate in fallback] == [
-                {429}, {200},
-            ]
+            observations = [observation for entry in joined["worker_events"]
+                            for observation in entry.get("observed_in", ()) if observation.get("routes")]
+            if cut == "before-dispatch":
+                assert joined["captures"] and all(capture["closed"] for capture in joined["captures"])
+                [fallback] = [observation["routes"] for observation in observations if len(observation["routes"]) > 1]
+                assert [candidate["instance"] for candidate in fallback] == ["deepseek-primary", "kimi"]
+                statuses = [{row["status_code"] for row in route["http"]["exchanges"]} for route in fallback]
+                assert statuses == [{429}, {200}]
+            elif role_id:
+                [steered] = [observation for observation in observations
+                             if observation["input_basis"]["inbox_sequences"] == [late["sequence"]]]
+                assert steered["input_basis"]["system_source"] == "archived_grimoire_role"
+                assert any(route["prepared_inputs"]["system"]["status"] == "matched"
+                           and route["prepared_inputs"]["query"]["status"] == "matched" for route in steered["routes"])
         resumed = final["members"][1]
         assert resumed["result"]["summary"] == "Latest instruction applied."
         assert resumed["result"]["tools_used"] == ["read_file_lines"]

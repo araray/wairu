@@ -19,6 +19,12 @@ from wairu.sessions.trace_council_timeline import (
 from wairu.sessions.trace_export import read_trace_report
 from wairu.sessions.trace_follow import open_capture
 from wairu.sessions.trace_links import effect_link, model_start_link, verify_effect_link
+from wairu.sessions.trace_worker_inputs import (
+    format_worker_input_basis,
+    format_worker_route_inputs,
+    verify_worker_input_basis,
+    worker_route_inputs,
+)
 
 _RECEIPT_TARGETS = {
     "attempt.reconciled": "attempt.reconciled",
@@ -67,6 +73,8 @@ def read_timeline_capture(path):
         if link is None and row["kind"] in _RECEIPT_TARGETS:
             link = {"kind": row["kind"], "journal_seq": row["journal_seq"]}
         if link is not None:
+            if "worker_input_basis" in row:
+                link["worker_input_basis"] = row["worker_input_basis"]
             marks.append({**link, "trace_sequence": row["seq"]})
 
     marks = []
@@ -188,7 +196,7 @@ def _project_tool(entry, body, proposals, effect_starts, decisions):
             entry["timed_out"] = payload.get("timed_out") is True
 
 
-def project_timeline_capture(number, report, marks, entries, receipts):
+def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None):
     def event(sequence):
         if sequence not in receipts:
             raise ValueError("Receipt outside the captured journal snapshot")
@@ -197,7 +205,8 @@ def project_timeline_capture(number, report, marks, entries, receipts):
     council = "council_id" in report
     worker = report.get("worker")
     routes = defaultdict(list)
-    for index, attempt in enumerate(report.get("provider_attempts", ()), 1):
+    attempts = report.get("provider_attempts", ())
+    for index, attempt in enumerate(attempts, 1):
         key = council_route_scope(attempt) if council else attempt["attempt"]
         routes[key].append({
             "number": index, "route": attempt["route_ordinal"],
@@ -233,6 +242,18 @@ def project_timeline_capture(number, report, marks, entries, receipts):
                 model_attempts.add(mark["attempt"])
                 model_cursors.add(sequence)
                 observation["routes"] = routes.pop(mark["attempt"], [])
+                if worker and input_origin is not None and "worker_input_basis" in mark:
+                    try:
+                        basis = verify_worker_input_basis(
+                            mark["worker_input_basis"], entries[sequence], entries,
+                            event(sequence)[1], input_origin, worker["iteration"],
+                        )
+                    except ValueError:
+                        observation["input_basis"] = {"status": "unavailable"}
+                    else:
+                        observation["input_basis"] = basis
+                        for route in observation["routes"]:
+                            route["prepared_inputs"] = worker_route_inputs(attempts[route["number"] - 1], basis)
             elif kind in _RECEIPT_TARGETS:
                 actual, _ = event(sequence)
                 if actual != _RECEIPT_TARGETS[kind] or (
@@ -310,6 +331,8 @@ def _format_route(route):
             text += f"\n      HTTP observations missing · {http['missing_observations']}"
         if http["exchange_limit"]:
             text += "\n      HTTP exchange limit reached"
+    if prepared := route.get("prepared_inputs"):
+        text += "\n" + "\n".join(format_worker_route_inputs(prepared))
     return text
 
 
@@ -389,6 +412,8 @@ def format_timeline_entry(entry):
         if "disposition" in observation and observation["kind"] == "effect.reconciled":
             line += f" · {observation['disposition']}"
         lines.append(line)
+        if basis := observation.get("input_basis"):
+            lines.extend(format_worker_input_basis(basis))
         lines.extend(f"    {_format_route(route)}" for route in observation.get("routes", ()))
     return "\n".join(lines)
 

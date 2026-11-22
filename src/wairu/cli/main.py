@@ -1103,6 +1103,7 @@ def daemon(
         help="Capture private workflow review worker traces here.",
     ),
     trace_http: bool = typer.Option(False, "--trace-http", help="Include native HTTP metadata in workflow worker traces."),
+    trace_context: bool = typer.Option(False, "--trace-context", help="Include private prepared workflow worker inputs."),
     provider: Optional[str] = typer.Option(
         None,
         "--provider",
@@ -1191,6 +1192,7 @@ def daemon(
         worktree_handoffs=worktree_handoffs,
         workflow_schedules=workflow_schedules,
         **({"worker_trace_dir": worker_trace_dir, "trace_http": trace_http} if worker_trace_dir or trace_http else {}),
+        **({"trace_context": True} if trace_context else {}),
     )
 
 

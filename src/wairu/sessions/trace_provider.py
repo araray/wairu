@@ -9,6 +9,7 @@ from wairu.sessions.trace_council_inputs import (
     validate_council_input_basis,
     validate_council_input_matches,
 )
+from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
 
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _DESTINATION = "destination_revision"
@@ -217,6 +218,10 @@ class ProviderProjection:
             item["context"] = context_summary(context)
             if self.include_context:
                 item["context_manifest"] = context
+        if "worker_input_matches" in row:
+            if phase != "adapter_entered":
+                raise ValueError("Invalid prepared worker input boundary")
+            item["worker_input_matches"] = validate_worker_input_matches(row["worker_input_matches"], event.get("messages"))
         item["producer_dropped_before"] = event["dropped_before"]
 
     def result(self):

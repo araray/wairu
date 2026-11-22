@@ -2080,6 +2080,11 @@ class ToolDispatcher:
             ancestry = None
             if self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None:
                 ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
+            traced_inputs = None
+            if worker_turn and self._recorder and self._recorder.captures_worker_inputs:
+                from wairu.sessions.trace_worker_inputs import worker_input_probe
+
+                traced_inputs = worker_input_probe(receipts, step, system_prompt, attempt_text, prepared_options)
             await receipts.add(
                 "attempt.started", attempt, step=step,
                 **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
@@ -2098,6 +2103,7 @@ class ToolDispatcher:
                     self._recorder.bind_context_sequences(
                         receipts.instruction_sequence, pressure_sequence, retry_sequence,
                         ancestry=ancestry, model_start=(step, receipts.tail),
+                        **({"worker_input": traced_inputs} if traced_inputs is not None else {}),
                     ) if self._recorder else nullcontext()
                 ):
                     answer = await self._chat(

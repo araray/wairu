@@ -987,6 +987,12 @@ the original workspace journal. After a crash, an adopted response still
 points to the original request and its provider observations. Use
 `wairu trace show FILE --tree` for the standalone private capture.
 
+Add `--trace-context` at capture time to inspect prepared worker inputs. The
+timeline identifies the archived system source and query, any bound inbox
+receipts, and the previous step's saved tool results. Each provider route
+shows which checks matched at adapter entry and their message positions.
+Older producers can report the admission and leave feedback checks unavailable.
+
 ### Follow one worker across batches
 
 Copy the worker's stable `agent_id` from `wairu swarm status BATCH_ID`. This
@@ -2306,7 +2312,8 @@ revision. A proposed edit still has its own diff approval.
 #### Trace a workflow review and its recovery
 
 Pass an existing directory as `--worker-trace-dir` when running or resuming
-a workflow. Add `--trace-http` to include native exchange metadata. The
+a workflow. Add `--trace-http` for native exchange metadata or
+`--trace-context` for prepared input evidence. The
 same options apply to `wairu workflow schedule worker` and
 `wairu daemon start --workflow-schedules`. Each process opts in separately.
 

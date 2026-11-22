@@ -56,6 +56,7 @@ WorkerTraceDir = Annotated[
     Path | None, typer.Option(exists=True, file_okay=False, resolve_path=True, help="Capture private review worker traces here.")
 ]
 WorkerTraceHttp = Annotated[bool, typer.Option(help="Include native HTTP metadata in worker traces.")]
+WorkerTraceContext = Annotated[bool, typer.Option(help="Include private prepared worker input evidence.")]
 
 
 class Decision(str, Enum):
@@ -229,15 +230,17 @@ def _require_preview(definition, expect):
         raise ValueError("Workflow plan changed since preview")
 
 
-def workflow_worker_capture(directory, trace_http):
+def workflow_worker_capture(directory, trace_http, trace_context=False):
     if directory is None:
         if trace_http:
             raise typer.BadParameter("--trace-http requires --worker-trace-dir")
+        if trace_context:
+            raise typer.BadParameter("--trace-context requires --worker-trace-dir")
         return None
 
     from wairu.sessions.trace_capture import WorkerCapture
 
-    return WorkerCapture(directory, http=trace_http)
+    return WorkerCapture(directory, context=trace_context, http=trace_http)
 
 
 async def drive_workflow(workflows, workflow, config, config_path, *, cursor=None, worker_capture=None):
@@ -267,12 +270,13 @@ async def step_scheduled_workflow(workflows, workflow, cursor, config_path, *, w
 @app.command()
 def run(
     ctx: typer.Context, workflow: str, worker_trace_dir: WorkerTraceDir = None, trace_http: WorkerTraceHttp = False,
+    trace_context: WorkerTraceContext = False,
 ) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
     report = _operate(
         drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path"),
-        worker_capture=workflow_worker_capture(worker_trace_dir, trace_http),
+        worker_capture=workflow_worker_capture(worker_trace_dir, trace_http, trace_context),
     )
     if report["state"] in ("failed", "partial", "cancelled"):
         raise typer.Exit(1)
@@ -456,10 +460,11 @@ def schedule_worker(
     poll_seconds: PollSeconds = 5,
     worker_trace_dir: WorkerTraceDir = None,
     trace_http: WorkerTraceHttp = False,
+    trace_context: WorkerTraceContext = False,
 ) -> None:
     """Run due workflows or advance occurrences after an operator decides."""
     config_path = (ctx.obj or {}).get("config_path")
-    worker_capture = workflow_worker_capture(worker_trace_dir, trace_http)
+    worker_capture = workflow_worker_capture(worker_trace_dir, trace_http, trace_context)
     schedules = local_schedules()
 
     async def drive(workflow, cursor):

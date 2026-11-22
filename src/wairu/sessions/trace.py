@@ -50,6 +50,7 @@ from wairu.sessions.trace_links import (
 )
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
+from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
 
 logger = logging.getLogger(__name__)
 _SCHEMA = "wairu.trace.v1"
@@ -159,6 +160,7 @@ class TraceRecorder:
             if not turn or not provider_attempts or trace_http_bodies is not None:
                 raise ValueError("Worker captures require a recorded worker turn and metadata-only tracing")
             worker = _worker_scope(worker)
+        self._worker_bound = worker is not None
         unix_time_ns = time.time_ns()
         retention = None
         if trace_http_bodies is not None:
@@ -184,6 +186,7 @@ class TraceRecorder:
         self._seq = 0
         self._attempt = 0
         self._context_bindings: dict = {}
+        self._worker_input_probe = None
         self._call = 0
         self._dropped = 0
         self._run = uuid.uuid4().hex
@@ -257,9 +260,9 @@ class TraceRecorder:
     @contextmanager
     def bind_context_sequences(
         self, instructions: int | None, pressure: int | None, retry: int | None = None,
-        *, ancestry: dict | None = None, model_start: tuple[int, int] | None = None,
+        *, ancestry: dict | None = None, model_start: tuple[int, int] | None = None, worker_input=None,
     ):
-        previous = self._context_bindings
+        previous = self._context_bindings, self._worker_input_probe
         self._context_bindings = {
             f"{kind}_sequence": at
             for kind, at in (("instruction", instructions), ("pressure", pressure), ("context_retry", retry))
@@ -269,14 +272,21 @@ class TraceRecorder:
             self._context_bindings["history_ancestry"] = ancestry
         if model_start is not None:
             self._context_bindings.update(step=model_start[0], journal_seq=model_start[1])
+        self._worker_input_probe = worker_input
+        if worker_input is not None:
+            self._context_bindings["worker_input_basis"] = worker_input.basis
         try:
             yield
         finally:
-            self._context_bindings = previous
+            self._context_bindings, self._worker_input_probe = previous
 
     @property
     def captures_ancestry(self) -> bool:
         return self._turn is not None and self._context_key is not None
+
+    @property
+    def captures_worker_inputs(self) -> bool:
+        return self._worker_bound and self._context_key is not None
 
     def capture_ancestry(self, receipts) -> dict | None:
         key = self._context_key
@@ -329,6 +339,8 @@ class TraceRecorder:
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = None
+        worker_input = self._worker_input_probe
+        feedback_count = len(worker_input.feedback) if worker_input is not None else None
         if (key := self._context_key or self._http_key) is not None and "attempt_context" in parameters:
             try:
                 from llmcore.routing.context_manifest import AttemptContextPolicy
@@ -341,7 +353,7 @@ class TraceRecorder:
                     options = {"capture_manifest": self._context_key is not None, "http_observer": observe_http}
                     if self._http_bodies is not None and "http_body_observer" in supported:
                         options["http_body_observer"] = self._http_bodies.submit
-                if council_inputs is not None:
+                if (council_inputs is not None or worker_input is not None) and "text_probe" in supported:
                     try:
                         from llmcore.routing.context_manifest import (
                             PreparedTextProbe,
@@ -350,12 +362,25 @@ class TraceRecorder:
                     except ImportError:
                         pass  # Older producers can still record the host basis.
                     else:
-                        _, system, brief = council_inputs
+                        if worker_input is not None:
+                            system, brief = worker_input.system, worker_input.query
+                        else:
+                            _, system, brief = council_inputs
                         probe = PreparedTextProbe(
                             system=prepared_text_identity(self._context_key, system),
                             query=prepared_text_identity(self._context_key, brief),
                         )
                         options["text_probe"] = probe
+                if worker_input is not None and worker_input.feedback and "feedback_probes" in supported:
+                    from llmcore.routing.context_manifest import (
+                        PreparedFeedbackProbe,
+                        prepared_text_identity,
+                    )
+
+                    options["feedback_probes"] = tuple(
+                        PreparedFeedbackProbe(message, request, call, prepared_text_identity(key, content))
+                        for message, request, call, content in worker_input.feedback
+                    )
                 if self._context_key is not None or options:
                     policy = AttemptContextPolicy(key, PUBLIC_TOOLS, **options)
 
@@ -374,7 +399,12 @@ class TraceRecorder:
                     fields["context_manifest"] = manifest_fields(manifest)
                 except (AttributeError, TypeError, ValueError):
                     pass  # Preserve attempt metadata even if optional evidence is malformed.
-                if probe is not None and fields["phase"] == "adapter_entered":
+                if feedback_count is not None and probe is not None and fields["phase"] == "adapter_entered":
+                    try:
+                        fields["worker_input_matches"] = worker_input_matches(manifest, fields.get("messages"), feedback_count)
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+                elif basis is not None and probe is not None and fields["phase"] == "adapter_entered":
                     from wairu.sessions.trace_council_inputs import validate_council_input_matches
 
                     try:
@@ -576,7 +606,11 @@ class TraceProjection:
             kind in _RECEIPT_KINDS or (self.council_id and "journal_seq" in row)
         ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
             raise ValueError("invalid trace journal cursor")
-        model_start_link(row, turn_bound=self.turn_id is not None)
+        start_link = model_start_link(row, turn_bound=self.turn_id is not None)
+        if "worker_input_basis" in row:
+            if self.worker is None or not self.context_comparison or start_link is None:
+                raise ValueError("Worker input basis requires an opted-in worker request start")
+            validate_worker_input_basis(row["worker_input_basis"])
         link = effect_link(row, turn_bound=self.turn_id is not None)
         if link and kind != "effect.started":
             if self.effect_links.setdefault(link["journal_seq"], link) != link:
@@ -614,6 +648,10 @@ class TraceProjection:
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):
                 raise ValueError("Council inputs require an opted-in voting seat trace")
+            if "worker_input_matches" in row and (
+                self.worker is None or not self.context_comparison or kind != "provider.observation"
+            ):
+                raise ValueError("Worker inputs require an opted-in worker trace")
             self.provider_projection.accept(row)
         elif kind == HTTP_KIND:
             if ("participant" in row) != bool(self.council_id):
