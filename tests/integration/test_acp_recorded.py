@@ -63,12 +63,15 @@ class EditorClient:
         self.allow = asyncio.Event()
         self.streaming = asyncio.Event()
         self.question_ready = asyncio.Event()
+        self.background_notice = asyncio.Event()
         self.answer = asyncio.Event()
 
     async def session_update(self, session_id, update, **kwargs):
         self.updates.append((session_id, update))
         if update.session_update == "agent_message_chunk" and "Response in progress." in update.content.text:
             self.streaming.set()
+        if update.session_update == "notice":
+            self.background_notice.set()
 
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         self.permissions.append(tool_call)
@@ -99,18 +102,19 @@ def _connection(workspace, client, *arguments):
                                    env={**os.environ, "HOME": str(workspace)}, use_unstable_protocol=True)
 
 
-async def _initialize(connection, *, forms=False):
+async def _initialize(connection, *, forms=False, notices=False):
     init = await asyncio.wait_for(connection.initialize(
         protocol_version=1, client_capabilities=schema.ClientCapabilities(
             fs=schema.FileSystemCapabilities(read_text_file=True),
             elicitation=schema.ElicitationCapabilities(form=schema.ElicitationFormCapabilities()) if forms else None,
+            session=schema.ClientSessionCapabilities(notices=schema.NoticeCapabilities()) if notices else None,
         ),
     ), timeout=10)
     assert init.protocol_version == 1 and init.agent_capabilities.load_session
 
 
-async def _new(connection, workspace, *, forms=False):
-    await _initialize(connection, forms=forms)
+async def _new(connection, workspace, *, forms=False, notices=False):
+    await _initialize(connection, forms=forms, notices=notices)
     result = await connection.new_session(cwd=str(workspace), mcp_servers=[])
     return result.session_id
 
@@ -657,3 +661,32 @@ async def test_acp_background_form_cancellation_leaves_original_window_open(work
     origin.load()
     assert origin.closed and not origin.cancelled
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+
+async def test_acp_advises_only_subscribed_idle_editors_of_a_queued_background_answer(workspace):
+    _background_profile(workspace)
+    informed, silent = EditorClient(workspace), EditorClient(workspace)
+    async with _connection(workspace, informed) as (connection, _), _connection(workspace, silent) as (other, _):
+        session_id = await _new(connection, workspace, notices=True)
+        await _prompt(connection, session_id, QUESTION_PROMPT)
+        origin = _turn(workspace, session_id)
+        host, window = _background_window(workspace, origin)
+        await _initialize(other)
+        await other.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        other_session = (await other.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+        receipt = host.call("question.background.answer", {
+            "turn_id": origin.id, "question_id": window["question_id"], "at": window["at"],
+            "command_id": "c0ffee00000000000000000000000000", "answer": _BACKGROUND_REPLY,
+        })
+        await asyncio.wait_for(informed.background_notice.wait(), timeout=10)
+        await asyncio.sleep(1.1)
+        [(destination, notice)] = [(sid, item) for sid, item in informed.updates if item.session_update == "notice"]
+        assert destination == session_id and notice.title == "Wairu received a background answer" and not notice.field_meta
+        assert not silent.background_notice.is_set()
+        assert len(origin.journal.streams(str(workspace), "coding")) == 1
+        assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+        empty = await _prompt(other, other_session, "questions")
+        assert empty.field_meta["wairu.dev/backgroundQuestions"] == {"questions": [], "has_more": False}
+        result = await _prompt(other, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == receipt["followup_turn_id"]
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]

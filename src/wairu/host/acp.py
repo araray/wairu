@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
 import sys
 from base64 import b64decode
 from contextlib import suppress
@@ -26,6 +27,7 @@ from acp.schema import (
     NewSessionResponse,
     PermissionOption,
     PromptResponse,
+    SessionUpdateNotice,
     TextContentBlock,
     ToolCallLocation,
     ToolCallProgress,
@@ -292,6 +294,8 @@ class WairuAcp:
         self.loading = set()
         self.active = {}
         self.replayed_tools = {}
+        self.background_monitor = None
+        self.noticed_background = {}
 
     def on_connect(self, connection):
         self.connection = connection
@@ -304,6 +308,9 @@ class WairuAcp:
         self.read_buffer = bool(fs and fs.read_text_file)
         elicitation = client_capabilities.elicitation if client_capabilities else None
         self.elicit_form = elicitation is not None and elicitation.form is not None
+        session = client_capabilities.session if client_capabilities else None
+        if session is not None and session.notices is not None:
+            self.background_monitor = asyncio.create_task(self._watch_background())
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(load_session=True),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__))
@@ -427,6 +434,27 @@ class WairuAcp:
     async def _next_background(self, session_id):
         return await asyncio.to_thread(next_background_followup, self.journal, self.workspace, session_id)
 
+    async def _watch_background(self):
+        # Advisory only. Prompt and load handlers read the durable queue again.
+        while True:
+            await asyncio.sleep(1)
+            for session_id in tuple(self.sessions - self.active.keys()):
+                try:
+                    followup = await self._next_background(session_id)
+                except (JournalConflict, OSError, sqlite3.Error):
+                    continue
+                if (followup and session_id in self.sessions and session_id not in self.active
+                        and self.noticed_background.get(session_id) != followup.turn_id):
+                    await self.connection.session_update(
+                        session_id, SessionUpdateNotice(severity="info", title="Wairu received a background answer"),
+                    )
+                    self.noticed_background[session_id] = followup.turn_id
+
+    async def close(self):
+        if self.background_monitor:
+            self.background_monitor.cancel()
+            await asyncio.gather(self.background_monitor, return_exceptions=True)
+
     def _check_conversation_turn(self, session_id, turn):
         with self.journal.transaction() as db:
             if conversation_parent(db, self.workspace, turn) != session_id:
@@ -444,6 +472,8 @@ class WairuAcp:
             lines.append("Use `questions TURN_ID` to see questions from a specific turn.")
         if queued:
             lines.append("A background answer is queued. Send `resume` to continue with it.")
+            if self.background_monitor:
+                self.noticed_background[bridge.session_id] = queued
         if lines or explicit:
             await bridge.send_text("\n".join(["Wairu background questions", "", *lines]) if lines else
                                    "There are no open background questions or runnable background answers.")
@@ -679,12 +709,14 @@ async def serve_acp(workspace, config):
     sys.stdout.flush()
     protocol_pipe = os.fdopen(os.dup(1), "wb", buffering=0)
     os.dup2(2, 1)
+    agent = WairuAcp(workspace, config)
     try:
         transport, protocol = await loop.connect_write_pipe(
             lambda: asyncio.streams.FlowControlMixin(loop=loop), protocol_pipe,
         )
         writer = asyncio.StreamWriter(transport, protocol, None, loop)
-        await run_agent(WairuAcp(workspace, config), writer, reader)
+        await run_agent(agent, writer, reader)
     finally:
+        await agent.close()
         read_transport.close()
         protocol_pipe.close()
