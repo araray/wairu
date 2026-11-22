@@ -1,0 +1,366 @@
+"""Workspace-scoped storage for explicitly retained HTTP body prefixes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import queue
+import re
+import stat
+import tempfile
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from wairu.sessions.journal import default_journal
+from wairu.sessions.tool_artifacts import RANGE_LIMIT, _private_directory, _sync_directory
+from wairu.sessions.trace_context import _select_attempt
+from wairu.sessions.trace_http import END_STATES, MAX_EXCHANGES
+
+logger = logging.getLogger(__name__)
+BODY_LIMIT = 1024 * 1024
+RUN_LIMIT = 8 * BODY_LIMIT
+WORKSPACE_LIMIT = 256 * BODY_LIMIT
+_QUEUE_BYTES = 2 * BODY_LIMIT
+_MAX_BODIES = 128
+_MAX_RUNS = 256
+_ROW_LIMIT = 2048
+_ID = re.compile(r"[0-9a-f]{32}")
+_BODY_FILE = re.compile(r"[0-9a-f]{32}-[1-8]-(request|response)\.body")
+_TEMP_FILE = re.compile(r"\.body-[a-z0-9_]+")
+_OPEN = os.O_NOFOLLOW | os.O_NONBLOCK if os.name == "posix" else 0
+_GAPS = (None, "body_limit", "run_limit", "capture_gap", "source_unavailable")
+
+
+def body_policy(value, started_ns):
+    if (
+        not isinstance(value, dict) or value.keys() != {"version", "expires_at"}
+        or type(value["version"]) is not int or value["version"] != 1
+        or type(value["expires_at"]) is not int or type(started_ns) is not int
+        or not 0 <= started_ns <= 2**63 - 1
+        or not 60 <= value["expires_at"] - started_ns // 1_000_000_000 <= 86_400
+    ):
+        raise ValueError("Invalid HTTP body retention policy")
+    return value
+
+
+def _private_file(descriptor):
+    info = os.fstat(descriptor)
+    if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+        or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+        raise ValueError("HTTP body retention requires a private regular file")
+    return info
+
+
+def _workspace_root(*, create=False, workspace=None, state=None):
+    if os.name != "posix":
+        raise OSError("Local HTTP body retention requires POSIX file locking")
+    state = state if state is not None else default_journal().path.parent
+    workspace = workspace if workspace is not None else Path.cwd().resolve()
+    digest = hashlib.sha256(os.fsencode(workspace)).hexdigest()
+    root = state / "trace-http-bodies"
+    if create:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private_directory(root, create=create)
+    _private_directory(root / digest, create=create)
+    return root / digest
+
+
+@contextmanager
+def _lease(path, *, wait=False):
+    import fcntl
+
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | _OPEN, 0o600)
+    try:
+        _private_file(descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _json_line(stream):
+    line = stream.readline(_ROW_LIMIT + 1)
+    if len(line) > _ROW_LIMIT or not line.endswith(b"\n"):
+        raise ValueError("Invalid HTTP body receipt")
+    value = json.loads(line)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid HTTP body receipt")
+    return value
+
+
+def _read_binding(directory):
+    with os.fdopen(os.open(directory / "run.json", os.O_RDONLY | _OPEN), "rb") as stream:
+        _private_file(stream.fileno())
+        binding = _json_line(stream)
+        if (binding.keys() != {"device", "inode", "expires_at"}
+            or not all(type(value) is int and value > 0 for value in binding.values())):
+            raise ValueError("Invalid HTTP body capture binding")
+        return binding
+
+
+def _publish(path, receipt, data=b""):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".body-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            if receipt is not None:
+                stream.write(json.dumps(receipt, separators=(",", ":")).encode("ascii") + b"\n")
+            if stream.write(data) != len(data):
+                raise OSError("Short HTTP body write")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(temporary, path)
+            _sync_directory(path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _inventory(root):
+    used = runs = removed = 0
+    now = time.time()
+    for directory in root.iterdir():
+        if not _ID.fullmatch(directory.name):
+            continue
+        _private_directory(directory)
+        try:
+            with _lease(directory / "lease"):
+                try:
+                    expired = now >= _read_binding(directory)["expires_at"]
+                except FileNotFoundError:
+                    expired = True  # Interrupted installation has no readable data.
+                size = 0
+                for path in directory.iterdir():
+                    if _TEMP_FILE.fullmatch(path.name) or (expired and (
+                        path.name in ("run.json", "lease") or _BODY_FILE.fullmatch(path.name)
+                    )):
+                        path.unlink()
+                    elif _BODY_FILE.fullmatch(path.name):
+                        size += path.lstat().st_size
+                if expired:
+                    directory.rmdir()
+                    removed += 1
+                else:
+                    used += size
+                    runs += 1
+        except BlockingIOError:
+            used += RUN_LIMIT + _MAX_BODIES * _ROW_LIMIT
+            runs += 1
+    return used, runs, removed
+
+
+def prune_http_bodies():
+    try:
+        root = _workspace_root()
+    except FileNotFoundError:
+        return {"removed_runs": 0, "remaining_runs": 0}
+    with _lease(root / "inventory.lock", wait=True):
+        _, runs, removed = _inventory(root)
+    return {"removed_runs": removed, "remaining_runs": runs}
+
+
+@dataclass(slots=True)
+class _Prefix:
+    data: bytearray = field(default_factory=bytearray, repr=False)
+    gap: str | None = None
+
+
+class HttpBodyWriter:
+    """Bounded memory and a separate disk worker keep provider forwarding independent."""
+
+    def __init__(self, run, device, inode, expires_at):
+        self.run, self.device, self.inode, self.expires_at = run, device, inode, expires_at
+        self._root = Path.cwd().resolve()
+        self._state_root = default_journal().path.parent
+        self._queue = queue.Queue(maxsize=128)
+        self._queue_size = 0
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._remaining = RUN_LIMIT
+        self._prefixes: dict[str, _Prefix | None] = {}
+        self._thread = threading.Thread(target=self._work, name="wairu-http-bodies", daemon=True)
+        self._thread.start()
+
+    def submit(self, frame):
+        size = len(frame.data) if frame.data is not None else 0
+        with self._lock:
+            if self._closed.is_set() or time.time() >= self.expires_at or self._queue_size + size > _QUEUE_BYTES:
+                return
+            try:
+                self._queue.put_nowait(frame)
+            except queue.Full:
+                return
+            self._queue_size += size
+
+    def close(self):
+        with self._lock:
+            self._closed.set()
+        self._thread.join(timeout=2)
+
+    @contextmanager
+    def _open(self):
+        root = _workspace_root(create=True, workspace=self._root, state=self._state_root)
+        directory = root / self.run
+        with ExitStack() as owned:
+            with _lease(root / "inventory.lock", wait=True):
+                used, runs, _ = _inventory(root)
+                if runs >= _MAX_RUNS or used + RUN_LIMIT + _MAX_BODIES * _ROW_LIMIT > WORKSPACE_LIMIT:
+                    raise ValueError("HTTP body workspace capacity is exhausted")
+                if time.time() >= self.expires_at:
+                    raise ValueError("HTTP body retention expired")
+                directory.mkdir(mode=0o700)
+                owned.enter_context(_lease(directory / "lease"))
+                _publish(directory / "run.json", {
+                    "device": self.device, "inode": self.inode, "expires_at": self.expires_at,
+                })
+            yield directory
+
+    def _work(self):
+        try:
+            with self._open() as directory:
+                while time.time() < self.expires_at:
+                    try:
+                        frame = self._queue.get(timeout=0.05)
+                    except queue.Empty:
+                        if self._closed.is_set():
+                            break
+                        continue
+                    with self._lock:
+                        self._queue_size -= len(frame.data) if frame.data is not None else 0
+                    self._record(directory, frame)
+        except (OSError, ValueError) as exc:
+            logger.debug("HTTP body storage unavailable (%s)", type(exc).__name__)
+        finally:
+            with self._lock:
+                self._closed.set()
+                self._prefixes.clear()
+                while not self._queue.empty():
+                    self._queue.get_nowait()
+                self._queue_size = 0
+
+    def _record(self, directory, frame):
+        name = _body_name(frame.attempt_id, frame.exchange, frame.direction)
+        if name not in self._prefixes:
+            if len(self._prefixes) >= _MAX_BODIES:
+                return
+            self._prefixes[name] = _Prefix()
+        prefix = self._prefixes[name]
+        if prefix is None:
+            return
+        if frame.data is None:
+            self._prefixes[name] = None
+            self._seal(directory / name, prefix, frame)
+            return
+        if prefix.gap:
+            return
+        if frame.offset != len(prefix.data):
+            prefix.gap = "capture_gap"
+            return
+        kept = min(len(frame.data), BODY_LIMIT - len(prefix.data), self._remaining)
+        prefix.data.extend(frame.data[:kept])
+        self._remaining -= kept
+        if kept < len(frame.data):
+            prefix.gap = "body_limit" if len(prefix.data) == BODY_LIMIT else "run_limit"
+
+    @staticmethod
+    def _seal(path, prefix, frame):
+        _check_outcome(frame.direction, frame.outcome)
+        retained = len(prefix.data)
+        if type(frame.offset) is not int or frame.offset < retained:
+            raise ValueError("Invalid HTTP body terminal offset")
+        gap = prefix.gap
+        if frame.outcome == "unavailable":
+            if retained or frame.offset:
+                raise ValueError("An unavailable HTTP body cannot contain bytes")
+            gap = "source_unavailable"
+        elif frame.offset > retained and not gap:
+            gap = "body_limit" if retained == BODY_LIMIT else "capture_gap"
+        _publish(path, {"retained": retained, "observed": frame.offset, "outcome": frame.outcome,
+                        "gap": gap, "sha256": hashlib.sha256(prefix.data).hexdigest()}, prefix.data)
+
+
+def _check_outcome(direction, outcome):
+    allowed = ("buffered", "unavailable") if direction == "request" else END_STATES
+    if outcome not in allowed:
+        raise ValueError("Invalid retained HTTP body outcome")
+
+
+def _body_name(attempt, exchange, direction):
+    if not (isinstance(attempt, str) and _ID.fullmatch(attempt) and type(exchange) is int
+            and 1 <= exchange <= MAX_EXCHANGES and direction in ("request", "response")):
+        raise ValueError("Choose a recorded HTTP exchange and request or response")
+    return f"{attempt}-{exchange}-{direction}.body"
+
+
+def _read_body(path, direction):
+    with os.fdopen(os.open(path, os.O_RDONLY | _OPEN), "rb") as stream:
+        _private_file(stream.fileno())
+        receipt = _json_line(stream)
+        if receipt.keys() != {"retained", "observed", "outcome", "gap", "sha256"}:
+            raise ValueError("Invalid retained HTTP body receipt")
+        retained, observed = receipt["retained"], receipt["observed"]
+        _check_outcome(direction, receipt["outcome"])
+        if (type(retained) is not int or type(observed) is not int or not 0 <= retained <= min(observed, BODY_LIMIT)
+            or receipt["gap"] not in _GAPS or (retained < observed and receipt["gap"] is None)
+            or (receipt["outcome"] == "unavailable" and (observed or receipt["gap"] != "source_unavailable"))):
+            raise ValueError("Invalid retained HTTP body range")
+        data = stream.read(retained + 1)
+        if len(data) != retained or hashlib.sha256(data).hexdigest() != receipt.pop("sha256"):
+            raise ValueError("HTTP body bytes differ from their receipt")
+        return receipt, data
+
+
+def inspect_http_body(path, selector, exchange, direction, *, output=None, offset=0, limit=RANGE_LIMIT):
+    from wairu.sessions.trace import inspect_trace
+
+    with os.fdopen(os.open(path, os.O_RDONLY | _OPEN), "rb") as stream:
+        info = _private_file(stream.fileno())
+        trace = inspect_trace(stream)
+    if (policy := trace.get("http_bodies")) is None:
+        raise ValueError("The trace has no HTTP body retention policy")
+    number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
+    name = _body_name(attempt["provider_attempt"], exchange, direction)
+    result = {"attempt": number, "exchange": exchange, "direction": direction, "expires_at": policy["expires_at"]}
+    if time.time() >= policy["expires_at"]:
+        return _no_body(result, "expired", output)
+    http = attempt.get("http", {})
+    if http.get("status") == "unsupported":
+        return _no_body(result, "unsupported", output)
+    try:
+        run = _workspace_root() / trace["run"]
+        _private_directory(run)
+        if _read_binding(run) != {"device": info.st_dev, "inode": info.st_ino, "expires_at": policy["expires_at"]}:
+            return _no_body(result, "different_trace", output)
+    except FileNotFoundError:
+        return _no_body(result, "capture_unavailable", output)
+    try:
+        receipt, data = _read_body(run / name, direction)
+    except FileNotFoundError:
+        observed = next((row for row in http.get("exchanges", ()) if row["exchange"] == exchange), None)
+        state = "unobserved" if observed is None else (
+            "unsealed" if direction == "response" and observed[direction]["state"] == "unconfirmed" else "not_retained"
+        )
+        return _no_body(result, state, output)
+    if time.time() >= policy["expires_at"]:
+        return _no_body(result, "expired", output)
+    complete = receipt["outcome"] in ("buffered", "eof") and receipt["gap"] is None
+    status = "complete" if complete else "prefix" if data else "unavailable"
+    result.update(receipt, state=status)
+    if output is not None:
+        if status == "unavailable":
+            return _no_body(result, status, output)
+        if not (0 <= offset < len(data) or offset == len(data) == 0) or not 1 <= limit <= RANGE_LIMIT:
+            raise ValueError("The HTTP body range is outside the retained bytes or read limit")
+        selected = data[offset:offset + limit]
+        _publish(output, None, selected)
+        result.update(offset=offset, written=len(selected))
+    return result
+
+
+def _no_body(result, state, output):
+    if output is not None:
+        raise ValueError(f"HTTP body {state.replace('_', ' ')}")
+    return {**result, "state": state}

@@ -321,6 +321,10 @@ def main_callback(
         False, "--trace-context", help="Include private context and tool comparison evidence."
     ),
     trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
+    trace_http_bodies: int | None = typer.Option(
+        None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Retain private DeepSeek HTTP bodies for this many minutes.",
+    ),
     output_format: str = typer.Option(
         "text",
         "--output-format",
@@ -400,6 +404,8 @@ def main_callback(
         raise typer.BadParameter("--trace-context requires --trace-file.")
     if trace_http and trace_file is None:
         raise typer.BadParameter("--trace-http requires --trace-file.")
+    if trace_http_bodies is not None and trace_file is None:
+        raise typer.BadParameter("--trace-http-bodies requires --trace-file.")
     if print_prompt is not None or resume_turn is not None:
         if ctx.invoked_subcommand is not None:
             console.print("[red]Error:[/red] --print/-p cannot be combined with a subcommand")
@@ -426,6 +432,7 @@ def main_callback(
                 **({"trace_file": trace_file} if trace_file else {}),
                 **({"trace_context": True} if trace_context else {}),
                 **({"trace_http": True} if trace_http else {}),
+                **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
             )
         )
 
@@ -451,18 +458,22 @@ def main_callback(
 @app.command(name="trace")
 def trace(
     action: str,
-    path: Path = typer.Argument(..., exists=True, dir_okay=False),
+    path: Path | None = typer.Argument(None, exists=True, dir_okay=False),
     left: str | None = typer.Argument(None, help="First or selected attempt number or ID."),
     right: str | None = typer.Argument(None, help="Second attempt number or ID for a comparison."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
-    output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local export file."),
+    output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
+    direction: str | None = typer.Option(None, "--direction", help="Request or response for a retained body."),
+    offset: int | None = typer.Option(None, "--offset", min=0, help="Zero-based byte offset for a body range."),
+    limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum bytes to write from a retained body."),
 ) -> None:
     """Show a trace, compare attempts, inspect their inputs, or export shareable evidence."""
     import json
 
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
+    from wairu.sessions.trace_bodies import inspect_http_body, prune_http_bodies
     from wairu.sessions.trace_context import compare_contexts, format_context_diff
     from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
     from wairu.sessions.trace_export import (
@@ -473,6 +484,25 @@ def trace(
     from wairu.sessions.trace_http import format_http, inspect_http
 
     try:
+        if action == "prune-bodies" and all(value is None for value in (
+            path, left, right, output, profile, direction, offset, limit,
+        )) and not tree:
+            typer.echo(json.dumps(prune_http_bodies(), indent=2))
+            return
+        if path is None:
+            raise ValueError("Choose a trace file, or use trace prune-bodies in the original workspace.")
+        if action == "body" and left is not None and right is not None and direction is not None and not tree:
+            if profile is not None or (output is None and (offset is not None or limit is not None)):
+                raise ValueError("Give --output NEW_FILE with --offset or --limit for a body range.")
+            if not right.isascii() or not right.isdecimal() or len(right) > 2:
+                raise ValueError("Choose an HTTP exchange number from the trace.")
+            result = inspect_http_body(path, left, int(right), direction, output=output,
+                                       **({"offset": offset} if offset is not None else {}),
+                                       **({"limit": limit} if limit is not None else {}))
+            typer.echo(json.dumps(result, indent=2))
+            return
+        if direction is not None or offset is not None or limit is not None or action == "body":
+            raise ValueError("Use trace body FILE ATTEMPT EXCHANGE --direction request|response.")
         if action == "export" and left is None and right is None and not tree:
             if profile not in (None, "shareable") or output is None:
                 raise ValueError("Use wairu trace export FILE --profile shareable --output NEW_FILE.")
@@ -557,6 +587,10 @@ def run(
         False, "--trace-context", help="Include private context and tool comparison evidence in these traces.",
     ),
     trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
+    trace_http_bodies: int | None = typer.Option(
+        None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Retain private DeepSeek HTTP bodies for this many minutes per recorded turn.",
+    ),
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -582,6 +616,8 @@ def run(
         raise typer.BadParameter("--trace-context requires --trace-dir")
     if trace_http and trace_dir is None:
         raise typer.BadParameter("--trace-http requires --trace-dir")
+    if trace_http_bodies is not None and trace_dir is None:
+        raise typer.BadParameter("--trace-http-bodies requires --trace-dir.")
     if trace_dir is not None and not (record_turns or resume_turn):
         raise typer.BadParameter("--trace-dir requires --record-turns or --resume-turn")
     config_path = ctx.obj.get("config_path") if ctx.obj else None
@@ -602,6 +638,7 @@ def run(
         **({"pool": pool} if pool is not None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
         **({"trace_http": True} if trace_http else {}),
+        **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
     )
 
 

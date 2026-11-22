@@ -16,6 +16,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
@@ -25,6 +26,7 @@ from wairu.sessions.trace_ancestry import (
     record_ancestry,
     validate_ancestry,
 )
+from wairu.sessions.trace_bodies import HttpBodyWriter, body_policy, inspect_http_body
 from wairu.sessions.trace_context import (
     PUBLIC_TOOLS,
     compare_contexts,
@@ -125,12 +127,20 @@ class TraceRecorder:
         provider_attempts: bool = False,
         trace_context: bool = False,
         trace_http: bool = False,
+        trace_http_bodies: int | None = None,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
             raise ValueError("Choose one trace boundary")
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
         self._turn = turn
+        unix_time_ns = time.time_ns()
+        retention = None
+        if trace_http_bodies is not None:
+            if type(trace_http_bodies) is not int or not 1 <= trace_http_bodies <= 1440:
+                raise ValueError("HTTP body retention requires 1 to 1,440 minutes")
+            retention = {"version": 1, "expires_at": unix_time_ns // 1_000_000_000 + 60 * trace_http_bodies}
+            trace_http = True
         self._schema = (
             _HTTP_SCHEMA if trace_http else _PROVIDER_SCHEMA if provider_attempts else
             _COUNCIL_SCHEMA if self.council_id else _TURN_SCHEMA if turn else _SCHEMA
@@ -153,14 +163,16 @@ class TraceRecorder:
         self._dropped = 0
         self._run = uuid.uuid4().hex
         self._start = time.monotonic_ns()
+        self._http_bodies = None
         header = self._record(
             "run.started",
             boundary="model_council" if self.council_id else "lite_dispatcher",
             fidelity="semantic",
-            unix_time_ns=time.time_ns(),
+            unix_time_ns=unix_time_ns,
             **({"turn": turn} if turn else {}),
             **({"council": self.council_id} if self.council_id else {}),
             **({"context_comparison": True} if trace_context else {}),
+            **({"http_bodies": retention} if retention else {}),
         )
         self._thread = threading.Thread(target=self._write, name="wairu-trace", daemon=True)
         try:
@@ -170,6 +182,12 @@ class TraceRecorder:
         except BaseException:
             self._file.close()
             raise
+        if retention:
+            try:
+                info = os.fstat(self._file.fileno())
+                self._http_bodies = HttpBodyWriter(self._run, info.st_dev, info.st_ino, retention["expires_at"])
+            except (OSError, RuntimeError):
+                logger.debug("HTTP body writer could not be started")
 
     def _record(self, kind, **fields):
         self._seq += 1
@@ -286,8 +304,11 @@ class TraceRecorder:
                 pass
             else:
                 options = {}
-                if self._http_key is not None and "http_observer" in inspect.signature(AttemptContextPolicy).parameters:
+                supported = inspect.signature(AttemptContextPolicy).parameters
+                if self._http_key is not None and "http_observer" in supported:
                     options = {"capture_manifest": self._context_key is not None, "http_observer": observe_http}
+                    if self._http_bodies is not None and "http_body_observer" in supported:
+                        options["http_body_observer"] = self._http_bodies.submit
                 if council_inputs is not None:
                     try:
                         from llmcore.routing.context_manifest import (
@@ -401,6 +422,8 @@ class TraceRecorder:
         self._queue.put(self._record("run.closed", dropped=self._dropped, exit_code=exit_code))
         self._queue.put(None)
         self._thread.join()
+        if self._http_bodies is not None:
+            self._http_bodies.close()
 
 
 def inspect_trace(
@@ -419,6 +442,7 @@ def inspect_trace(
     provider_projection = ProviderProjection(include_context=include_context)
     transport_projection = HttpProjection()
     context_comparison = False
+    retention = None
     context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}, "context_retry": {}}
     history_bindings: dict[int, dict] = {}
     schema = _SCHEMA
@@ -441,6 +465,10 @@ def inspect_trace(
                 ):
                     raise ValueError("Invalid provider trace header")
                 context_comparison = schema in _ATTEMPT_SCHEMAS and row.get("context_comparison") is True
+                if "http_bodies" in row:
+                    if schema != _HTTP_SCHEMA:
+                        raise ValueError("HTTP body retention requires an HTTP trace")
+                    retention = body_policy(row["http_bodies"], row.get("unix_time_ns"))
                 if schema == _TURN_SCHEMA or (schema in _ATTEMPT_SCHEMAS and "turn" in row):
                     turn_id = row.get("turn")
                     if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
@@ -600,6 +628,7 @@ def inspect_trace(
         "missing_events": gaps,
         "counts": dict(kinds),
         **attempt_report,
+        **({"http_bodies": retention} if retention else {}),
         **({"unlinked_http_attempts": orphans} if orphans else {}),
         **({"context_comparison": True} if context_comparison else {}),
         **({"history_bindings": [{"attempt": key, "ancestry": value} for key, value in history_bindings.items()]}
@@ -614,6 +643,9 @@ def inspect_trace(
 def format_trace(summary: dict) -> str:
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
+    if retention := summary.get("http_bodies"):
+        expiry = datetime.fromtimestamp(retention["expires_at"], UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        lines.append(f"Private HTTP body retention requested · expires {expiry}")
     if turn_id := summary.get("turn_id"):
         lines.append(f"Recorded turn {turn_id}")
         if summary["counts"].get("turn.replayed"):
@@ -707,6 +739,15 @@ def inspect_trace_command(args: str) -> str:
     if len(parts) == 3 and parts[0] == "http":
         _, path, attempt = parts
         return format_http(inspect_http(inspect_trace(Path(path).expanduser()), attempt))
+    if len(parts) == 5 and parts[0] == "body":
+        _, path, attempt, exchange, direction = parts
+        if not exchange.isascii() or not exchange.isdecimal() or len(exchange) > 2:
+            raise ValueError("Choose an HTTP exchange number from the trace")
+        result = inspect_http_body(Path(path).expanduser(), attempt, int(exchange), direction)
+        state = result["state"].replace("_", " ")
+        size = f" · {result['retained']} retained bytes" if "retained" in result else ""
+        return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, or /trace {ancestry,inputs,http} FILE ATTEMPT")
+        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace {ancestry,inputs,http} FILE ATTEMPT, "
+                         "or /trace body FILE ATTEMPT EXCHANGE DIRECTION")
     return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

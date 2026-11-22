@@ -1243,6 +1243,36 @@ body, header values or URLs. A new run uses a new key, so equality is confined
 to that recording. The shareable report keeps anonymous exchange phases and
 outcomes, with sizes and fingerprints withheld.
 
+### Retain private DeepSeek HTTP bodies
+
+Use `--trace-http-bodies MINUTES` with `--trace-file` on a headless lite run or
+council, or with `--trace-dir` on a recorded interactive lite run. It enables
+HTTP metadata and requests private body retention for 1 to 1,440 minutes,
+starting when the trace opens. Bodies can contain the exact prompts and tool
+data sent to DeepSeek. Header values and URLs stay outside retention.
+
+```sh
+wairu -p 'Review the diff' --trace-file review.jsonl --trace-http-bodies 30
+wairu trace body review.jsonl 1 1 --direction request
+wairu trace body review.jsonl 1 1 --direction response --offset 0 --limit 8192 --output response.part
+wairu trace prune-bodies
+```
+
+The two numbers select a provider attempt and the exchange under that attempt.
+Run the body command from the original workspace against the original private
+trace. Without `--output`, it reports retention state and sizes. With `--output`,
+it creates a new mode-0600 file for a verified range of at most 16 KiB. That
+copy has its own lifetime. `/trace body FILE ATTEMPT EXCHANGE DIRECTION`
+reports body status in either composer.
+
+Wairu seals a body after its observed terminal condition. An interrupted stream
+can leave its earlier request retained and its response unsealed. A close,
+failure or capture gap can produce a verified response prefix. The body capture
+has separate memory, size and workspace limits. Expiry blocks new reads.
+Starting another body capture or running `trace prune-bodies` reclaims expired
+captures whose writers are idle. Normal traces, portable reports, approvals,
+tool results and spending records have their own lifetimes.
+
 ### Export a shareable trace
 
 ```sh

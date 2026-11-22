@@ -94,6 +94,7 @@ def print_command(
     budget: str | None = None,
     pool: str | None = None,
     trace_http: bool = False,
+    trace_http_bodies: int | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -263,6 +264,9 @@ def print_command(
     if trace_http and trace_file is None:
         print("Error: --trace-http requires --trace-file.", file=sys.stderr)
         return EXIT_FATAL
+    if trace_http_bodies is not None and trace_file is None:
+        print("Error: --trace-http-bodies requires --trace-file.", file=sys.stderr)
+        return EXIT_FATAL
     recorder = None
     exit_code = EXIT_FATAL
     try:
@@ -274,7 +278,7 @@ def print_command(
         if trace_file:
             recorder = TraceRecorder(
                 trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
-                trace_context=trace_context, trace_http=trace_http,
+                trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
         binding = (
             contract_digest(

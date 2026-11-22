@@ -46,15 +46,20 @@ def routes(tmp_path, monkeypatch, request):
         http_failure = None
         stream_workers = False
         usage_override = None
+        record_raw_requests = False
 
     calls = Calls()
     calls.hosts = []
+    calls.raw_requests = []
     calls.waiting_for_operator = asyncio.Event()
     mode = getattr(request, "param", "budgeted")
     budgeted = mode == "budgeted"
 
     async def transport(_transport, request):
-        payload = json.loads(await request.aread()) if request.method == "POST" else {}
+        data = await request.aread() if request.method == "POST" else b""
+        if calls.record_raw_requests and request.method == "POST":
+            calls.raw_requests.append(data)
+        payload = json.loads(data) if request.method == "POST" else {}
         calls.append((request.url.path, payload))
         calls.hosts.append(request.url.host)
         assert request.url.path == "/v1/chat/completions", request.url.path

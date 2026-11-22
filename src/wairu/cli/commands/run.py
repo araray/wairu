@@ -131,6 +131,7 @@ def run_command(
     trace_dir: Path | None = None,
     trace_context: bool = False,
     trace_http: bool = False,
+    trace_http_bodies: int | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -199,6 +200,7 @@ def run_command(
                 **({"pool": pool} if pool is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
                 **({"trace_http": True} if trace_http else {}),
+                **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
             )
         )
     except KeyboardInterrupt:
@@ -227,6 +229,7 @@ async def _run_interactive(
     trace_dir: Path | None = None,
     trace_context: bool = False,
     trace_http: bool = False,
+    trace_http_bodies: int | None = None,
 ) -> None:
     """
     Run the interactive session.
@@ -343,6 +346,7 @@ async def _run_interactive(
         **({"pool": pool} if pool and receipts is None else {}),
         **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
         **({"trace_http": True} if trace_http else {}),
+        **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
     )
 
     try:
