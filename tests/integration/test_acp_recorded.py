@@ -334,6 +334,48 @@ async def test_acp_handoff_does_not_adopt_saved_bytes_without_positive_acknowled
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+async def test_acp_handoff_confirms_the_other_native_file_tools(workspace, tool):
+    (workspace / "acp-edit-handoff").write_text(tool)
+    client = EditHandoffClient(workspace, hold_handoff=True)
+    target = workspace / "answer.py"
+    async with _connection(workspace, client, "--edit-handoff") as (connection, _):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.handoff_ready.wait(), timeout=15)
+            assert target.read_text() == "value = 1\n"
+            target.write_text("value = 2\n")
+        finally:
+            client.verify.set()
+        assert (await work).stop_reason == "end_turn"
+    turn = _turn(workspace, session_id)
+    payload = turn.results[f"1/{tool}"]["result"]["result"]
+    assert payload["handoff"] == "editor_acknowledged"
+    assert payload["revision"] == turn.requests[f"1/{tool}"]["file"]["after"]
+    if tool == "edit_file":
+        assert payload["failed"] == 0
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "run_command"]
+
+
+async def test_acp_cancel_stops_the_turn_during_the_editor_handoff(workspace):
+    (workspace / "acp-edit-handoff").touch()
+    client = EditHandoffClient(workspace, hold_handoff=True)
+    async with _connection(workspace, client, "--edit-handoff") as (connection, _):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.handoff_ready.wait(), timeout=15)
+            await connection.cancel(session_id)
+            assert (await work).stop_reason == "cancelled"
+        finally:
+            client.verify.set()
+    turn = _turn(workspace, session_id)
+    assert turn.cancelled and turn.archived and "1/patch_file" not in turn.results
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+
+
 async def test_acp_reconnect_resumes_original_pending_proposal(workspace):
     previous = EditorClient(workspace, hold=True)
     async with _connection(workspace, previous) as (connection, process):

@@ -120,6 +120,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
     file_config = workspace / "file-case"
     file_case = file_config.read_text() if file_config.exists() else ""
+    editor_handoff = workspace / "acp-edit-handoff"
+    handoff_tool = (editor_handoff.read_text().strip() or "patch_file") if editor_handoff.exists() else None
     dispatcher = None
 
     if reader_case == "revoke":
@@ -203,10 +205,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             names = [m.tool_calls[0]["function"]["name"] for m in context if m.tool_calls]
             if names[-1] == "read_file_lines":
                 assert "value = 1" in last.content
-                name = "patch_file"
-                args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
-            elif names[-1] == "patch_file":
-                if (workspace / "acp-edit-handoff").exists():
+                name = handoff_tool or "patch_file"
+                if name == "write_file":
+                    args = {"path": "answer.py", "content": "value = 2\n"}
+                elif name == "edit_file":
+                    args = {"path": "answer.py", "edits": [{"old": "value = 1", "new": "value = 2"}]}
+                else:
+                    args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+            elif names[-1] == (handoff_tool or "patch_file"):
+                if handoff_tool:
                     if "declined to acknowledge" in last.content:
                         return {"message": {"role": "assistant", "content": "The editor skipped the edit handoff."}}
                     assert '"handoff": "editor_acknowledged"' in last.content
@@ -216,7 +223,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert any(marker in last.content for marker in (
                     "post_image_observed", '"replaced": 1', '"handoff": "editor_acknowledged"',
                 ))
-                assert names == ["read_file_lines", "patch_file"]
+                assert names == ["read_file_lines", handoff_tool or "patch_file"]
                 if crash == "provider-feedback":
                     reached.set()
                     await asyncio.Event().wait()
@@ -224,7 +231,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if Path("shell-timeout").exists():
                     args["timeout"] = 1
             elif names[-1] == "run_command":
-                assert names == ["read_file_lines", "patch_file", "run_command"]
+                assert names == ["read_file_lines", handoff_tool or "patch_file", "run_command"]
                 expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
                 assert [m.tool_call_id for m in feedback] == expected_ids
                 assert "file checked" in last.content
