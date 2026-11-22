@@ -44,6 +44,9 @@ FIRST_STEER = "Include the verification result in your answer."
 SECOND_STEER = "Keep the answer to two sentences."
 QUESTION_PROMPT = "Prepare a release summary. Ask me which format to use."
 QUESTION_TEXT = "Which format should I use?"
+FORM_FIRST = "Which sections should be included?"
+FORM_LAST = "What note should appear at the end?"
+FORM_NOTE = "Keep the compatibility note."
 
 
 def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False):
@@ -64,23 +67,38 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             assert sum(m.role == "user" and m.content == QUESTION_PROMPT for m in context) == 1
             feedback = [m for m in context if m.role == "tool"]
             expiry = (root / "expire-question").exists()
+            form = (root / "question-form").exists()
+            tool_name = "ask_user_questions" if form else "ask_user_question"
             with (root / "requests").open("a") as log:
                 log.write("answer feedback\n" if feedback else "ask\n")
             if not feedback:
-                assert any(tool.name == "ask_user_question" for tool in kwargs["tools"])
+                assert any(tool.name == tool_name for tool in kwargs["tools"])
+                arguments = {"questions": [
+                    {"id": "sections", "question": FORM_FIRST, "multi_select": True,
+                     "choices": [{"id": "intro", "label": "Introduction"}, {"id": "checks", "label": "Checks"}]},
+                    {"id": "note", "question": FORM_LAST},
+                ]} if form else {
+                    "question": QUESTION_TEXT,
+                    "choices": [{"id": "brief", "label": "Brief"}, {"id": "full", "label": "Full"}],
+                    **({"timeout_seconds": 5} if expiry else {}),
+                }
                 return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                     "id": "ask-format", "type": "function", "function": {
-                        "name": "ask_user_question", "arguments": json.dumps({
-                            "question": QUESTION_TEXT,
-                            "choices": [{"id": "brief", "label": "Brief"}, {"id": "full", "label": "Full"}],
-                            **({"timeout_seconds": 5} if expiry else {}),
-                        }),
+                        "name": tool_name, "arguments": json.dumps(arguments),
                     },
                 }]}}
             [answer] = feedback
             source = context[context.index(answer) - 1]
             assert source.tool_calls[0]["id"] == answer.tool_call_id == "ask-format"
             payload = json.loads(answer.content)
+            if form:
+                assert source.tool_calls[0]["function"]["name"] == tool_name
+                assert payload["state"] == "answered" and payload["questions"] == [
+                    {"id": "sections", "state": "answered", "answer": {"choice_ids": ["intro", "checks"]}},
+                    {"id": "note", "state": "answered", "answer": {"text": FORM_NOTE}},
+                ]
+                assert not any(m.role == "user" and FORM_NOTE in m.content for m in context)
+                return {"message": {"role": "assistant", "content": "Prepared the selected sections and note."}}
             if expiry:
                 assert payload["state"] == "expired" and "answer" not in payload
                 return {"message": {"role": "assistant", "content": "The format question expired."}}
@@ -1494,11 +1512,14 @@ def test_attached_question_survives_owner_death_and_lost_answer_reply(workspace,
     assert not (observer_home / ".local/share/wairu/journal").exists()
 
 
-def test_avui_owner_answers_a_native_question_in_its_composer(workspace):
+@pytest.mark.parametrize("form", [False, True], ids=["single", "form"])
+def test_avui_owner_answers_a_native_question_in_its_composer(workspace, form):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
     profile = [*_question_profile(workspace), "--tui-backend", "avui"]
+    if form:
+        (workspace / "question-form").touch()
     command = [
         sys.executable, "-c",
         "import sys; from pathlib import Path;"
@@ -1507,18 +1528,29 @@ def test_avui_owner_answers_a_native_question_in_its_composer(workspace):
         *profile,
     ]
 
-    def submit_answer():
+    def line(command):
         [question] = _turn(workspace).questions.values()
-        return f"/choose {question['question_id'][:12]} brief\r".encode()
+        return (command.replace("ID", question["question_id"][:12]) + "\r").encode()
+
+    if form:
+        outcome = "Prepared the selected sections and note."
+        actions = [
+            (FORM_FIRST.encode(), lambda: line("/choose ID sections intro checks")),
+            (b"Draft selection saved", lambda: line("/next ID")),
+            (b"note should appear at the end?", lambda: line(f"/answer ID note {FORM_NOTE}")),
+            (b"Draft text", lambda: line("/submit ID")),
+        ]
+    else:
+        outcome = "Prepared the brief summary."
+        actions = [(QUESTION_TEXT.encode(), lambda: line("/choose ID brief"))]
 
     run_terminal_case(
         command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
-        [(b"Enter sends", QUESTION_PROMPT.encode() + b"\r"),
-         (QUESTION_TEXT.encode(), submit_answer), (b"Prepared the brief summary.", b"\x11")],
+        [(b"Enter sends", QUESTION_PROMPT.encode() + b"\r"), *actions, (outcome.encode(), b"\x11")],
         cwd=workspace, dimensions=(24, 80), line_input=False,
     )
     turn = _turn(workspace)
-    assert turn.closed["response"] == "Prepared the brief summary."
+    assert turn.closed["response"] == outcome
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
 
 
@@ -1531,6 +1563,89 @@ def test_expired_question_returns_typed_native_feedback(workspace):
     [resolution] = turn.question_resolutions.values()
     assert resolution["state"] == "expired" and "answer" not in resolution
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_question_form_keeps_a_draft_and_recovers_one_complete_answer(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    profile = [*_question_profile(workspace), "--no-tui"]
+    (workspace / "question-form").touch()
+    owner, _, output = _start(workspace, profile, initial=QUESTION_PROMPT)
+    try:
+        _eventually(owner, output, (workspace / "question-displayed").exists)
+        turn = _turn(workspace)
+        assert turn.question_forms
+        [form] = turn.questions.values()
+        token = form["question_id"][:12]
+        owner.kill()
+        owner.join(5)
+        assert owner.exitcode < 0
+    finally:
+        _stop(owner, output)
+
+    observer_home = workspace / "observer-home"
+    observer_home.mkdir()
+    with TemporaryDirectory(prefix="wairu-question-form-") as directory, ExitStack() as stack:
+        endpoint = Path(directory) / "host.sock"
+        listener = stack.enter_context(local_host(workspace, workspace, endpoint))
+        drop = _DROP_SUBMISSION_REPLY.replace('"turn.submit"', '"question.form.answer"')
+        cut_listener = None
+
+        def cut_first_listener():
+            listener.kill()
+            assert listener.wait(timeout=5) < 0
+            return b""
+
+        def start_second_listener():
+            nonlocal cut_listener
+            cut_listener = stack.enter_context(local_host(
+                workspace, workspace, endpoint, command=(sys.executable, "-c", drop, "host"),
+            ))
+            return b""
+
+        def replace_after_answer():
+            assert cut_listener.wait(timeout=5) == 97
+            turn.load()
+            assert len(turn.question_resolutions) == 1 and not turn.results
+            stack.enter_context(local_host(workspace, workspace, endpoint))
+            return b""
+
+        def resume():
+            text = _complete(workspace, [*profile, "--resume-turn", turn.id])
+            assert "Prepared the selected sections and note." in " ".join(text.split()), text
+            return b""
+
+        def line(command):
+            return command.encode() + b"\r"
+
+        command = [
+            sys.executable, "-c", "from wairu.cli.main import main; main()",
+            "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
+        ]
+        run_terminal_case(
+            command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer_home)},
+            [
+                (FORM_FIRST.encode(), line(f"/choose {token} sections intro checks")),
+                (b"Draft answer saved", line(f"/next {token}")),
+                (b"note should appear at the end?", cut_first_listener),
+                (b"unavailable", start_second_listener),
+                (b"watching conversation", line(f"/answer {token} note {FORM_NOTE}")),
+                (b"Draft answer saved", line(f"/back {token}")),
+                (b"sections should be included?", line(f"/submit {token}")),
+                (b"unavailable", replace_after_answer),
+                (b"watching conversation", b"\r"),
+                (b"Answer recorded", resume),
+                (b"Prepared the selected sections and note.", b"\x11"),
+            ],
+            cwd=workspace, dimensions=(24, 80), line_input=False,
+        )
+    turn.load()
+    assert turn.closed["response"] == "Prepared the selected sections and note."
+    assert len(turn.questions) == len(turn.question_resolutions) == len(turn.results) == 1
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+    assert not (observer_home / ".local/share/wairu/journal").exists()
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):

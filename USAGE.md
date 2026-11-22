@@ -3089,6 +3089,29 @@ From Python, use `HostClient.pending_question` to discover the exact revision,
 inspect its receipt. The receipt reports the outcome without echoing the
 answer content.
 
+New recorded turns also offer `ask_user_questions` for two to four related
+questions. The form shows one item at a time. `/next FORM` and `/back FORM`
+keep the draft for each item. Use the displayed IDs to set a draft selection
+or answer.
+
+```text
+/choose FORM ITEM CHOICE [CHOICE ...]
+/answer FORM ITEM TEXT
+/submit FORM
+```
+
+The question controls whether it accepts multiple choices or free text. Use
+`/submit` after answering every item to save one complete response. Drafts stay
+in the open terminal, including through a companion listener reconnect. If
+the submission reply is lost, repeat the same `/submit` command. When the
+deadline passes first, the owner reports each item as unanswered.
+
+Python clients pass `form=True` to the same three SDK methods. The `answer`
+parameter contains an ordered `answers` list of `{"id": ITEM, "answer": VALUE}`
+entries. `VALUE` is a `choice_id`, a `choice_ids` array, or `text`, expressed as
+a one-key object. Previously recorded turns keep their original tool catalog
+when resumed.
+
 On Linux, either scope also shows a **Live response** panel when the owner
 uses a supported recorded streaming profile. For native tool rounds, enable
 `[wairu.protocol] stream_tools = true` on a supported direct route and use the
