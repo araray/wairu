@@ -572,8 +572,9 @@ is one. Nested reviewers inherit the delegating worker's reader grants, review
 system, route or pool, and workspace budget. Each admitted child uses one slot
 from the same 1–16 reviewer allowance across the whole tree.
 
-`wairu swarm timeline BATCH` links the delegating worker's request to the child
-batch. The child timeline shows its immediate parent and original root.
+`wairu swarm tree BATCH --text` shows the whole review tree from any of its
+batches. In AVUI, `/swarm tree BATCH` opens the same view. The timeline for
+each batch shows the originating worker and exact tool receipt.
 Recover an interrupted child through the original root reviewer with
 `/swarm recover ROOT --generation G --member N`. Inspect an unconfirmed child
 request before authorizing the root retry with `--retry-unknown`.

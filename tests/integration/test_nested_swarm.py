@@ -215,6 +215,10 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert link["nested_batch"] == nested["id"]
                 states = cli("swarm", "status", root["id"])["members"]
                 assert all(row["state"] == "completed" for row in states)
+                tree = cli("swarm", "tree", nested["id"])
+                assert tree["root_batch"] == root["id"] and tree["selected_batch"] == nested["id"]
+                assert tree["nested_depth"] == tree["nested_limit"] == tree["nested_used"] == 1
+                assert [node["batch_id"] for node in tree["nodes"]] == [root["id"], nested["id"]]
                 status = cli("budget", "show", budget, "--attempts")
                 assert len(status["attempts"]) == 6 and all(row["state"] == "settled" for row in status["attempts"])
                 return
@@ -249,6 +253,13 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             assert link["nested_batch"] == child["id"] and link["sequence"] == child_parent["start_sequence"]
             if depth is not None:
                 assert child_parent["depth"] == layer and child_parent["parent_batch"] == source["id"]
+        tree = cli("swarm", "tree", nested["id"])
+        assert tree["root_batch"] == root["id"] and tree["selected_batch"] == nested["id"]
+        assert tree["nested_depth"] == tree["nested_limit"] == tree["nested_used"] == (depth or 1)
+        assert [(node["depth"], node["batch_id"]) for node in tree["nodes"]] == [
+            (level, row["id"]) for level, row in enumerate(chain)
+        ]
+        assert START not in json.dumps(tree) and ORIGINAL not in json.dumps(tree)
         if cut == "stop":
             roster = cli("swarm", "status", root["id"])
             assert [item["state"] for item in roster["members"]] == ["cancelled", "completed"]
