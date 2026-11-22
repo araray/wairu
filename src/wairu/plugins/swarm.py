@@ -25,7 +25,7 @@ from wairu.sessions.swarm_continuations import continuation_records, current_mem
 from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
-from wairu.sessions.swarm_parent import recorded_swarm_result, validate_swarm_scope
+from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
 from wairu.sessions.swarm_nested import (
     TOOL as NESTED_REVIEW_TOOL,
 )
@@ -39,6 +39,7 @@ from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TO
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
+    attached_retry_admission,
     decline_retry,
     needs_replay_authority,
     next_retry,
@@ -1068,6 +1069,7 @@ class LocalSwarm:
         restart: bool = False,
         workflow_effect: dict | None = None,
         nested_effect: dict | None = None,
+        recover_effect: dict | None = None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
@@ -1087,6 +1089,15 @@ class LocalSwarm:
                 roster = await asyncio.to_thread(
                     read_swarm, self.journal, receipt.workspace, receipt.id
                 )
+                attached = None
+                if recover_effect is not None:
+                    if roster["state"] != "open":
+                        return {"ok": False}
+                    attached = await asyncio.to_thread(self._open_attached_retry, receipt, manifest, recover_effect)
+                    if attached is None:
+                        return {"ok": False}
+                    generation = attached["generation"]
+                    retry_unknown = attached["retry_unknown"]
                 if generation is not None and (
                     type(generation) is not int or generation != roster["generation"]
                 ):
@@ -1152,7 +1163,17 @@ class LocalSwarm:
                 steering = manifest.get("steering")
                 if steering is not None and (steering != 1 or not (guarded_steering or self._can_steer())):
                     raise ValueError("This batch requires compatible worker steering support")
-                selected = select_retry_members(roster, members, retry_unknown)
+                if attached:
+                    selected = [
+                        row for row in roster["members"]
+                        if row["ordinal"] in attached["ordinals"] and row["state"] in {"queued", "started"}
+                    ]
+                    if not selected:
+                        return {"ok": False}
+                    if not (guarded or checkpoint) and any(row["state"] == "started" for row in selected):
+                        raise ValueError("Inspect the interrupted worker before authorizing another retry")
+                else:
+                    selected = select_retry_members(roster, members, retry_unknown)
                 prior_stops = any(
                     "stop_requested_at" in m or m["state"] == "cancelled"
                     for m in roster["members"]
@@ -1223,8 +1244,13 @@ class LocalSwarm:
                     else [manifest["prompt_template"].replace(ITEM, item) for item in items]
                 )
                 receipt.tail = roster["through_seq"]
-                receipt.generation = roster["generation"] + 1
-                deadline = time.time() + (workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS)
+                receipt.generation = generation if attached else roster["generation"] + 1
+                deadline = (
+                    attached["generation_deadline"] if attached
+                    else time.time() + (workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS)
+                )
+                if deadline <= time.time():
+                    raise ValueError("The admitted swarm generation deadline elapsed")
                 controls = self._can_stop_members()
                 version = roster.get("member_control")
                 if version is not None and (version != 1 or not controls):
@@ -1245,36 +1271,37 @@ class LocalSwarm:
                     inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
                                                   manifest.get("fork"), budget_id, peers, group,
                                                   wake=bool(wake), native_wakes=bool(wake_tools))
-                    if not guarded and not checkpoint:
+                    if not (guarded or checkpoint or attached):
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
-                await receipt.record(
-                    "resume",
-                    "batch.resumed",
-                    {
-                        "ordinals": ordinals,
-                        "retry_unknown": retry_unknown,
-                        "generation_deadline": deadline,
-                        **({"steering": 1} if steering else {}),
-                        **({"peer_messages": peers} if peers else {}),
-                        **({"peer_group": group} if group else {}),
-                        **({"peer_wake_tools": wake_tools} if wake_tools else {}),
-                        **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
-                        **({"member_control": 1} if controls else {}),
-                        **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
-                        **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),
-                        **({"worker_compaction_binding": manifest["worker_compaction_binding"]}
-                           if "worker_compaction_binding" in manifest else {}),
-                        **({"nested_binding": manifest["nested_binding"]} if "nested_binding" in manifest else {}),
-                        **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
-                        **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
-                        **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),
-                        **({"pool_binding": manifest["pool_binding"]} if "pool_binding" in manifest else {}),
-                        **({"worktree_binding": manifest["worktree_binding"]} if bindings else {}),
-                        **({"retry_request": retry_request["id"]} if retry_request else {}),
-                    },
-                    **({"retry_request": retry_request} if retry_request else {}),
-                )
+                if not attached:
+                    await receipt.record(
+                        "resume",
+                        "batch.resumed",
+                        {
+                            "ordinals": ordinals,
+                            "retry_unknown": retry_unknown,
+                            "generation_deadline": deadline,
+                            **({"steering": 1} if steering else {}),
+                            **({"peer_messages": peers} if peers else {}),
+                            **({"peer_group": group} if group else {}),
+                            **({"peer_wake_tools": wake_tools} if wake_tools else {}),
+                            **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
+                            **({"member_control": 1} if controls else {}),
+                            **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
+                            **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),
+                            **({"worker_compaction_binding": manifest["worker_compaction_binding"]}
+                               if "worker_compaction_binding" in manifest else {}),
+                            **({"nested_binding": manifest["nested_binding"]} if "nested_binding" in manifest else {}),
+                            **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
+                            **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
+                            **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),
+                            **({"pool_binding": manifest["pool_binding"]} if "pool_binding" in manifest else {}),
+                            **({"worktree_binding": manifest["worktree_binding"]} if bindings else {}),
+                            **({"retry_request": retry_request["id"]} if retry_request else {}),
+                        },
+                        **({"retry_request": retry_request} if retry_request else {}),
+                    )
                 return await self._launch(
                     receipt,
                     manifest["description"],
@@ -1314,6 +1341,8 @@ class LocalSwarm:
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
                     retry_unknown=retry_unknown,
+                    attached_retry=bool(attached or (retry_request and parent_effect)),
+                    recover_existing=attached is not None,
                     guarded_steering=guarded_steering,
                     guarded_peers=guarded_peers,
                     guarded_wake=guarded_wake,
@@ -1326,6 +1355,18 @@ class LocalSwarm:
             return {"ok": False, "error": str(exc)}
         finally:
             self._running = False
+
+    @staticmethod
+    def _open_attached_retry(receipt, manifest, effect):
+        with receipt.journal.transaction() as db:
+            db.execute("BEGIN")
+            admission = attached_retry_admission(db, receipt.workspace, receipt.parent, receipt.id)
+            if admission is None:
+                return None
+            if manifest.get("parent_effect") != effect:
+                raise ValueError("The admitted retry belongs to a different coding effect")
+            require_parent_effect(db, receipt, effect, opened=manifest)
+            return admission[0]
 
     async def queued_retry(self):
         return await asyncio.to_thread(
@@ -1545,6 +1586,8 @@ class LocalSwarm:
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
         retry_unknown: bool = False,
+        attached_retry: bool = False,
+        recover_existing: bool = False,
         guarded_steering: bool = False,
         guarded_peers: bool = False,
         guarded_wake: bool = False,
@@ -1613,7 +1656,7 @@ class LocalSwarm:
                 RecordedWorker(
                     self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
                     receipt.generation, stream_origins[ordinal], budget_id, route,
-                    retry_unknown=retry_unknown, forked=prefix is not None,
+                    retry_unknown=retry_unknown, forked=prefix is not None, attached_retry=attached_retry,
                     steering=guarded_steering or (buffered_checkpoint and inboxes is not None),
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
                     checkout=(checkouts or {}).get(ordinal),
@@ -1630,7 +1673,9 @@ class LocalSwarm:
             schedules = None
             if schedule:
                 scheduler = RouteScheduler(self.journal, receipt.workspace)
-                await asyncio.to_thread(scheduler.start_generation, receipt.id, receipt.generation)
+                await asyncio.to_thread(
+                    scheduler.start_generation, receipt.id, receipt.generation, recover_existing=recover_existing,
+                )
                 schedules = [
                     scheduler.bind(
                         receipt.id, receipt.generation, ordinal, deadline,

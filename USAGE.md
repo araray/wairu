@@ -2981,6 +2981,13 @@ one or more original `members`, a fresh UUID `request_id`, and the boolean
 `/swarm accept REQUEST_ID`. Read `swarm.retry.status` with the root batch and
 request ID to see which generation admitted it.
 
+If the coordinator exits after admission, reopen the original coding turn.
+It can continue the unfinished members in the admitted generation within
+its original deadline. The retry's permission to resend an unknown request
+covers requests recorded before that admission. If a newer request has an
+unconfirmed spending receipt, the branch stays pending and its hold stays
+visible. Inspect the current root generation before authorizing another send.
+
 Use `swarm.address` with the original `worker_id` to find a continued worker.
 Use `swarm.steer` for a running worker or `swarm.wake` for a parked reviewer.
 Both accept the original `worker_id`, the inspected `target`, observed

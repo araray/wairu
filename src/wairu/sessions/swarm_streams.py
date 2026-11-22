@@ -25,6 +25,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, message_source
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
+from wairu.sessions.swarm_retry import attached_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 
@@ -62,6 +63,7 @@ class RecordedWorker:
     nested_reviewers: int | None = None
     nested_depth: int | None = None
     nested_parent: dict | None = None
+    attached_retry: bool = False
 
     @property
     def review_depth(self) -> int:
@@ -470,7 +472,9 @@ class RecordedWorkerTurn(CodingReceipts):
                 if row["delivered"] or saved != checkpoint:
                     raise UnsettledTurn("worker_input_changed", "The guarded worker instruction belongs to another step")
             db.execute(
-                "INSERT OR IGNORE INTO swarm_deliveries(message,generation,checkpoint) VALUES(?,?,?)",
+                """INSERT INTO swarm_deliveries(message,generation,checkpoint) VALUES(?,?,?)
+                   ON CONFLICT(message,generation) DO UPDATE SET checkpoint=excluded.checkpoint
+                   WHERE json_extract(swarm_deliveries.checkpoint,'$.budget_denied')=1""",
                 (sequence, self.worker.generation, json.dumps(checkpoint)),
             )
 
@@ -525,25 +529,46 @@ class RecordedWorkerTurn(CodingReceipts):
     def spend_owner(self, attempt: str) -> str:
         return self.worker.owner(self._attempt_generations[self._spend_keys[attempt]])
 
+    def _may_retry_unknown(self, db, attempt):
+        worker = self.worker
+        if not worker.retry_unknown:
+            return False
+        root = worker.nested_parent["root_batch"] if worker.nested_parent else worker.batch
+        attached = attached_retry_admission(db, worker.workspace, worker.parent, root)
+        if attached is None:
+            if worker.attached_retry:
+                raise JournalConflict("The original attached retry is unavailable")
+            return True
+        admission, cutoff = attached
+        original = db.execute(
+            "SELECT rowid FROM events WHERE stream=? AND seq=? AND kind='attempt.started'",
+            (self.id, attempt["sequence"]),
+        ).fetchone()
+        if original is None:
+            raise JournalConflict("The worker attempt has no matching opening receipt")
+        return admission["retry_unknown"] and original["rowid"] < cutoff
+
     async def retry_unanswered(self) -> None:
         attempt = self.provider_attempt
-        kind = "attempt.owner_retry"
-        fence = None
-        if not self.worker.retry_unknown:
-            if not self.worker.guarded:
-                return
-            kind = "attempt.undispatched_retry"
 
-            def fence(db):
-                if self._has_charge(db, attempt):
-                    raise ValueError("The original worker attempt already has a spending receipt")
+        def retry_kind():
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                if self._may_retry_unknown(db, attempt):
+                    return "attempt.owner_retry"
+                if self.worker.guarded and not self._has_charge(db, attempt):
+                    return "attempt.undispatched_retry"
+            return None
 
-            def was_admitted():
-                with self.journal.transaction() as db:
-                    return self._has_charge(db, attempt)
+        kind = await asyncio.to_thread(retry_kind)
+        if kind is None:
+            return
 
-            if await asyncio.to_thread(was_admitted):
-                return
+        def fence(db):
+            if kind == "attempt.owner_retry" and not self._may_retry_unknown(db, attempt):
+                raise JournalConflict("The attached retry does not authorize this worker attempt")
+            if kind == "attempt.undispatched_retry" and self._has_charge(db, attempt):
+                raise JournalConflict("The original worker attempt already has a spending receipt")
 
         await self.add(
             kind, str(self.tail), step=attempt["step"], attempt_sequence=attempt["sequence"],

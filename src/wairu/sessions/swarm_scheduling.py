@@ -35,8 +35,8 @@ class RouteScheduler:
         self.workspace = workspace
         self.clock = clock
 
-    def start_generation(self, batch: str, generation: int) -> None:
-        """Called under the batch lease before the new generation can enqueue."""
+    def start_generation(self, batch: str, generation: int, *, recover_existing: bool = False) -> None:
+        """Retire abandoned tickets under the batch lease before enqueue."""
         with self.journal.transaction(write=True) as db:
             ensure_stop_table(db)
             db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
@@ -55,8 +55,8 @@ class RouteScheduler:
                 ON swarm_slots(workspace,batch,generation)""")
             db.execute(
                 """UPDATE swarm_slots SET state='abandoned', ended_at=?
-                WHERE workspace=? AND batch=? AND generation<? AND state IN ('queued','active')""",
-                (self.clock(), self.workspace, batch, generation),
+                WHERE workspace=? AND batch=? AND generation<=? AND state IN ('queued','active')""",
+                (self.clock(), self.workspace, batch, generation if recover_existing else generation - 1),
             )
 
     def bind(

@@ -600,7 +600,8 @@ class SubagentRunner:
                         if (
                             not self._recorded_worker.guarded
                             or (self._delegation and status == "swarm_pending")
-                            or (self._recorded_worker.nested_parent and status in {"outcome_unknown", "provider_outcome_unknown"})
+                            or ((self._recorded_worker.nested_parent or self._recorded_worker.attached_retry)
+                                and status in {"outcome_unknown", "provider_outcome_unknown"})
                         ):
                             result.recovery_state = status
                     break

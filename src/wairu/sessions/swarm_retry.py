@@ -141,6 +141,29 @@ def next_retry(journal, workspace, parent):
     return rows[0] if rows else None
 
 
+def attached_retry_admission(db, workspace, parent, batch):
+    """Bind the current root generation to its admitted command and journal order."""
+    row = db.execute(
+        """SELECT e.seq, e.rowid AS occurrence, e.body FROM events e
+           JOIN streams s ON s.id=e.stream
+           WHERE s.workspace=? AND s.parent=? AND s.category='swarm' AND s.id=?
+             AND e.kind IN ('batch.opened','batch.resumed') ORDER BY e.seq DESC LIMIT 1""",
+        (workspace, parent, batch),
+    ).fetchone()
+    admission = json.loads(row["body"]) if row else {}
+    if not (request := admission.get("retry_request")):
+        return None
+    if not _exists(db) or not db.execute(
+        """SELECT 1 FROM swarm_retry_requests
+           WHERE id=? AND workspace=? AND parent=? AND batch=? AND state='admitted'
+             AND generation=? AND admitted_generation=? AND reviewed_at=? AND members=? AND retry_unknown=?""",
+        (request, workspace, parent, batch, admission["generation"] - 1, admission["generation"],
+         row["seq"] - 1, json.dumps(admission["ordinals"]), admission["retry_unknown"]),
+    ).fetchone():
+        raise JournalConflict("The swarm generation has no matching admitted retry receipt")
+    return admission, row["occurrence"]
+
+
 def coordinator_available(journal, workspace, batch):
     try:
         with JournalWriter(journal, workspace, "", "swarm", batch).claim():

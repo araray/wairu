@@ -2606,12 +2606,13 @@ class ToolDispatcher:
                 sealed = await source.reconcile_recorded_parent(effect, generation=(retry or {}).get("generation"))
             except (ValueError, OSError, sqlite3.Error) as exc:
                 raise UnsettledTurn("outcome_unknown", "Could not settle the recorded swarm roster") from exc
-        if admitted and sealed is None and retry is not None:
-            outcome = await source.resume(batch, **retry)
-            if retry.get("retry_request") and outcome.get("error") and not outcome.get("retry_pending"):
+        if admitted and sealed is None:
+            options = retry if retry is not None else {"recover_effect": effect}
+            outcome = await source.resume(batch, **options)
+            if options.get("retry_request") and outcome.get("error") and not outcome.get("retry_pending"):
                 from wairu.sessions.swarm_retry import decline_retry
 
-                await asyncio.to_thread(decline_retry, receipts.journal, retry["retry_request"], outcome["error"])
+                await asyncio.to_thread(decline_retry, receipts.journal, options["retry_request"], outcome["error"])
             admitted, sealed = await observe()
             if sealed is None and (error := outcome.get("error")):
                 raise UnsettledTurn("swarm_pending", error)
