@@ -38,6 +38,7 @@ _SYSTEM_ROWS = {
     "recovery.blocked": "Turn recovery blocked.",
 }
 _APPROVAL_BYTES = 128 * 1024
+_BACKGROUND_PAGE_SIZE = 8
 
 
 def _question_method(question, action):
@@ -72,7 +73,9 @@ class TurnObserver:
         self.question_form = None
         self.unconfirmed_answer = None
         self.background_selection = None
-        self.background_offers = []
+        self.background_available = False
+        self.background_page = None
+        self.background_starts = (0,)
         self.live_key = None
         self.live_text = ""
         self.live_offset = 0
@@ -283,8 +286,10 @@ class TurnObserver:
                 await self._steer_turn(draft.split(maxsplit=1)[1])
             elif command in FORM_COMMANDS:
                 await self._answer_question(draft)
-            elif command == "/questions" and not rest:
-                await self._list_background_questions()
+            elif command == "/questions":
+                if len(rest) > 1 or (rest and rest[0] not in ("next", "back", "refresh")):
+                    raise ValueError("Use /questions [next|back|refresh]")
+                await self._list_background_questions(rest[0] if rest else None)
             elif command == "/question" and len(rest) == 1:
                 await self._select_background_question(rest[0])
             elif command == "/withdraw" and len(rest) == 1:
@@ -398,7 +403,7 @@ class TurnObserver:
 
     async def _refresh_question(self, client, *, reconnect=False):
         methods = client.hello["capabilities"]
-        current = await self._read_active_background(client) if "question.background.list" in methods else None
+        current = await self._read_active_background(client) if "question.background.read" in methods else None
         if current is None and "question.form.pending" in methods:
             current = await client.pending_question(self.turn_id, conversation=self.conversation, form=True)
         if current is None:
@@ -410,7 +415,7 @@ class TurnObserver:
             return
         if previous and (not current or previous["question_id"] != current["question_id"]):
             if "stage" in previous and "question.background.read" in methods:
-                receipt = await client.read_background_question(previous["turn_id"], previous["question_id"])
+                receipt = await self._read_background(client, (previous["turn_id"], previous["question_id"]))
             elif "stage" not in previous and _question_method(previous, "read") in methods:
                 receipt = await client.read_question(previous["turn_id"], previous["question_id"], form="questions" in previous)
             else:
@@ -422,12 +427,13 @@ class TurnObserver:
                 self._layout_live(self.live_visible)
             else:
                 self.model.set_status(self.question_block, TranscriptStatus.COMPLETE)
+            state = receipt["state"] if receipt else "interrupted"
             labels = {"answered": "Question answered", "expired": "Question expired", "interrupted": "Question interrupted",
                       "queued": "Background answer queued", "admitted": "Background answer admitted",
                       "withdrawn": "Background question withdrawn"}
-            if receipt["state"] in labels:
+            if state in labels:
                 self.model.append_block(
-                    TranscriptRole.SYSTEM, labels[receipt["state"]], int(datetime.now().timestamp() * 1000),
+                    TranscriptRole.SYSTEM, labels[state], int(datetime.now().timestamp() * 1000),
                 )
         if current and (not previous or previous["question_id"] != current["question_id"]):
             if "questions" in current:
@@ -443,6 +449,7 @@ class TurnObserver:
                 )
         self.question = current
         if self.question_form is not None:
+            self.question_form.request = current
             self._show_question_form()
 
     def _show_question_form(self):
@@ -455,42 +462,91 @@ class TurnObserver:
         return (question["state"] in ("pending", "open")
                 and _question_method(question, "answer") in client.hello["capabilities"])
 
+    @staticmethod
+    async def _read_background(client, address):
+        try:
+            return await client.read_background_question(*address)
+        except HostError as exc:
+            if exc.error["code"] != "not_found":
+                raise
+            return None
+
     async def _read_active_background(self, client):
-        listing = await client.background_questions(self.turn_id, conversation=self.conversation)
-        previous, self.background_offers = self.background_offers, listing["questions"]
-        if not previous and any(item["stage"] == "background" for item in self.background_offers):
-            self.status.set_text("Background question available · /questions")
         selected = self.background_selection
         if selected is None and self.question and self.question.get("stage") == "foreground":
-            selected = self.question["question_id"]
-        offered = next((item for item in self.background_offers if item["question_id"] == selected), None)
-        if offered is None:
+            selected = (self.question["turn_id"], self.question["question_id"])
+        if selected is not None:
+            record = await self._read_background(client, selected)
+            if record and record["state"] in ("open", "pending", "expiring") and "questions" in record:
+                return record
             self.background_selection = None
-            offered = next((item for item in self.background_offers if item["stage"] == "foreground"), None)
-        if offered is not None:
-            record = await client.read_background_question(offered["turn_id"], offered["question_id"])
-            if "questions" in record and record["state"] in ("open", "pending", "expiring"):
-                if record["stage"] == "background":
-                    self.background_selection = record["question_id"]
+
+        page = await self._background_page(client, limit=1)
+        available = any(item["stage"] == "background" for item in page["questions"])
+        if available and not self.background_available:
+            self.status.set_text("Background question available · /questions")
+        self.background_available = available
+        if offered := next((item for item in page["questions"] if item["stage"] == "foreground"), None):
+            address = (offered["turn_id"], offered["question_id"])
+            record = await self._read_background(client, address)
+            if record and "questions" in record and record["state"] in ("open", "pending", "expiring"):
+                self.background_selection = address
                 return record
         return None
 
-    async def _list_background_questions(self):
-        client = self._connected("question.background.list")
+    async def _background_page(self, client, *, after=0, through=None, limit=_BACKGROUND_PAGE_SIZE):
+        if "question.background.page" in client.hello["capabilities"]:
+            page = await client.background_question_page(self.turn_id, conversation=self.conversation,
+                                                         after=after, through=through, limit=limit)
+            offers = ([page["foreground"]] if page["foreground"] else []) + page["questions"]
+            return {"questions": offers, "through": page["through"], "next_after": page["next_after"]}
         listing = await client.background_questions(self.turn_id, conversation=self.conversation)
-        rows = [f"/question {item['question_id'][:12]}  {item['title']}" for item in listing["questions"]]
-        if listing["has_more"]:
+        return {**listing, "through": None, "next_after": None}
+
+    async def _list_background_questions(self, move):
+        client = self._connected("question.background.list")
+        paged = "question.background.page" in client.hello["capabilities"]
+        starts, through = self.background_starts, self.background_page["through"] if self.background_page else None
+        if move == "refresh" or not paged:
+            starts, through = (0,), None
+        if move in ("next", "back"):
+            if not paged or through is None:
+                raise ValueError("Open /questions on a host that supports pages")
+            if move == "next" and self.background_page["next_after"] is not None:
+                starts = (*starts, self.background_page["next_after"])
+            elif move == "back" and len(starts) > 1:
+                starts = starts[:-1]
+            else:
+                raise ValueError("No question page in that direction")
+        page = await self._background_page(client, after=starts[-1], through=through)
+        self.background_page, self.background_starts = page, starts
+        rows = [f"/question {item['question_id'][:12]}  {item['title']}" for item in page["questions"]]
+        if not rows:
+            rows.append("No open background questions on this page")
+        if paged:
+            rows.insert(0, f"Background questions · Page {len(starts)}")
+            navigation = [command for enabled, command in (
+                (len(starts) > 1, "/questions back"),
+                (page["next_after"] is not None, "/questions next"),
+            ) if enabled]
+            rows.append(" · ".join([*navigation, "/questions refresh"]))
+        elif page["has_more"]:
             rows.append("More questions are available by origin turn")
-        self.model.append_block(TranscriptRole.SYSTEM, "\n".join(rows) or "No open background questions",
+        self.model.append_block(TranscriptRole.SYSTEM, "\n".join(rows),
                                 int(datetime.now().timestamp() * 1000))
 
     async def _select_background_question(self, token):
-        client = self._connected("question.background.list")
-        listing = await client.background_questions(self.turn_id, conversation=self.conversation)
-        matches = [item for item in listing["questions"] if item["question_id"][:12] == token]
+        client = self._connected("question.background.read")
+        page = self.background_page if self.background_page is not None else await self._background_page(client)
+        matches = [item for item in page["questions"] if token in (item["question_id"][:12], item["question_id"])]
         if len(matches) != 1:
-            raise ValueError("Use /questions to find the exact background question")
-        self.background_selection = matches[0]["question_id"]
+            raise ValueError("Use /questions to find the exact background question on the displayed page")
+        offer = matches[0]
+        address = (offer["turn_id"], offer["question_id"])
+        current = await self._read_background(client, address)
+        if not current or current["at"] != offer["at"] or current["state"] not in ("open", "pending"):
+            raise ValueError("That window changed. Use /questions to review the current page")
+        self.background_selection = address
         await self._refresh_question(client)
 
     async def _withdraw_question(self, token):

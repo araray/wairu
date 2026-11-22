@@ -1690,16 +1690,44 @@ def test_attached_question_form_keeps_a_draft_and_recovers_one_complete_answer(w
     assert not (observer_home / ".local/share/wairu/journal").exists()
 
 
-def _closed_background_origin(workspace, *, timed=False):
+async def _seed_background_windows(workspace, parent, count):
+    from tests.unit.test_background_questions import close_question, opened_question
+    from wairu.sessions.user_questions import wait_for_question
+
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    windows = []
+    for index in range(count):
+        label = "Initial window" if index < 8 else "Later review"
+        origin, call, spec = await opened_question(
+            workspace, parent=parent, journal=journal, answer_window_seconds=180,
+            question_text=f"{label} {index + 1}",
+        )
+        payload = await wait_for_question(origin, 0, call, spec, None)
+        await close_question(origin, call, payload)
+        windows.append({"turn_id": origin.id, "question_id": payload["question_id"]})
+    return windows
+
+
+def _closed_background_origin(workspace, *, timed=False, earlier_windows=0):
     profile = _question_profile(workspace)
     with (workspace / "fixture.toml").open("a") as config:
         config.write("background_questions=true\n")
     (workspace / "background-question").touch()
     if timed:
         (workspace / "timed-background").touch()
+    if earlier_windows:
+        asyncio.run(_seed_background_windows(workspace, "owner", earlier_windows))
     result = _complete(workspace, [*profile, "--no-tui"], initial=QUESTION_PROMPT)
     assert "Continuing while the note is pending." in " ".join(result.split()), result
-    turn = _turn(workspace)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    with journal.transaction() as db:
+        [turn_id] = db.execute("""
+            SELECT e.stream FROM streams s JOIN events e ON e.stream=s.id
+            WHERE s.workspace=? AND s.category='coding' AND s.parent='owner' AND e.seq=1
+            AND json_extract(e.body,'$.display_prompt')=?
+        """, (str(workspace), QUESTION_PROMPT)).fetchone()
+    turn = CodingReceipts(journal, str(workspace), turn_id, parent="owner")
+    turn.load()
     assert turn.closed is not None and turn.background_questions
     [request] = turn.questions.values()
     return profile, turn, request
@@ -1710,19 +1738,36 @@ def test_background_answer_reconnect_and_owner_cut_admit_one_followup(workspace)
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
-    profile, origin, question = _closed_background_origin(workspace)
+    profile, origin, question = _closed_background_origin(workspace, earlier_windows=16)
     token = question["question_id"][:12]
     observer = workspace / "observer-home"
     observer.mkdir()
     with TemporaryDirectory(prefix="wairu-background-") as directory, ExitStack() as stack:
         endpoint = Path(directory) / "host.sock"
-        drop = _DROP_SUBMISSION_REPLY.replace('"turn.submit"', '"question.background.answer"')
-        listener = stack.enter_context(local_host(workspace, workspace, endpoint, command=(sys.executable, "-c", drop, "host")))
+        drop = (
+            "import wairu.host.service as service\n"
+            "service._READ = tuple(method for method in service._READ if method != 'question.background.page')\n"
+            + _DROP_SUBMISSION_REPLY.replace('"turn.submit"', '"question.background.answer"')
+        )
+        listener = stack.enter_context(local_host(workspace, workspace, endpoint))
+        drop_listener = None
         successor = None
+
+        def disconnect_open_form():
+            listener.terminate()
+            listener.wait(timeout=5)
+            return b""
+
+        def start_dropping_listener():
+            nonlocal drop_listener
+            drop_listener = stack.enter_context(local_host(
+                workspace, workspace, endpoint, command=(sys.executable, "-c", drop, "host"),
+            ))
+            return b""
 
         def replace_listener():
             nonlocal successor
-            assert listener.wait(timeout=5) == 97
+            assert drop_listener.wait(timeout=5) == 97
             successor = stack.enter_context(local_host(workspace, workspace, endpoint))
             return b""
 
@@ -1762,9 +1807,15 @@ def test_background_answer_reconnect_and_owner_cut_admit_one_followup(workspace)
             command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
             [
                 (b"Background question available", b"/questions\r"),
+                (b"Initial window", b"/questions next\r"),
+                (b"Later review", b"/questions back\r"),
+                (b"Initial window", b"/questions next\r"),
+                (b"Later review", b"/questions next\r"),
                 (BACKGROUND_TEXT.encode(), line(f"/question {token}")),
                 (b"Question 1 of 1", line(f"/answer {token} note {BACKGROUND_ANSWER}")),
-                (b"Draft answer saved", line(f"/submit {token}")),
+                (b"Draft answer saved", disconnect_open_form),
+                (b"unavailable", start_dropping_listener),
+                (b"watching conversation", line(f"/submit {token}")),
                 (b"unavailable", replace_listener),
                 (b"watching conversation", b"\r"),
                 (b"Background answer queued", continue_after_admission),
@@ -1773,7 +1824,7 @@ def test_background_answer_reconnect_and_owner_cut_admit_one_followup(workspace)
             cwd=workspace, dimensions=(24, 80), line_input=False,
         )
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
-    assert len(origin.journal.streams(str(workspace), "coding")) == 2
+    assert len(origin.journal.streams(str(workspace), "coding")) == 18
     assert not (observer / ".local/share/wairu/journal").exists()
 
 
@@ -1875,24 +1926,13 @@ def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(wor
 def test_owner_avui_pages_past_the_legacy_cap_and_withdraws_the_selected_window(workspace):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
-    from tests.unit.test_background_questions import close_question, opened_question
-    from wairu.sessions.user_questions import wait_for_question
 
     profile = _question_profile(workspace)
     with (workspace / "fixture.toml").open("a") as config:
         config.write("background_questions=true\n")
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
 
-    async def populate():
-        windows = []
-        for _ in range(17):
-            origin, call, spec = await opened_question(workspace, journal=journal, answer_window_seconds=180)
-            payload = await wait_for_question(origin, 0, call, spec, None)
-            await close_question(origin, call, payload)
-            windows.append({"turn_id": origin.id, "question_id": payload["question_id"]})
-        return windows
-
-    windows = asyncio.run(populate())
+    windows = asyncio.run(_seed_background_windows(workspace, "owner", 17))
     selected = windows[-1]["question_id"][:12]
     command = [
         sys.executable, "-c",

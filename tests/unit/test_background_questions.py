@@ -16,7 +16,8 @@ from wairu.sessions.journal import JournalConflict, SessionJournal
 ANSWER = {"answers": [{"id": "note", "answer": {"text": "Include the migration note."}}]}
 
 
-async def opened_question(path, wait_seconds=0, *, parent="owner", journal=None, answer_window_seconds=10):
+async def opened_question(path, wait_seconds=0, *, parent="owner", journal=None, answer_window_seconds=10,
+                          question_text="Which note should I include?"):
     journal, workspace = journal or SessionJournal(path / "journal"), str(path)
     turn = CodingReceipts(journal, workspace, parent=parent)
     await turn.open_interactive(
@@ -26,7 +27,7 @@ async def opened_question(path, wait_seconds=0, *, parent="owner", journal=None,
         await turn.add("attempt.started", "old-owner", step=0, interactive_questions=True, question_version=2)
     await turn.add("attempt.started", "0", step=0, **turn.question_markers)
     call = {"id": "background", "name": questions.BACKGROUND_QUESTION_TOOL_NAME, "arguments": {
-        "questions": [{"id": "note", "question": "Which note should I include?"}],
+        "questions": [{"id": "note", "question": question_text}],
         "timeout_seconds": wait_seconds, "answer_window_seconds": answer_window_seconds,
     }}
     await turn.add("attempt.settled", "0", step=0, calls=[call], text="", history="proof")
