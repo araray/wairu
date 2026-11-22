@@ -9,9 +9,9 @@ from dataclasses import asdict
 from zoneinfo import ZoneInfoNotFoundError
 
 from wairu.sessions.journal import UninitializedJournal
-from wairu.sessions.schedule_rules import ScheduleRule
+from wairu.sessions.schedule_rules import ScheduleRule, local_owner_uid
 from wairu.sessions.worktree_handoffs import CATEGORY as HANDOFF_CATEGORY
-from wairu.sessions.worktree_handoffs import handoff_opening, local_owner_uid
+from wairu.sessions.worktree_handoffs import handoff_opening
 from wairu.sessions.worktrees import Worktrees
 
 CATEGORY = "worktree-handoff-schedule"

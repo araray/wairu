@@ -12,12 +12,26 @@ from typing import Annotated
 import typer
 from grimoire.exceptions import GrimoireError
 
+from wairu.cli.commands.schedule_options import (
+    At,
+    Every,
+    LocalTime,
+    Revision,
+    Weekday,
+    Zone,
+    preview,
+    timing_rule,
+)
 from wairu.exceptions import WairuError
 from wairu.sessions.journal import default_journal
+from wairu.sessions.schedule_rules import DEFAULT_APPROVAL_TTL, MAX_APPROVAL_TTL
 from wairu.sessions.tool_artifacts import RANGE_LIMIT
 from wairu.sessions.workflow_plan import MAX_WORKFLOW_JOBS
 
 app = typer.Typer(help="Run typed Grimoire workflows with durable local tool receipts.")
+schedule_app = typer.Typer(help="Schedule typed workflow definitions in this workspace.")
+app.add_typer(schedule_app, name="schedule")
+schedule_app.command()(preview)
 InputFile = Annotated[Path | None, typer.Option(help="A JSON object binding workflow inputs.")]
 ModelRoute = Annotated[
     str | None, typer.Option(help="Exact INSTANCE/MODEL for model and swarm steps.")
@@ -36,6 +50,8 @@ Jobs = Annotated[
     int,
     typer.Option(min=1, max=MAX_WORKFLOW_JOBS, help="Maximum independent steps active at once."),
 ]
+Expect = Annotated[str | None, typer.Option(help="Require this digest from workflow plan.")]
+PollSeconds = Annotated[int, typer.Option(min=1, max=300, help="Seconds between checks for work.")]
 
 
 class Decision(str, Enum):
@@ -47,6 +63,12 @@ def _store():
     from wairu.sessions.workflows import Workflows
 
     return Workflows(default_journal(), Path.cwd().resolve())
+
+
+def local_schedules():
+    from wairu.sessions.workflow_schedules import WorkflowSchedules
+
+    return WorkflowSchedules(_store())
 
 
 def _operate(operation, *args):
@@ -65,13 +87,13 @@ def _config(ctx: typer.Context) -> dict:
 
 
 @asynccontextmanager
-async def _model_client(ctx: typer.Context, instance: str, model: str):
+async def _model_client(config_path: Path | None, instance: str, model: str):
     from llmcore.exceptions import LLMCoreError
 
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     try:
-        client = await _create_llmcore((ctx.obj or {}).get("config_path"), instance, model)
+        client = await _create_llmcore(config_path, instance, model)
     except LLMCoreError as exc:
         raise ValueError("The workflow model client could not be initialized") from exc
     try:
@@ -105,6 +127,7 @@ async def _prepare(
             raise ValueError("The workflow input file exceeds the size limit")
         values = json.loads(raw, object_pairs_hook=_unique_json_fields)
     config = _config(ctx)
+    config_path = (ctx.obj or {}).get("config_path")
     section = config.get("wairu", {})
     runtime = build_grimoire_runtime(section.get("grimoire", {}), validate=False)
     grimoire = runtime.grimoire
@@ -123,7 +146,7 @@ async def _prepare(
         ledger = BudgetLedger(store.journal, store.workspace)
     if model_route:
         instance, model_name = route_parts(model_route)
-        async with _model_client(ctx, instance, model_name) as client:
+        async with _model_client(config_path, instance, model_name) as client:
             model = await asyncio.to_thread(
                 enroll_model,
                 client,
@@ -139,7 +162,7 @@ async def _prepare(
 
         selected = resolve_preset(section.get("council", {}), council_preset)
         first = selected.seats[0]
-        async with _model_client(ctx, first.provider, first.model) as client:
+        async with _model_client(config_path, first.provider, first.model) as client:
             council = await asyncio.to_thread(
                 enroll_council, client, ledger, selected, runtime, budget
             )
@@ -178,9 +201,7 @@ def open_workflow(
     ctx: typer.Context,
     ritual: str,
     inputs: InputFile = None,
-    expect: Annotated[
-        str | None, typer.Option(help="Require this digest from workflow plan.")
-    ] = None,
+    expect: Expect = None,
     model_route: ModelRoute = None,
     budget: ModelBudget = None,
     model_tokens: ModelTokens = None,
@@ -193,33 +214,47 @@ def open_workflow(
         definition = await _prepare(
             ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
         )
-        if expect is not None and definition["sha256"] != expect:
-            raise ValueError("Workflow plan changed since preview")
+        _require_preview(definition, expect)
         return await asyncio.to_thread(_store().open, definition)
 
     _operate(admit)
+
+
+def _require_preview(definition, expect):
+    if expect is not None and definition["sha256"] != expect:
+        raise ValueError("Workflow plan changed since preview")
+
+
+async def drive_workflow(workflows, workflow, config, config_path, *, cursor=None):
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.workflows import WorkflowTools
+
+    host = await WorkflowTools.load(Path(workflows.workspace), config)
+    return await workflows.run(
+        workflow,
+        host,
+        model_client=lambda instance, model: _model_client(config_path, instance, model),
+        grimoire_runtime=lambda: build_grimoire_runtime(
+            config.get("wairu", {}).get("grimoire", {}), validate=False
+        ),
+        worker_cursor=cursor,
+    )
+
+
+async def step_scheduled_workflow(workflows, workflow, cursor, config_path):
+    from wairu.cli.main import _load_toml_config
+
+    config = await asyncio.to_thread(_load_toml_config, config_path)
+    return await drive_workflow(workflows, workflow, config, config_path, cursor=cursor)
 
 
 @app.command()
 def run(ctx: typer.Context, workflow: str) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
-    async def drive():
-        from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-        from wairu.sessions.workflows import WorkflowTools
-
-        config = _config(ctx)
-        host = await WorkflowTools.load(Path.cwd().resolve(), config)
-        return await _store().run(
-            workflow,
-            host,
-            model_client=lambda instance, model: _model_client(ctx, instance, model),
-            grimoire_runtime=lambda: build_grimoire_runtime(
-                config.get("wairu", {}).get("grimoire", {}), validate=False
-            ),
-        )
-
-    report = _operate(drive)
+    report = _operate(
+        drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path")
+    )
     if report["state"] in ("failed", "partial", "cancelled"):
         raise typer.Exit(1)
 
@@ -290,3 +325,130 @@ def decide(workflow: str, approval: str, decision: Decision) -> None:
 def cancel(workflow: str) -> None:
     """Cancel an idle or interrupted workflow and keep its receipts."""
     _operate(_store().cancel, workflow)
+
+
+@schedule_app.command("create")
+def create_schedule(
+    ctx: typer.Context,
+    ritual: str,
+    at: At = None,
+    every: Every = None,
+    local_time: LocalTime = None,
+    timezone: Zone = None,
+    weekday: Weekday = None,
+    approval_ttl: Annotated[
+        int,
+        typer.Option(
+            min=1, max=MAX_APPROVAL_TTL, help="Seconds an offered approval stays actionable."
+        ),
+    ] = DEFAULT_APPROVAL_TTL,
+    inputs: InputFile = None,
+    expect: Expect = None,
+    model_route: ModelRoute = None,
+    budget: ModelBudget = None,
+    model_tokens: ModelTokens = None,
+    council_preset: CouncilPreset = None,
+    jobs: Jobs = 1,
+) -> None:
+    """Enroll a pinned ritual and timing rule without executing its steps."""
+    rule = timing_rule(at, every, local_time, timezone, weekday)
+
+    async def admit():
+        definition = await _prepare(
+            ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
+        )
+        _require_preview(definition, expect)
+        return await asyncio.to_thread(local_schedules().create, definition, rule, approval_ttl)
+
+    _operate(admit)
+
+
+@schedule_app.command("edit")
+def edit_schedule(
+    schedule: str,
+    revision: Revision,
+    at: At = None,
+    every: Every = None,
+    local_time: LocalTime = None,
+    timezone: Zone = None,
+    weekday: Weekday = None,
+    from_run: Annotated[
+        str | None, typer.Option(help="Pin the plan of this workspace workflow run.")
+    ] = None,
+) -> None:
+    """Replace timing and optionally select a previously opened plan."""
+    rule = timing_rule(at, every, local_time, timezone, weekday)
+
+    def edit():
+        schedules = local_schedules()
+        definition = schedules.workflows.show(from_run)["plan"] if from_run else None
+        return schedules.change(schedule, revision, "edit", rule=rule, plan=definition)
+
+    _operate(edit)
+
+
+@schedule_app.command("show")
+def show_schedule(schedule: str) -> None:
+    """Inspect timing, history position and the latest workflow run ID."""
+    _operate(local_schedules().show, schedule)
+
+
+@schedule_app.command("list")
+def list_schedules(limit: Annotated[int, typer.Option(min=1, max=500)] = 50) -> None:
+    """List typed workflow schedules in this workspace."""
+    _operate(local_schedules().list, limit)
+
+
+@schedule_app.command("history")
+def schedule_history(
+    schedule: str,
+    after: Annotated[int, typer.Option(min=0)] = 0,
+    limit: Annotated[int, typer.Option(min=1, max=500)] = 50,
+) -> None:
+    """Read durable schedule revisions, deliveries and omitted occurrences."""
+    _operate(local_schedules().history, schedule, after, limit)
+
+
+@schedule_app.command("pause")
+def pause_schedule(schedule: str, revision: Revision) -> None:
+    """Pause future delivery and cancel an unclaimed occurrence."""
+    _operate(local_schedules().change, schedule, revision, "pause")
+
+
+@schedule_app.command("resume")
+def resume_schedule(schedule: str, revision: Revision) -> None:
+    """Resume future delivery from the original timing rule."""
+    _operate(local_schedules().change, schedule, revision, "resume")
+
+
+@schedule_app.command("delete")
+def delete_schedule(schedule: str, revision: Revision) -> None:
+    """Disable a schedule and retain its receipts."""
+    _operate(local_schedules().change, schedule, revision, "delete")
+
+
+@schedule_app.command("worker")
+def schedule_worker(
+    ctx: typer.Context,
+    once: Annotated[bool, typer.Option(help="Process one bounded batch.")] = False,
+    poll_seconds: PollSeconds = 5,
+) -> None:
+    """Run due workflows or advance occurrences after an operator decides."""
+    config_path = (ctx.obj or {}).get("config_path")
+    schedules = local_schedules()
+
+    async def drive(workflow, cursor):
+        return await step_scheduled_workflow(schedules.workflows, workflow, cursor, config_path)
+
+    async def serve():
+        while True:
+            async for report in schedules.run_due(drive):
+                typer.echo(json.dumps(report, ensure_ascii=False))
+            if once:
+                return
+            await asyncio.sleep(poll_seconds)
+
+    try:
+        asyncio.run(serve())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc

@@ -18,12 +18,14 @@ from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_receipts import UnsettledTurn, reconcile_edit
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_hook_runner, build_post_tool_summary
 from wairu.sessions.journal import (
+    JournalConflict,
     JournalWriter,
     SessionJournal,
     UninitializedJournal,
     contract_digest,
 )
 from wairu.sessions.mutation_preview import compute_mutation_preview
+from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
@@ -54,6 +56,9 @@ from wairu.sessions.workflow_plan import (
 from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
 
 CATEGORY = "workflow"
+YIELDED = "workflow.yielded"
+WORKER_BLOCKED = "workflow.worker_blocked"
+ACTIVE_STATES = frozenset({"ready", "awaiting_approval"})
 _OWNER = "local-operator"
 _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
@@ -244,7 +249,9 @@ class WorkflowTools:
 
 
 def _project(events: list[dict]) -> dict:
-    plan = events[0]["body"]["plan"]
+    opening = events[0]["body"]
+    plan = opening["plan"]
+    schedule = opening.get("schedule")
     jobs = plan.get("jobs", 1)
     version = plan_version(plan["steps"], model="model" in plan, jobs=jobs)
     if plan.get("version") != version or plan.get("sha256") != contract_digest(
@@ -253,6 +260,7 @@ def _project(events: list[dict]) -> dict:
         raise ValueError("Unknown or inconsistent workflow definition")
     outcomes = {step["id"]: {"state": "pending"} for step in plan["steps"]}
     cancelled = False
+    claimed = False
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "workflow.cancelled":
@@ -260,19 +268,43 @@ def _project(events: list[dict]) -> dict:
             continue
         if kind == "workflow.dispatched" and jobs > 1:
             continue
+        if schedule and kind == "workflow.claimed":
+            claimed = True
+            continue
+        if schedule and kind in {YIELDED, WORKER_BLOCKED}:
+            continue
         if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished"}:
             raise ValueError("Unknown workflow receipt")
         _apply(outcomes, body)
+    last = events[-1]
+    return {
+        "plan": plan,
+        "state": "cancelled" if cancelled else _state(outcomes),
+        "steps": outcomes,
+        "through_seq": last["seq"],
+        **({"schedule": schedule, "claimed": claimed} if schedule else {}),
+        **({"worker": last["body"]} if last["kind"] == WORKER_BLOCKED else {}),
+        **({"yielded": last["body"]} if last["kind"] == YIELDED else {}),
+    }
+
+
+def _state(outcomes: dict) -> str:
     states = {step["state"] for step in outcomes.values()}
-    if cancelled:
-        state = "cancelled"
-    elif states <= _COMPLETE:
-        state = (
-            ("partial" if "succeeded" in states else "failed") if states & _FAILED else "completed"
-        )
-    else:
-        state = "awaiting_approval" if "awaiting_approval" in states else "ready"
-    return {"plan": plan, "state": state, "steps": outcomes, "through_seq": events[-1]["seq"]}
+    if states <= _COMPLETE:
+        if states & _FAILED:
+            return "partial" if "succeeded" in states else "failed"
+        return "completed"
+    return "awaiting_approval" if "awaiting_approval" in states else "ready"
+
+
+def _require_owner(run: dict) -> None:
+    if "schedule" in run and run["schedule"]["owner_uid"] != local_owner_uid():
+        raise ValueError("This workflow occurrence belongs to a different local operator")
+
+
+def _expired(record: dict, now: int) -> bool:
+    expiry = record.get("approval_expires_at")
+    return record["state"] == "awaiting_approval" and expiry is not None and now >= expiry
 
 
 def _apply(outcomes: dict, body: dict) -> None:
@@ -290,18 +322,23 @@ class Workflows:
         return JournalWriter(self.journal, self.workspace, _OWNER, CATEGORY, run_id)
 
     def open(self, plan: dict) -> dict:
-        writer = self._writer()
-        self.journal.append(
-            stream=writer.id,
+        run_id = uuid.uuid4().hex
+        with self.journal.transaction(write=True) as db:
+            self.open_in_transaction(db, run_id, plan)
+        return self.show(run_id)
+
+    def open_in_transaction(self, db, run_id: str, plan: dict, *, schedule: dict | None = None):
+        self.journal.append_in_transaction(
+            db,
+            stream=run_id,
             workspace=self.workspace,
             parent=_OWNER,
             category=CATEGORY,
             expected_tail=0,
             command="open",
             kind="workflow.opened",
-            body={"plan": plan},
+            body={"plan": plan, **({"schedule": schedule} if schedule else {})},
         )
-        return self.show(writer.id)
 
     def show(self, run_id: str) -> dict:
         if not re.fullmatch(r"[0-9a-f]{32}", run_id):
@@ -351,6 +388,7 @@ class Workflows:
         writer = self._writer(run_id)
         with writer.claim():
             run = self.show(run_id)
+            _require_owner(run)
             if run["state"] == "cancelled":
                 raise ValueError("The workflow was cancelled")
             decision = "approved" if approved else "denied"
@@ -361,6 +399,8 @@ class Workflows:
                     return run
                 if record["state"] != "awaiting_approval":
                     raise ValueError("The matching approval has already been decided")
+                if _expired(record, int(time.time())):
+                    raise ValueError("This scheduled workflow approval expired")
                 writer.tail = run["through_seq"]
                 await writer.record(
                     f"decision:{step}",
@@ -376,27 +416,47 @@ class Workflows:
         writer = self._writer(run_id)
         with writer.claim():
             run = self.show(run_id)
-            if run["state"] in ("ready", "awaiting_approval"):
+            _require_owner(run)
+            if run["state"] in ACTIVE_STATES:
                 writer.tail = run["through_seq"]
-                await writer.record("cancel", "workflow.cancelled", {})
+                try:
+                    await writer.record("cancel", "workflow.cancelled", {})
+                except JournalConflict:
+                    if self.show(run_id)["state"] != "cancelled":
+                        raise
             elif run["state"] != "cancelled":
                 raise ValueError("This workflow has already settled")
         return self.show(run_id)
 
     async def run(
-        self, run_id: str, host: WorkflowTools, *, model_client=None, grimoire_runtime=None
+        self,
+        run_id: str,
+        host: WorkflowTools,
+        *,
+        model_client=None,
+        grimoire_runtime=None,
+        worker_cursor: int | None = None,
     ) -> dict:
         writer = self._writer(run_id)
         with writer.claim():
             run = self.show(run_id)
-            if run["state"] not in ("ready", "awaiting_approval"):
+            _require_owner(run)
+            writer.tail = run["through_seq"]
+            if worker_cursor is not None and worker_cursor != writer.tail:
+                return run
+            schedule = run.get("schedule")
+            if schedule and schedule["due_utc"] > int(time.time()):
+                return run
+            if run["state"] not in ACTIVE_STATES:
+                if schedule and run["state"] != "cancelled" and "yielded" not in run:
+                    await self._yield_occurrence(writer, run["steps"])
+                    return self.show(run_id)
                 return run
             plan = run["plan"]
             if plan["runtime"] != host.digest or (
                 "discovery_runtime" in plan and plan["discovery_runtime"] != host.discovery_digest
             ):
                 raise ValueError("Workflow tool policy changed since admission")
-            writer.tail = run["through_seq"]
             outcomes = run["steps"]
             jobs = plan.get("jobs", 1)
             if "model" in plan and model_client is None:
@@ -405,6 +465,27 @@ class Workflows:
                 raise ValueError(
                     "This workflow requires its guarded council client and Grimoire runtime"
                 )
+
+            if schedule:
+                if not run["claimed"]:
+                    try:
+                        await writer.record("claim", "workflow.claimed", {})
+                    except JournalConflict:
+                        current = self.show(run_id)
+                        if current["state"] == "cancelled":
+                            return current
+                        raise
+                now = int(time.time())
+                for sid, record in outcomes.items():
+                    if _expired(record, now):
+                        await self._save(
+                            writer,
+                            outcomes,
+                            sid,
+                            "finished",
+                            state="denied",
+                            reason="approval_expired",
+                        )
 
             scheduler = None
             if jobs > 1 and any(
@@ -468,7 +549,15 @@ class Workflows:
                 )
 
             async def drive(step):
-                await self._drive_step(writer, host, plan, outcomes, step, service_step)
+                await self._drive_step(
+                    writer,
+                    host,
+                    plan,
+                    outcomes,
+                    step,
+                    service_step,
+                    approval_ttl=schedule["approval_ttl_seconds"] if schedule else None,
+                )
 
             if jobs == 1:
                 for step in plan["steps"]:
@@ -477,7 +566,45 @@ class Workflows:
                 await self._drive_parallel(
                     plan["steps"], outcomes, drive, jobs, host.has_tool_hooks
                 )
+            if schedule:
+                await self._yield_occurrence(writer, outcomes)
         return self.show(run_id)
+
+    async def defer_worker(self, run_id: str, cursor: int) -> dict:
+        """Park a scheduled run whose host could not be loaded or validated."""
+        writer = self._writer(run_id)
+        with writer.claim():
+            run = self.show(run_id)
+            _require_owner(run)
+            if (
+                run.get("schedule")
+                and run["through_seq"] == cursor
+                and run["state"] in ACTIVE_STATES
+            ):
+                writer.tail = cursor
+                try:
+                    await writer.record(
+                        f"blocked:{cursor}",
+                        WORKER_BLOCKED,
+                        {"reason": "worker_configuration_unavailable"},
+                    )
+                except JournalConflict:
+                    if self.show(run_id)["state"] != "cancelled":
+                        raise
+        return self.show(run_id)
+
+    @staticmethod
+    async def _yield_occurrence(writer, outcomes):
+        expiries = [
+            record["approval_expires_at"]
+            for record in outcomes.values()
+            if record["state"] == "awaiting_approval"
+        ]
+        await writer.record(
+            f"yield:{writer.tail + 1}",
+            YIELDED,
+            {"state": _state(outcomes), "approval_expiry": min(expiries, default=None)},
+        )
 
     async def _drive_parallel(self, steps, outcomes, drive, jobs, has_tool_hooks):
         parallel = {ASK, COUNCIL}
@@ -532,7 +659,7 @@ class Workflows:
         if failure is not None:
             raise failure
 
-    async def _drive_step(self, writer, host, plan, outcomes, step, service_step):
+    async def _drive_step(self, writer, host, plan, outcomes, step, service_step, *, approval_ttl):
         sid, tool = step["id"], step["tool"]
         inputs = plan["inputs"]
         record = outcomes[sid]
@@ -611,6 +738,11 @@ class Workflows:
                     call_id=call_id,
                     approval=approval,
                     request=request,
+                    **(
+                        {"approval_expires_at": int(time.time()) + approval_ttl}
+                        if approval_ttl
+                        else {}
+                    ),
                 )
                 return
             if approval != record["approval"]:

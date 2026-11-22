@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+DEFAULT_APPROVAL_TTL = 24 * 60 * 60
+MAX_APPROVAL_TTL = 7 * DEFAULT_APPROVAL_TTL
 
 
 def _epoch_seconds(value: datetime) -> int:
@@ -17,6 +20,10 @@ def _epoch_seconds(value: datetime) -> int:
 
 
 _LAST = _epoch_seconds(datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc))
+
+
+def local_owner_uid() -> int | None:
+    return os.geteuid() if hasattr(os, "geteuid") else None
 
 
 def scheduled_time(text: str) -> int:

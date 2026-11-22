@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import time
 import uuid
@@ -17,6 +16,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.worktree_advice import pinned_council_id
 from wairu.sessions.worktrees import Worktrees
 
@@ -29,10 +29,6 @@ Review = Callable[[dict, list[int]], Awaitable[dict]]
 
 def handoff_opening(job: str, pins: dict, due: int | None) -> dict:
     return {"version": 1, **pins, "due_utc": due, "verifier_round": uuid.uuid5(uuid.UUID(job), "verifier").hex}
-
-
-def local_owner_uid() -> int | None:
-    return os.geteuid() if hasattr(os, "geteuid") else None
 
 
 def _require_owner(state: dict) -> None:

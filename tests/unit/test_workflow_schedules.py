@@ -1,0 +1,132 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests.unit.test_workflows import plan, step
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.schedule_rules import ScheduleRule
+from wairu.sessions.workflow_plan import PATCH, READ
+from wairu.sessions.workflow_schedules import WorkflowSchedules
+from wairu.sessions.workflows import Workflows, WorkflowTools
+
+
+@pytest.fixture
+def schedules(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "source.txt").write_text("pending\n")
+    return WorkflowSchedules(Workflows(SessionJournal(tmp_path / "journal"), root))
+
+
+@pytest.mark.asyncio
+async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypatch):
+    host = await WorkflowTools.load(Path(schedules.workspace), {})
+    definition = plan(host, [step("read", READ, {"path": "source.txt"})])
+    spec = schedules.create(definition, ScheduleRule(anchor_utc=10, interval_seconds=5), 300, now=9)
+
+    with monkeypatch.context() as cut:
+
+        def lose_process(db, schedule, tail, action, state):
+            assert action == "delivered" and state["last_run"] is not None
+            raise RuntimeError("lost before cursor advance")
+
+        cut.setattr(schedules, "_write", lose_process)
+        with pytest.raises(RuntimeError, match="lost before cursor advance"):
+            schedules.deliver(21)
+    assert schedules.show(spec["id"])["last_run"] is None
+    assert schedules.workflows.list(10) == []
+
+    with ThreadPoolExecutor(2) as workers:
+        list(workers.map(schedules.deliver, [21, 21]))
+    current = schedules.show(spec["id"])
+    assert current["last_due_utc"] == 20 and current["coalesced"] == 2
+    ((run_id, cursor),) = schedules.due(21)
+    assert current["last_run"] == run_id and cursor == 1
+    schedules.deliver(25)
+    assert schedules.show(spec["id"])["overlap_skipped"] == 1
+    finished = await schedules.workflows.run(run_id, host, worker_cursor=cursor)
+    assert finished["state"] == "completed" and finished["plan"] == definition
+    assert schedules.due(25) == []
+
+    schedules.deliver(30)
+    (next_run,) = schedules.due(30)
+    assert next_run[0] != run_id
+    assert schedules.workflows.show(next_run[0])["schedule"]["due_utc"] == 30
+    with pytest.raises(ValueError, match="revision changed"):
+        schedules.change(spec["id"], 2, "pause", now=30)
+    paused = schedules.change(spec["id"], 1, "pause", now=30)
+    assert paused["revision"] == 2 and schedules.due(30) == []
+    assert schedules.workflows.show(next_run[0])["state"] == "cancelled"
+    resumed = schedules.change(spec["id"], 2, "resume", now=30)
+    assert resumed["next_due_utc"] == 35
+
+
+@pytest.mark.asyncio
+async def test_scheduled_approval_parks_wakes_and_expires(schedules, monkeypatch):
+    seconds = [100]
+    time = SimpleNamespace(time=lambda: seconds[0])
+    monkeypatch.setattr("wairu.sessions.workflows.time", time)
+    monkeypatch.setattr("wairu.sessions.workflow_schedules.time", time)
+    host = await WorkflowTools.load(Path(schedules.workspace), {})
+    definition = plan(
+        host,
+        [
+            step(
+                "edit",
+                PATCH,
+                {
+                    "path": "source.txt",
+                    "old_string": "pending",
+                    "new_string": "done",
+                },
+            )
+        ],
+    )
+    spec = schedules.create(definition, ScheduleRule(anchor_utc=100, interval_seconds=20), 10)
+
+    async def drive(run, cursor):
+        return await schedules.workflows.run(run, host, worker_cursor=cursor)
+
+    (offered,) = [result async for result in schedules.run_due(drive)]
+    request = offered["steps"]["edit"]
+    assert offered["claimed"] and request["approval_expires_at"] == 110
+    assert [result async for result in schedules.run_due(drive)] == []
+    seconds[0] = 110
+    with pytest.raises(ValueError, match="approval expired"):
+        await schedules.workflows.decide(offered["id"], request["approval"], True)
+    (expired,) = [result async for result in schedules.run_due(drive)]
+    assert expired["steps"]["edit"]["reason"] == "approval_expired"
+    assert expired["state"] == "failed"
+
+    seconds[0] = 120
+    (second,) = [result async for result in schedules.run_due(drive)]
+    paused = schedules.change(spec["id"], 1, "pause")
+    assert paused["state"] == "paused" and second["id"] == paused["last_run"]
+    await schedules.workflows.decide(second["id"], second["steps"]["edit"]["approval"], True)
+    (finished,) = [result async for result in schedules.run_due(drive)]
+    assert finished["state"] == "completed"
+    assert (host.root / "source.txt").read_text() == "done\n"
+
+
+@pytest.mark.asyncio
+async def test_schedule_policy_drift_parks_without_reissuing(schedules):
+    host = await WorkflowTools.load(Path(schedules.workspace), {})
+    definition = plan(host, [step("read", READ, {"path": "source.txt"})])
+    spec = schedules.create(definition, ScheduleRule(anchor_utc=10), 300, now=9)
+    moved = await WorkflowTools.load(
+        host.root, {"wairu": {"plugins": {"files": {"max_read_size": 24}}}}
+    )
+
+    async def drive(run, cursor):
+        return await schedules.workflows.run(run, moved, worker_cursor=cursor)
+
+    (blocked,) = [result async for result in schedules.run_due(drive)]
+    assert (
+        not blocked["claimed"] and blocked["worker"]["reason"] == "worker_configuration_unavailable"
+    )
+    assert [result async for result in schedules.run_due(drive)] == []
+    recovered = await schedules.workflows.run(blocked["id"], host)
+    assert recovered["state"] == "completed" and recovered["claimed"]
+    assert schedules.show(spec["id"])["last_run"] == recovered["id"]
