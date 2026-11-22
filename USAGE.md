@@ -2936,6 +2936,30 @@ original workspace with the original approval flags and configuration.
 Unrecorded Lite exposes live text where supported and reports local
 tool activity. Darwin returns its final structured result.
 
+### Require a JSON Schema for the answer
+
+```sh
+wairu --engine lite --response-schema ./report.schema.json \
+  --output-format jsonl --record-turn -p "Summarize the review findings"
+```
+
+Use a local JSON Schema Draft 2020-12 document. Wairu checks the schema before
+provider dispatch. Document-local references are supported. The Lite loop
+validates the final answer as one JSON value. If it fails, Wairu gives the
+model one correction step with the finished work in context and no tools.
+Recorded and budgeted runs use their existing provider and spending policy
+for that step.
+
+On success, plain text mode prints the JSON value. The JSON and JSONL result
+objects also contain `structured_response` and `response_validation`.
+If the correction still fails, exit code 4 means `invalid_response`. JSON
+and JSONL report a validation reason and the number of correction steps.
+Tool outcomes retain their own status.
+
+Resume a recorded run with its saved schema and the original approval flags.
+You can omit `--response-schema` on resume, even if the file has moved. If you
+provide the file, its canonical schema digest must match the recorded one.
+
 ### Attach a companion client to a recorded turn
 
 Launch `wairu host` in the same workspace as a recorded turn. The process
