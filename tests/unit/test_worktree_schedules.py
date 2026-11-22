@@ -70,6 +70,30 @@ def test_occurrence_and_cursor_roll_back_together(workspace, monkeypatch):
     assert reopened.show(schedule["id"])["last_handoff"] == handoff["id"]
 
 
+def test_worktree_cron_reuses_the_v2_cursor_after_an_interrupted_outbox(workspace, monkeypatch):
+    schedules = WorktreeSchedules(workspace)
+    rule = ScheduleRule.parse(None, None, None, "UTC", None, cron="*/5 * * * *")
+    saved = schedules.create(TARGET, rule, now=ANCHOR)
+    assert saved["version"] == 2 and saved["rule"]["cron"] == "*/5 * * * *"
+    with monkeypatch.context() as cut:
+        def lose_cursor(*args):
+            raise RuntimeError("commit interrupted")
+
+        cut.setattr(schedules, "_write", lose_cursor)
+        with pytest.raises(RuntimeError, match="commit interrupted"):
+            schedules.deliver(ANCHOR + 601)
+    queue = WorktreeHandoffs(workspace)
+    assert queue.list() == []
+    reopened = WorktreeSchedules(workspace)
+    reopened.deliver(ANCHOR + 601)
+    [handoff] = queue.list()
+    advanced = reopened.show(saved["id"])
+    assert handoff["due_utc"] == ANCHOR + 600 and advanced["coalesced"] == 2
+    assert advanced["next_due_utc"] == ANCHOR + 900
+    reopened.deliver(ANCHOR + 601)
+    assert queue.list() == [handoff]
+
+
 @pytest.mark.asyncio
 async def test_pause_wins_against_uncommitted_claim_and_revisions_fence_edits(workspace, monkeypatch):
     schedules = WorktreeSchedules(workspace)

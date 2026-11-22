@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from dataclasses import asdict
 from zoneinfo import ZoneInfoNotFoundError
 
 from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import ScheduleRule, local_owner_uid
 from wairu.sessions.worktree_handoffs import CATEGORY as HANDOFF_CATEGORY
 from wairu.sessions.worktree_handoffs import handoff_opening
@@ -38,7 +38,7 @@ class WorktreeSchedules:
     @staticmethod
     def _definition(payload) -> dict:
         definition = json.loads(payload)
-        if definition.get("version") != 1:
+        if definition.get("version") not in (1, 2):
             raise ValueError("Unsupported worktree schedule protocol")
         return definition
 
@@ -55,8 +55,8 @@ class WorktreeSchedules:
         first = rule.anchor_utc if rule.anchor_utc is not None else now
         schedule = uuid.uuid4().hex
         definition = {
-            "version": 1, "revision": 1, "state": "active", "owner_uid": self.owner_uid,
-            "target": candidate, "rule": asdict(rule), "next_due_utc": rule.first(first),
+            "version": rule.protocol_version, "revision": 1, "state": "active", "owner_uid": self.owner_uid,
+            "target": candidate, "rule": rule.record(), "next_due_utc": rule.first(first),
             "last_due_utc": None, "last_handoff": None, "coalesced": 0, "overlap_skipped": 0,
         }
         with self.journal.transaction(write=True) as db:
@@ -111,7 +111,10 @@ class WorktreeSchedules:
             if state == "deleted":
                 raise ValueError("This schedule was deleted")
             if action == "edit" and rule is not None:
-                definition.update(rule=asdict(rule), target=candidate or definition["target"])
+                definition.update(
+                    rule=rule.record(), target=candidate or definition["target"],
+                    version=max(definition["version"], rule.protocol_version),
+                )
                 if state == "suspended":
                     definition["state"] = "active"
                 definition.pop("suspension", None)
@@ -192,6 +195,9 @@ class WorktreeSchedules:
             following = rule.first(due + 1)
         except ZoneInfoNotFoundError:
             definition.update(state="suspended", suspension="timezone_unavailable", next_due_utc=None)
+            return "suspended"
+        except RecurrenceCatchupLimit:
+            definition.update(state="suspended", suspension="recurrence_catchup_limit", next_due_utc=None)
             return "suspended"
 
         definition.update(last_due_utc=due, next_due_utc=following, coalesced=definition["coalesced"] + missed)

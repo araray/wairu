@@ -9,9 +9,11 @@ import typer
 
 from wairu.cli.commands.schedule_options import (
     At,
+    Cron,
     Every,
     LocalTime,
     Revision,
+    RRule,
     Weekday,
     Zone,
     preview,
@@ -45,10 +47,13 @@ def create(
     local_time: LocalTime = None,
     timezone: Zone = None,
     weekday: Weekday = None,
+    cron: Cron = None,
+    rrule: RRule = None,
 ) -> None:
     """Enroll a pinned candidate and its timing rule."""
     _operate(
-        "create", (assignment, base, head), timing_rule(at, every, local_time, timezone, weekday)
+        "create", (assignment, base, head),
+        timing_rule(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule),
     )
 
 
@@ -64,6 +69,8 @@ def edit(
     local_time: LocalTime = None,
     timezone: Zone = None,
     weekday: Weekday = None,
+    cron: Cron = None,
+    rrule: RRule = None,
 ) -> None:
     """Replace the timing rule and optionally enroll a new candidate."""
     target = None
@@ -78,7 +85,7 @@ def edit(
         schedule,
         revision,
         "edit",
-        rule=timing_rule(at, every, local_time, timezone, weekday),
+        rule=timing_rule(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule),
         target=target,
     )
 

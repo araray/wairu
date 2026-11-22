@@ -14,9 +14,11 @@ from grimoire.exceptions import GrimoireError
 
 from wairu.cli.commands.schedule_options import (
     At,
+    Cron,
     Every,
     LocalTime,
     Revision,
+    RRule,
     Weekday,
     Zone,
     preview,
@@ -384,9 +386,11 @@ def create_schedule(
     model_tokens: ModelTokens = None,
     council_preset: CouncilPreset = None,
     jobs: Jobs = 1,
+    cron: Cron = None,
+    rrule: RRule = None,
 ) -> None:
     """Enroll a pinned ritual and timing rule without executing its steps."""
-    rule = timing_rule(at, every, local_time, timezone, weekday)
+    rule = timing_rule(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule)
 
     async def admit():
         definition = await _prepare(
@@ -410,9 +414,11 @@ def edit_schedule(
     from_run: Annotated[
         str | None, typer.Option(help="Pin the plan of this workspace workflow run.")
     ] = None,
+    cron: Cron = None,
+    rrule: RRule = None,
 ) -> None:
     """Replace timing and optionally select a previously opened plan."""
-    rule = timing_rule(at, every, local_time, timezone, weekday)
+    rule = timing_rule(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule)
 
     def edit():
         schedules = local_schedules()

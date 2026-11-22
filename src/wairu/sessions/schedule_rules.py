@@ -5,11 +5,25 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+from wairu.sessions.schedule_recurrence import (
+    EPOCH as _EPOCH,
+)
+from wairu.sessions.schedule_recurrence import (
+    LAST_UTC as _LAST,
+)
+from wairu.sessions.schedule_recurrence import (
+    MAX_CATCHUP,
+    RecurrenceCatchupLimit,
+    cron_recurrence,
+    resolve_wall,
+    rule_recurrence,
+    validate_expression,
+)
+
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_APPROVAL_TTL = 24 * 60 * 60
 MAX_APPROVAL_TTL = 7 * DEFAULT_APPROVAL_TTL
@@ -17,9 +31,6 @@ MAX_APPROVAL_TTL = 7 * DEFAULT_APPROVAL_TTL
 
 def _epoch_seconds(value: datetime) -> int:
     return (value - _EPOCH) // timedelta(seconds=1)
-
-
-_LAST = _epoch_seconds(datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc))
 
 
 def local_owner_uid() -> int | None:
@@ -51,12 +62,25 @@ class ScheduleRule:
     wall_time: str | None = None
     zone: str | None = None
     weekday: int | None = None
+    cron: str | None = None
+    rrule: str | None = None
 
     @classmethod
     def parse(
         cls, at: str | None, every: int | None, wall_time: str | None,
         zone: str | None, weekday: str | None,
+        *, cron: str | None = None, rrule: str | None = None,
     ) -> ScheduleRule:
+        if cron is not None or rrule is not None:
+            if any(value is not None for value in (at, every, wall_time, weekday)):
+                raise ValueError("Choose one absolute, local-time, cron or RRULE schedule")
+            if cron is not None and rrule is None and zone is not None:
+                validate_expression(cron, cron=True, zone=zone)
+                return cls(cron=" ".join(cron.upper().split()), zone=zone)
+            if rrule is not None and cron is None and zone is None:
+                validate_expression(rrule, cron=False)
+                return cls(rrule="\n".join(rrule.strip().splitlines()))
+            raise ValueError("Choose --cron with --timezone, or --rrule with its own DTSTART timezone")
         if at is not None:
             if wall_time is not None or zone is not None or weekday is not None:
                 raise ValueError("Choose --at with optional --every, or a local time and timezone")
@@ -75,12 +99,20 @@ class ScheduleRule:
             raise ValueError("Choose a weekday from mon, tue, wed, thu, fri, sat or sun")
         return cls(wall_time=wall_time, zone=zone, weekday=_WEEKDAYS.index(weekday.lower()) if weekday else None)
 
+    @property
+    def protocol_version(self):
+        return 2 if self.cron is not None or self.rrule is not None else 1
+
+    def record(self):
+        return {key: value for key, value in asdict(self).items()
+                if key not in ("cron", "rrule") or value is not None}
+
     def first(self, floor: int) -> int | None:
         """Return the first occurrence at or after the requested UTC second."""
         if floor > _LAST:
             return None
         if self.anchor_utc is None:
-            return next(self._calendar(floor), None)
+            return next(self._instants(floor), None)
         anchor = self.anchor_utc
         if floor <= anchor:
             return anchor
@@ -102,18 +134,33 @@ class ScheduleRule:
 
     def coalesce(self, first: int, through: int) -> tuple[int, int]:
         """Return the latest due instant and the count of earlier due instants."""
+        if through <= first:
+            return first, 0
         if self.interval_seconds is not None:
             missed = (through - first) // self.interval_seconds
             return first + missed * self.interval_seconds, missed
         if self.anchor_utc is not None:
             return first, 0
+        if self.cron is not None and self.zone == "UTC":
+            return cron_recurrence(self.cron).utc_coalesce(first, through)
+        if self.rrule is not None and (rule := rule_recurrence(self.rrule)).fixed_seconds is not None:
+            return rule.utc_coalesce(first, through)
         latest, missed = first, 0
-        for due in self._calendar(first + 1):
+        for due in self._instants(first + 1, limit=through):
             if due > through:
                 break
             latest = due
             missed += 1
+            if self.protocol_version == 2 and missed > MAX_CATCHUP:
+                raise RecurrenceCatchupLimit("Too many missed calendar occurrences for one schedule tick")
         return latest, missed
+
+    def _instants(self, floor, *, limit=None):
+        if self.cron is not None:
+            return cron_recurrence(self.cron).instants(floor, ZoneInfo(self.zone), limit)
+        if self.rrule is not None:
+            return rule_recurrence(self.rrule).instants(floor, limit)
+        return self._calendar(floor)
 
     def _calendar(self, floor: int) -> Iterator[int]:
         if self.zone is None or self.wall_time is None:
@@ -128,11 +175,9 @@ class ScheduleRule:
                 step = timedelta(days=7)
             while True:
                 wall = datetime.combine(day, wall_time)
-                instant = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
-                if instant.astimezone(zone).replace(tzinfo=None) == wall:
-                    due = _epoch_seconds(instant)
-                    if due >= floor:
-                        yield due
+                due = resolve_wall(wall, zone)
+                if due is not None and due >= floor:
+                    yield due
                 day += step
         except OverflowError:
             return

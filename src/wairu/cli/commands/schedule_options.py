@@ -13,16 +13,18 @@ Every = Annotated[
     int | None, typer.Option(help="Fixed interval in seconds, anchored to --at.", min=1)
 ]
 LocalTime = Annotated[str | None, typer.Option(help="Daily or weekly local time in HH:MM format.")]
-Zone = Annotated[str | None, typer.Option(help="IANA timezone for a local time.")]
+Zone = Annotated[str | None, typer.Option(help="IANA timezone for a local time or cron.")]
 Weekday = Annotated[
     str | None, typer.Option(help="Optional weekday (mon through sun) for a weekly rule.")
 ]
 Revision = Annotated[int, typer.Option(help="Expected revision from schedule show.", min=1)]
+Cron = Annotated[str | None, typer.Option(help="Five-field cron expression. Supply --timezone.")]
+RRule = Annotated[str | None, typer.Option(help="Two lines with DTSTART and RRULE, including the zone.")]
 
 
-def timing_rule(at, every, local_time, timezone, weekday) -> ScheduleRule:
+def timing_rule(at, every, local_time, timezone, weekday, *, cron=None, rrule=None) -> ScheduleRule:
     try:
-        return ScheduleRule.parse(at, every, local_time, timezone, weekday)
+        return ScheduleRule.parse(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -36,9 +38,11 @@ def preview(
     from_time: Annotated[
         str | None, typer.Option("--from", help="Preview from this absolute time.")
     ] = None,
+    cron: Cron = None,
+    rrule: RRule = None,
 ) -> None:
     """Preview the next three due instants without opening a journal."""
-    rule = timing_rule(at, every, local_time, timezone, weekday)
+    rule = timing_rule(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule)
     try:
         floor = scheduled_time(from_time) if from_time is not None else rule.anchor_utc
     except ValueError as exc:

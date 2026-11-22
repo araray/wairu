@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -21,8 +22,14 @@ from wairu.sessions.schedule_rules import format_due
 HOST = """\
 import os
 import signal
+from types import SimpleNamespace
+
 from wairu.cli.main import main
+from wairu.sessions import workflow_schedules
 from wairu.sessions.journal import JournalWriter, SessionJournal
+
+if "SCHEDULE_CREATE_TIME" in os.environ:
+    workflow_schedules.time = SimpleNamespace(time=lambda: int(os.environ["SCHEDULE_CREATE_TIME"]))
 
 record = JournalWriter.record
 async def cut_reply(self, command, kind, body, **kwargs):
@@ -43,7 +50,8 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises the daemon and cold process recovery")
-def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recurrence", ["once", "cron", "rrule"])
+def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path, monkeypatch, recurrence):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -93,8 +101,10 @@ def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path
         flags = ["--config", str(config)]
         schedule = ("workflow", "schedule")
 
-        def cli(*args, status=0, cut=None):
+        def cli(*args, status=0, cut=None, creation_time=None):
             child_env = {**env, **({"SCHEDULE_CUT": cut} if cut else {})}
+            if creation_time is not None:
+                child_env["SCHEDULE_CREATE_TIME"] = str(creation_time)
             code, expired, stdout, stderr = fixture.invoke(
                 harness, [*flags, *args], child_env, root, 45
             )
@@ -111,10 +121,22 @@ def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path
         )
         plan = cli("workflow", "plan", *authority)
         due = int(time.time()) - 1
+        if recurrence == "cron":
+            due = due // 60 * 60
+            moment = datetime.fromtimestamp(due, timezone.utc)
+            timing = ("--cron", f"{moment.minute} {moment.hour} {moment.day} {moment.month} *", "--timezone", "UTC")
+        elif recurrence == "rrule":
+            moment = datetime.fromtimestamp(due, timezone.utc)
+            timing = ("--rrule", f"DTSTART:{moment:%Y%m%dT%H%M%SZ}\nRRULE:FREQ=MONTHLY;COUNT=1")
+        else:
+            timing = ("--at", format_due(due))
+        preview = cli(*schedule, "preview", *timing, "--from", format_due(due - 1))
+        assert preview[0] == format_due(due)
         created = cli(
-            *schedule, "create", *authority, "--at", format_due(due), "--expect", plan["sha256"]
+            *schedule, "create", *authority, *timing, "--expect", plan["sha256"], creation_time=due - 1,
         )
         sid = created["id"]
+        assert created["version"] == (1 if recurrence == "once" else 2)
         assert created["last_run"] is None and not script.requests
         cli(*schedule, "worker", "--once", cut="before_cursor", status=-signal.SIGKILL)
         assert cli(*schedule, "show", sid)["last_run"] is None and cli("workflow", "list") == []

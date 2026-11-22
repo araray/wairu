@@ -6,7 +6,7 @@ import pytest
 
 from tests.unit.test_workflows import plan, step
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.schedule_rules import ScheduleRule
+from wairu.sessions.schedule_rules import ScheduleRule, scheduled_time
 from wairu.sessions.workflow_plan import PATCH, READ
 from wairu.sessions.workflow_schedules import WorkflowSchedules
 from wairu.sessions.workflows import Workflows, WorkflowTools
@@ -72,6 +72,39 @@ async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypa
     latest = schedules.workflows.show(replaced_run)
     assert latest["plan"] == replacement and latest["schedule"]["revision"] == 4
     assert schedules.workflows.show(run_id)["plan"] == definition
+
+
+async def test_workflow_calendar_edit_fences_old_deliveries_and_preserves_finite_count(schedules):
+    host = await WorkflowTools.load(Path(schedules.workspace), {})
+    definition = plan(host, [step("read", READ, {"path": "source.txt"})])
+    spring = scheduled_time("2027-03-27T00:00:00Z")
+    old = schedules.create(definition, ScheduleRule(anchor_utc=spring), 300, now=spring)
+    assert old["version"] == 1 and "rrule" not in old["rule"]
+    schedules.deliver(spring)
+    original = schedules.show(old["id"])["last_run"]
+    rule = ScheduleRule.parse(None, None, None, None, None,
+                              rrule="DTSTART;TZID=Europe/Paris:20270327T023000\nRRULE:FREQ=DAILY;COUNT=3")
+    edited = schedules.change(old["id"], 1, "edit", rule=rule, now=spring)
+    assert edited["version"] == 2 and schedules.workflows.show(original)["state"] == "cancelled"
+    resumed = WorkflowSchedules(schedules.workflows)
+    resumed.deliver(scheduled_time("2027-04-01T00:00:00Z"))
+    result = resumed.show(old["id"])
+    assert result["coalesced"] == 2 and result["next_due_utc"] is None
+    assert result["last_due_utc"] == scheduled_time("2027-03-30T00:30:00Z")
+    assert resumed.workflows.show(result["last_run"])["schedule"]["revision"] == 2
+
+
+async def test_workflow_excessive_zoned_catchup_is_visible_without_inventing_an_occurrence(schedules, monkeypatch):
+    monkeypatch.setattr("wairu.sessions.schedule_rules.MAX_CATCHUP", 2)
+    host = await WorkflowTools.load(Path(schedules.workspace), {})
+    definition = plan(host, [step("read", READ, {"path": "source.txt"})])
+    anchor = scheduled_time("2027-01-01T00:00:00Z")
+    rule = ScheduleRule.parse(None, None, None, "Asia/Kolkata", None, cron="* * * * *")
+    created = schedules.create(definition, rule, 300, now=anchor)
+    schedules.deliver(anchor + 600)
+    current = schedules.show(created["id"])
+    assert current["state"] == "suspended" and current["suspension"] == "recurrence_catchup_limit"
+    assert current["last_run"] is None and current["last_due_utc"] is None and current["coalesced"] == 0
 
 
 @pytest.mark.asyncio

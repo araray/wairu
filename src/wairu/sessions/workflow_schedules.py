@@ -7,10 +7,10 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import asdict
 from zoneinfo import ZoneInfoNotFoundError
 
 from wairu.sessions.journal import CoordinatorBusy, UninitializedJournal
+from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import MAX_APPROVAL_TTL, ScheduleRule, local_owner_uid
 from wairu.sessions.workflows import ACTIVE_STATES, WORKER_BLOCKED, YIELDED, Workflows
 from wairu.sessions.workflows import CATEGORY as WORKFLOW
@@ -40,7 +40,7 @@ class WorkflowSchedules:
     @staticmethod
     def _definition(payload: str) -> dict:
         definition = json.loads(payload)
-        if definition.get("version") != 1:
+        if definition.get("version") not in (1, 2):
             raise ValueError("Unsupported workflow schedule protocol")
         definition.pop("plan", None)
         return definition
@@ -69,14 +69,14 @@ class WorkflowSchedules:
         first = rule.anchor_utc if rule.anchor_utc is not None else now
         schedule = uuid.uuid4().hex
         definition = {
-            "version": 1,
+            "version": rule.protocol_version,
             "revision": 1,
             "state": "active",
             "owner_uid": local_owner_uid(),
             "plan_seq": 1,
             "plan_sha256": plan["sha256"],
             "ritual": plan["ritual"],
-            "rule": asdict(rule),
+            "rule": rule.record(),
             "approval_ttl_seconds": approval_ttl,
             "next_due_utc": rule.first(first),
             "last_due_utc": None,
@@ -133,7 +133,7 @@ class WorkflowSchedules:
             if state == "deleted":
                 raise ValueError("This workflow schedule was deleted")
             if action == "edit" and rule is not None:
-                definition["rule"] = asdict(rule)
+                definition.update(rule=rule.record(), version=max(definition["version"], rule.protocol_version))
                 if plan is not None:
                     definition.update(
                         plan_seq=tail + 1, plan_sha256=plan["sha256"], ritual=plan["ritual"]
@@ -218,6 +218,9 @@ class WorkflowSchedules:
             definition.update(
                 state="suspended", suspension="timezone_unavailable", next_due_utc=None
             )
+            return "suspended"
+        except RecurrenceCatchupLimit:
+            definition.update(state="suspended", suspension="recurrence_catchup_limit", next_due_utc=None)
             return "suspended"
         definition.update(
             next_due_utc=following, last_due_utc=due, coalesced=definition["coalesced"] + missed
