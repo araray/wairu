@@ -898,6 +898,27 @@ top. The CLI's JSON `next_before` is the exclusive cursor for `--before`.
 The read-only shared host supports the same history and keeps instructions
 and reply text in the original workspace.
 
+### Review peer permissions in the attached terminal
+
+Open `wairu swarm attach BATCH_ID` locally or connect to a writable shared
+host with `--socket`. Tab to the composer.
+
+```text
+/peer-group-create
+/link-peers SENDER RECIPIENT
+/grant-peer-wake SENDER RECIPIENT COUNT TTL_SECONDS
+```
+
+Use the stable worker IDs from the roster. Link and wake commands use the
+inspected batch's enrolled group. The review shows each worker's current
+position and generation. A wake review also shows the recipient budget,
+activation count and lifetime. Choose **Confirm** to record that exact
+permission. If either head moves, reopen the review with the new coordinates.
+
+A new group's ID appears after confirmation. Use it when admitting future
+batches. If the socket disconnects after confirmation, submit the same retained
+draft and confirm the recovery review to retrieve the saved receipt.
+
 ### Share observations between batches
 
 Create a peer group for the same workspace and parent session as both batches.
@@ -3552,6 +3573,12 @@ the address when queuing a wake. The original owner accepts the wake with
 `swarm.wake.history` takes `batch_id` and an optional exclusive `before`
 sequence. The response has up to 12 related receipts and a `next_before`
 cursor when more exist.
+Use `swarm.peer_authority.preview` with `batch_id` and a `request`. Choose
+`action` equal to `create_group`, `link` or `wake`. Link and wake take the
+original `sender` and `recipient` IDs. A wake also takes `activation_limit`
+and `ttl_seconds`. On a writable host, `swarm.peer_authority.apply` takes the
+same parameters plus the preview digest as `expected` and an application
+`command_id`. Reuse the UUID and exact parameters to recover a lost reply.
 
 ### Tool approval policy
 

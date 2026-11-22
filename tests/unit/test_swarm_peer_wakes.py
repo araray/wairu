@@ -4,10 +4,13 @@ import asyncio
 import sqlite3
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from tests.unit.test_swarm_addresses import continuation
+from wairu.host.protocol import HostError
+from wairu.host.service import HostService
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_peer_groups import (
@@ -177,6 +180,64 @@ async def test_wake_pages_exclude_new_writes_and_foreign_batches(tmp_path):
         read_batch_wakes(journal, "other-workspace", parked.id)
     with pytest.raises(ValueError, match="cursor"):
         read_batch_wakes(journal, workspace, parked.id, before=True)
+
+
+async def test_shared_peer_permissions_bind_review_to_heads_and_replay_one_grant(tmp_path):
+    scope, budget, group, source, parked = await branches(tmp_path)
+    journal, workspace, _ = scope
+    host = HostService(journal, workspace)
+    read_only = HostService(journal, workspace, read_only=True)
+    preview, apply = "swarm.peer_authority.preview", "swarm.peer_authority.apply"
+    sender, recipient = f"{source.id}/1", f"{parked.id}/1"
+    link = {"batch_id": source.id, "request": {"action": "link", "sender": sender, "recipient": recipient}}
+    plan = read_only.call(preview, link)
+    assert plan["group_id"] == group and not plan["already_linked"]
+    assert plan["recipient"] == {"worker_id": recipient, "target": recipient, "generation": 1}
+    command = {**link, "expected": plan["digest"], "command_id": uuid4().hex}
+    with pytest.raises(HostError) as denied:
+        read_only.call(apply, command)
+    assert denied.value.error["code"] == "forbidden" and read_peer_group(*scope, group)["links"] == []
+
+    assert host.call(apply, command)["sender"] == sender
+    assert read_peer_group(*scope, group)["links"] == [{"sender": sender, "recipient": recipient}]
+    grant = {**link, "request": {**link["request"], "action": "wake", "activation_limit": 2, "ttl_seconds": 90}}
+    wake = host.call(preview, grant)
+    assert wake["budget_id"] == budget and read_peer_group(*scope, group)["wake_grants"] == []
+    args = {**grant, "expected": wake["digest"], "command_id": uuid4().hex}
+    first, second = await asyncio.gather(*(asyncio.to_thread(host.call, apply, args) for _ in range(2)))
+    assert first == second and first["activation_limit"] == 2
+    [saved] = read_peer_group(*scope, group)["wake_grants"]
+    assert saved["id"] == first["id"] and saved["budget_id"] == budget
+    with pytest.raises(HostError, match="different peer permission"):
+        host.call(apply, {**args, "expected": "0" * 64})
+    revoke_peer_wake(*scope, group, first["id"])
+    assert host.call(apply, args) == first and read_peer_group(*scope, group)["wake_grants"][0]["revoked"]
+
+    other_link = {**link, "request": {**link["request"], "sender": f"{source.id}/2"}}
+    reviewed = host.call(preview, other_link)
+    successor = SwarmReceipts(*scope)
+    await successor.record("open", "batch.opened", {
+        **continuation(parked, recipient), "peer_group": group, "budget_id": budget,
+    })
+    with pytest.raises(HostError, match="changed since review"):
+        host.call(apply, {**other_link, "expected": reviewed["digest"], "command_id": uuid4().hex})
+    assert read_peer_group(*scope, group)["links"] == [{"sender": sender, "recipient": recipient}]
+    assert host.call(preview, other_link)["recipient"]["target"] == f"{successor.id}/1"
+    with pytest.raises(HostError):
+        HostService(journal, "different-workspace").call(preview, link)
+
+
+async def test_shared_peer_group_creation_recovers_the_same_id(tmp_path):
+    scope, _, _, batch, _ = await branches(tmp_path)
+    journal, workspace, _ = scope
+    host = HostService(journal, workspace)
+    args = {"batch_id": batch.id, "request": {"action": "create_group"}}
+    preview = host.call("swarm.peer_authority.preview", args)
+    command = {**args, "expected": preview["digest"], "command_id": uuid4().hex}
+    first = host.call("swarm.peer_authority.apply", command)
+    assert HostService(journal, workspace).call("swarm.peer_authority.apply", command) == first
+    assert read_peer_group(*scope, first["group_id"])["links"] == []
+    assert read_swarm(journal, workspace, batch.id)["peer_group"] != first["group_id"]
 
 
 async def test_revoked_and_moved_senders_cannot_contribute_even_to_an_owner_wake(tmp_path):

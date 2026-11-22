@@ -148,36 +148,52 @@ def _target_budget(db, workspace, batch):
     raise ValueError("A native wake requires the reviewer's original finite spending budget")
 
 
-def grant_peer_wake(journal, workspace, parent, group, sender, recipient, activation_limit, ttl_seconds):
+def _validate_grant_limits(activation_limit, ttl_seconds):
     for value in (activation_limit, ttl_seconds):
         if type(value) is not int or not 1 <= value <= 2**63 - 1:
             raise ValueError("Wake activation count and lifetime must be positive integers")
+
+
+def grant_peer_wake(journal, workspace, parent, group, sender, recipient, activation_limit, ttl_seconds):
+    _validate_grant_limits(activation_limit, ttl_seconds)
     with journal.transaction(write=True) as db:
         group = _group(db, workspace, parent, group, active=True)["id"]
-        if not db.execute(
-            "SELECT 1 FROM swarm_peer_links WHERE group_id=? AND sender=? AND recipient=?",
-            (group, sender, recipient),
-        ).fetchone():
-            raise ValueError("Link these reviewers before granting wake authority")
+        _require_wake_link(db, group, sender, recipient)
         _enrolled_head(db, workspace, parent, group, sender)
         _enrolled_head(db, workspace, parent, group, recipient)
-        batch, _, _, _ = _settled(db, workspace, parent, recipient)
-        budget = _target_budget(db, workspace, batch)
-        _initialize(db)
-        now = time.time()
-        if db.execute(
-            """SELECT 1 FROM swarm_peer_wake_grants WHERE group_id=? AND sender=? AND recipient=?
-               AND revoked=0 AND expires_at>?""",
-            (group, sender, recipient, now),
-        ).fetchone():
-            raise ValueError("Revoke the current wake grant before replacing it")
-        grant = uuid4().hex
-        db.execute(
-            """INSERT INTO swarm_peer_wake_grants
-               (id,group_id,sender,recipient,budget,activation_limit,expires_at) VALUES(?,?,?,?,?,?,?)""",
-            (grant, group, sender, recipient, budget, activation_limit, now + ttl_seconds),
-        )
-        return _public_grant(db, db.execute("SELECT * FROM swarm_peer_wake_grants WHERE id=?", (grant,)).fetchone())
+        budget, _ = _wake_grant_basis(db, workspace, parent, group, sender, recipient)
+        return _insert_wake_grant(db, group, sender, recipient, budget, activation_limit, ttl_seconds)
+
+
+def _require_wake_link(db, group, sender, recipient):
+    if not db.execute(
+        "SELECT 1 FROM swarm_peer_links WHERE group_id=? AND sender=? AND recipient=?",
+        (group, sender, recipient),
+    ).fetchone():
+        raise ValueError("Link these reviewers before granting wake authority")
+
+
+def _wake_grant_basis(db, workspace, parent, group, sender, recipient):
+    batch, _, _, seal = _settled(db, workspace, parent, recipient)
+    budget = _target_budget(db, workspace, batch)
+    if _exists(db) and db.execute(
+        """SELECT 1 FROM swarm_peer_wake_grants WHERE group_id=? AND sender=? AND recipient=?
+           AND revoked=0 AND expires_at>?""",
+        (group, sender, recipient, time.time()),
+    ).fetchone():
+        raise ValueError("Revoke the current wake grant before replacing it")
+    return budget, seal
+
+
+def _insert_wake_grant(db, group, sender, recipient, budget, activation_limit, ttl_seconds):
+    _initialize(db)
+    grant = uuid4().hex
+    db.execute(
+        """INSERT INTO swarm_peer_wake_grants
+           (id,group_id,sender,recipient,budget,activation_limit,expires_at) VALUES(?,?,?,?,?,?,?)""",
+        (grant, group, sender, recipient, budget, activation_limit, time.time() + ttl_seconds),
+    )
+    return _public_grant(db, db.execute("SELECT * FROM swarm_peer_wake_grants WHERE id=?", (grant,)).fetchone())
 
 
 def group_wake_grants(db, group):

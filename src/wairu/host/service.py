@@ -43,6 +43,7 @@ from wairu.sessions.swarm_addresses import (
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
+from wairu.sessions.swarm_peer_authority import apply_peer_authority, preview_peer_authority
 from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
@@ -63,12 +64,13 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
-         "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.wake.history",
+         "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.view", "swarm.view.page")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
-            "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
+            "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
+            "swarm.peer_authority.apply")
 _VIEW_CHUNK = 128 * 1024
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -499,6 +501,16 @@ class HostService:
                 batch = _stream_id(params["batch_id"], "batch_id")
                 before = _number(params["before"], "before", 1) if "before" in params else None
                 return read_batch_wakes(self.journal, self.workspace, batch, before=before)
+            case "swarm.peer_authority.preview":
+                require_fields(params, ("batch_id", "request"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                return preview_peer_authority(self.journal, self.workspace, batch, params["request"])
+            case "swarm.peer_authority.apply":
+                require_fields(params, ("batch_id", "request", "expected", "command_id"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                expected = _digest(params["expected"], "expected")
+                command_id = _stream_id(params["command_id"], "command_id")
+                return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
         raise HostError("unknown_method", "The negotiated host does not provide that method")
 
     def _scope(self, category, stream):

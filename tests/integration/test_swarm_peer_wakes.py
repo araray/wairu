@@ -4,6 +4,7 @@ import asyncio
 import json
 import multiprocessing
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -270,9 +271,24 @@ async def test_native_peer_wakes_only_the_parked_reviewer_under_its_own_budget(p
         first = await sender.run("source", "Check {{item}}", ["sender", "source sibling"], model=sender_route)
         assert first["ok"], first
         source = first["members"][0]["agent_id"]
-        cli(["swarm", "link-peers", group, source, worker, "--parent", parent])
-        grant = cli(["swarm", "grant-peer-wake", group, source, worker, "--parent", parent,
-                     "--activations", "1", "--ttl-seconds", "120"])
+        if mode == "live-sender":
+            from wairu.host.service import HostService
+
+            host = HostService(journal, workspace)
+            for request in (
+                {"action": "link", "sender": source, "recipient": worker},
+                {"action": "wake", "sender": source, "recipient": worker, "activation_limit": 1, "ttl_seconds": 120},
+            ):
+                params = {"batch_id": first["batch_id"], "request": request}
+                reviewed = host.call("swarm.peer_authority.preview", params)
+                grant = host.call(
+                    "swarm.peer_authority.apply",
+                    {**params, "expected": reviewed["digest"], "command_id": uuid4().hex},
+                )
+        else:
+            cli(["swarm", "link-peers", group, source, worker, "--parent", parent])
+            grant = cli(["swarm", "grant-peer-wake", group, source, worker, "--parent", parent,
+                         "--activations", "1", "--ttl-seconds", "120"])
         assert grant["budget_id"] != sender_budget and grant["budget_id"] == target_budget
         continued = asyncio.create_task(sender.run("continue source", resume_agent_ids={source: "Review continued sender"}))
         if sender_lost:

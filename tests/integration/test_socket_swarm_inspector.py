@@ -135,3 +135,81 @@ async def test_socket_swarm_opens_wake_pages_on_a_read_only_host(tmp_path):
                 assert cli.returncode == 0, stderr.decode(errors="replace")
                 assert json.loads(stdout) == older
     assert not (observer / ".local/share/wairu/journal").exists()
+
+
+async def test_socket_peer_permission_review_recovers_a_lost_grant_reply(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_swarm_peer_wakes import activate, branches, native
+    from wairu.sessions.swarm_peer_groups import read_peer_group
+    from wairu.sessions.swarm_wake import read_wake
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    scope, budget, group, source, parked = await branches(tmp_path, journal=journal, workspace=str(workspace))
+    sender, recipient = f"{source.id}/1", f"{parked.id}/1"
+    link = f"/link-peers {sender} {recipient}"
+    grant = f"/grant-peer-wake {sender} {recipient} 2 90"
+    lose_reply = """
+import os
+import signal
+
+from wairu.cli.main import main
+from wairu.host.service import HostService
+
+original = HostService.call
+def lose(self, method, params):
+    receipt = original(self, method, params)
+    if method == "swarm.peer_authority.apply" and receipt["action"] == "wake":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return receipt
+
+HostService.call = lose
+main()
+"""
+    with TemporaryDirectory(prefix="wairu-sock-") as directory, ExitStack() as hosts:
+        endpoint = Path(directory) / "host.sock"
+        first = hosts.enter_context(
+            local_host(workspace, home, endpoint, command=(sys.executable, "-c", lose_reply, "host")),
+        )
+
+        def review_without_write():
+            assert read_peer_group(*scope, group)["links"] == []
+            return b"\r"
+
+        def reconnect():
+            assert first.wait(timeout=5) < 0
+            [saved] = read_peer_group(*scope, group)["wake_grants"]
+            assert saved["budget_id"] == budget and saved["activation_limit"] == 2
+            hosts.enter_context(local_host(workspace, home, endpoint))
+            return b""
+
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                   "swarm", "attach", source.id, "--socket", str(endpoint)]
+        await asyncio.to_thread(
+            run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+            [
+                (b"roster verified", f"\t{link}\r".encode()),
+                (b"Review peer permission", review_without_write),
+                (b"Peer permission review closed", b"\r"),
+                (b"Review peer permission", b"\t\r"),
+                (b"Peer direction linked", f"{grant}\r".encode()),
+                (b"Review peer permission", b"\t\r"),
+                (b"action outcome unconfirmed", reconnect),
+                (b"roster verified", b"\r"),
+                (b"Recover confirmed peer permission", b"\t\r"),
+                (b"recorded", b"\x11"),
+            ],
+            cwd=workspace, dimensions=(26, 90), line_input=False,
+        )
+    record = read_peer_group(*scope, group)
+    assert record["links"] == [{"sender": sender, "recipient": recipient}]
+    [saved] = record["wake_grants"]
+    assert saved["sender"] == sender and saved["recipient"] == recipient and saved["activation_limit"] == 2
+    queued = native(source, group, 1, recipient)
+    assert queued["grant_id"] == saved["id"]
+    destination = await activate(scope, budget, group, parked, recipient, queued["id"])
+    assert read_wake(*scope, queued["id"])["destination"] == destination.id
+    assert not (observer / ".local/share/wairu/journal").exists()

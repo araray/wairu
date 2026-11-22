@@ -33,6 +33,11 @@ from wairu.host.client import HostConnectionError
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_addresses import worker_message_args
+from wairu.sessions.swarm_peer_authority import (
+    PEER_AUTHORITY_PLAN,
+    format_peer_authority,
+    validate_peer_request,
+)
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, format_batch_wakes
 from wairu.tui.swarm_connection import SwarmConnection
@@ -45,13 +50,21 @@ _STATES = {
     "completed": AgentTaskState.SUCCEEDED,
     "cancelled": AgentTaskState.CANCELLED,
 }
+_PEER_PREVIEW = "swarm.peer_authority.preview"
+_PEER_APPLY = "swarm.peer_authority.apply"
+_WAKE_HISTORY = "swarm.wake.history"
+_PEER_COMMANDS = {
+    "/peer-group-create": ("create_group", ()),
+    "/link-peers": ("link", ("sender", "recipient")),
+    "/grant-peer-wake": ("wake", ("sender", "recipient", "activation_limit", "ttl_seconds")),
+}
 _COMMAND_IDS = {
     "swarm.retry": "request_id",
     "swarm.steer": "message_id",
     "swarm.steer.member": "message_id",
     "swarm.wake": "message_id",
+    _PEER_APPLY: "command_id",
 }
-_WAKE_HISTORY = "swarm.wake.history"
 
 
 class SwarmInspector(AgentTaskActionService):
@@ -66,8 +79,10 @@ class SwarmInspector(AgentTaskActionService):
         self.pending: dict[str, asyncio.Task] = {}
         self.last_roster: dict | None = None
         self.read_error = self.connection is not None
-        self.wake_history_enabled = False
+        self.optional_actions = set()
         self._unconfirmed: dict[str, str] = {}
+        self._unconfirmed_peer_plans: dict[str, dict] = {}
+        self.peer_review = None
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
         self.status = Label("")
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
@@ -82,6 +97,17 @@ class SwarmInspector(AgentTaskActionService):
         self.wake_view.set_selectable(True)
         self.wake_dialog.set_body_widget(self.wake_view)
         self.wake_page_actions: dict[int, int | None] = {}
+        self.peer_dialog = Dialog(WidgetConfig("peer-permission"))
+        self.peer_dialog.set_auto_open(False)
+        self.peer_dialog.set_dismiss_policy("dismiss")
+        self.peer_dialog.set_close_callback(self._close_peer_review)
+        self.peer_view = TextView(
+            WidgetConfig("peer-permission-detail", focusable=True),
+            TextBuffer(TextBufferConfig(max_lines=48, max_line_bytes=1024)),
+        )
+        self.peer_view.set_wrap(TextWrap.CHAR)
+        self.peer_view.set_selectable(True)
+        self.peer_dialog.set_body_widget(self.peer_view)
         supports_actions = "agent_task_action_service" in inspect.signature(Application).parameters
         self.app = Application(
             id="wairu-swarm",
@@ -94,9 +120,9 @@ class SwarmInspector(AgentTaskActionService):
             if supports_actions
             else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
         )
-        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog)
+        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog, self.peer_dialog)
         self.composer = None
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0)])
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0), Length.cells(0)])
         self.app.set_root(self.root)
 
     def _show_composer(self):
@@ -113,7 +139,8 @@ class SwarmInspector(AgentTaskActionService):
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
         self.root.set_tracks([
-            Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0), Length.cells(1), Length.cells(3),
+            Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0), Length.cells(0),
+            Length.cells(1), Length.cells(3),
         ])
 
     def _reject(self, done, message):
@@ -124,6 +151,9 @@ class SwarmInspector(AgentTaskActionService):
         parts = draft.split(maxsplit=2)
         if self.read_error or not self.last_roster:
             self._reject(done, "Roster unavailable")
+            return
+        if parts and parts[0] in _PEER_COMMANDS:
+            self._queue_peer_review(draft.split(), done)
             return
         if parts[:1] == ["/retry"]:
             tokens = draft.split()[1:]
@@ -236,17 +266,114 @@ class SwarmInspector(AgentTaskActionService):
             return await asyncio.to_thread(self._service.call, method, params)
         try:
             receipt = await self.connection.call(method, params)
+            if method == _PEER_APPLY and (
+                not isinstance(receipt, dict) or receipt.get("digest") != params["expected"]
+                or receipt.get("action") != params["request"]["action"]
+                or not isinstance(receipt.get("group_id"), str)
+                or (receipt["action"] == "wake" and not isinstance(receipt.get("id"), str))
+            ):
+                raise HostConnectionError("The peer permission acknowledgment differs from the review")
         except OSError as exc:
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method == _WAKE_HISTORY else (
+            message = "Shared host disconnected" if method in (_WAKE_HISTORY, _PEER_PREVIEW) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
             raise HostConnectionError(message) from exc
         if key:
             self._unconfirmed.pop(key, None)
         return receipt
+
+    def _queue_peer_review(self, tokens, done):
+        action, fields = _PEER_COMMANDS[tokens[0]]
+        if len(tokens) != 1 + len(fields):
+            usage = " ".join((tokens[0], *(field.upper() for field in fields)))
+            self._reject(done, f"Enter {usage}")
+            return
+        if not self._permits(_PEER_APPLY) or not self._permits(_PEER_PREVIEW):
+            self._reject(done, "This attachment cannot grant peer permissions")
+            return
+        if self.peer_review or _PEER_PREVIEW in self.pending or _PEER_APPLY in self.pending:
+            self._reject(done, "A peer permission is already being reviewed")
+            return
+        request = {"action": action, **dict(zip(fields, tokens[1:], strict=True))}
+        if action == "wake":
+            for name in ("activation_limit", "ttl_seconds"):
+                value = request[name]
+                if len(value) > 19 or not value.isascii() or not value.isdecimal():
+                    self._reject(done, "Use positive integer activation count and lifetime")
+                    return
+                request[name] = int(value)
+        try:
+            validate_peer_request(request)
+        except ValueError as exc:
+            self._reject(done, str(exc))
+            return
+        key = json.dumps(request, sort_keys=True)
+        self.pending[_PEER_PREVIEW] = asyncio.create_task(self._open_peer_review(key, request, done))
+
+    async def _open_peer_review(self, key, request, done):
+        try:
+            plan = self._unconfirmed_peer_plans.get(key)
+            if plan is None:
+                plan = await self._action(_PEER_PREVIEW, {"batch_id": self.batch, "request": request})
+            if (plan.get("schema"), plan.get("batch_id"), plan.get("request")) != (
+                PEER_AUTHORITY_PLAN, self.batch, request,
+            ):
+                raise ValueError("The host returned a different peer permission")
+            body = format_peer_authority(plan)
+            self.peer_dialog.set_title("Review peer permission" if key not in self._unconfirmed_peer_plans else
+                                       "Recover confirmed peer permission")
+            self.peer_dialog.set_body(body[:256])
+            self.peer_view.set_text(body)
+            self.peer_view.scroll_to_line(0)
+            self.peer_dialog.set_actions([{"label": "Back", "role": "default"}, {"label": "Confirm"}])
+            self.peer_review = (key, plan, done)
+            if not self.peer_dialog.open():
+                raise ValueError("Could not open the peer permission review")
+        except (TypeError, KeyError, ValueError, OSError, sqlite3.Error) as exc:
+            self.peer_review = None
+            self._reject(done, str(exc))
+        finally:
+            self.pending.pop(_PEER_PREVIEW, None)
+
+    def _close_peer_review(self, result):
+        review, self.peer_review = self.peer_review, None
+        if review is None:
+            return
+        key, plan, done = review
+        if result.reason == "action" and result.action_index == 1:
+            self.pending[_PEER_APPLY] = asyncio.create_task(self._commit_peer_review(key, plan, done))
+        else:
+            self._reject(done, "Peer permission review closed")
+
+    async def _commit_peer_review(self, key, plan, done):
+        try:
+            if not self._permits(_PEER_APPLY):
+                self._reject(done, "A writable shared host is unavailable")
+                return
+            receipt = await self._action(
+                _PEER_APPLY, {"batch_id": self.batch, "request": plan["request"], "expected": plan["digest"]},
+            )
+        except OSError as exc:
+            self._unconfirmed_peer_plans[key] = plan
+            self._reject(done, str(exc))
+        except (ValueError, sqlite3.Error) as exc:
+            self._unconfirmed_peer_plans.pop(key, None)
+            self._reject(done, str(exc))
+        else:
+            self._unconfirmed_peer_plans.pop(key, None)
+            if receipt["action"] == "wake":
+                message = f"Wake grant {receipt['id']} recorded"
+            elif receipt["action"] == "link":
+                message = f"Peer direction linked · {receipt['group_id']}"
+            else:
+                message = f"Peer group {receipt['group_id']} created"
+            self.status.set_text(message)
+            done(True, "")
+        finally:
+            self.pending.pop(_PEER_APPLY, None)
 
     def can_cancel(self, node, context) -> bool:
         return (
@@ -398,17 +525,24 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        wake_history_enabled = self._permits(_WAKE_HISTORY)
-        if previous == view and wake_history_enabled == self.wake_history_enabled:
+        optional = {method for method in (_WAKE_HISTORY, _PEER_APPLY) if self._permits(method)}
+        if previous == view and optional == self.optional_actions:
             return
-        self.wake_history_enabled = wake_history_enabled
+        self.optional_actions = optional
         current = set()
         for item in view["nodes"]:
             current.add(item["id"])
+            is_root = item["id"] == self.batch
+            detail = item["detail"]
+            if is_root and _PEER_APPLY in optional:
+                commands = "/peer-group-create"
+                if view.get("peer_group"):
+                    commands += "\n/link-peers SENDER RECIPIENT\n/grant-peer-wake SENDER RECIPIENT COUNT TTL_SECONDS"
+                detail = detail + "\n\nPeer permissions in the composer\n" + commands
             self._put(AgentGraphNode(
                 item["id"], item["label"], delegated_by=item["parent"],
-                log_link="wake history" if item["id"] == self.batch and wake_history_enabled else "",
-                state=_STATES.get(item["state"], AgentTaskState.FAILED), detail=item["detail"],
+                log_link="wake history" if is_root and _WAKE_HISTORY in optional else "",
+                state=_STATES.get(item["state"], AgentTaskState.FAILED), detail=detail,
             ))
         if previous is None:
             self.graph.tree_view.expand(self.batch)
@@ -419,7 +553,7 @@ class SwarmInspector(AgentTaskActionService):
         self.eligible = {key: tuple(value) for key, value in view["eligible"].items()}
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
         self.last_roster = view
-        if self.composer is None and view["composer"]:
+        if self.composer is None and (view["composer"] or _PEER_APPLY in optional):
             self._show_composer()
         if (notice := view["retry_notice"]) and notice != (previous or {}).get("retry_notice"):
             self.status.set_text(notice)

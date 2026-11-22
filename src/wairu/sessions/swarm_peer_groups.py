@@ -60,11 +60,15 @@ def _group(db, workspace, parent, group, *, active=False):
 def create_peer_group(journal, workspace, parent):
     if not parent.strip():
         raise ValueError("A peer group requires its original parent session")
-    group = uuid4().hex
     with journal.transaction(write=True) as db:
-        _initialize(db)
-        db.execute("INSERT INTO swarm_peer_groups (id,workspace,parent) VALUES(?,?,?)",
-                   (group, workspace, parent))
+        return _insert_group(db, workspace, parent)
+
+
+def _insert_group(db, workspace, parent):
+    group = uuid4().hex
+    _initialize(db)
+    db.execute("INSERT INTO swarm_peer_groups (id,workspace,parent) VALUES(?,?,?)",
+               (group, workspace, parent))
     return group
 
 
@@ -122,7 +126,11 @@ def link_peer_workers(journal, workspace, parent, group, sender, recipient):
         group = _group(db, workspace, parent, group, active=True)["id"]
         for worker in (sender, recipient):
             _enrolled_head(db, workspace, parent, group, worker)
-        db.execute("INSERT OR IGNORE INTO swarm_peer_links VALUES(?,?,?)", (group, sender, recipient))
+        return _insert_link(db, group, sender, recipient)
+
+
+def _insert_link(db, group, sender, recipient):
+    db.execute("INSERT OR IGNORE INTO swarm_peer_links VALUES(?,?,?)", (group, sender, recipient))
     return {"group_id": group, "sender": sender, "recipient": recipient}
 
 
