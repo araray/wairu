@@ -75,7 +75,9 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
     monkeypatch.setattr(session, "PromptSession", Prompt)
     transcript = conversation()
     full_input = []
-    capture_http = provider == "deepseek" and file_scopes
+    from llmcore.providers.kimi_provider import KimiProvider
+
+    capture_http = file_scopes and (provider == "deepseek" or hasattr(KimiProvider, "supports_chat_http_observation"))
     for parent in ("capture-active", "capture-inactive"):
         transcript.id = parent
         (store / f"{parent}.json").write_text(transcript.model_dump_json())
@@ -188,13 +190,24 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     monkeypatch.setattr(DeepSeekProvider, "chat_completion", one_sdk_attempt)
     path = config.parent / "attempts.jsonl"
     args = ["--config", str(config), "-p", "pressure-first", "--output-format", "json"]
-    trace_on = cli([*args, "--trace-file", str(path), *(["--trace-context"] if capture_context else []),
-                    *(["--trace-http"] if capture_http else [])])
+    retain_bodies = capture_http and capture_context
+    sends.record_raw_requests = retain_bodies
+    sends.gzip_kimi = retain_bodies
+    trace_options = ["--trace-context"] if capture_context else []
+    if retain_bodies:
+        trace_options.extend(["--trace-http-bodies", "5"])
+    elif capture_http:
+        trace_options.append("--trace-http")
+    trace_on = cli([*args, "--trace-file", str(path), *trace_options])
+    raw_requests = tuple(sends.raw_requests)
+    sends.raw_requests.clear()
     observed_payloads = sends[:]
     sends.clear()
     trace_off = cli(args)
     assert trace_on["response"] == trace_off["response"]
     assert sends == observed_payloads
+    if retain_bodies:
+        assert tuple(sends.raw_requests) == raw_requests
     assert [body["model"] for _, body in sends] == ["deepseek-fixture", "kimi-fixture"]
     report = cli(["trace", "show", str(path)])
     assert report["schema"] == ("wairu.trace.v4" if capture_http else "wairu.trace.v3") and report["closed"]
@@ -231,17 +244,45 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     if capture_http:
         from llmcore.routing.context_manifest import AttemptContextPolicy
 
+        kimi_http = hasattr(KimiProvider, "supports_chat_http_observation")
+        producer_options = inspect.signature(AttemptContextPolicy).parameters
         details = cli(["trace", "http", str(path), "1"])
-        if "http_observer" not in inspect.signature(AttemptContextPolicy).parameters:
+        if "http_observer" not in producer_options:
             assert details["status"] == "unavailable" and details["exchanges"] == []
         else:
             assert details["status"] == "observed" and details["missing_observations"] == 0
             [exchange] = details["exchanges"]
             assert exchange["request"]["byte_count"] > 0 and exchange["request"]["fingerprint"]
             assert exchange["response"]["status_code"] == 429 and exchange["response"]["state"] == "eof"
-            assert returned["http"]["status"] == "unsupported"
+            if kimi_http:
+                assert returned["http"]["status"] == "observed"
+                [second] = returned["http"]["exchanges"]
+                assert second["response"]["status_code"] == 200 and second["response"]["state"] == "eof"
+                assert second["response"]["content_encoding"] == ("gzip" if retain_bodies else "identity")
+                assert second["request"]["fingerprint"] != exchange["request"]["fingerprint"]
+            else:
+                assert returned["http"]["status"] == "unsupported"
             tree = CliRunner().invoke(app, ["trace", "http", str(path), "1", "--tree"])
             assert tree.exit_code == 0 and "Exchange 1 · HTTP 429" in tree.stdout
+            if retain_bodies and "http_body_observer" in producer_options:
+                for number, expected in enumerate(raw_requests[:2] if kimi_http else raw_requests[:1], 1):
+                    command = ["trace", "body", str(path), str(number), "1", "--direction", "request"]
+                    body_file = config.parent / f"request-{number}.bin"
+                    retained = cli([*command, "--output", str(body_file)])
+                    assert retained["state"] == "complete" and retained["retained"] == len(expected)
+                    assert body_file.read_bytes() == expected[:16384]
+                if kimi_http:
+                    import gzip
+
+                    response_file = config.parent / "kimi-response.gz"
+                    retained = cli(["trace", "body", str(path), "2", "1", "--direction", "response",
+                                    "--output", str(response_file)])
+                    decoded = json.loads(gzip.decompress(response_file.read_bytes()))
+                    assert retained["state"] == "complete" and retained["response_mode"] == "raw_stream"
+                    assert retained["content_encoding"] == "gzip" and decoded["model"] == returned["reported_model"]
+                    assert decoded["choices"][0]["message"]["content"] == "Checked. GOAL_COMPLETE"
+                    tree = CliRunner().invoke(app, ["trace", "http", str(path), "2", "--tree"])
+                    assert tree.exit_code == 0 and "gzip content encoding" in tree.stdout
     capture = path.read_text()
     assert path.stat().st_mode & 0o777 == 0o600
     assert all(secret not in capture for secret in (
@@ -262,9 +303,15 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
         assert second["directions"]["response"]["boundary"] == "adapter_response"
         if capture_http:
             assert portable["schema"] == "wairu.trace.shareable.v2"
-            for event in [entry for entry in portable["events"] if entry["kind"] == "provider.transport"]:
-                assert event["provider_attempt"] == 1 and event["exchange"] == 1
-                assert all(field not in event for field in ("byte_count", "fragments", "elapsed_ns", "fingerprint"))
+            transport = [entry for entry in portable["events"] if entry["kind"] == "provider.transport"]
+            for event in transport:
+                assert event["provider_attempt"] in ({1, 2} if kimi_http else {1}) and event["exchange"] == 1
+                assert all(field not in event for field in (
+                    "byte_count", "fragments", "elapsed_ns", "fingerprint", "content_encoding",
+                ))
+            if kimi_http:
+                assert [(event["provider_attempt"], event["status_code"]) for event in transport
+                        if event["http_phase"] == "headers"] == [(1, 429), (2, 200)]
         assert all(secret not in output.read_text() for secret in (
             "pressure-first", "fixture-read", "earlier-private-source.txt", str(config),
             "deepseek", "kimi", "deepseek-fixture", "kimi-fixture-revision", "review",
@@ -703,7 +750,7 @@ def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observati
     ))
 
 
-def reviewing_process(root, budget, entered, stream_http=False):
+def reviewing_process(root, budget, entered, stream_http=None):
     with pytest.MonkeyPatch.context() as patches:
         config, sends = routes.__wrapped__(root, patches, SimpleNamespace(param="budgeted"))
 
@@ -714,8 +761,9 @@ def reviewing_process(root, budget, entered, stream_http=False):
             return default
 
         if stream_http:
-            sends.hold_ballot = ("deepseek-fixture", entered, asyncio.Event())
-            seats = ["interrupted=deepseek/deepseek-fixture", "other=kimi/kimi-fixture"]
+            sends.hold_ballot = (f"{stream_http}-fixture", entered, asyncio.Event())
+            other = "kimi" if stream_http == "deepseek" else "deepseek"
+            seats = [f"interrupted={stream_http}/{stream_http}-fixture", f"other={other}/{other}-fixture"]
         else:
             sends.scripted_reply = respond
             seats = ["interrupted=kimi/kimi-fixture", "other=deepseek/deepseek-fixture"]
@@ -775,22 +823,26 @@ def test_killed_council_leaves_a_provider_attempt_linked_to_the_held_reservation
     ))
 
 
-def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, observations):
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, observations, provider):
     import os
     import sys
     from importlib.util import find_spec
 
+    from llmcore.providers.kimi_provider import KimiProvider
     from llmcore.routing.context_manifest import AttemptContextPolicy
 
     from wairu.sessions.trace import inspect_trace
 
     if "http_body_observer" not in inspect.signature(AttemptContextPolicy).parameters:
         pytest.skip("requires llmcore transport observation")
+    if provider == "kimi" and not hasattr(KimiProvider, "supports_chat_http_observation"):
+        pytest.skip("requires llmcore Kimi HTTP observation")
     config, _ = routes
     budget = create("0.0002")
     context = multiprocessing.get_context("spawn")
     entered = context.Event()
-    child = context.Process(target=reviewing_process, args=(config.parent, budget, entered, True))
+    child = context.Process(target=reviewing_process, args=(config.parent, budget, entered, provider))
     path = config.parent / "killed.jsonl"
     child.start()
     try:
@@ -814,7 +866,12 @@ def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, 
     assert row["request"]["state"] == "buffered" and row["response"]["status_code"] == 200
     assert row["response"]["state"] == "unconfirmed" and row["response"]["byte_count"] > 0
     assert "fingerprint" not in row["response"] and not inspect_trace(path)["closed"]
-    assert cli(["budget", "show", budget, "--attempts"])["held"] > 0
+    ledger = cli(["budget", "show", budget, "--attempts"])
+    assert ledger["held"] > 0
+    if hasattr(KimiProvider, "supports_chat_http_observation"):
+        [hold] = [row for row in ledger["attempts"] if row["id"] == attempt["reservation_id"]]
+        assert hold["state"] in {"started", "unknown"}
+        assert hold["quote"]["provider"] == provider
     assert "Interrupted private question" not in path.read_text()
     body_command = ["trace", "body", str(path), attempt["provider_attempt"], "1"]
     assert cli([*body_command, "--direction", "request"])["state"] == "complete"
@@ -833,10 +890,14 @@ def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, 
     portable = config.parent / "interrupted-http-shareable.jsonl"
     cli(["trace", "export", str(reduced), "--output", str(portable)])
     share = cli(["trace", "show", str(portable)])
-    surviving = [event for event in share["events"] if event["kind"] == "provider.transport"]
+    [held_seat] = [item for item in share["attempts"] if item["host"].get("ordinal") == 1]
+    surviving = [event for event in share["events"] if event["kind"] == "provider.transport"
+                 and event.get("provider_attempt") == held_seat["number"]]
     assert [event["http_phase"] for event in surviving] == ["headers", "progress"]
     assert share["capture"]["missing_file_events"] == 1
     assert "http_bodies" not in share and "expires_at" not in portable.read_text()
+    if "reservation_id" in attempt:
+        assert held_seat["reservation_observed"] and attempt["reservation_id"] not in portable.read_text()
 
     if find_spec("avui") is not None:
         from tests.unit.test_avui_app import run_terminal_case

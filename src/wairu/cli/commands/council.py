@@ -786,10 +786,10 @@ def resume(
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
-        help="Retain private DeepSeek HTTP bodies for this many minutes.",
+        help="Retain private HTTP bodies from supported providers for this many minutes.",
     ),
     pause_seq: int | None = typer.Option(None, "--pause-seq", min=1,
                                         help="Continue the brief interrupted by this pause."),
@@ -840,10 +840,10 @@ def review(
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
-        help="Retain private DeepSeek HTTP bodies for this many minutes.",
+        help="Retain private HTTP bodies from supported providers for this many minutes.",
     ),
 ) -> None:
     """Pass, redirect or end a recorded council at its displayed seal and revision."""
@@ -1020,10 +1020,10 @@ def run(
         None, "--trace-file", help="Write a new metadata-only council trace."
     ),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
-        help="Retain private DeepSeek HTTP bodies for this many minutes.",
+        help="Retain private HTTP bodies from supported providers for this many minutes.",
     ),
     facilitator: str | None = typer.Option(
         None, "--facilitator", help="Nonvoting PROVIDER/MODEL or pool:NAME for later rounds."

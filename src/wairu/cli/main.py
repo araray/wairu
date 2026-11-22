@@ -320,10 +320,10 @@ def main_callback(
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence."
     ),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
-        help="Retain private DeepSeek HTTP bodies for this many minutes.",
+        help="Retain private HTTP bodies from supported providers for this many minutes.",
     ),
     output_format: str = typer.Option(
         "text",
@@ -586,10 +586,10 @@ def run(
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence in these traces.",
     ),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek chat HTTP exchange metadata."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
-        help="Retain private DeepSeek HTTP bodies for this many minutes per recorded turn.",
+        help="Retain private HTTP bodies from supported providers for this many minutes per recorded turn.",
     ),
 ) -> None:
     """

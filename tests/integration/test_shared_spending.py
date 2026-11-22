@@ -1,6 +1,7 @@
 """Exercise budget admission from Wairu commands through the real llmcore SDK adapters."""
 
 import asyncio
+import gzip
 import importlib.util
 import inspect
 import json
@@ -47,6 +48,7 @@ def routes(tmp_path, monkeypatch, request):
         stream_workers = False
         usage_override = None
         record_raw_requests = False
+        gzip_kimi = False
 
     calls = Calls()
     calls.hosts = []
@@ -209,23 +211,25 @@ def routes(tmp_path, monkeypatch, request):
                 200, content="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in frames) + "data: [DONE]\n\n",
                 headers={"Content-Type": "text/event-stream"},
             )
-        return response_types[type(request)](
-            200,
-            json={
-                "id": "completion",
-                "object": "chat.completion",
-                "created": 1,
-                "model": f"{model}-revision" if mode == "unbudgeted" else model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": message,
-                        "finish_reason": "tool_calls" if "tool_calls" in message else "stop",
-                    }
-                ],
-                **({"usage": usage} if usage is not None else {}),
-            },
-        )
+        reply = {
+            "id": "completion",
+            "object": "chat.completion",
+            "created": 1,
+            "model": f"{model}-revision" if mode == "unbudgeted" else model,
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}],
+            **({"usage": usage} if usage is not None else {}),
+        }
+        if calls.gzip_kimi and model == "kimi-fixture":
+            class EncodedBody(byte_stream_types[type(request)]):
+                async def __aiter__(self):
+                    yield gzip.compress(json.dumps(reply).encode(), mtime=0)
+
+            return response_types[type(request)](
+                200, stream=EncodedBody(),
+                headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+            )
+        return response_types[type(request)](200, json=reply)
 
     response_types = {httpx.Request: httpx.Response}
     byte_stream_types = {httpx.Request: httpx.AsyncByteStream}

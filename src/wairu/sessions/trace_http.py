@@ -10,6 +10,7 @@ HTTP_KIND = "provider.transport"
 PHASES = ("request", "headers", "progress", "end", "exchange_limit")
 END_STATES = ("eof", "closed", "cancelled", "failed", "unavailable")
 _MODE = ("raw_stream", "buffered", "unavailable")
+_ENCODINGS = ("identity", "gzip", "deflate", "br", "zstd", "other")
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 MAX_EXCHANGES = 8
 _MAX_PROGRESS = 24
@@ -18,12 +19,14 @@ _NAMES = {
     "http_dropped_before": "dropped_before", "http_elapsed_ns": "elapsed_ns",
     "http_phase": "phase", **{name: name for name in (
         "exchange", "byte_count", "fragments", "fingerprint", "status_code", "response_mode", "outcome",
+        "content_encoding", "reservation_id",
     )},
 }
 _BASE = frozenset({"provider_request", "provider_attempt", "http_sequence", "http_dropped_before",
-                   "http_elapsed_ns", "exchange", "http_phase"})
+                   "http_elapsed_ns", "exchange", "http_phase", "reservation_id"})
 _OPTIONAL = {
-    "request": {"byte_count", "fragments", "fingerprint"}, "headers": {"status_code", "response_mode"},
+    "request": {"byte_count", "fragments", "fingerprint"},
+    "headers": {"status_code", "response_mode", "content_encoding"},
     "end": {"byte_count", "fragments", "fingerprint", "outcome"}, "progress": {"byte_count", "fragments"},
     "exchange_limit": set(),
 }
@@ -65,6 +68,10 @@ def validate_http_fields(row):
     if phase == "headers" and (row.get("response_mode") not in _MODE
                               or not _integer(row.get("status_code"), 100) or row["status_code"] > 599):
         raise ValueError("Invalid HTTP response metadata")
+    if "content_encoding" in row and row["content_encoding"] not in _ENCODINGS:
+        raise ValueError("Invalid HTTP content encoding category")
+    if "reservation_id" in row and not _identity(row["reservation_id"]):
+        raise ValueError("Invalid HTTP reservation identity")
     if phase == "progress" and (not _integer(fragments, 1) or fragments > _MAX_PROGRESS):
         raise ValueError("Invalid HTTP response fragment sample")
     if phase == "end" and (row.get("outcome") not in END_STATES or (count is None) != (row["outcome"] == "unavailable")):
@@ -87,6 +94,9 @@ class HttpProjection:
         if (attempt["request"] != event["provider_request"] or attempt["scope"] != scope or gap < 0
             or elapsed < attempt["elapsed_ns"] or not 0 <= dropped - attempt["dropped"] <= gap):
             raise ValueError("Inconsistent HTTP attempt observation")
+        if (reservation := event.get("reservation_id")) is not None:
+            if attempt.setdefault("reservation_id", reservation) != reservation:
+                raise ValueError("HTTP reservation changed during an attempt")
         attempt.update(sequence=sequence, elapsed_ns=elapsed, dropped=dropped,
                        missing_observations=attempt["missing_observations"] + gap)
         number, phase = event["exchange"], event["http_phase"]
@@ -121,6 +131,9 @@ class HttpProjection:
             if attempt and (provider["provider_request"] != attempt["request"] or scope != attempt["scope"]
                             or provider.get("http_observation") == "unsupported"):
                 raise ValueError("HTTP exchange differs from its provider attempt")
+            if attempt and (reservation := attempt.get("reservation_id")) is not None:
+                if provider.setdefault("reservation_id", reservation) != reservation:
+                    raise ValueError("HTTP reservation differs from its provider attempt")
             status = "observed" if attempt else {
                 "enabled": "exchange_unobserved", "unsupported": "unsupported",
             }.get(provider.get("http_observation"), "unavailable")
@@ -163,7 +176,9 @@ def format_http(report):
     for row in report["exchanges"]:
         response = row["response"]
         status = f" · HTTP {response['status_code']}" if "status_code" in response else ""
-        lines.append(f"Exchange {row['exchange']}{status}")
+        coding = response.get("content_encoding")
+        encoding = f" · {coding} content encoding" if coding not in (None, "identity") else ""
+        lines.append(f"Exchange {row['exchange']}{status}{encoding}")
         for direction in ("request", "response"):
             part = row[direction]
             size = f" · {part['byte_count']} bytes" if "byte_count" in part else ""

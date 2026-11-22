@@ -1218,7 +1218,9 @@ use the indicated `seat.started` sequence and opening or revision in the origina
 council journal. Keep that journal in the original workspace. Shareable exports
 omit the admission pointers and input observations.
 
-### Inspect HTTP exchanges for a DeepSeek attempt
+<a id="inspect-http-exchanges-for-a-deepseek-attempt"></a>
+
+### Inspect HTTP exchanges for a provider attempt
 
 Add `--trace-http` to a headless lite run or a council with `--trace-file`, or
 to a recorded interactive lite run with `--trace-dir`. Choose an attempt number
@@ -1235,21 +1237,24 @@ the buffered request size before transport, the HTTP status, observed response
 bytes and whether the HTTP reader reached end of body. It keeps a captured
 prefix visible when an interrupted attempt has no terminal observation.
 
-This option measures the DeepSeek native chat-completions HTTP path. Other
-adapters and the DeepSeek Responses API keep their normal semantic trace and
-report HTTP observation unavailable. The private file contains byte counts,
-timings and bounded keyed equality evidence. It stores no request or response
-body, header values or URLs. A new run uses a new key, so equality is confined
-to that recording. The shareable report keeps anonymous exchange phases and
-outcomes, with sizes and fingerprints withheld.
+This option measures the DeepSeek and Kimi native chat-completions HTTP paths.
+Kimi parameter negotiation also appears as separate HTTP exchanges under the
+same provider attempt. Other adapters and both Responses API paths retain
+their semantic traces and report HTTP observation unavailable. The private file
+contains byte counts, timings, bounded keyed equality, and a fixed response
+content coding category when observed. A new run uses a new key, so equality
+is confined to that recording. Shareable reports keep anonymous exchange phases
+and outcomes, with private measurements withheld.
 
-### Retain private DeepSeek HTTP bodies
+<a id="retain-private-deepseek-http-bodies"></a>
+
+### Retain private HTTP bodies
 
 Use `--trace-http-bodies MINUTES` with `--trace-file` on a headless lite run or
 council, or with `--trace-dir` on a recorded interactive lite run. It enables
 HTTP metadata and requests private body retention for 1 to 1,440 minutes,
 starting when the trace opens. Bodies can contain the exact prompts and tool
-data sent to DeepSeek. Header values and URLs stay outside retention.
+data sent to the provider. Header values and URLs stay outside retention.
 
 ```sh
 wairu -p 'Review the diff' --trace-file review.jsonl --trace-http-bodies 30
@@ -1264,6 +1269,12 @@ trace. Without `--output`, it reports retention state and sizes. With `--output`
 it creates a new mode-0600 file for a verified range of at most 16 KiB. That
 copy has its own lifetime. `/trace body FILE ATTEMPT EXCHANGE DIRECTION`
 reports body status in either composer.
+
+A `raw_stream` response range preserves bytes before content decoding. For
+example, a complete gzip response can be reconstructed from consecutive ranges
+and decompressed afterward. A `buffered` response reports the bytes the HTTP
+client had already materialized. Its coding label describes the response
+header observed alongside it.
 
 Wairu seals a body after its observed terminal condition. An interrupted stream
 can leave its earlier request retained and its response unsealed. A close,

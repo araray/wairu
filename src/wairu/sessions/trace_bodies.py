@@ -329,6 +329,10 @@ def inspect_http_body(path, selector, exchange, direction, *, output=None, offse
     http = attempt.get("http", {})
     if http.get("status") == "unsupported":
         return _no_body(result, "unsupported", output)
+    observed = next((row for row in http.get("exchanges", ()) if row["exchange"] == exchange), None)
+    if direction == "response" and observed:
+        result.update({key: observed["response"][key] for key in ("content_encoding", "response_mode")
+                       if key in observed["response"]})
     try:
         run = _workspace_root() / trace["run"]
         _private_directory(run)
@@ -339,7 +343,6 @@ def inspect_http_body(path, selector, exchange, direction, *, output=None, offse
     try:
         receipt, data = _read_body(run / name, direction)
     except FileNotFoundError:
-        observed = next((row for row in http.get("exchanges", ()) if row["exchange"] == exchange), None)
         state = "unobserved" if observed is None else (
             "unsealed" if direction == "response" and observed[direction]["state"] == "unconfirmed" else "not_retained"
         )
