@@ -163,6 +163,12 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             self.inspection = asyncio.create_task(self._council(command))
+        elif command.split()[:2] == ["/swarm", "timeline"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            _, _, *args = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._open_swarm_timeline(args[0] if args else ""))
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
@@ -394,12 +400,26 @@ class WairuAvui:
 
     async def _open_trace_timeline(self, args: str) -> None:
         from wairu.sessions.trace_timeline import inspect_local_timeline
-        from wairu.tui.trace_timeline_view import TraceTimelineView
 
         paths = [Path(path) for path in shlex.split(args)[1:]]
         if not paths:
             raise ValueError("Usage: /trace timeline FILE [FILE ...]")
         report = await asyncio.to_thread(inspect_local_timeline, paths)
+        self._mount_timeline(report)
+
+    async def _open_swarm_timeline(self, args: str) -> None:
+        from wairu.sessions.swarm_timeline import inspect_swarm_timeline_command
+
+        try:
+            report = await asyncio.to_thread(inspect_swarm_timeline_command, args)
+        except (OSError, ValueError) as exc:
+            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+        else:
+            self._mount_timeline(report)
+
+    def _mount_timeline(self, report) -> None:
+        from wairu.tui.trace_timeline_view import TraceTimelineView
+
         view = TraceTimelineView(report, self._close_trace_browser)
         self._mount_view(view, view.selection)
         self.trace_browser = view

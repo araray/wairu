@@ -32,6 +32,7 @@ _CODING_LABELS = {
     "attempt.not_sent": "Model request refused before send",
     "attempt.context_rejected": "Provider rejected context",
     "attempt.owner_retry": "Owner authorized provider retry",
+    "attempt.undispatched_retry": "Retry cleared by absence of spending admission",
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
     "feedback.compacted": "Feedback compacted",
@@ -85,43 +86,58 @@ def _tool_label(name):
 
 
 def _journal_timeline(journal, workspace, stream, category, needed):
-    """Project rows in one read snapshot, retaining bodies only for selected links."""
-    council = CouncilTimeline() if category == "council" else None
-    entries = council.entries if council is not None else {}
-    receipts, proposals, effect_starts, decisions = {}, {}, {}, {}
-    labels = COUNCIL_LABELS if council is not None else _CODING_LABELS
-    tail = 0
     try:
-        for row in journal.replay(workspace, category, stream):
+        rows = journal.replay(workspace, category, stream)
+        if category != "council":
+            return project_coding_timeline(rows, needed)
+        council = CouncilTimeline()
+        tail = 0
+        for row in rows:
             tail, kind, body = row["seq"], row["kind"], row["body"]
-            if kind not in labels or not isinstance(body, dict):
-                continue
-            if council is not None:
+            if kind in COUNCIL_LABELS and isinstance(body, dict):
                 council.accept(tail, kind, body)
-                continue
-            if tail in needed:
-                receipts[tail] = (kind, body)
-            entry = entries[tail] = {"sequence": tail, "kind": kind}
-            step = body.get("step")
-            if type(step) is int and step >= 0:
-                entry["step"] = step
-            if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
-                calls = body.get("calls")
-                if isinstance(calls, list):
-                    identifiers = defaultdict(list)
-                    for ordinal, call in enumerate(calls, 1):
-                        if isinstance(call, dict) and isinstance(wire := call.get("id"), str):
-                            identifiers[wire].append((ordinal, _tool_label(call.get("name"))))
-                    proposals[step] = (tail, identifiers)
-                    entry["proposed_tools"] = len(calls)
-            elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
-                _project_tool(entry, body, proposals, effect_starts, decisions)
-            if kind == "attempt.reconciled":
-                source = body.get("attempt_sequence")
-                if _same_model_start(entries, source, step):
-                    entry["original_attempt_sequence"] = source
+        return council.entries, {}, tail
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc
+
+
+def project_coding_timeline(rows, needed=()):
+    """Project safe receipt metadata, retaining full bodies only for selected links."""
+    entries, receipts, proposals, effect_starts, decisions = {}, {}, {}, {}, {}
+    tail = 0
+    for row in rows:
+        tail, kind, body = row["seq"], row["kind"], row["body"]
+        if kind not in _CODING_LABELS or not isinstance(body, dict):
+            continue
+        if tail in needed:
+            receipts[tail] = (kind, body)
+        entry = entries[tail] = {"sequence": tail, "kind": kind}
+        step = body.get("step")
+        if type(step) is int and step >= 0:
+            entry["step"] = step
+        if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
+            calls = body.get("calls")
+            if isinstance(calls, list):
+                identifiers = defaultdict(list)
+                for ordinal, call in enumerate(calls, 1):
+                    if isinstance(call, dict) and isinstance(wire := call.get("id"), str):
+                        identifiers[wire].append((ordinal, _tool_label(call.get("name"))))
+                proposals[step] = (tail, identifiers)
+                entry["proposed_tools"] = len(calls)
+        elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
+            _project_tool(entry, body, proposals, effect_starts, decisions)
+        if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry"):
+            source = body.get("attempt_sequence")
+            if _same_model_start(entries, source, step):
+                entry["original_attempt_sequence"] = source
+        if kind == "attempt.started":
+            retry_sequence = body.get("owner_retry_sequence")
+            if type(retry_sequence) is int:
+                retry = entries.get(retry_sequence, {})
+                if (retry.get("kind") in ("attempt.owner_retry", "attempt.undispatched_retry")
+                    and retry.get("step") == step and "original_attempt_sequence" in retry):
+                    entry["retry_sequence"] = retry_sequence
+                    entry["prior_start_sequence"] = retry["original_attempt_sequence"]
     return entries, receipts, tail
 
 

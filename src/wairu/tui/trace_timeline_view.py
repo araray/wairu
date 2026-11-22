@@ -1,4 +1,4 @@
-"""Read-only keyboard navigation over a multi-capture timeline."""
+"""Read-only keyboard navigation over recorded timelines."""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextBuffer, TextView, TextWrap
 
+from wairu.sessions.swarm_timeline import (
+    format_swarm_batch_entry,
+    format_swarm_worker_entry,
+    swarm_timeline_title,
+)
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
     format_timeline_entry,
@@ -21,14 +26,20 @@ class TraceTimelineView(Stack):
         self.report = report
         self.close = close
         self.start = 0
-        self.count = len(report["captures"]) + len(report["events"])
+        self.swarm = report["schema"] == "wairu.swarm.timeline.v1"
+        if self.swarm:
+            self.count = len(report["batch_events"]) + max(1, len(report["worker_events"]))
+            title = swarm_timeline_title(report)
+        else:
+            self.count = len(report["captures"]) + len(report["events"])
+            title = timeline_title(report)
         self.router = self.key_handler = None
         self.selection = TraceEntryList(self.activate)
         self.details = TextView(WidgetConfig("trace-timeline-detail", focusable=True, tab_index=2), TextBuffer())
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
         super().__init__(
-            Label(timeline_title(report)), self.selection, Label("↑↓ Choose · Enter inspect · Tab read · Esc close"),
+            Label(title), self.selection, Label("↑↓ Choose · Enter inspect · Tab read · Esc close"),
             self.details, id="trace-timeline",
         )
         self._populate()
@@ -51,6 +62,14 @@ class TraceTimelineView(Stack):
             context.mark_handled()
 
     def _text(self, index):
+        if self.swarm:
+            batch = self.report["batch_events"]
+            if index < len(batch):
+                return format_swarm_batch_entry(batch[index], self.report["parent"])
+            workers = self.report["worker_events"]
+            if workers:
+                return format_swarm_worker_entry(workers[index - len(batch)])
+            return "No recorded worker turn receipts for this selection."
         captures = self.report["captures"]
         if index < len(captures):
             return format_timeline_capture(captures[index])

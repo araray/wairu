@@ -61,6 +61,16 @@ class RecordedWorker:
         name = f"swarm-{self.batch}-{self.member}-{self.origin}"
         return str(uuid5(NAMESPACE_URL, f"wairu:{name}")) if self.forked else name
 
+    def turn_id(self, iteration: int) -> str:
+        return uuid5(NAMESPACE_URL, f"wairu:swarm-turn:{self.session}:{iteration}").hex
+
+    def turn_identity(self, iteration: int, worktree: dict | None) -> dict:
+        return {
+            "batch": self.batch, "member": self.member, "origin": self.origin,
+            "iteration": iteration, "route": self.route.record() if self.route else None,
+            **({"worktree": worktree} if worktree is not None else {}),
+        }
+
     def owner(self, generation: int) -> str:
         return f"swarm/{self.batch}/generation/{generation}/member/{self.member}"
 
@@ -116,8 +126,7 @@ class RecordedWorkerTurn(CodingReceipts):
     def __init__(self, worker: RecordedWorker, iteration: int) -> None:
         self.worker = worker
         self.iteration = iteration
-        stream = uuid5(NAMESPACE_URL, f"wairu:swarm-turn:{worker.session}:{iteration}").hex
-        super().__init__(worker.journal, worker.workspace, stream, parent=worker.parent)
+        super().__init__(worker.journal, worker.workspace, worker.turn_id(iteration), parent=worker.parent)
 
     def _reset_projection(self) -> None:
         super()._reset_projection()
@@ -193,11 +202,8 @@ class RecordedWorkerTurn(CodingReceipts):
             self._spend_keys.update((charge, logical) for charge in self._candidate_charges(logical))
 
     def _identity(self) -> dict:
-        return {
-            "batch": self.worker.batch, "member": self.worker.member, "origin": self.worker.origin,
-            "iteration": self.iteration, "route": self.worker.route.record() if self.worker.route else None,
-            **({"worktree": self.worker.checkout.binding} if self.worker.checkout else {}),
-        }
+        checkout = self.worker.checkout
+        return self.worker.turn_identity(self.iteration, checkout.binding if checkout else None)
 
     def _wake_step(self, step):
         return self.worker.wake_inputs and self.iteration == 0 and step == 0

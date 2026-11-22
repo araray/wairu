@@ -945,6 +945,31 @@ possible charge. The retry receipt shows whether the parent admitted it,
 declined it, or advanced the generation directly. A request queued before
 the parent exits stays available to that conversation when it opens again.
 
+### Inspect swarm retries and retained results
+
+Run this from the workspace that admitted the batch. Get the batch ID from
+`wairu swarm list` or the active `/swarm status` display.
+
+```sh
+wairu swarm timeline BATCH_ID --tree
+wairu swarm timeline BATCH_ID --member 3
+```
+
+The batch rows show which original member ordinals were selected for each
+retry and the exact earlier result receipts retained for other members. A
+worker row identifies its ordinal, stream origin, iteration and local cursor.
+A resumed worker can keep its original stream origin. An explicit restart
+opens a new origin and leaves the old attempt visible. A native request start
+links to the batch start for its generation. Retry authorization and adoption
+of a saved reply point back to the original request in the same worker turn.
+
+Enter `/swarm timeline BATCH_ID [--member N]` from the lite composer. In AVUI,
+use the arrow keys and Enter to inspect a receipt, Tab to read the detail and
+Esc to return to your current turn or pending approval. The classic composer
+prints the same detail as `--tree`. The default CLI output is JSON. The view
+reads local journals and displays available batch receipts for older workers.
+Provider HTTP events have their own capture surface.
+
 ### Share one spending limit across workers and council seats
 
 From the working directory where you intend to run the review, create a budget

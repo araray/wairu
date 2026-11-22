@@ -70,6 +70,22 @@ def status(batch_id: str) -> None:
     typer.echo(json.dumps(roster))
 
 
+@app.command("timeline")
+def timeline(
+    batch_id: str,
+    member: int | None = typer.Option(None, min=1, help="Original member ordinal to inspect."),
+    tree: bool = typer.Option(False, "--tree", help="Show the receipt timeline as text."),
+) -> None:
+    """Follow original assignments through restarts and selective retries."""
+    from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_local_swarm_timeline
+
+    try:
+        report = inspect_local_swarm_timeline(batch_id, member)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(format_swarm_timeline(report) if tree else json.dumps(report, indent=2))
+
+
 @app.command("request-retry")
 def request_selected_retry(
     batch_id: str,

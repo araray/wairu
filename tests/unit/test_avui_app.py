@@ -282,6 +282,39 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     )
 
 
+def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path):
+    import os
+    import sys
+
+    from wairu.sessions.journal import SessionJournal
+
+    home = tmp_path / "home"
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = "b" * 32
+    journal.append(stream=batch, workspace=str(tmp_path), parent="original-session", category="swarm",
+                   expected_tail=0, command="open", kind="batch.opened",
+                   body={"version": 1, "items": ["private task"]})
+    program = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+    actions = [
+        (b"Enter sends", b"review edit\r"),
+        (b"/allow 1", f"/swarm timeline {batch} --member 1\r".encode()),
+        (b"Roster admitted", b"\x1b[B\r"),
+        (b"No recorded worker turn receipts", b"\x1b"),
+        (b"/allow 1", b"/allow 1\r"),
+        (b"Approved.", b"/quit\r"),
+    ]
+    run_terminal_case(
+        [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": str(home)},
+        actions, cwd=tmp_path, dimensions=(24, 80), line_input=False,
+    )
+    assert len(journal.events(str(tmp_path), "swarm", batch)) == 1
+
+
 @pytest.mark.parametrize("ending", ["closed", "interrupted"])
 def test_real_terminal_follows_live_trace_and_keeps_cursor_pin_and_approval(tmp_path, ending):
     import os

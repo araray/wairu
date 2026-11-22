@@ -881,11 +881,22 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
+    @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N]|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
-        if swarm is None:
+        if choice.split()[:1] == ["timeline"]:
+            from wairu.sessions.swarm_timeline import (
+                format_swarm_timeline,
+                inspect_swarm_timeline_command,
+            )
+
+            try:
+                report = await asyncio.to_thread(inspect_swarm_timeline_command, args.strip()[len("timeline"):])
+                console.print(format_swarm_timeline(report), markup=False, highlight=False)
+            except (ValueError, OSError) as exc:
+                console.print(str(exc), markup=False)
+        elif swarm is None:
             console.print("Swarm unavailable. Initialize the lite session and its plugins.")
         elif choice in ("", "status"):
             try:

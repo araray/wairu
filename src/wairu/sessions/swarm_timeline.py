@@ -1,0 +1,254 @@
+"""Inspect the roster and worker turn receipts from one local journal snapshot."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
+from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_parent import coding_parent_start
+from wairu.sessions.swarm_routes import manifest_routes
+from wairu.sessions.swarm_streams import RecordedWorker
+from wairu.sessions.swarm_worktrees import member_worktrees
+from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
+
+_BATCH_LABELS = {
+    "batch.opened": "Roster admitted",
+    "batch.resumed": "Selected assignments resumed",
+    "member.started": "Member started",
+    "member.result": "Member result recorded",
+    "batch.closed": "Generation closed",
+}
+_BATCH_OUTCOMES = {"completed", "partial", "timed_out", "cancelled", "failed"}
+
+
+def _batch_timeline(rows, size, batch):
+    generation = 1
+    admitted = dict.fromkeys(range(1, size + 1), 1)
+    results, starts = {}, {}
+    entries = []
+    for row in rows:
+        sequence, kind, body = row["seq"], row["kind"], row["body"]
+        if kind not in _BATCH_LABELS:
+            raise ValueError("Unknown swarm timeline receipt")
+        if kind == "batch.resumed":
+            generation += 1
+        if body.get("generation", generation) != generation:
+            raise ValueError("Swarm timeline receipt has a different generation")
+        entry = {"sequence": sequence, "kind": kind, "generation": generation}
+        if kind == "batch.opened":
+            entry["roster_size"] = size
+        elif kind == "batch.resumed":
+            ordinals = body.get("ordinals")
+            if (not isinstance(ordinals, list) or not ordinals
+                or any(type(ordinal) is not int or ordinal not in admitted for ordinal in ordinals)
+                or len(set(ordinals)) != len(ordinals)):
+                raise ValueError("Invalid resumed swarm roster")
+            entry.update(selected_members=ordinals, retry_unknown=body.get("retry_unknown") is True,
+                         restart=body.get("restart") is True)
+            for ordinal in ordinals:
+                admitted[ordinal] = generation
+                results.pop(ordinal, None)
+            entry["retained_results"] = [
+                {"member": ordinal, "generation": result["generation"], "sequence": result["sequence"]}
+                for ordinal, result in sorted(results.items())
+            ]
+        elif kind in ("member.started", "member.result"):
+            ordinal = body.get("ordinal")
+            if type(ordinal) is not int or admitted.get(ordinal) != generation:
+                raise ValueError("Swarm member receipt is outside the admitted roster")
+            entry["member"] = ordinal
+            if kind == "member.started":
+                if "stream_origin" in body:
+                    origin = body["stream_origin"]
+                    if (
+                        type(origin) is not int or not 1 <= origin <= generation
+                        or (origin != generation and starts.get((ordinal, origin), {}).get("origin") != origin)
+                    ):
+                        raise ValueError("Invalid recorded worker origin")
+                    entry["origin"] = origin
+                starts[ordinal, generation] = entry
+            else:
+                if start := starts.get((ordinal, generation)):
+                    entry["start_sequence"] = start["sequence"]
+                result = body["result"]
+                entry["outcome"] = (
+                    "cancelled" if result.get("cancelled") else "completed" if result["ok"] else "failed"
+                )
+                results[ordinal] = entry
+        elif kind == "batch.closed":
+            if body.get("state") in _BATCH_OUTCOMES:
+                entry["outcome"] = body["state"]
+            if body.get("coding_result") is not None:
+                result = body["coding_result"]
+                if (not isinstance(result, dict) or result.get("generation") != generation
+                    or result.get("batch_id") != batch or type(result.get("ok")) is not bool):
+                    raise ValueError("Invalid sealed swarm generation")
+                entry["parent_result_sealed"] = True
+        entries.append(entry)
+    return entries, starts
+
+
+def _worker_events(journal, db, receipt, manifest, starts, member):
+    size = len(manifest["items"])
+    routes = manifest_routes(manifest) or [None] * size
+    worktrees = member_worktrees(manifest) or [None] * size
+    sources = continuation_records(manifest)
+    turns = []
+    for row in db.execute(
+        """SELECT s.id, e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+           WHERE s.workspace=? AND s.category='swarm-turn' AND s.parent=? AND e.kind='turn.opened'
+             AND json_extract(e.body,'$.worker.batch')=?
+             AND (? IS NULL OR json_extract(e.body,'$.worker.member')=?)""",
+        (receipt.workspace, receipt.parent, receipt.id, member, member),
+    ):
+        opening = json.loads(row["body"])
+        binding = opening["worker"]
+        ordinal, origin, iteration = (binding.get(key) for key in ("member", "origin", "iteration"))
+        if (
+            not all(type(value) is int for value in (ordinal, origin, iteration))
+            or iteration < 0 or not 1 <= ordinal <= size
+            or starts.get((ordinal, origin), {}).get("origin") != origin
+        ):
+            raise ValueError("Worker turn has no matching swarm admission")
+        forked = ordinal <= len(sources) if sources else bool(manifest.get("fork"))
+        worker = RecordedWorker(
+            journal, receipt.workspace, receipt.parent, receipt.id, ordinal, origin, origin,
+            manifest.get("budget_id"), routes[ordinal - 1], forked=forked,
+        )
+        worktree = worktrees[ordinal - 1]
+        if (
+            row["id"] != worker.turn_id(iteration) or opening.get("llmcore_session_id") != worker.session
+            or opening.get("budget_id") != worker.budget or binding != worker.turn_identity(iteration, worktree)
+        ):
+            raise ValueError("Worker turn differs from its recorded identity")
+        turns.append((ordinal, origin, iteration, row["id"]))
+
+    for ordinal, origin, iteration, stream in sorted(turns):
+        rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
+        for entry in _project_worker(rows, starts, ordinal, origin):
+            yield {**entry, "member": ordinal, "origin": origin, "iteration": iteration}
+
+
+def _project_worker(rows, starts, ordinal, origin):
+    observed = {}
+
+    def bound_rows():
+        for row in rows:
+            if row["kind"] == "attempt.started":
+                generation = row["body"].get("worker_generation")
+                if type(generation) is not int or starts.get((ordinal, generation), {}).get("origin") != origin:
+                    raise ValueError("Worker request is outside its admitted generation")
+                observed[row["seq"]] = starts[ordinal, generation]
+            yield row
+
+    entries, _, _ = project_coding_timeline(bound_rows())
+    for sequence, start in observed.items():
+        entries[sequence].update(generation=start["generation"], batch_start_sequence=start["sequence"])
+    return entries.values()
+
+
+def inspect_swarm_timeline(journal: SessionJournal, workspace: str, batch: str, member: int | None = None) -> dict:
+    """Return safe metadata ordered within the batch and each admitted worker turn."""
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT parent FROM streams WHERE id=? AND workspace=? AND category='swarm'", (batch, workspace),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Unknown swarm in this workspace")
+            rows = list(journal.replay_in(db, workspace, "swarm", batch))
+            if not rows or rows[0]["kind"] != "batch.opened":
+                raise ValueError("Missing swarm admission record")
+            manifest = rows[0]["body"]
+            if not isinstance(manifest.get("items"), list) or not manifest["items"]:
+                raise ValueError("Invalid swarm admission roster")
+            size = len(manifest["items"])
+            if member is not None and (type(member) is not int or not 1 <= member <= size):
+                raise ValueError("Unknown member in this swarm")
+            roster, starts = _batch_timeline(rows, size, batch)
+            receipt = JournalWriter(journal, workspace, row["parent"], "swarm", batch)
+            workers = list(_worker_events(journal, db, receipt, manifest, starts, member))
+            parent = None
+            if effect := manifest.get("parent_effect"):
+                if "workflow" in effect:
+                    parent = {"kind": "workflow", "status": "admission_only"}
+                else:
+                    parent = {"kind": "coding", "turn_id": effect["turn"], "step": effect["step"],
+                              "start_sequence": coding_parent_start(db, receipt, effect)}
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        raise ValueError("Recorded swarm journal unavailable in this workspace") from exc
+    return {
+        "schema": "wairu.swarm.timeline.v1", "batch_id": batch, "journal_tail": roster[-1]["sequence"],
+        "member": member, "parent": parent,
+        "batch_events": [entry for entry in roster if member is None or entry.get("member", member) == member],
+        "worker_events": workers,
+    }
+
+
+def inspect_local_swarm_timeline(batch: str, member: int | None = None) -> dict:
+    return inspect_swarm_timeline(default_journal(), str(Path.cwd().resolve()), batch, member)
+
+
+def inspect_swarm_timeline_command(args: str) -> dict:
+    parts = args.split()
+    if len(parts) == 1:
+        return inspect_local_swarm_timeline(parts[0])
+    if len(parts) == 3 and parts[1] == "--member" and parts[2].isascii() and parts[2].isdecimal():
+        return inspect_local_swarm_timeline(parts[0], int(parts[2]))
+    raise ValueError("Usage: /swarm timeline BATCH [--member N]")
+
+
+def swarm_timeline_title(report):
+    selected = f" · member {report['member']}" if report["member"] is not None else ""
+    return f"Swarm timeline{selected} · batch through #{report['journal_tail']}"
+
+
+def format_swarm_batch_entry(entry, parent):
+    title = f"Batch #{entry['sequence']} · {_BATCH_LABELS[entry['kind']]} · generation {entry['generation']}"
+    for field, label in (("member", "member "), ("origin", "origin "), ("outcome", "")):
+        if field in entry:
+            title += f" · {label}{entry[field]}"
+    lines = [title]
+    if "roster_size" in entry:
+        lines.append(f"  Roster · {entry['roster_size']} members")
+        if parent and parent["kind"] == "coding":
+            lines.append(f"  Coding turn {parent['turn_id']} · step {parent['step']} · "
+                         f"journal #{parent['start_sequence']}")
+        elif parent:
+            lines.append("  Workflow parent recorded in batch admission")
+    if "selected_members" in entry:
+        lines.append("  Selected members · " + ", ".join(map(str, entry["selected_members"])))
+        if entry["retry_unknown"]:
+            lines.append("  Owner allowed retry of unknown outcomes")
+        if entry["restart"]:
+            lines.append("  Selected workers restart with a new stream origin")
+        for result in entry["retained_results"]:
+            lines.append(f"  Retained member {result['member']} · generation {result['generation']} · "
+                         f"batch #{result['sequence']}")
+    if "start_sequence" in entry:
+        lines.append(f"  Member start · batch #{entry['start_sequence']}")
+    if entry.get("parent_result_sealed"):
+        lines.append("  Parent report sealed in this batch")
+    return "\n".join(lines)
+
+
+def format_swarm_worker_entry(entry):
+    text = format_timeline_entry(entry)
+    heading, sep, details = text.partition("\n")
+    prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
+    if "generation" in entry:
+        details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
+    return f"{prefix} · {heading}" + ((sep or "\n") + details if details else "")
+
+
+def format_swarm_timeline(report):
+    return "\n".join((
+        swarm_timeline_title(report),
+        *(format_swarm_batch_entry(entry, report["parent"]) for entry in report["batch_events"]),
+        *(format_swarm_worker_entry(entry) for entry in report["worker_events"]),
+        *(("No recorded worker turn receipts for this selection.",) if not report["worker_events"] else ()),
+    ))

@@ -78,6 +78,17 @@ def require_parent_effect(db, receipt, effect, *, opened=None):
     if "workflow" in effect:
         _require_workflow_effect(db, receipt, effect, opened)
         return
+    coding_parent_start(db, receipt, effect)
+    call_key = f"{effect['step']}/{effect['call_id']}"
+    if db.execute(
+        "SELECT 1 FROM events WHERE stream=? AND (kind IN ('archive.requested','turn.closed') OR command=?)",
+        (effect["turn"], f"tool.result/{call_key}"),
+    ).fetchone():
+        raise ValueError("Swarm batch is outside the recorded parent call")
+
+
+def coding_parent_start(db, receipt, effect):
+    """Verify the original scoped invocation even after the parent settles."""
     parent = db.execute(
         "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='coding'",
         (effect["turn"], receipt.workspace),
@@ -90,17 +101,14 @@ def require_parent_effect(db, receipt, effect, *, opened=None):
     parent_scope = json.loads(opening["body"]) if opening else {}
     call_key = f"{effect['step']}/{effect['call_id']}"
     started = db.execute(
-        "SELECT body FROM events WHERE stream=? AND command=? AND kind='effect.started'",
+        "SELECT seq, body FROM events WHERE stream=? AND command=? AND kind='effect.started'",
         (effect["turn"], f"effect.started/{call_key}"),
     ).fetchone()
-    finished = db.execute(
-        "SELECT 1 FROM events WHERE stream=? AND (kind IN ('archive.requested','turn.closed') OR command=?)",
-        (effect["turn"], f"tool.result/{call_key}"),
-    ).fetchone()
-    if (started is None or finished is not None or parent_scope.get("llmcore_session_id") != receipt.parent
+    if (started is None or parent_scope.get("llmcore_session_id") != receipt.parent
         or contract_digest(parent_scope.get("swarm_scope")) != effect["scope_sha256"]
         or json.loads(started["body"]).get("proof") != {"swarm": effect}):
         raise ValueError("Swarm batch is outside the recorded parent call")
+    return started["seq"]
 
 
 def recorded_swarm_result(journal, workspace, parent, effect):

@@ -288,6 +288,33 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert [member["result"]["summary"] for member in roster["members"]] == [
             finding(path, token) for path, token in ITEMS.items()
         ]
+        timeline = cli("swarm", "timeline", batch)
+        assert timeline["parent"]["turn_id"] == turn
+        assert timeline["journal_tail"] == roster["through_seq"]
+        assert timeline["batch_events"][-1]["parent_result_sealed"]
+        assert timeline["batch_events"][-1]["generation"] == expected_generation
+        if partial:
+            batch_events = {entry["sequence"]: entry for entry in timeline["batch_events"]}
+            first_resume = next(entry for entry in batch_events.values() if entry["kind"] == "batch.resumed")
+            [retained] = first_resume["retained_results"]
+            assert retained["member"] == retained["generation"] == 1
+            assert batch_events[retained["sequence"]]["kind"] == "member.result"
+            by_member = cli("swarm", "timeline", batch, "--member", "3")
+            assert by_member["worker_events"] == [row for row in timeline["worker_events"] if row["member"] == 3]
+            assert {row["origin"] for row in by_member["worker_events"]} == (
+                {1, 3} if cut == "partial-changed" else {1}
+            )
+            for row in timeline["worker_events"]:
+                if row["kind"] == "attempt.started":
+                    start = batch_events[row["batch_start_sequence"]]
+                    assert (start["member"], start["generation"], start["origin"]) == (
+                        row["member"], row["generation"], row["origin"]
+                    )
+            if cut == "partial-authorized":
+                [retry] = [row for row in by_member["worker_events"] if row["kind"] == "attempt.owner_retry"]
+                [retried] = [row for row in by_member["worker_events"] if row.get("retry_sequence") == retry["sequence"]]
+                assert retried["prior_start_sequence"] == retry["original_attempt_sequence"]
+                assert retried["generation"] == 3
         resumed_requests = 1 if saved_replies else 4 if cut == "partial-changed" else 3
         expected = requests_at_death + resumed_requests if partial else 8
         assert len(script.requests) == expected and not script.failures

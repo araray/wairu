@@ -199,20 +199,19 @@ class SessionJournal:
         """Read one ordered SQLite snapshot, also when the stream spans multiple pages."""
         with self.transaction() as db:
             db.execute("BEGIN")
-            if not db.execute(
-                "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
-                (workspace, category, stream),
-            ).fetchone():
-                raise ValueError("Unknown stream in this workspace")
-            for row in db.execute(
-                "SELECT seq, at, kind, body FROM events WHERE stream=? ORDER BY seq", (stream,)
-            ):
-                yield {
-                    "seq": row["seq"],
-                    "at": row["at"],
-                    "kind": row["kind"],
-                    "body": json.loads(row["body"]),
-                }
+            yield from self.replay_in(db, workspace, category, stream)
+
+    def replay_in(self, db, workspace: str, category: str, stream: str) -> Iterator[dict[str, Any]]:
+        """Read a scoped stream using the caller's journal transaction."""
+        if not db.execute(
+            "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
+            (workspace, category, stream),
+        ).fetchone():
+            raise ValueError("Unknown stream in this workspace")
+        for row in db.execute(
+            "SELECT seq, at, kind, body FROM events WHERE stream=? ORDER BY seq", (stream,)
+        ):
+            yield {"seq": row["seq"], "at": row["at"], "kind": row["kind"], "body": json.loads(row["body"])}
 
 
 def default_journal() -> SessionJournal:
