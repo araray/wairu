@@ -104,6 +104,7 @@ class EditorTurn:
         self.elicit_form = elicit_form
         self.requires_editor_edit_handoff = edit_handoff
         self.receipts = None
+        self.trace = None
         self.cancel_id = None
         self.tools = {}
         self.stream = []
@@ -123,6 +124,9 @@ class EditorTurn:
             if self.question_command:
                 self.question_command = {**self.question_command, "state": "admitted"}
             await self.send_text(background_answer_text(self.followup.text), user=True, message_id=f"{receipts.id}/turn.opened")
+
+    def recorded_trace_opened(self, path):
+        self.trace = {"file": path.name} if path is not None else {"state": "unavailable"}
 
     async def cancel(self):
         if not self.cancel_id:
@@ -335,10 +339,11 @@ class EditorTurn:
 
 
 class WairuAcp:
-    def __init__(self, workspace, config=None, *, edit_handoff=False):
+    def __init__(self, workspace, config=None, *, edit_handoff=False, trace_options=None):
         self.workspace = str(workspace)
         self.config = config
         self.edit_handoff = edit_handoff
+        self.trace_options = trace_options or {}
         self.journal = default_journal()
         self.host = HostService(self.journal, self.workspace)
         self.initialized = False
@@ -733,7 +738,8 @@ class WairuAcp:
             opening = receipt.opened if receipt else {}
             session = REPLSession(config_path=self.config, session_id=session_id, engine="lite", record_turns=True,
                                   resume_turn=receipt, provider=opening.get("provider"), model=opening.get("model"),
-                                  persona=opening.get("persona"), router_enabled=False if receipt and receipt.pool else None)
+                                  persona=opening.get("persona"), router_enabled=False if receipt and receipt.pool else None,
+                                  **self.trace_options)
             await session.initialize()
             session.attach_ui(bridge)
             if pending:
@@ -762,6 +768,8 @@ class WairuAcp:
         await asyncio.to_thread(receipts.load)
         await bridge.sync_tools()
         meta = {"wairu.dev/turnId": receipts.id}
+        if bridge.trace is not None:
+            meta["wairu.dev/trace"] = bridge.trace
         if bridge.question_command:
             meta["wairu.dev/questionCommand"] = bridge.question_command
         if receipts.cancelled:
@@ -818,7 +826,7 @@ class WairuAcp:
             await bridge.cancel()
 
 
-async def serve_acp(workspace, config, *, edit_handoff=False):
+async def serve_acp(workspace, config, *, edit_handoff=False, trace_options=None):
     """Give protocol framing its own pipe descriptor and send all other output to stderr."""
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=_ACP_BUFFER)
@@ -828,7 +836,7 @@ async def serve_acp(workspace, config, *, edit_handoff=False):
     sys.stdout.flush()
     protocol_pipe = os.fdopen(os.dup(1), "wb", buffering=0)
     os.dup2(2, 1)
-    agent = WairuAcp(workspace, config, edit_handoff=edit_handoff)
+    agent = WairuAcp(workspace, config, edit_handoff=edit_handoff, trace_options=trace_options)
     try:
         transport, protocol = await loop.connect_write_pipe(
             lambda: asyncio.streams.FlowControlMixin(loop=loop), protocol_pipe,

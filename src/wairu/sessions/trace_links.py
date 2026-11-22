@@ -5,7 +5,9 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from wairu.sessions.coding_receipts import editor_handoff_result
 from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
@@ -133,9 +135,10 @@ def verify_effect_link(event, link):
         if kind != "effect.started":
             raise ValueError("Tool link does not identify the invocation start")
         wire = body.get("call_id")
-        _check_proposal(calls, wire, link["tool"])
-        _check_predecessors(event, link, wire)
-        return {**link, "disposition": "Invocation start observed"}
+        name = _check_proposal(calls, wire, link["tool"])
+        predecessors = _check_predecessors(event, link, wire)
+        handoff = _editor_handoff(name, body, predecessors.get("approval_sequence"))
+        return {**link, "disposition": "Editor handoff offered" if handoff else "Invocation start observed"}
 
     result = body.get("result")
     if (
@@ -147,8 +150,19 @@ def verify_effect_link(event, link):
     name = _check_proposal(calls, wire, link["tool"])
     if result.get("tool_name") != name or tool_outcome_ok(name, result) != (link["kind"] == "effect.succeeded"):
         raise ValueError("Tool link does not match the settled result")
-    _check_predecessors(event, link, wire)
+    predecessors = _check_predecessors(event, link, wire)
     detail = {**link, "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
+    approval = predecessors.get("approval_sequence")
+    if offer := _editor_handoff(name, predecessors.get("effect_sequence"), approval):
+        confirmed = result.get("success")
+        if type(confirmed) is not bool or result != editor_handoff_result(wire, name, approval, offer, confirmed):
+            raise ValueError("Tool link does not match the editor handoff acknowledgment")
+        if not confirmed:
+            detail["disposition"] = "Editor declined the reviewed edit"
+        elif offer["failed_edits"]:
+            detail["disposition"] = "Editor acknowledged a partial edit"
+        else:
+            detail["disposition"] = "Editor acknowledged the saved revision"
     payload = result.get("result")
     if name == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
         detail.update(exit_code=payload["returncode"], timed_out=payload.get("timed_out") is True)
@@ -156,6 +170,7 @@ def verify_effect_link(event, link):
 
 
 def _check_predecessors(event, link, wire):
+    predecessors = {}
     for field, expected in (("approval_sequence", "approval.decided"), ("effect_sequence", "effect.started")):
         if field in link:
             prior_kind, prior = event(link[field])
@@ -165,6 +180,25 @@ def _check_predecessors(event, link, wire):
                 or (field == "approval_sequence" and prior.get("approved") is not True)
             ):
                 raise ValueError("Tool link predecessor belongs to a different invocation")
+            predecessors[field] = prior
+    return predecessors
+
+
+def _editor_handoff(name, effect, approval):
+    proof = effect.get("proof") if effect else None
+    if not isinstance(proof, dict) or "editor_handoff" not in proof:
+        return None
+    offer = proof["editor_handoff"]
+    file = approval.get("file") if approval else None
+    if (
+        name not in MUTATING_FILE_TOOLS or set(proof) != {"editor_handoff"}
+        or not isinstance(offer, dict) or set(offer) != {"request_id", "failed_edits"}
+        or type(offer["failed_edits"]) is not int or offer["failed_edits"] < 0
+        or not isinstance(offer["request_id"], str) or not approval or offer["request_id"] != approval.get("request_id")
+        or not isinstance(file, dict) or not isinstance(file.get("path"), str) or not isinstance(file.get("after"), str)
+    ):
+        raise ValueError("Tool link does not identify an approved editor handoff")
+    return offer
 
 
 def _check_proposal(calls, wire, label):

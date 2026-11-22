@@ -74,6 +74,10 @@ def test_interactive_trace_options_require_a_recorded_turn_and_directory(tmp_pat
     monkeypatch.chdir(tmp_path)
     _command(["run", "--trace-context"], error="--trace-context requires --trace-dir")
     _command(["run", "--trace-workers"], error="--trace-workers requires --trace-dir")
+    _command(["acp", "--trace-context"], error="--trace-context requires --trace-dir")
+    _command(["acp", "--trace-workers"], error="--trace-workers requires --trace-dir")
+    _command(["acp", "--trace-http"], error="--trace-http requires --trace-dir")
+    _command(["acp", "--trace-http-bodies", "5"], error="--trace-http-bodies requires --trace-dir")
     _command(["run", "--trace-dir", "."], error="--trace-dir requires")
     _command(
         ["run", "--record-turns", "--trace-dir", "missing"],

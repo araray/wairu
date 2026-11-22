@@ -530,6 +530,7 @@ class TraceProjection:
         self.kinds: Counter = Counter()
         self.seq = self.gaps = 0
         self.closed = False
+        self.exit_code = None
         self.run_id = self.turn_id = self.council_id = None
         self.worker = None
         self.outcomes: Counter = Counter()
@@ -731,8 +732,14 @@ class TraceProjection:
         self.kinds[kind] += 1
         self.seq = number
         self.closed = kind == "run.closed"
-        if self.closed and self.gaps != row.get("dropped"):
-            raise ValueError("trace drop count disagrees with sequence gaps")
+        if self.closed:
+            if self.gaps != row.get("dropped"):
+                raise ValueError("trace drop count disagrees with sequence gaps")
+            if "exit_code" in row:
+                code = row["exit_code"]
+                if type(code) is not int or not 0 <= code <= 255:
+                    raise ValueError("invalid trace exit code")
+                self.exit_code = code
 
     def snapshot(self) -> dict:
         attempt_report = self.provider_projection.result() if self.schema in _ATTEMPT_SCHEMAS else {}
@@ -752,6 +759,7 @@ class TraceProjection:
                 else {}
             ),
             "closed": self.closed,
+            **({"exit_code": self.exit_code} if self.exit_code is not None else {}),
             "missing_events": self.gaps,
             "counts": dict(self.kinds),
             **({"effect_links": list(self.effect_links.values())} if self.effect_links else {}),
@@ -795,6 +803,8 @@ def inspect_trace(
 def format_trace(summary: dict) -> str:
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
+    if "exit_code" in summary:
+        lines[0] += f" · exit {summary['exit_code']}"
     if retention := summary.get("http_bodies"):
         expiry = datetime.fromtimestamp(retention["expires_at"], UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         lines.append(f"Private HTTP body retention requested · expires {expiry}")

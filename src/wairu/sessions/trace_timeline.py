@@ -47,10 +47,17 @@ _CODING_LABELS = {
     "context.retry.stopped": "Context retry stopped",
     "approval.requested": "Approval requested",
     "approval.decided": "Approval decided",
+    "question.requested": "Question requested",
+    "question.resolved": "Question resolved",
+    "question.form.requested": "Question form requested",
+    "question.form.resolved": "Question form resolved",
+    "question.background.requested": "Background question requested",
+    "question.background.resolved": "Background question resolved",
     "effect.started": "Invocation start recorded",
     "tool.result": "Tool result recorded",
     "recovery.blocked": "Turn suspended",
     "turn.closed": "Turn settled",
+    "turn.cancelled": "Turn cancelled",
     "turn.archived": "Turn archived",
 }
 _LABELS = {**_CODING_LABELS, **COUNCIL_LABELS}
@@ -143,6 +150,9 @@ def project_coding_timeline(rows, needed=()):
                 entry["proposed_tools"] = len(calls)
         elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
             _project_tool(entry, body, proposals, effect_starts, decisions)
+        elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
+            if body.get("state") in ("answered", "expired", "pending"):
+                entry["outcome"] = body["state"]
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry"):
             source = body.get("attempt_sequence")
             if _same_model_start(entries, source, step):
@@ -295,6 +305,7 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
     counts = report.get("provider_capture")
     return {
         "number": number, "run": report["run"], "closed": report["closed"],
+        **({"exit_code": report["exit_code"]} if "exit_code" in report else {}),
         "missing_file_events": report["missing_events"],
         "missing_provider_observations": counts["missing_observations"] if counts is not None else None,
         "unavailable_provider_calls": len(counts["unavailable_calls"]) if counts is not None else None,
@@ -369,6 +380,8 @@ def timeline_title(report):
 def format_timeline_capture(capture):
     state = "closed" if capture["closed"] else "open or interrupted"
     lines = [f"Capture {capture['number']} · {state} · {capture['missing_file_events']} missing file events"]
+    if "exit_code" in capture:
+        lines[0] += f" · exit {capture['exit_code']}"
     if "batch_number" in capture:
         lines[0] = f"Batch {capture['batch_number']} · {lines[0]}"
     if worker := capture.get("worker"):
@@ -441,8 +454,9 @@ def format_timeline_entry(entry):
     for observation in entry.get("observed_in", ()):
         label = _OBSERVATIONS[observation["kind"]]
         line = f"  Capture {observation['capture']} · {label}"
-        if "disposition" in observation and observation["kind"] == "effect.reconciled":
-            line += f" · {observation['disposition']}"
+        disposition = observation.get("disposition")
+        if disposition and disposition not in (label, "Succeeded", "Failed"):
+            line += f" · {disposition}"
         lines.append(line)
         if basis := observation.get("input_basis"):
             lines.extend(format_worker_input_basis(basis))

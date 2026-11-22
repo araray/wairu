@@ -560,17 +560,41 @@ def trace(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _interactive_trace_options(trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies):
+    options = {"trace_context": trace_context, "trace_workers": trace_workers, "trace_http": trace_http,
+               "trace_http_bodies": trace_http_bodies}
+    if trace_dir is None:
+        for name, value in options.items():
+            if value:
+                raise typer.BadParameter(f"--{name.replace('_', '-')} requires --trace-dir")
+        return {}
+    return {"trace_dir": trace_dir, "trace_context": trace_context,
+            **{name: value for name, value in options.items() if value}}
+
+
 @app.command(name="acp")
 def acp_command(
     ctx: typer.Context,
     workspace: Optional[Path] = typer.Option(None, "--workspace", exists=True, file_okay=False, dir_okay=True,
                                              help="Bind the stdio agent to this workspace."),
     edit_handoff: bool = typer.Option(False, "--edit-handoff", help="Ask the editor to apply and save approved file edits."),
+    trace_dir: Path | None = typer.Option(
+        None, "--trace-dir", exists=True, file_okay=False, resolve_path=True,
+        help="Write a private trace for each recorded turn or recovery.",
+    ),
+    trace_context: bool = typer.Option(False, "--trace-context", help="Include private context and tool comparison evidence."),
+    trace_workers: bool = typer.Option(False, "--trace-workers", help="Capture each recorded swarm worker turn."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
+    trace_http_bodies: int | None = typer.Option(
+        None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Retain private HTTP bodies from supported providers for this many minutes per recorded turn.",
+    ),
 ):
     """Serve recorded Lite sessions over ACP v1 on stdio."""
     import asyncio
     import os
 
+    trace_options = _interactive_trace_options(trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies)
     try:
         from wairu.host.acp import serve_acp
     except ModuleNotFoundError as exc:
@@ -582,7 +606,7 @@ def acp_command(
     config = ctx.obj.get("config_path") if ctx.obj else None
     config = config.resolve() if config else None
     os.chdir(root)
-    asyncio.run(serve_acp(root, config, edit_handoff=edit_handoff))
+    asyncio.run(serve_acp(root, config, edit_handoff=edit_handoff, trace_options=trace_options))
 
 
 @app.command(name="run")
@@ -666,14 +690,7 @@ def run(
         raise typer.BadParameter("--budget requires --record-turns for a new interactive run.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
-    if trace_context and trace_dir is None:
-        raise typer.BadParameter("--trace-context requires --trace-dir")
-    if trace_workers and trace_dir is None:
-        raise typer.BadParameter("--trace-workers requires --trace-dir")
-    if trace_http and trace_dir is None:
-        raise typer.BadParameter("--trace-http requires --trace-dir")
-    if trace_http_bodies is not None and trace_dir is None:
-        raise typer.BadParameter("--trace-http-bodies requires --trace-dir.")
+    trace_options = _interactive_trace_options(trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies)
     if trace_dir is not None and not (record_turns or resume_turn):
         raise typer.BadParameter("--trace-dir requires --record-turns or --resume-turn")
     config_path = ctx.obj.get("config_path") if ctx.obj else None
@@ -692,10 +709,7 @@ def run(
         **({"resume_turn": resume_turn} if resume_turn else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool is not None else {}),
-        **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
-        **({"trace_workers": True} if trace_workers else {}),
-        **({"trace_http": True} if trace_http else {}),
-        **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
+        **trace_options,
     )
 
 

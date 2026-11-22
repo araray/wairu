@@ -2715,6 +2715,8 @@ class ToolDispatcher:
                 if receipts.budget_id:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
                 result = await self._confirm_editor_handoff(receipts, step, call, definition, offer)
+                if recorder:
+                    ref = recorder.propose(call["name"])
             else:
                 result = await asyncio.to_thread(reconcile_edit, call, definition, proof)
             executed.append(result)

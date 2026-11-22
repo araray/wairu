@@ -854,6 +854,7 @@ class REPLSession:
         async with capture_recorded_turn(
             receipts, self._trace_dir, context=self._trace_context, http=self._trace_http,
             http_bodies=self._trace_http_bodies, notice=self._notice_trace,
+            opened=getattr(self._ui, "recorded_trace_opened", None),
         ) as recorder:
             yield recorder
 

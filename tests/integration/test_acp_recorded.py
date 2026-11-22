@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from threading import Event
@@ -33,6 +34,9 @@ from tests.integration.test_interactive_coding import workspace as coding_worksp
 from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
 acp = pytest.importorskip("acp")
 schema = acp.schema
@@ -196,6 +200,7 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
         assert outside.value.code == -32602
         result = await _prompt(connection, session_id, PROMPT)
         assert result.stop_reason == "end_turn"
+        assert "wairu.dev/trace" not in result.field_meta
     turn = _turn(workspace, session_id)
     assert turn.opened["editor_buffer_guard"] is True and turn.closed["response"] == "Verified the edit."
     assert client.buffer_reads == [str(workspace / "answer.py")]
@@ -213,6 +218,20 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
     assert _messages(replay, "user_message_chunk") == PROMPT
     assert _messages(replay, "agent_message_chunk") == "Verified the edit."
     assert not replay.permissions and (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+async def test_acp_reports_unavailable_trace_without_interrupting_the_turn(workspace):
+    trace_dir = workspace / "traces"
+    trace_dir.mkdir()
+    client = EditorClient(workspace)
+    async with _connection(workspace, client, "--trace-dir=traces") as (connection, _):
+        session_id = await _new(connection, workspace)
+        trace_dir.rmdir()
+        result = await _prompt(connection, session_id, PROMPT)
+    assert result.stop_reason == "end_turn"
+    assert result.field_meta["wairu.dev/trace"] == {"state": "unavailable"}
+    assert _turn(workspace, session_id).closed["response"] == "Verified the edit."
+    assert _messages(client, "agent_message_chunk") == "Verified the edit."
 
 
 async def test_editor_dirty_buffer_is_checked_even_after_other_client_approves(workspace):
@@ -242,9 +261,11 @@ async def test_editor_dirty_buffer_is_checked_even_after_other_client_approves(w
 
 async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_approves(workspace):
     (workspace / "acp-edit-handoff").touch()
+    trace_dir = workspace / "traces"
+    trace_dir.mkdir()
     client = EditHandoffClient(workspace, hold=True, hold_handoff=True)
     target = workspace / "answer.py"
-    async with _connection(workspace, client, "--edit-handoff") as (connection, _):
+    async with _connection(workspace, client, "--edit-handoff", "--trace-dir=traces") as (connection, _):
         session_id = await _new(connection, workspace)
         work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
         try:
@@ -279,7 +300,7 @@ async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_app
 
     target.write_text("value = 2\n")
     resumed = EditHandoffClient(workspace)
-    async with _connection(workspace, resumed) as (connection, _):
+    async with _connection(workspace, resumed, "--trace-dir=traces", "--trace-context") as (connection, _):
         await _initialize(connection)
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
         result = await _prompt(connection, session_id, "resume")
@@ -290,6 +311,30 @@ async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_app
     assert turn.closed["response"] == "Verified the edit."
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "run_command"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    paths = []
+    for reply in (parked, result):
+        trace = reply.field_meta["wairu.dev/trace"]
+        assert set(trace) == {"file"} and Path(trace["file"]).name == trace["file"]
+        path = trace_dir / trace["file"]
+        assert path.name.startswith(turn.id + "-") and stat.S_IMODE(path.stat().st_mode) == 0o600
+        paths.append(path)
+    assert paths[0] != paths[1]
+    first_trace, resumed_trace = map(inspect_trace, paths)
+    assert first_trace["closed"] and first_trace["exit_code"] == 1 and first_trace["counts"]["turn.suspended"] == 1
+    assert resumed_trace["closed"] and resumed_trace["exit_code"] == 0 and resumed_trace["context_comparison"]
+    timeline = inspect_timeline(paths, journal=turn.journal, workspace=str(workspace))
+    assert all(not capture["unavailable_links"] for capture in timeline["captures"])
+    offered = next(row for row in timeline["events"] if row["sequence"] == turn.effect_sequences["1/patch_file"])
+    acknowledged = next(row for row in timeline["events"] if row["sequence"] == turn.result_sequences["1/patch_file"])
+    assert [mark["capture"] for mark in offered["observed_in"]] == [1]
+    assert [mark["capture"] for mark in acknowledged["observed_in"]] == [2]
+    assert acknowledged["effect_start_sequence"] == offered["sequence"]
+    rendered = format_timeline(timeline)
+    assert "Editor handoff offered" in rendered and "Editor acknowledged the saved revision" in rendered
+    public = trace_dir / "shareable.json"
+    export_shareable_trace(paths[1], public)
+    for content in (paths[0].read_text(), rendered, public.read_text()):
+        assert PROMPT not in content and str(target) not in content and "value = 2" not in content
 
 
 async def test_acp_handoff_does_not_adopt_saved_bytes_without_positive_acknowledgment(workspace):
@@ -409,14 +454,17 @@ async def test_acp_reconnect_resumes_original_pending_proposal(workspace):
 
 
 async def test_acp_cancel_commits_native_stop_before_pending_edit(workspace):
+    trace_dir = workspace / "traces"
+    trace_dir.mkdir()
     client = EditorClient(workspace, hold=True)
-    async with _connection(workspace, client) as (connection, _):
+    async with _connection(workspace, client, "--trace-dir=traces") as (connection, _):
         session_id = await _new(connection, workspace)
         work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
         try:
             await asyncio.wait_for(client.patch_ready.wait(), timeout=15)
             await connection.cancel(session_id)
-            assert (await work).stop_reason == "cancelled"
+            result = await work
+            assert result.stop_reason == "cancelled"
         finally:
             client.allow.set()
     turn = _turn(workspace, session_id)
@@ -424,6 +472,10 @@ async def test_acp_cancel_commits_native_stop_before_pending_edit(workspace):
     assert not turn.approvals and "1/patch_file" not in turn.effects
     assert (workspace / "answer.py").read_text() == "value = 1\n"
     assert not client.buffer_reads
+    path = trace_dir / result.field_meta["wairu.dev/trace"]["file"]
+    report = inspect_timeline([path], journal=turn.journal, workspace=str(workspace))
+    assert report["captures"][0]["closed"] and report["captures"][0]["exit_code"] == 130
+    assert [row["kind"] for row in report["events"]][-2:] == ["turn.cancelled", "turn.archived"]
 
 
 async def test_acp_streams_live_text_before_committing_the_final_response(workspace):
@@ -507,8 +559,10 @@ async def test_acp_recovers_the_original_elicitation_after_a_process_kill(worksp
                          ids=["unsupported", "declined", "invalid-form"])
 async def test_acp_text_answer_continues_the_same_parked_question(workspace, form_reply):
     _question_profile(workspace)
+    trace_dir = workspace / "traces"
+    trace_dir.mkdir()
     client = EditorClient(workspace, form_reply=form_reply)
-    async with _connection(workspace, client) as (connection, _):
+    async with _connection(workspace, client, "--trace-dir=traces") as (connection, _):
         session_id = await _new(connection, workspace, forms=form_reply is not None)
         parked = await _prompt(connection, session_id, QUESTION_PROMPT)
         assert parked.stop_reason == "end_turn"
@@ -535,6 +589,14 @@ async def test_acp_text_answer_continues_the_same_parked_question(workspace, for
     turn.load()
     [resolution] = turn.question_resolutions.values()
     assert resolution["answer"] == {"choice_id": "brief"}
+    paths = [trace_dir / reply.field_meta["wairu.dev/trace"]["file"] for reply in (parked, result)]
+    assert len(set(paths)) == 2 and set(paths) == set(trace_dir.glob("*.jsonl"))
+    report = inspect_timeline(paths, journal=turn.journal, workspace=str(workspace))
+    assert [capture["exit_code"] for capture in report["captures"]] == [1, 0]
+    question_entries = [row for row in report["events"] if row["kind"].startswith("question.")]
+    assert [row["kind"] for row in question_entries] == ["question.requested", "question.resolved"]
+    assert question_entries[-1]["outcome"] == "answered"
+    assert QUESTION_TEXT not in json.dumps(report) and "choice_id" not in json.dumps(report)
     assert turn.closed["response"] == "Prepared the brief summary."
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
     assert len([update for _, update in client.updates if update.session_update == "tool_call"]) == 1

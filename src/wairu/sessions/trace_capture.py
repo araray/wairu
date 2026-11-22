@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def capture_recorded_turn(
     receipts, directory: Path, *, worker=None, context=False, http=False, http_bodies=None, notice=None,
+    opened: Callable[[Path | None], None] | None = None,
 ):
     from wairu.sessions.trace import TraceRecorder
 
@@ -35,6 +36,8 @@ async def capture_recorded_turn(
             logger.warning("Could not open private worker trace (%s)", type(exc).__name__)
         else:
             notice(f"Could not open the private trace in {directory} ({type(exc).__name__}).")
+        if opened is not None:
+            opened(None)
         yield None
         return
 
@@ -42,6 +45,8 @@ async def capture_recorded_turn(
     try:
         if notice is not None:
             notice(f"Private trace {shlex.quote(str(path))}")
+        if opened is not None:
+            opened(path)
         yield recorder
     except UnsettledTurn:
         if receipts.blocked:
@@ -51,7 +56,7 @@ async def capture_recorded_turn(
         exit_code = 130
         raise
     else:
-        exit_code = 0
+        exit_code = 130 if getattr(receipts, "cancelled", None) else 0
     finally:
         await asyncio.to_thread(recorder.close, exit_code)
 
