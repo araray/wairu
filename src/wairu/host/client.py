@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_SWARM_VIEW, MINOR, HostError
 
@@ -85,6 +86,45 @@ class HostClient:
         ):
             raise HostConnectionError("The host hello has an incompatible shape")
         self.hello = hello
+
+    async def transcript_pages(
+        self, turn_id: str, *, after_seq: int = 0, limit: int = 50, follow: bool = False,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Read an immutable committed prefix, optionally following later commits."""
+        turn_id = UUID(turn_id).hex
+        through = None
+        while True:
+            params = {"turn_id": turn_id, "after_seq": after_seq, "limit": limit}
+            if through is not None:
+                params["through_seq"] = through
+            page = await self.call("session.transcript", **params)
+            cursor, tail = page.get("next_after"), page.get("through_seq")
+            records, state = page.get("records"), page.get("turn_state")
+            if (
+                page.get("turn_id") != turn_id
+                or type(cursor) is not int or type(tail) is not int
+                or not after_seq <= cursor <= tail or (cursor == after_seq and cursor < tail)
+                or (through is not None and tail != through)
+                or page.get("has_more") is not (cursor < tail)
+                or state not in ("open", "archiving", "archived", "closed")
+                or not isinstance(records, list)
+            ):
+                raise HostConnectionError("Invalid transcript page")
+            prev = after_seq
+            for record in records:
+                seq = record.get("seq") if isinstance(record, dict) else None
+                if type(seq) is not int or not prev < seq <= cursor:
+                    raise HostConnectionError("Invalid transcript record sequence")
+                prev = seq
+            yield page
+            after_seq = cursor
+            if cursor < tail:
+                through = tail
+            elif not follow or state in ("archived", "closed"):
+                return
+            else:
+                through = None
+                await asyncio.sleep(0.25)
 
     async def read_swarm_view(self, batch_id: str) -> dict[str, Any]:
         """Read one immutable presentation across bounded frames on this pipe."""

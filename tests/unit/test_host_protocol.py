@@ -1,6 +1,7 @@
 """Exercise bounded framing and scoped cursor validation."""
 
 import json
+from base64 import b64decode
 from io import BytesIO
 from uuid import uuid4
 
@@ -89,3 +90,114 @@ def test_metadata_pages_enforce_scope_types_and_contiguous_cursors(tmp_path):
         db.execute("DELETE FROM events WHERE stream=? AND seq=2", (own,))
     _, missing = _responses(service, HELLO, _request("gap", "session.read", turn_id=own, after_seq=1))
     assert missing["error"]["code"] == "cursor_gone"
+
+
+def test_transcript_projects_only_approved_fields_and_keeps_a_fixed_prefix(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, turn, foreign = str(tmp_path), uuid4().hex, uuid4().hex
+    service = HostService(journal, workspace, read_only=True)
+    identifier = "1" * 64
+    private = "private-system-tool-provider-content"
+    large = "é😀" * 55_000
+    events = [
+        ("turn.opened", {"display_prompt": large, "prompt": private, "system_prompt": private}),
+        ("attempt.settled", {"text": private, "calls": [{"arguments": private}]}),
+        ("approval.requested", {"tool": "run_command", "request_id": identifier, "diff": private,
+                                "step": 0, "call_id": "wire/id"}),
+        ("approval.decided", {"request_id": identifier, "approved": True, "step": 0, "call_id": "wire/id"}),
+        ("tool.result", {"executed": True, "step": 0, "result": {
+            "call_id": "wire/id", "tool_name": "run_command", "success": True,
+            "result": {"returncode": 2, "stdout": private},
+        }}),
+        ("archive.requested", {}),
+        ("turn.archived", {}),
+    ]
+
+    def append(stream, scope, number, event):
+        kind, body = event
+        journal.append(
+            stream=stream, category="coding", parent="owner", workspace=scope, expected_tail=number - 1,
+            command=str(number), kind=kind, body=body,
+        )
+
+    append(foreign, f"{workspace}/foreign", 1, events[0])
+    for seq, event in enumerate(events[:3], 1):
+        append(turn, workspace, seq, event)
+
+    _, first, no_scope, no_text_scope = _responses(
+        service, HELLO,
+        _request("first", "session.transcript", turn_id=turn, limit=1),
+        _request("foreign", "session.transcript", turn_id=foreign),
+        _request("foreign-text", "session.transcript.text", turn_id=foreign, seq=1),
+    )
+    first = first["result"]
+    assert first["next_after"] == 1 and first["through_seq"] == 3
+    [preview] = first["records"]
+    expected = large.encode()
+    assert preview["text_bytes"] == len(expected)
+    assert expected.startswith(preview["text"].encode()) and len(preview["text"].encode()) <= 8192
+    assert no_scope["error"]["code"] == no_text_scope["error"]["code"] == "not_found"
+    assert "session.transcript" in service.capabilities
+
+    for seq, event in enumerate(events[3:], 4):
+        append(turn, workspace, seq, event)
+    _, sparse, approval, rest, missing, ahead = _responses(
+        service, HELLO,
+        _request("sparse", "session.transcript", turn_id=turn, after_seq=1, through_seq=3, limit=1),
+        _request("approval", "session.transcript", turn_id=turn, after_seq=2, through_seq=3),
+        _request("rest", "session.transcript", turn_id=turn, after_seq=3),
+        _request("missing", "session.transcript.text", turn_id=turn, seq=2),
+        _request("ahead", "session.transcript", turn_id=turn, through_seq=8),
+    )
+    assert sparse["result"]["records"] == [] and sparse["result"]["next_after"] == 2
+    [request] = approval["result"]["records"]
+    assert request["request_id"] == identifier and request["tool"] == "run_command"
+    assert approval["result"]["turn_state"] == "open" and not approval["result"]["has_more"]
+    decision, result, archiving, archived = rest["result"]["records"]
+    assert decision["approved"] is True and result["state"] == "failed"
+    assert decision["step"] == result["step"] == 0 and result["call_id"] == "wire/id"
+    assert (archiving["kind"], archived["kind"], rest["result"]["turn_state"]) == (
+        "archive.requested", "turn.archived", "archived",
+    )
+    assert private not in json.dumps([first, sparse, approval, rest, missing])
+    assert missing["error"]["code"] == "not_found"
+    assert ahead["error"]["code"] == "cursor_ahead"
+    assert ahead["error"]["through_seq"] == len(events)
+
+    offset, collected = 0, bytearray()
+    while offset is not None:
+        _, response = _responses(service, HELLO, _request(
+            "exact", "session.transcript.text", turn_id=turn, seq=1, offset=offset, limit=65_535,
+        ))
+        page = response["result"]
+        assert page["offset"] == offset and page["text_bytes"] == len(expected)
+        collected.extend(b64decode(page["base64"], validate=True))
+        offset = page["next_offset"]
+    assert collected == expected
+
+    with journal.transaction(write=True) as db:
+        db.execute("DELETE FROM events WHERE stream=? AND seq=2", (turn,))
+    _, gap = _responses(service, HELLO, _request("gap", "session.transcript", turn_id=turn))
+    assert gap["error"]["code"] == "cursor_gone"
+
+
+def test_transcript_page_stops_at_the_wire_budget_and_advances(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, turn = str(tmp_path), uuid4().hex
+    for seq in range(1, 101):
+        journal.append(
+            stream=turn, workspace=workspace, parent="owner", category="coding",
+            expected_tail=seq - 1, command=str(seq), kind="approval.requested",
+            body={"tool": "😀" * 256, "call_id": "😀" * 512, "request_id": "1" * 64, "step": seq},
+        )
+    service = HostService(journal, workspace)
+    seqs, cursor = [], 0
+    while cursor < 100:
+        _, response = _responses(
+            service, HELLO, _request("budget", "session.transcript", turn_id=turn, after_seq=cursor, limit=100),
+        )
+        page = response["result"]
+        assert cursor < page["next_after"] < 100 or (cursor > 0 and page["next_after"] == 100)
+        seqs.extend(record["seq"] for record in page["records"])
+        cursor = page["next_after"]
+    assert seqs == list(range(1, 101))

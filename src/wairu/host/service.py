@@ -9,6 +9,8 @@ from base64 import b64encode
 from uuid import UUID, uuid4
 
 from wairu.host.protocol import MAX_SWARM_VIEW, HostError, require_fields
+from wairu.host.transcript import TEXT_RANGE_LIMIT, read_text
+from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import (
     CoordinatorBusy,
@@ -33,7 +35,8 @@ from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
 
-_READ = ("session.list", "session.load", "session.read", "interaction.read",
+_READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
+         "interaction.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
 _CONTROL = ("interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
@@ -148,6 +151,28 @@ class HostService:
                 after = _number(params.get("after_seq", 0), "after_seq", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 return self._page(category, stream, after, limit)
+            case "session.transcript":
+                require_fields(params, ("turn_id",), ("after_seq", "through_seq", "limit"))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                after = _number(params.get("after_seq", 0), "after_seq", 0)
+                limit = _number(params.get("limit", 50), "limit", 1, 100)
+                through = _number(params["through_seq"], "through_seq", after) if "through_seq" in params else None
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    tail = self._scope_in(db, "coding", turn)["tail"]
+                    if after > tail or (through is not None and through > tail):
+                        raise HostError("cursor_ahead", "Cursor is ahead of the committed stream", through_seq=tail)
+                    return read_transcript_page(db, turn, after, tail if through is None else through, limit)
+            case "session.transcript.text":
+                require_fields(params, ("turn_id", "seq"), ("offset", "limit"))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                seq = _number(params["seq"], "seq", 1)
+                offset = _number(params.get("offset", 0), "offset", 0)
+                limit = _number(params.get("limit", TEXT_RANGE_LIMIT), "limit", 1, TEXT_RANGE_LIMIT)
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    self._scope_in(db, "coding", turn)
+                    return read_text(db, turn, seq, offset, limit)
             case "interaction.read":
                 require_fields(params, ("turn_id", "request_id"))
                 return self._interaction(params["turn_id"], params["request_id"])
