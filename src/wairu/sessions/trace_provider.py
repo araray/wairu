@@ -5,6 +5,10 @@ from __future__ import annotations
 import re
 
 from wairu.sessions.trace_context import context_summary, validate_manifest
+from wairu.sessions.trace_council_inputs import (
+    validate_council_input_basis,
+    validate_council_input_matches,
+)
 
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _DESTINATION = "destination_revision"
@@ -188,6 +192,19 @@ class ProviderProjection:
         for key in (*_COUNTS, *_PREFLIGHT, _PREFLIGHT_SOURCE, "reported_model", "reservation_id", "status_code", _DESTINATION):
             if key in event:
                 item[key] = event[key]
+        if "council_input_basis" in row:
+            if scope.get("participant") != "seat" or phase != "resolved":
+                raise ValueError("Invalid council input admission boundary")
+            basis = validate_council_input_basis(row["council_input_basis"])
+            if self.include_context:
+                item["council_input_basis"] = basis
+            item["council_inputs_available"] = True
+        if "council_input_matches" in row:
+            if scope.get("participant") != "seat" or phase != "adapter_entered":
+                raise ValueError("Invalid council input observation boundary")
+            matches = validate_council_input_matches(row["council_input_matches"], event.get("messages"))
+            if self.include_context:
+                item["council_input_matches"] = matches
         if "context_manifest" in row:
             if phase != "adapter_entered":
                 raise ValueError("Invalid context manifest boundary")

@@ -245,7 +245,11 @@ class TraceRecorder:
             completion_tokens=completion if type(completion) is int else None,
         )
 
-    def provider_options(self, method, **scope):
+    @property
+    def captures_council_inputs(self) -> bool:
+        return self.council_id is not None and self._context_key is not None
+
+    def provider_options(self, method, *, council_inputs=None, **scope):
         if self._schema != _PROVIDER_SCHEMA:
             return {}
         context = validate_scope(scope or {"attempt": self._attempt})
@@ -256,7 +260,7 @@ class TraceRecorder:
         if "attempt_observer" not in parameters:
             self._event("provider.unavailable", **context)
             return {}
-        policy = None
+        policy = probe = None
         if self._context_key is not None and "attempt_context" in parameters:
             try:
                 from llmcore.routing.context_manifest import AttemptContextPolicy
@@ -264,17 +268,48 @@ class TraceRecorder:
                 pass
             else:
                 policy = AttemptContextPolicy(self._context_key, PUBLIC_TOOLS)
+                if council_inputs is not None:
+                    try:
+                        from llmcore.routing.context_manifest import (
+                            PreparedTextProbe,
+                            prepared_text_identity,
+                        )
+                    except ImportError:
+                        pass  # Older producers can still record the host basis.
+                    else:
+                        _, system, brief = council_inputs
+                        probe = PreparedTextProbe(
+                            system=prepared_text_identity(self._context_key, system),
+                            query=prepared_text_identity(self._context_key, brief),
+                        )
+                        policy = AttemptContextPolicy(self._context_key, PUBLIC_TOOLS, text_probe=probe)
+
+        # The callback retains only the bounded basis and keyed expectations.
+        basis = council_inputs[0] if council_inputs is not None else None
 
         def observe(observation):
             try:
                 fields = provider_fields(observation)
             except ValueError:
                 return False
+            if basis is not None and fields["phase"] == "resolved":
+                fields["council_input_basis"] = basis
             if policy is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
                 try:
                     fields["context_manifest"] = manifest_fields(manifest)
                 except (AttributeError, TypeError, ValueError):
                     pass  # Preserve attempt metadata even if optional evidence is malformed.
+                if probe is not None and fields["phase"] == "adapter_entered":
+                    from wairu.sessions.trace_council_inputs import validate_council_input_matches
+
+                    try:
+                        if len(manifest.prepared_text) == 2:
+                            fields["council_input_matches"] = validate_council_input_matches({
+                                row.source: {"position": row.position, "status": row.status}
+                                for row in manifest.prepared_text
+                            }, fields.get("messages"))
+                    except (AttributeError, TypeError, ValueError):
+                        pass
             return self._event("provider.observation", **context, **fields)
 
         return {"attempt_observer": observe, **({"attempt_context": policy} if policy else {})}
@@ -455,6 +490,10 @@ def inspect_trace(
                     raise ValueError("Invalid provider trace host")
                 if "context_manifest" in row and (not context_comparison or kind != "provider.observation"):
                     raise ValueError("Context manifest requires an opted-in provider trace")
+                if ({"council_input_basis", "council_input_matches"} & row.keys()) and (
+                    not context_comparison or not council_id or kind != "provider.observation"
+                ):
+                    raise ValueError("Council inputs require an opted-in voting seat trace")
                 provider_projection.accept(row)
             if council_id and kind in {
                 "seat.started",
@@ -571,6 +610,8 @@ def format_trace(summary: dict) -> str:
             lines.append(f"  Context retry · journal sequence {at}")
         if history := ancestry.get(attempt["attempt"]):
             lines.append(f"  History ancestry · {history['coverage']} · trace ancestry FILE {number}")
+        if attempt.get("council_inputs_available"):
+            lines.append(f"  Council inputs · trace inputs FILE {number}")
         details = []
         if reported := attempt.get("reported_model"):
             if reported != attempt["model"]:
@@ -613,6 +654,7 @@ def format_trace(summary: dict) -> str:
 
 
 def inspect_trace_command(args: str) -> str:
+    from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
@@ -622,6 +664,9 @@ def inspect_trace_command(args: str) -> str:
     if len(parts) == 3 and parts[0] == "ancestry":
         _, path, attempt = parts
         return format_ancestry(inspect_ancestry(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
+    if len(parts) == 3 and parts[0] == "inputs":
+        _, path, attempt = parts
+        return format_council_inputs(inspect_council_inputs(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT or /trace ancestry FILE ATTEMPT")
+        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace ancestry FILE ATTEMPT or /trace inputs FILE ATTEMPT")
     return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

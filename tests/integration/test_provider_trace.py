@@ -646,12 +646,20 @@ def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observati
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert {item["reservation_id"] for item in attempts} == {item["id"] for item in ledger["attempts"]}
     assert all(item["prompt_tokens"] == 8 and item["completion_tokens"] == 3 for item in attempts)
+    from llmcore.routing import context_manifest
+
+    inputs = [cli(["trace", "inputs", str(path), attempt["provider_attempt"]]) for attempt in attempts]
     if capture_context:
         assert all(item["context"]["messages"]["observed"] >= 1 for item in attempts)
         comparison = cli(["trace", "diff", str(path), *(item["provider_attempt"] for item in attempts)])
         assert comparison["messages"]["unchanged_matches"] >= 1
+        supported = hasattr(context_manifest, "PreparedTextProbe")
+        assert all(item["status"] == ("observed" if supported else "producer_match_unavailable") for item in inputs)
+        assert all(item["basis"]["system_origin"] == "base_role" and not item["basis"]["passages"] for item in inputs)
+        assert all((item["adapter_slots"] is not None) == supported for item in inputs)
     else:
         assert all("context" not in attempt for attempt in attempts)
+        assert all(item["status"] == "admission_unavailable" and item["basis"] is None for item in inputs)
     assert all(secret not in path.read_text() for secret in (
         "private-voter", "other-voter", "private council question", "Reader verified", "offline-fixture",
     ))

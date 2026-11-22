@@ -258,7 +258,8 @@ class JournalWriter:
     async def record(
         self, command: str, kind: str, body: dict[str, Any], *,
         before_insert: Callable[[sqlite3.Connection], None] | None = None,
-    ) -> None:
+    ) -> int:
+        """Append an event and return its own sequence, including on replay."""
         async with self._lock:
             write = asyncio.create_task(
                 asyncio.to_thread(
@@ -275,8 +276,10 @@ class JournalWriter:
                 )
             )
             try:
-                self.tail = max(self.tail, await asyncio.shield(write))
+                sequence = await asyncio.shield(write)
+                self.tail = max(self.tail, sequence)
             except asyncio.CancelledError:
                 # Allow a committed member to advance the cursor before cancellation closes the batch.
                 self.tail = max(self.tail, await write)
                 raise
+            return sequence

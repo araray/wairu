@@ -265,6 +265,7 @@ async def _ask(
     *,
     trace: TraceRecorder | None = None,
     trace_scope: dict | None = None,
+    trace_inputs: dict | None = None,
     guarded_stream: bool = False,
     schedule: MemberSchedule | None = None,
 ) -> dict:
@@ -279,7 +280,10 @@ async def _ask(
     destinations = seat.destination_bindings()
     try:
         chat = llm.chat_with_usage
-        observation = trace.provider_options(chat, **(trace_scope or {})) if trace else {}
+        observation = trace.provider_options(
+            chat, council_inputs=(trace_inputs, system, brief) if trace_inputs is not None else None,
+            **(trace_scope or {}),
+        ) if trace else {}
         text, usage = await asyncio.wait_for(
             chat(
                 brief,
@@ -699,8 +703,9 @@ async def deliberate(
         except ValueError as exc:
             raise CouncilChargeChanged(str(exc)) from exc
 
-    async def publish(command: str, kind: str, body: dict) -> bool:
+    async def publish(command: str, kind: str, body: dict) -> int | bool:
         nonlocal pause_seq
+        sequence = None
         if owner_review and kind != "owner.decided":
             body = {**body, "brief_revision": revision}
             role = kind.partition(".")[0]
@@ -742,7 +747,7 @@ async def deliberate(
                             stored = {**body, "late_at": pause_seq}
                         tail = writer.tail
                         try:
-                            await writer.record(
+                            sequence = await writer.record(
                                 command, kind, stored, **({"before_insert": before_insert} if before_insert else {}),
                             )
                         except JournalConflict:
@@ -761,13 +766,15 @@ async def deliberate(
                             body = stored
                             break
             elif kind == "council.opened" and source_packet and source_packet.get("search_hits"):
-                await writer.record(
+                sequence = await writer.record(
                     command, kind, body,
                     before_insert=partial(check_search_grants, workspace=writer.workspace,
                                           packet=source_packet),
                 )
             else:
-                await writer.record(command, kind, body, **({"before_insert": before_insert} if before_insert else {}))
+                sequence = await writer.record(
+                    command, kind, body, **({"before_insert": before_insert} if before_insert else {}),
+                )
         if trace:
             record = body.get("record", body)
             usage = record.get("usage") or {}
@@ -782,10 +789,10 @@ async def deliberate(
                 status=record.get("status") if kind != "seat.carried" else None,
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
-                journal_seq=writer.tail if writer else None,
+                journal_seq=sequence,
                 late_at=body.get("late_at"),
             )
-        return True
+        return sequence if sequence is not None else True
 
     if previous:
         if intent and not any(e["kind"] == "owner.decided" for e in previous.pending_events()):
@@ -903,10 +910,11 @@ async def deliberate(
             guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             brief_digest = hashlib.sha256(brief.encode()).hexdigest()
+            started = None
             if trace or (
                 writer and (facilitator or preset or owner_review or source_packet or guarded_stream or worktree_review)
             ):
-                accepted = await publish(
+                started = await publish(
                     f"start:{number}:{seat.name}",
                     "seat.started",
                     {
@@ -918,13 +926,21 @@ async def deliberate(
                         **({"source_entries": source_ids} if source_packet else {}),
                     },
                 )
-                if not accepted:
+                if not started:
                     return None
             role = roles.get(seat.name)
             seat_system = system + "\n\n" + role["instructions"] if role else system
+            trace_inputs = None
+            if trace and trace.captures_council_inputs and type(started) is int:
+                from wairu.sessions.trace_council_inputs import council_input_basis
+
+                try:
+                    trace_inputs = council_input_basis(started, role is not None, source_packet, seat.name, source_ids)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    pass  # Optional provenance leaves the admitted request unchanged.
             reply = await _ask(
                 llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
-                schedule=schedule_for(ordinals[seat.name]),
+                schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
                 trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                              "attempt": attempt, "seat": ordinals[seat.name]},
             )

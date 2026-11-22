@@ -1194,6 +1194,30 @@ earlier cut when a new handoff extends it. A refused adapter preflight, missing
 observation or unverified link has its own status. The report opens from the
 private trace alone. Shareable exports keep their existing metadata profile.
 
+### Inspect a council voter's prepared inputs
+
+Add `--trace-file FILE --trace-context` to `wairu council run` or `wairu council
+resume`. Choose a voting attempt from `wairu trace show FILE --tree` or use its
+provider attempt ID.
+
+```sh
+wairu trace inputs council.jsonl 1 --tree
+```
+
+Use `/trace inputs FILE ATTEMPT` from either composer. The private report links
+the voting seat’s start receipt to the base or selected Grimoire role and its
+ordered evidence grants. A matched system slot carries the full rendered system
+text. A matched query slot carries the entire scoped brief, including its granted
+passages. The report shows the one-based prepared message positions, each
+sampled passage’s source byte range, and any recorded Semantiscan ranks. A
+changed query leaves delivery of individual passages unresolved. Each fallback
+route has its own result.
+
+The report opens from the trace alone. To recover exact role or source names,
+use the indicated `seat.started` sequence and opening or revision in the original
+council journal. Keep that journal in the original workspace. Shareable exports
+omit the admission pointers and input observations.
+
 ### Export a shareable trace
 
 ```sh

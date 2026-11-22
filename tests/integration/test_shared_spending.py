@@ -1840,7 +1840,7 @@ def test_pooled_council_counts_serving_models_and_keeps_dissent(pinned_routes):
         config.write_text(original)
     assert not calls and not cli(["council", "list"])
     trace = config.parent / "pooled-council.jsonl"
-    report = cli([*args, "--expect-roster", preview["sha256"], "--trace-file", str(trace)])
+    report = cli([*args, "--expect-roster", preview["sha256"], "--trace-file", str(trace), "--trace-context"])
     assert report["transport"] == "guarded-pool-stream-v1" and report["recommendation"] is None
     assert report["votes"] == {"A": 2, "B": 1}
     assert report["support"]["A"]["diversity_shortfall"]
@@ -1862,6 +1862,20 @@ def test_pooled_council_counts_serving_models_and_keeps_dissent(pinned_routes):
             event = observed_by_charge[charge["id"]]
             assert event["round"] == number and event["configured_instance"] == "kimi"
             assert event["requested_pool"] == row["seat"]
+            sibling_routes = [route for route in observed if route["provider_request"] == event["provider_request"]]
+            served = cli(["trace", "inputs", str(trace), event["provider_attempt"]])
+            assert served["basis"]["system_origin"] == "base_role"
+            assert served["adapter_slots"] == {
+                "system": {"position": 1, "status": "matched"}, "query": {"position": 2, "status": "matched"},
+            }
+            if number == 1:
+                rejected_route, returned_route = sibling_routes
+                rejected = cli(["trace", "inputs", str(trace), rejected_route["provider_attempt"]])
+                assert [rejected_route["route_ordinal"], returned_route["route_ordinal"]] == [1, 2]
+                assert rejected_route["status_code"] == 429 and returned_route["outcome"] == "returned"
+                assert rejected["basis"] == served["basis"] and rejected["adapter_slots"] == served["adapter_slots"]
+            else:
+                assert [route["route_ordinal"] for route in sibling_routes] == [1]  # The first route is still cooling down.
     assert "Independent dissent." not in trace.read_text()
     assert balance["held"] > 0 and sum(row["state"] == "settled" for row in balance["attempts"]) == 11
     count = len(calls)
@@ -3867,16 +3881,23 @@ def test_ranked_citations_verify_scope_content_and_revocation_before_open(ranked
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-def test_admitted_ranked_evidence_survives_host_death_revocation_and_index_retirement(ranked_council):
+def test_admitted_ranked_evidence_survives_host_death_revocation_and_index_retirement(ranked_council, monkeypatch):
+    import os
+    import shlex
+    import sys
+
     from tests.integration.test_council_owner import stopped_command
+    from wairu.cli.commands import council as command
     from wairu.cli.commands.council import format_memo
+    from wairu.sessions.trace import inspect_trace_command
 
     fixture = ranked_council
     base = fixture.base
     result = cli([*fixture.search, "--vector-file", str(fixture.vector_file)])
     observed = result["search_id"]
     consultation = [*fixture.consult, "--cite-search", f"reader={observed}/1",
-                    "--cite-index", f"critic={fixture.index_id}/backup"]
+                    "--cite-index", f"critic={fixture.index_id}/backup",
+                    "--seat-role", "reader=wairu/council/roles/verifier"]
 
     with stopped_command(fixture.workspace, consultation, "council.opened"):
         [opening] = cli([*base, "list"])
@@ -3884,15 +3905,24 @@ def test_admitted_ranked_evidence_survives_host_death_revocation_and_index_retir
         [event] = default_journal().replay(str(fixture.workspace), "council", council_id)
         assert event["body"]["version"] == 10 and event["body"]["source_protocol"] == 9
         assert set(event["body"]["source_packet"]["search_hits"]) == {"reader"}
+        frozen_role = event["body"]["voter_roles"]["reader"]
         assert not (fixture.workspace / "calls").exists()
 
     cli([*base, "index-search-revoke", observed])
     asyncio.run(fixture.store.delete_collection(fixture.receipt.collection))
 
+    def retired_role(*args):
+        raise AssertionError("A resumed council must use its admitted Grimoire role")
+
+    monkeypatch.setattr(command, "build_grimoire_runtime", retired_role)
+    first_trace = fixture.workspace / "resumed council.jsonl"
+
     async def vote(payload, default):
         brief = json.loads(payload["messages"][-1]["content"])
         [passage] = brief["source_passages"]
         reader = payload["model"] == "kimi-fixture"
+        if reader:
+            assert payload["messages"][0]["content"].endswith(frozen_role["instructions"])
         assert passage["chunk_id"] == ("lead" if reader else "backup")
         assert passage["text"] == ("Vérifier la quittance\r\n" if reader else "Second choice\n")
         assert observed not in json.dumps(brief) and "ranking_sha256" not in json.dumps(brief)
@@ -3904,7 +3934,7 @@ def test_admitted_ranked_evidence_survives_host_death_revocation_and_index_retir
         return {"role": "assistant", "content": json.dumps(ballot)}
 
     fixture.calls.scripted_reply = vote
-    first = cli([*base, "resume", council_id])
+    first = cli([*base, "resume", council_id, "--trace-file", str(first_trace), "--trace-context"])
     assert first["status"] == "awaiting_owner"
     assert len([body for path, body in fixture.calls if path.endswith("/chat/completions")]) == 2
     reader, critic = first["seats"]
@@ -3920,6 +3950,66 @@ def test_admitted_ranked_evidence_survives_host_death_revocation_and_index_retir
     assert archive["rows"][0]["search_hits"] == hits and "search_hits" not in archive["rows"][1]
     sent = len(fixture.calls)
     assert cli([*base, "show", council_id]) == first and len(fixture.calls) == sent
+
+    starts = {
+        e["body"]["seat"]: e for e in default_journal().replay(str(fixture.workspace), "council", council_id)
+        if e["kind"] == "seat.started"
+    }
+    isolated = fixture.workspace / "another-home"
+    isolated.mkdir()
+    monkeypatch.chdir(isolated)
+    monkeypatch.setenv("HOME", str(isolated))
+    capture = cli(["trace", "show", str(first_trace)])
+    assert len(capture["provider_attempts"]) == 2
+    reader_attempt = next(route["provider_attempt"] for route in capture["provider_attempts"] if route["seat"] == 1)
+    for route in capture["provider_attempts"]:
+        assert "council_input_basis" not in route and "council_input_matches" not in route
+        provenance = cli(["trace", "inputs", str(first_trace), route["provider_attempt"]])
+        assert provenance["status"] == "observed", provenance
+        assert provenance["adapter_slots"] == {
+            "system": {"position": 1, "status": "matched"}, "query": {"position": 2, "status": "matched"},
+        }
+        is_reader = route["seat"] == 1
+        seat = "reader" if is_reader else "critic"
+        text = "Vérifier la quittance\r\n" if is_reader else "Second choice\n"
+        assert provenance["basis"] == {
+            "system_origin": "bound_role" if is_reader else "base_role",
+            "seat_started_sequence": starts[seat]["seq"], "passage_count": 1,
+            "passages": [{"origin": "ranked_index" if is_reader else "exact_index",
+                          "start": 0, "end": len(text.encode()), "rank_count": int(is_reader),
+                          "ranks": [1] if is_reader else []}],
+        }
+        rendered = inspect_trace_command(shlex.join(["inputs", str(first_trace), route["provider_attempt"]]))
+        assert "Query at adapter input · matched · message 2" in rendered
+    export = isolated / "shareable.json"
+    cli(["trace", "export", str(first_trace), "--output", str(export)])
+    for private in (observed, fixture.index_id, frozen_role["id"], frozen_role["system_sha256"],
+                    "quittance", "Second choice", "receipt.md"):
+        assert private not in first_trace.read_text() and private not in export.read_text()
+    for field in ("council_input_basis", "council_input_matches", "ranked_index", "seat_started_sequence"):
+        assert field not in export.read_text()
+    assert len(fixture.calls) == sent
+
+    if importlib.util.find_spec("avui"):
+        from tests.unit.test_avui_app import run_terminal_case
+
+        program = """import asyncio
+from wairu.tui.avui_app import WairuAvui
+
+class Session:
+    def get_transcript(self):
+        return []
+
+    def attach_ui(self, ui):
+        self.ui = ui
+
+asyncio.run(WairuAvui(Session()).run())
+"""
+        run_terminal_case(
+            [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color"},
+            [(b"Enter sends", f'/trace inputs "{first_trace}" {reader_attempt}'.encode()),
+             (b"Search ranks 1", b"/quit")], cwd=isolated, dimensions=(26, 92),
+        )
 
 
 def test_ranked_origins_follow_unchanged_bytes_but_not_replacements(ranked_council):

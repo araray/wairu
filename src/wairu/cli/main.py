@@ -454,12 +454,13 @@ def trace(
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local export file."),
 ) -> None:
-    """Show a trace, compare attempts, inspect ancestry, or export shareable evidence."""
+    """Show a trace, compare attempts, inspect their inputs, or export shareable evidence."""
     import json
 
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
     from wairu.sessions.trace_context import compare_contexts, format_context_diff
+    from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
     from wairu.sessions.trace_export import (
         export_shareable_trace,
         format_trace_report,
@@ -484,8 +485,11 @@ def trace(
         elif action == "ancestry" and left is not None and right is None:
             ancestry = inspect_ancestry(inspect_trace(path, include_context=True), left)
             typer.echo(format_ancestry(ancestry) if tree else json.dumps(ancestry, indent=2))
+        elif action == "inputs" and left is not None and right is None:
+            inputs = inspect_council_inputs(inspect_trace(path, include_context=True), left)
+            typer.echo(format_council_inputs(inputs) if tree else json.dumps(inputs, indent=2))
         else:
-            raise ValueError("Choose trace show, diff, ancestry, or export. See wairu trace --help.")
+            raise ValueError("Choose trace show, diff, ancestry, inputs, or export. See wairu trace --help.")
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
