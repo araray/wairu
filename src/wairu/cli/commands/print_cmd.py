@@ -27,6 +27,7 @@ Exit codes:
     0  success
     1  fatal error (bad flags, empty prompt, turn failure)
     3  provider / llmcore unavailable
+    4  response schema validation failed
 """
 
 from __future__ import annotations
@@ -49,10 +50,12 @@ from wairu.sessions.coding_receipts import (
     CODING_RECEIPT_VERSION,
     OUTPUT_READER_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
+    STRUCTURED_CODING_VERSIONS,
     CodingReceipts,
     UnsettledTurn,
 )
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
@@ -100,6 +103,7 @@ def print_command(
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
     stream: HeadlessJsonl | None = None,
+    response_schema_path: Path | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -263,6 +267,9 @@ def print_command(
     if journaled and effective_engine != "lite":
         print("Error: recorded coding turns require the lite engine", file=sys.stderr)
         return EXIT_FATAL
+    if response_schema_path is not None and effective_engine != "lite":
+        print("Error: --response-schema requires the lite engine", file=sys.stderr)
+        return EXIT_FATAL
     if trace_file and effective_engine != "lite":
         print("Error: --trace-file currently requires the lite engine.", file=sys.stderr)
         return EXIT_FATAL
@@ -279,6 +286,7 @@ def print_command(
     receipts = None
     exit_code = EXIT_FATAL
     try:
+        response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
         receipts = (
             CodingReceipts(
                 default_journal(), str(Path.cwd().resolve()), resume_turn,
@@ -316,6 +324,11 @@ def print_command(
                     receipts.load()
                     if receipts.interactive:
                         raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                    if response_schema is not None and (
+                        not receipts.response_schema or response_schema.digest != receipts.response_schema.digest
+                    ):
+                        raise UnsettledTurn("contract_changed", "Resume with the recorded response schema")
+                    response_schema = receipts.response_schema
                     if stream:
                         for event in receipts.journal.replay(receipts.workspace, receipts.category, receipts.id):
                             stream.receipt(receipts.id, event["kind"], event["body"], event["seq"], replayed=True)
@@ -324,8 +337,7 @@ def print_command(
                             recorder.receipt("turn.replayed", receipts.tail)
                         if stream:
                             stream.replayed = True
-                        _emit_headless(receipts.closed, output_format, stream)
-                        exit_code = EXIT_OK
+                        exit_code = _emit_headless(receipts.closed, output_format, stream)
                         return exit_code
                     if receipts.opened["binding"] != binding:
                         raise UnsettledTurn(
@@ -341,6 +353,8 @@ def print_command(
                         version = POOLED_CODING_RECEIPT_VERSION
                     elif budget is not None:
                         version = BUDGETED_CODING_RECEIPT_VERSION
+                    if response_schema:
+                        version = STRUCTURED_CODING_VERSIONS[version]
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     asyncio.run(
@@ -350,6 +364,7 @@ def print_command(
                             version=version,
                             **({"budget_id": budget} if budget is not None else {}),
                             **({"pool_name": pool} if pool is not None else {}),
+                            **({"response_schema": response_schema.record} if response_schema else {}),
                             **({"output_reader": OUTPUT_READER_VERSION} if CODING_RECEIPT_VERSION > 1 else {}),
                             prompt=resolved_prompt,
                             attachments=attachments,
@@ -365,6 +380,7 @@ def print_command(
                     model=effective_model,
                     output_format=output_format,
                     **({"stream": stream} if stream else {}),
+                    **({"response_schema": response_schema} if response_schema else {}),
                     approval_callback=approval_callback,
                     tool_role=tool_role,
                     coding_loop=journaled or coding_loop_from_config(protocol_section),
@@ -387,7 +403,7 @@ def print_command(
             recorder.receipt("turn.suspended", receipts.tail)
         if stream:
             stream.state = exc.state
-        if output_format == "json":
+        if output_format == "json" and receipts is not None:
             print(json.dumps({"turn_id": receipts.id, "state": exc.state, "detail": str(exc)}))
         else:
             print(f"{exc.state}: {exc}", file=sys.stderr)
@@ -426,6 +442,7 @@ async def _run_headless(
     recorder: Optional[TraceRecorder] = None,
     receipts: CodingReceipts | None = None,
     stream: HeadlessJsonl | None = None,
+    response_schema: ResponseSchema | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -519,8 +536,8 @@ async def _run_headless(
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
             coding_loop=coding_loop,
-            **({"on_stream_preview": stream.token} if stream and receipts and not moderation else {}),
-            **({"on_token": stream.token} if stream and not receipts and not moderation else {}),
+            **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
+            **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": stream.tool_activity} if stream and not receipts else {}),
             recorder=recorder,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
@@ -541,9 +558,13 @@ async def _run_headless(
         )
 
         try:
+            system_prompt = _build_system_prompt(runtime, tools)
+            if response_schema:
+                system_prompt += "\n\n" + runtime.render("wairu/headless/response_schema", schema=response_schema.text)
             turn = await dispatcher.run_turn(
-                prompt, _build_system_prompt(runtime, tools), attachments=attachments,
+                prompt, system_prompt, attachments=attachments,
                 **({"receipts": receipts} if receipts else {}),
+                **({"response_schema": response_schema} if response_schema else {}),
             )
         except UnsettledTurn:
             raise
@@ -558,10 +579,12 @@ async def _run_headless(
         # not part of the answer and should not appear in -p output either.
         from wairu.repl.session import clean_assistant_text
 
-        response = clean_assistant_text(turn.response_text)
-        if output_format in ("json", "jsonl") or receipts:
+        if response_schema and turn.structured_output is None:
+            raise ValueError("The structured turn produced no validated outcome")
+        answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
+        if output_format in ("json", "jsonl") or receipts or response_schema:
             payload = {
-                "response": response,
+                **answer,
                 "session_id": session_id,
                 "engine": "lite",
                 "turns": 1,
@@ -575,9 +598,8 @@ async def _run_headless(
                 if receipts.pool_name:
                     payload["pool"] = receipts.pool_name
                 await receipts.add("turn.closed", "", **payload)
-            _emit_headless(payload, output_format, stream)
-        else:
-            print(response)
+            return _emit_headless(payload, output_format, stream)
+        print(answer["response"])
         return EXIT_OK
     finally:
         if registry is not None:
@@ -592,11 +614,18 @@ async def _run_headless(
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
 
 
-def _emit_headless(payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None) -> None:
+def _emit_headless(payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None) -> int:
+    validation = payload.get("response_validation", {})
+    invalid = validation.get("status") == "invalid_response"
+    if invalid:
+        print(f"Response validation failed ({validation['reason']})", file=sys.stderr)
     if stream:
         stream.payload = payload
-    else:
-        print(json.dumps(payload, ensure_ascii=False) if output_format == "json" else payload["response"])
+    elif output_format == "json":
+        print(json.dumps(payload, ensure_ascii=False))
+    elif not invalid:
+        print(payload["response"])
+    return EXIT_INVALID_RESPONSE if invalid else EXIT_OK
 
 
 def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:

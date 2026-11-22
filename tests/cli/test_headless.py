@@ -118,6 +118,53 @@ class TestHeadlessOutput:
         assert terminal == {"version": 1, "seq": 2, "type": "result", "status": "error", "exit_code": 1}
         assert "empty prompt" in result.stderr
 
+    def test_jsonl_reports_invalid_structured_output_after_one_repair(self, tmp_path, monkeypatch, make_mock_llmcore):
+        schema = tmp_path / "answer.json"
+        schema.write_text('{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}')
+        llm = make_mock_llmcore(
+            first_text='{"ok":"secret invalid draft"}',
+            final_text='{"ok":true,"ok":false}',
+            tool_call_response={"message": {"role": "assistant", "content": ""}},
+        )
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(app, ["-p", "review", "--response-schema", str(schema), "--output-format", "jsonl"])
+        assert result.exit_code == 4, (result.stdout, result.stderr, result.exception)
+        start, terminal = map(json.loads, result.stdout.splitlines())
+        assert start["type"] == "start" and terminal["status"] == "invalid_response"
+        assert terminal["result"]["response_validation"] == {
+            "status": "invalid_response", "reason": "invalid_json", "repair_attempts": 1,
+            "schema_sha256": terminal["result"]["response_validation"]["schema_sha256"],
+        }
+        assert terminal["result"]["response"] == ""
+        assert "structured_response" not in terminal["result"]
+        assert "secret invalid draft" not in result.stdout
+        assert llm.call_count == 2
+
+    def test_schema_reference_is_checked_before_the_first_chat(self, tmp_path, monkeypatch, make_mock_llmcore):
+        schema = tmp_path / "answer.json"
+        schema.write_text('{"anyOf":[{"type":"string"},{"$ref":"https://example.invalid/never-read"}]}')
+        llm = make_mock_llmcore()
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(app, ["-p", "review", "--response-schema", str(schema), "--output-format", "jsonl"])
+        assert result.exit_code == 1
+        assert json.loads(result.stdout.splitlines()[-1])["status"] == "error"
+        assert "references must stay within the supplied document" in result.stderr
+        assert llm.call_count == 0
+
+    def test_valid_scalar_and_local_reference_need_no_repair(self, tmp_path, monkeypatch, make_mock_llmcore):
+        schema = tmp_path / "answer.json"
+        schema.write_text('{"$defs":{"empty":{"type":"null"}},"$ref":"#/$defs/empty"}')
+        llm = make_mock_llmcore(
+            first_text="null", tool_call_response={"message": {"role": "assistant", "content": "null"}},
+        )
+        with headless_env(monkeypatch, llm, []):
+            result = runner.invoke(app, ["-p", "review", "--response-schema", str(schema), "--output-format", "json"])
+        assert result.exit_code == 0, (result.stdout, result.stderr)
+        payload = json.loads(result.stdout)
+        assert payload["structured_response"] is None and payload["response"] == "null"
+        assert payload["response_validation"]["status"] == "valid"
+        assert payload["response_validation"]["repair_attempts"] == 0 and llm.call_count == 1
+
     def test_stdin_prompt_via_dash(self, monkeypatch, make_mock_llmcore):
         llm = make_mock_llmcore()
         tool, _calls = make_tool()

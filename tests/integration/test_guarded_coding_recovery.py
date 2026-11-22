@@ -15,7 +15,7 @@ import pytest
 
 
 @contextmanager
-def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None):
+def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
@@ -57,13 +57,18 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
 
             feedback = [message for message in wire["messages"] if message["role"] == "tool"]
             query = next(message["content"] for message in reversed(wire["messages"]) if message["role"] == "user")
-            if "Check the budget again." in query:
+            if structured and query.startswith("The previous final answer did not satisfy"):
+                assert not wire.get("tools")
+                assert any(message.get("content") == '{"ok":"yes"}' for message in wire["messages"])
+                frames = [chunk({"content": '{"ok":true}'}, "stop")]
+            elif "Check the budget again." in query:
                 assert "Keep other files untouched." in query
                 frames = [chunk({"content": "Budget still active."}, "stop")]
             elif feedback:
                 assert feedback[-1]["tool_call_id"] == "edit"
                 assert source.read_text() == updated
-                frames = [chunk({"content": "Updated the fixture."}, "stop")]
+                result = '{"ok":"yes"}' if structured else "Updated the fixture."
+                frames = [chunk({"content": result}, "stop")]
             else:
                 args = json.dumps({"path": "fixture.py", "edits": [{"old": original, "new": updated}]})
                 middle = len(args) // 2
@@ -148,6 +153,32 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_pool):
+    provider, model = ("kimi", "moonshot-v1-8k") if use_pool else ("deepseek", "deepseek-chat")
+    with guarded_coding(tmp_path, provider, model, pool=use_pool, structured=True) as harness:
+        budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        route = ["--pool", "review"] if use_pool else ["--provider", provider, "--model", model]
+        schema = tmp_path / "response.json"
+        schema.write_text('{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}')
+        result = harness.cli(*route, "--budget", budget, "--engine", "lite", "--allowed-tools", "edit_file",
+                             "--record-turn", "--response-schema", str(schema), "--output-format", "json",
+                             "-p", "Set the fixture answer to one.")
+        assert result["structured_response"] == {"ok": True}
+        assert result["response_validation"]["repair_attempts"] == 1
+        assert harness.source.read_text() == harness.updated
+        assert sum(message["role"] == "tool" for message in harness.calls[-1]["messages"]) == 1
+        spending = harness.cli("budget", "show", budget, "--attempts")
+        settled = [entry for entry in spending["attempts"] if entry["state"] == "settled"]
+        unknown = [entry for entry in spending["attempts"] if entry["state"] == "unknown"]
+        rate_limited = [call for call in harness.calls if use_pool and call["model"] == "deepseek-chat"]
+        assert len(settled) == 3
+        assert len(unknown) == len(rate_limited)
+        assert all(entry["quote"]["configured_instance"] == "deepseek-primary" for entry in unknown)
+        assert spending["held"] == sum(entry["ceiling"] for entry in unknown)
+        assert {entry["owner"] for entry in spending["attempts"]} == {f"coding/{result['turn_id']}"}
 
 
 def test_jsonl_projects_live_guarded_text_and_replays_the_committed_turn(tmp_path):

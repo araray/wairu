@@ -90,6 +90,7 @@ from wairu.sessions.mutation_preview import (
     mutation_target_path,
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
+from wairu.sessions.response_schema import REPAIR_REQUEST, AnswerCheck, ResponseSchema
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
@@ -932,6 +933,7 @@ class ToolTurnResult:
     #: user-visible block message and no LLM call was made); ``None`` on every
     #: other turn.  Typed as ``Any`` to avoid importing llmcore at module load.
     moderation: Optional[Any] = None
+    structured_output: dict[str, Any] | None = None
 
 
 class ToolDispatcher:
@@ -1430,6 +1432,7 @@ class ToolDispatcher:
         iteration: int = 0,
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
         question_prompt=None,
+        response_schema: ResponseSchema | None = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -1455,6 +1458,11 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        if receipts and (
+            (response_schema.record if response_schema else None)
+            != (receipts.response_schema.record if receipts.response_schema else None)
+        ):
+            raise UnsettledTurn("contract_changed", "The recorded turn requires its admitted output contract")
         guarded_worker = worker_turn and worker_turn.worker.guarded
         if guarded_worker and (
             not self.coding_loop or self._request_schedule is None or not self._spend_guard
@@ -1511,6 +1519,8 @@ class ToolDispatcher:
             return ToolTurnResult(
                 response_text=f"Blocked by moderation: {blocked.reason}",
                 moderation=blocked,
+                structured_output=response_schema.result(AnswerCheck("moderation_blocked"), False)
+                if response_schema else None,
             )
 
         # F12: one run_turn == one usage turn (may span several LLM calls).
@@ -1605,6 +1615,8 @@ class ToolDispatcher:
                 "exclusive": sorted(exclusive),
                 "tools": _runtime_tool_contract(advertised),
             }
+            if response_schema:
+                runtime["response_repair_request"] = REPAIR_REQUEST
             legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
@@ -1699,8 +1711,14 @@ class ToolDispatcher:
         if guarded_peers and peers is None:
             raise UnsettledTurn("contract_changed", "The guarded worker's peer scope is unavailable")
         attached_steering = bool(receipts and receipts.attached_steering)
+        repair_step = receipts.response_repair["step"] if receipts and receipts.response_repair else None
+        structured_output = None
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if attached_steering else 0)
+        if response_schema:
+            round_limit += 1
         for _round in range(start, round_limit):
+            if _round == repair_step:
+                request_text, request_options, llmcore_tools = REPAIR_REQUEST, {}, None
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (
@@ -1797,8 +1815,20 @@ class ToolDispatcher:
             request_id = None
             rejected_round = bool(cached and cached.get("tool_round_rejected"))
             reply = saved or (self._stream_completion if not cached else None)
+            unexpected_response_call = False
+            if _round == repair_step:
+                if cached:
+                    unexpected_response_call = cached.get("unexpected_response_tool_call", False)
+                elif reply:
+                    unexpected_response_call = bool(reply.assistant.tool_calls)
+                elif not self._last_response_streamed:
+                    try:
+                        unexpected_response_call = bool(extract_tool_calls(await self._get_last_raw_response(), strict=True))
+                    except ValueError:
+                        unexpected_response_call = True
             if (
                 _round < max_tool_rounds
+                and _round != repair_step
                 and (cached is not None or not self._last_response_streamed or reply is not None)
                 and (not self.coding_loop or llmcore_tools)
             ):
@@ -1869,7 +1899,7 @@ class ToolDispatcher:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
-                elif (tool_calls or attached_steering) and reply is None:
+                elif (tool_calls or attached_steering or response_schema) and reply is None:
                     history = await self._history_digest()
                 try:
                     await receipts.add(
@@ -1884,8 +1914,9 @@ class ToolDispatcher:
                             recovered=saved is not None,
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
-                        history=history if tool_calls or worker_turn or attached_steering else None,
+                        history=history if tool_calls or worker_turn or attached_steering or response_schema else None,
                         **({"tool_round_rejected": True} if attached_steering and rejected_round else {}),
+                        **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
                         **binding,
                     )
                 except UnsettledTurn:
@@ -1902,6 +1933,24 @@ class ToolDispatcher:
                     if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
                         await self._emit_token(response_text)
             if not tool_calls:
+                if response_schema:
+                    if repair_step == _round + 1:
+                        continue
+                    reason = await self._moderate_model_output(response_text, [])
+                    if reason is not None:
+                        check = AnswerCheck("moderation_blocked")
+                    elif unexpected_response_call:
+                        check = AnswerCheck("unexpected_tool_call")
+                    else:
+                        check = response_schema.check(response_text)
+                    if check.reason is not None and reason is None and repair_step is None:
+                        repair_step = _round + 1
+                        if receipts:
+                            await receipts.add("response.repair_requested", str(repair_step),
+                                               step=repair_step, reason=check.reason)
+                        continue
+                    structured_output = response_schema.result(check, repair_step is not None)
+                    break
                 if attached_steering and _round + 1 < round_limit and (
                     _round + 1 in receipts.steering_steps or await asyncio.to_thread(queued_steering, receipts)
                 ):
@@ -2016,6 +2065,7 @@ class ToolDispatcher:
             response_text=response_text,
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
+            structured_output=structured_output,
         )
 
     async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:
@@ -2198,7 +2248,8 @@ class ToolDispatcher:
                     streaming = completion and completion.get("stream")
                     live = (
                         publish_live_response(receipts.journal.path, receipts.id, receipts.tail)
-                        if streaming and receipts.category == "coding" and live_response_supported() else nullcontext()
+                        if streaming and receipts.category == "coding" and not receipts.response_schema
+                        and live_response_supported() else nullcontext()
                     )
                     async with live:
                         answer = await self._chat(
@@ -2471,7 +2522,9 @@ class ToolDispatcher:
 
     def _provider_replay_pin(self, receipts, step, request, runtime, options, initial):
         previous = receipts.steps.get(step - 1)
-        continuation = bool(receipts.attached_steering and previous and not previous["calls"])
+        continuation = bool(previous and not previous["calls"] and (
+            receipts.attached_steering or receipts.is_response_repair(step)
+        ))
         if not self._can_pin_provider_input(receipts) or (
             initial is None and (not previous or not previous.get("history")
                                  or not (continuation or options.get("required_tool_result_ids")))

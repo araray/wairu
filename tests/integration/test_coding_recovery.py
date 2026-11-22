@@ -172,6 +172,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 expected.update({"column_offset", "expected_revision"})
             assert set(reader.parameters["properties"]) == expected
         assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
+        schema_case = Path("structured-case")
+        if schema_case.exists():
+            assert any('"finding"' in m.content for m in context if m.role == "system")
+            last_user = next(m.content for m in reversed(context) if m.role == "user")
+            if last_user.startswith("The previous final answer did not satisfy"):
+                assert not tools
+                assert context[-2].content == '{"finding":42}'
+                if crash == "structured-repair-wire":
+                    reached.set()
+                    await asyncio.Event().wait()
+                reply = {"role": "assistant", "content": '{"finding":"GOAL_COMPLETE is literal JSON text."}'}
+                if schema_case.read_text() == "unsolicited":
+                    reply["tool_calls"] = [{
+                        "id": "repeat-edit", "type": "function", "function": {
+                            "name": "patch_file", "arguments": '{"path":"answer.py","old_string":"2","new_string":"3"}',
+                        },
+                    }]
+                return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
         if not feedback:
             if crash == "model":
@@ -215,7 +233,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     assert len(last.content) < 1000 and "tail\n" in last.content
                     assert "Retained 60018 of 60018 bytes" in last.content
                 if not reader_case:
-                    return {"message": {"role": "assistant", "content": "Verified the edit."}}
+                    final = '{"finding":42}' if schema_case.exists() else "Verified the edit."
+                    return {"message": {"role": "assistant", "content": final}}
                 name = "read_tool_output"
                 schema = next(t.parameters for t in tools if t.name == name)
                 assert set(schema["properties"]) == {"artifact_id", "offset", "limit"}
@@ -277,6 +296,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     saved_step = int(crash.split("/")[1]) if crash and crash.startswith("response-saved/") else None
     if load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
+        "response.repair_requested",
     } or saved_step is not None:
         add = CodingReceipts.add
 
@@ -417,6 +437,58 @@ main()
     ]
     assert (workspace / "checks").read_text() == "file checked\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+@pytest.mark.parametrize("cut", ["response.repair_requested", "response-saved/4", "structured-repair-wire", "unsolicited"])
+def test_structured_answer_repairs_once_across_recorded_recovery(workspace, cut):
+    (workspace / "structured-case").write_text(cut)
+    schema = workspace / "schema.json"
+    schema.write_text(json.dumps({
+        "type": "object", "required": ["finding"], "additionalProperties": False,
+        "properties": {"finding": {"type": "string"}},
+    }))
+    flags = ["--record-turn", "-p", PROMPT, "--response-schema", str(schema)]
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    if cut == "unsolicited":
+        code, result, stderr = run_host(workspace, flags)
+        assert code == 4, (result, stderr)
+        identifier = result["turn_id"]
+    else:
+        run_host(workspace, flags, crash=cut)
+        [row] = journal.streams(str(workspace), "coding")
+        identifier = row["id"]
+    turn = CodingReceipts(journal, str(workspace), identifier)
+    turn.load()
+    assert turn.opened["response_schema"]["schema"]["required"] == ["finding"]
+    assert turn.response_repair == {"step": 4, "reason": "schema_mismatch"}
+    if turn.closed is None:
+        assert turn.status()["response_validation"]["repair_step"] == 4
+    args = ["--resume-turn", identifier]
+    schema.write_text('{"const":0}')
+    code, rejected, _ = run_host(workspace, [*args, "--response-schema", str(schema)])
+    assert code == 1 and rejected["state"] == "contract_changed"
+    schema.unlink()
+    if cut == "structured-repair-wire":
+        code, uncertain, _ = run_host(workspace, args)
+        assert code == 1 and uncertain["state"] == "provider_outcome_unknown"
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+        turn.load()
+        turn.authorize_provider_retry(turn.tail)
+    code, result, stderr = run_host(workspace, args)
+    assert result["response_validation"]["repair_attempts"] == 1, (result, stderr)
+    assert result["response_validation"]["schema_sha256"] == turn.response_schema.digest
+    if cut == "unsolicited":
+        assert code == 4 and result["response_validation"]["reason"] == "unexpected_tool_call"
+        assert result["response"] == "" and "structured_response" not in result
+    else:
+        assert code == 0 and result["structured_response"] == {"finding": "GOAL_COMPLETE is literal JSON text."}
+    assert run_host(workspace, args)[:2] == (code, result)
+    turn.load()
+    assert turn.status()["response_validation"] == result["response_validation"]
+    assert len((workspace / "requests").read_text().splitlines()) == (6 if cut == "structured-repair-wire" else 5)
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
 
 
 @pytest.mark.parametrize("denied", [False, True])

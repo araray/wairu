@@ -331,6 +331,9 @@ def main_callback(
         "--output-format",
         help="Headless output format: text, json, or versioned jsonl.",
     ),
+    response_schema: Optional[Path] = typer.Option(
+        None, "--response-schema", help="Validate a headless Lite answer against this local JSON Schema.",
+    ),
     allowed_tools: Optional[str] = typer.Option(
         None,
         "--allowed-tools",
@@ -399,6 +402,8 @@ def main_callback(
         raise typer.BadParameter("--pool requires --budget and selects the route for this recorded turn.")
     if resume_turn is not None and print_prompt is not None:
         raise typer.BadParameter("--resume-turn takes its prompt from the journal.")
+    if response_schema is not None and print_prompt is None and resume_turn is None:
+        raise typer.BadParameter("--response-schema requires --print or --resume-turn.")
     if trace_file and print_prompt is None and resume_turn is None:
         raise typer.BadParameter("--trace-file requires --print.")
     if trace_context and trace_file is None:
@@ -429,6 +434,7 @@ def main_callback(
                 provider=provider,
                 model=model,
                 output_format=output_format,
+                **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 allowed_tools=allowed_tools,
                 permission_mode=permission_mode,
                 image=image,

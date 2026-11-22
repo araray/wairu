@@ -9,6 +9,7 @@ import sys
 from contextlib import contextmanager, redirect_stdout, suppress
 
 from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 
 logger = logging.getLogger(__name__)
@@ -70,11 +71,11 @@ class HeadlessJsonl:
             print("Error: could not write the headless JSONL stream", file=sys.stderr)
 
     def finish(self, exit_code):
-        statuses = {0: "ok", 3: "provider_unavailable", 130: "interrupted"}
+        statuses = {0: "ok", 3: "provider_unavailable", EXIT_INVALID_RESPONSE: "invalid_response", 130: "interrupted"}
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
         if exit_code == 1 and self.state is not None:
             fields.update(status="unsettled", state=self.state)
-        if exit_code == 0 and self.payload is not None:
+        if exit_code in (0, EXIT_INVALID_RESPONSE) and self.payload is not None:
             fields.update(result=self.payload, replayed=self.replayed)
         self.emit("result", **fields)
         return 1 if self.broken and exit_code == 0 else exit_code
@@ -107,6 +108,8 @@ class HeadlessJsonl:
         origin = {"at": at, "replayed": replayed}
         if kind == "turn.opened":
             self.emit("turn.opened", **origin)
+        elif kind == "response.repair_requested":
+            self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":
             if not replayed:
                 self.attempt = at

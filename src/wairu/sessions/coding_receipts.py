@@ -20,6 +20,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import mutation_target_path
+from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
@@ -37,11 +38,22 @@ BUDGETED_INTERACTIVE_RECEIPT_VERSION = 11
 POOLED_CODING_RECEIPT_VERSION = 12
 POOLED_INTERACTIVE_RECEIPT_VERSION = 13
 SWARM_INTERACTIVE_RECEIPT_VERSION = 14
+# Older readers must refuse these profiles before resuming a turn with an output contract.
+STRUCTURED_CODING_VERSIONS = {
+    CODING_RECEIPT_VERSION: 15,
+    BUDGETED_CODING_RECEIPT_VERSION: 16,
+    POOLED_CODING_RECEIPT_VERSION: 17,
+}
 RECORDED_PROJECT_BINDING = "stable-project-context-v2"
-_POOLED_VERSIONS = (POOLED_CODING_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
+_POOLED_VERSIONS = (
+    POOLED_CODING_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION,
+    STRUCTURED_CODING_VERSIONS[POOLED_CODING_RECEIPT_VERSION],
+)
 _BUDGETED_INTERACTIVE_VERSIONS = (BUDGETED_INTERACTIVE_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
 _BUDGETED_VERSIONS = (
     BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION, *_BUDGETED_INTERACTIVE_VERSIONS,
+    STRUCTURED_CODING_VERSIONS[BUDGETED_CODING_RECEIPT_VERSION],
+    STRUCTURED_CODING_VERSIONS[POOLED_CODING_RECEIPT_VERSION],
 )
 _REACTIVE_VERSIONS = (REACTIVE_CONTEXT_RECEIPT_VERSION, ROUTED_CONTEXT_RECEIPT_VERSION)
 _COMPACTION_VERSIONS = (COMPACTION_RECEIPT_VERSION, *_REACTIVE_VERSIONS)
@@ -223,6 +235,8 @@ class CodingReceipts(JournalWriter):
 
     def _reset_projection(self) -> None:
         self.tail = 0
+        self.response_schema: ResponseSchema | None = None
+        self.response_repair: dict[str, Any] | None = None
         self.opened: dict[str, Any] = {}
         self.steps: dict[int, dict[str, Any]] = {}
         self.step_sequences: dict[int, int] = {}
@@ -279,8 +293,15 @@ class CodingReceipts(JournalWriter):
                 validate_swarm_scope(body.get("swarm_scope"), body.get("llmcore_session_id"))
             elif any(field in body for field in ("swarm_profile", "swarm_scope")):
                 raise ValueError("Unsupported recorded swarm scope")
-            if version not in (1, CODING_RECEIPT_VERSION, *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS):
+            if version not in (
+                1, CODING_RECEIPT_VERSION, *STRUCTURED_CODING_VERSIONS.values(),
+                *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS,
+            ):
                 raise ValueError("Unsupported coding turn receipt version")
+            if version in STRUCTURED_CODING_VERSIONS.values():
+                self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
+            elif "response_schema" in body:
+                raise ValueError("Unexpected recorded response schema")
             if version in _BUDGETED_VERSIONS:
                 if not _valid_identifier(body.get("budget_id")):
                     raise ValueError("Missing recorded workspace budget")
@@ -404,6 +425,17 @@ class CodingReceipts(JournalWriter):
             if not self.pool_name or self.pool is not None or self.provider_attempt or self.steps:
                 raise ValueError("Unexpected guarded pool admission")
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
+        elif kind == "response.repair_requested":
+            step = body.get("step")
+            previous = self.steps[max(self.steps)] if self.steps else {}
+            if (
+                not self.response_schema or self.response_repair or self.closed or self.inflight is not None
+                or set(body) != {"step", "reason"} or type(step) is not int or step != len(self.steps)
+                or not previous or previous["calls"] or not previous.get("history")
+                or body["reason"] is None or body["reason"] != self.response_schema.check(previous["text"]).reason
+            ):
+                raise ValueError("Invalid recorded structured response repair")
+            self.response_repair = body
         elif kind == "attempt.started":
             self._check_question_boundary(body)
             if self.attached_steering:
@@ -611,6 +643,12 @@ class CodingReceipts(JournalWriter):
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if self.is_response_repair(body["step"]) and body["calls"]:
+                raise ValueError("A structured response repair cannot admit tools")
+            if "unexpected_response_tool_call" in body and (
+                not self.is_response_repair(body["step"]) or body["unexpected_response_tool_call"] is not True
+            ):
+                raise ValueError("Unexpected structured response repair marker")
             if "swarm_service" in body:
                 service = body["swarm_service"]
                 if (not self.opened.get("swarm_scope", {}).get("allow_fork") or not isinstance(service, dict)
@@ -765,6 +803,8 @@ class CodingReceipts(JournalWriter):
             if self.cancelled:
                 raise ValueError("A cancelled turn cannot settle a final response")
             self._check_question_boundary(body)
+            if self.response_schema:
+                self._check_structured_result(body)
             self.closed = body
         elif kind == "turn.cancelled" and self.interactive:
             if (
@@ -784,6 +824,31 @@ class CodingReceipts(JournalWriter):
             self.session_hook = kind
         else:
             raise ValueError("Unknown required coding turn transition")
+
+    def _check_structured_result(self, body):
+        previous = self.steps[max(self.steps)] if self.steps else {}
+        metadata = body.get("response_validation")
+        if not isinstance(metadata, dict):
+            raise ValueError("Missing structured response validation")
+        if self.inflight is not None or (self.response_repair and not self.is_response_repair(previous.get("step"))):
+            raise ValueError("The structured output has an unfinished model step")
+        if any(self.call_key(step, call["id"]) not in self.results
+               for step, entry in self.steps.items() for call in entry["calls"]):
+            raise ValueError("The structured output has an unfinished tool call")
+        if metadata.get("reason") == "moderation_blocked":
+            check = AnswerCheck("moderation_blocked")
+        elif previous.get("unexpected_response_tool_call"):
+            check = AnswerCheck("unexpected_tool_call")
+        elif previous and not previous["calls"]:
+            check = self.response_schema.check(previous["text"])
+            if check.reason is not None and self.response_repair is None:
+                raise ValueError("The structured output requires its one repair opportunity")
+        else:
+            raise ValueError("The structured output lacks a settled answer")
+        keys = ("response", "structured_response", "response_validation")
+        projected = {key: body[key] for key in keys if key in body}
+        if contract_digest(projected) != contract_digest(self.response_schema.result(check, bool(self.response_repair))):
+            raise ValueError("The closing structured answer disagrees with its recorded schema")
 
     def _check_question_boundary(self, body):
         fields = {key: body[key] for key in ("interactive_questions", "question_version") if key in body}
@@ -901,7 +966,7 @@ class CodingReceipts(JournalWriter):
                 yield
             except UnsettledTurn as exc:
                 diagnostic = {"state": exc.state, "detail": str(exc)}
-                if self.opened and self.blocked != diagnostic:
+                if self.opened and not self.closed and self.blocked != diagnostic:
                     asyncio.run(self.add("recovery.blocked", str(self.tail), **diagnostic))
                 raise
 
@@ -1022,7 +1087,11 @@ class CodingReceipts(JournalWriter):
     def step_scoped(self) -> bool:
         return self.version in (
             CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION,
+            *STRUCTURED_CODING_VERSIONS.values(),
         ) or self.interactive
+
+    def is_response_repair(self, step: int | None) -> bool:
+        return self.response_repair is not None and step == self.response_repair["step"]
 
     @property
     def budget_id(self) -> str | None:
@@ -1174,7 +1243,7 @@ class CodingReceipts(JournalWriter):
         if self.inflight == 0:
             return bool(self.initial_input and not self.steps)
         if previous and not previous["calls"]:
-            return bool(
+            return bool(self.is_response_repair(self.inflight) and previous.get("history")) or bool(
                 self.attached_steering and self.steering_steps.get(self.inflight)
                 and previous.get("history") and not previous.get("tool_round_rejected")
             )
@@ -1273,6 +1342,13 @@ class CodingReceipts(JournalWriter):
             "closed": self.closed is not None,
             "model_steps_settled": len(self.steps),
             "unsettled_model_step": self.inflight,
+            **({"response_validation": (
+                self.closed["response_validation"] if self.closed is not None else {
+                    "schema_sha256": self.response_schema.digest,
+                    "status": "pending",
+                    **({"repair_step": self.response_repair["step"]} if self.response_repair else {}),
+                }
+            )} if self.response_schema else {}),
             **({
                 "budget_id": self.budget_id,
                 "settled_spend_attempts": [item["spend"]["attempt"] for item in self.steps.values()],

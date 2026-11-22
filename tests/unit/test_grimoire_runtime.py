@@ -100,6 +100,7 @@ class TestBundledComposition:
             "wairu/council/independent_review",
             "wairu/council/facilitate",
             "wairu/headless/system",
+            "wairu/headless/response_schema",
             "wairu/repl/system",
             "wairu/fly/system",
             "wairu/fly/iteration",
