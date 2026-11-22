@@ -49,10 +49,10 @@ def freeze_items(host, step, outcomes):
     for item in roster:
         target = host.root / item
         try:
-            if str(target) != host.target(item):
+            if str(target) != host.target(str(target)):
                 raise ValueError("A discovered file changed its resolved path")
             revision = byte_revision(read_workflow_source(target))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             items.append({"path": item, "error": _UNAVAILABLE})
         else:
             items.append({"path": item, "revision": revision})

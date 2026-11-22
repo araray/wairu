@@ -782,7 +782,7 @@ class Workflows:
                 for key, value in step["arguments"].items()
             }
             if mapped_target is not None:
-                if host.target(arguments["path"]) != mapped_target:
+                if host.target(mapped_target) != mapped_target:
                     raise ValueError("A mapped file changed its resolved path")
                 arguments["path"] = mapped_target
             if tool == ASK:

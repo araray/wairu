@@ -124,7 +124,7 @@ async def test_map_preserves_approved_sibling_and_denied_item_after_expansion(tm
 
 
 async def test_map_aggregate_cap_keeps_the_original_successful_child_receipt(tmp_path, monkeypatch):
-    (tmp_path / "one.txt").write_text("an independently saved page\n")
+    (tmp_path / "~literal.txt").write_text("an independently saved page\n")
     host = await WorkflowTools.load(tmp_path, {})
     store = Workflows(SessionJournal(tmp_path / "journal"), tmp_path)
     definition = plan(host, [FIND, mapped("pages", exports=["text"], collect=["text"])])
@@ -133,6 +133,7 @@ async def test_map_aggregate_cap_keeps_the_original_successful_child_receipt(tmp
     assert report["steps"]["pages"]["state"] == "failed"
     assert report["steps"]["pages"]["reason"] == "mapped_output_too_large"
     assert "outputs" not in report["steps"]["pages"]
+    assert report["steps"]["pages:1"]["path"] == "~literal.txt"
     assert report["steps"]["pages:1"]["outputs"] == {"text": "an independently saved page"}
 
 
