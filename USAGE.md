@@ -3097,6 +3097,21 @@ the same durable stop and archive as the attached terminal. A pending editor
 edit that still needs a buffer check can resume from an ACP client that can
 read it. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
 
+#### Run a prompt queued by a companion
+
+Enable `accept_attached_prompts = true` under `[wairu.protocol]` in the editor's
+Wairu profile. Once the editor conversation has a settled turn, use the
+[companion host](#share-a-companion-host-between-local-clients)
+to queue its next prompt. Reopen the same editor session to see the reserved
+turn ID, or look for the advisory in an editor that supports ACP notices.
+Enter `resume TURN_ID` in the composer to run exactly that prompt. Bare
+`resume` continues an interrupted turn first, then a ready background answer,
+then a companion prompt. Sending an ordinary editor draft first supersedes
+the companion prompt at that conversation position.
+
+While the editor is running a turn under that profile, use `/steer TEXT` in
+the attached terminal to send a correction to the next native model step.
+
 #### Inspect an editor turn across reconnects
 
 Create a private capture directory and add `--trace-dir /absolute/path/to/traces`
