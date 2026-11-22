@@ -557,6 +557,26 @@ completed member or ineligible entry rejects the whole request. Previous summari
 and unselected work keep their original positions. Add `--retry-unknown` only when you
 intend to send a selected member whose previous dispatch has no confirmed result.
 
+### Let a reviewer delegate a nested review
+
+Open a recorded lite turn. Enable the guarded swarm and set the total number
+of nested reviewers each approved root batch can admit.
+
+```text
+/swarm on --guarded-stream --budget BUDGET --route INSTANCE/MODEL --nested-reviewers 4
+```
+
+When you approve the root `agent_swarm` call, its read-only reviewers can use
+`delegate_review` for one extra level. Nested reviewers inherit the delegating
+worker's reader grants, review system, route or pool, and workspace budget.
+Each admitted child uses one slot, shared by every reviewer in the root batch.
+
+`wairu swarm timeline BATCH` links the delegating worker's request to the child
+batch. Inspect the child timeline for the originating worker and receipt.
+Recover an interrupted child through the original root reviewer with
+`/swarm recover ROOT --generation G --member N`. Inspect an unconfirmed child
+request before authorizing the root retry with `--retry-unknown`.
+
 ### Give a previous reviewer a new assignment
 
 In the same lite parent session, enable `/swarm on` and ask Wairu to follow up
