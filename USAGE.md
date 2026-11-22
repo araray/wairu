@@ -3151,7 +3151,7 @@ conversation. Send `questions` to refresh the list. Send `question` to review
 the only open form or paste the displayed `question TURN_ID/QUESTION_ID@REVISION`
 command to select a specific one.
 
-Copy the displayed **Next page** command to browse older open windows. That
+Copy the displayed **Next page** command to browse more open windows. That
 command can reopen the same page range after reconnecting to the conversation.
 Send `questions TURN_ID` to browse one origin turn or `questions` to
 refresh the conversation list.
