@@ -34,11 +34,12 @@ from wairu.sessions.swarm_streams import RecordedWorkerTurn
 record = SwarmReceipts.record
 add = RecordedWorkerTurn.add
 cut = os.environ['WAIRU_FIXTURE_NESTED_CUT']
+retry_cut = os.environ.get('WAIRU_FIXTURE_ATTACHED_CUT')
 competing = 0
 ready = asyncio.Event()
 
-async def stop_after_receipt():
-    Path('nested-cut-recorded').touch()
+async def stop_after_receipt(marker='nested-cut-recorded'):
+    Path(marker).touch()
     await asyncio.Future()
 
 async def pause(self, command, kind, body, **kwargs):
@@ -49,6 +50,8 @@ async def pause(self, command, kind, body, **kwargs):
             ready.set()
         await asyncio.wait_for(ready.wait(), 20)
     await record(self, command, kind, body, **kwargs)
+    if retry_cut == 'admitted' and kind == 'batch.resumed' and body.get('retry_request'):
+        await stop_after_receipt('attached-cut-recorded')
     if cut == 'sealed' and kind == 'batch.closed' and body.get('coding_result'):
         [opening] = self.journal.events(self.workspace, 'swarm', self.id, limit=1)
         if opening['body'].get('parent_effect', {}).get('root_batch'):
@@ -58,6 +61,8 @@ async def pause_request(self, kind, key, **body):
     await add(self, kind, key, **body)
     if cut == 'undispatched' and self.worker.nested_parent and kind == 'attempt.started' and body['step'] == 0:
         await stop_after_receipt()
+    if retry_cut == 'prepared' and self.worker.review_depth == 3 and kind == 'attempt.started' and body['step'] == 0:
+        await stop_after_receipt('attached-cut-recorded')
 
 SwarmReceipts.record = pause
 RecordedWorkerTurn.add = pause_request
@@ -129,7 +134,7 @@ async def _attached_retry_status(endpoint, workspace, args, state):
 
 
 class NestedScript:
-    def __init__(self, cut, depth):
+    def __init__(self, cut, depth, retry_cut):
         self.lock = threading.Lock()
         self.requests = []
         self.failures = []
@@ -138,8 +143,11 @@ class NestedScript:
         self.cap_refusals = 0
         self.cut = cut
         self.depth = depth
+        self.retry_cut = retry_cut
         self.leaf_entered = threading.Event()
         self.release_leaf = threading.Event()
+        self.retry_leaf_entered = threading.Event()
+        self.release_retry_leaf = threading.Event()
         self.original_request = None
 
     def answer(self, body):
@@ -194,6 +202,13 @@ class NestedScript:
 
                     return pause
                 assert self.original_request == body
+                if self.child_sends == 2 and self.retry_cut == "sent":
+                    def pause_retry():
+                        self.retry_leaf_entered.set()
+                        assert self.release_retry_leaf.wait(25)
+                        return None
+
+                    return pause_retry
             return "read-leaf", "read_file_lines", {"path": "sample.txt"}
         last = feedback[-1]
         if last["tool_call_id"] == "read-leaf":
@@ -227,10 +242,14 @@ class NestedScript:
 
 
 @pytest.mark.parametrize(
-    ("cut", "depth"), [("sealed", None), ("undispatched", None), ("sent", None), ("stop", None),
-                       ("sent", 3), ("stop", 3), ("race", 1)],
+    ("cut", "depth", "retry_cut"),
+    [("sealed", None, None), ("undispatched", None, None), ("sent", None, None), ("stop", None, None),
+     ("sent", 3, None), ("stop", 3, None), ("race", 1, None),
+     ("sent", 3, "admitted"), ("sent", 3, "prepared"), ("sent", 3, "sent")],
 )
-def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut, depth):
+def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut, depth, retry_cut):
+    if retry_cut and not hasattr(socket, "SO_PEERCRED"):
+        pytest.skip("Attached retry cuts require the Linux companion socket")
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -241,7 +260,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
     workspace.mkdir()
     sample = workspace / "sample.txt"
     sample.write_text(ORIGINAL + "\n")
-    script = NestedScript(cut, depth or 1)
+    script = NestedScript(cut, depth or 1, retry_cut)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -376,16 +395,43 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                     peer.kill()
                 asyncio.run(_attached_retry_status(endpoint, workspace, args, "queued"))
                 assert script.child_sends == 1
+            if retry_cut:
+                retry_resume = [sys.executable, "-c", PAUSE_CHILD, *resume[3:]]
+                with Peer(retry_resume, {**env, "WAIRU_FIXTURE_NESTED_CUT": cut,
+                                         "WAIRU_FIXTURE_ATTACHED_CUT": retry_cut},
+                          workspace, 45, tmp_path / "after-admission.log") as peer:
+                    peer.terminal(b"swarm_pending")
+                    peer.send(accept.encode() + b"\r")
+                    deadline = time.monotonic() + 25
+                    while not ((workspace / "attached-cut-recorded").exists() or script.retry_leaf_entered.is_set()):
+                        assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
+                        time.sleep(.025)
+                    peer.kill()
+                script.release_retry_leaf.set()
+                asyncio.run(_attached_retry_status(endpoint, workspace, args, "admitted"))
+                root_admission = cli("swarm", "status", root["id"])
+                assert root_admission["state"] == "open" and root_admission["generation"] == 3
+                assert script.child_sends == 1 + int(retry_cut == "sent")
             with Peer(resume, env, workspace, 45, tmp_path / "recovered.log") as peer:
-                peer.terminal(b"swarm_pending")
-                peer.send(accept.encode() + b"\r")
+                if retry_cut is None:
+                    peer.terminal(b"swarm_pending")
+                    peer.send(accept.encode() + b"\r")
+                elif retry_cut == "sent":
+                    peer.terminal(b"has unsettled child requests")
+                    assert script.child_sends == 2
+                    current = cli("swarm", "status", nested["id"])
+                    assert current["generation"] == 4
+                    assert current["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
+                    peer.send(f"/swarm recover {root['id']} --generation 3 --member 1 --retry-unknown\r".encode())
                 peer.terminal(FINAL.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             if attached:
                 asyncio.run(_attached_retry_status(endpoint, workspace, args, "admitted"))
 
-        assert script.child_sends == 2 + int(cut == "sent") and script.cap_refusals == 1 and not script.failures
+        additional_send = int(retry_cut == "sent")
+        assert script.child_sends == 2 + int(cut == "sent") + additional_send
+        assert script.cap_refusals == 1 and not script.failures
         child = cli("swarm", "status", nested["id"])
         settled = inspect_swarm_timeline(journal, str(workspace), nested["id"])
         assert report["parent"] == settled["parent"]
@@ -396,13 +442,23 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             assert child["generation"] == 2
             assert sum(row["kind"] == "attempt.undispatched_retry" for row in settled["worker_events"]) == 1
         else:
-            assert child["generation"] == 3
-            assert sum(row["kind"] == "attempt.owner_retry" for row in settled["worker_events"]) == 1
+            assert child["generation"] == 3 + int(retry_cut in {"prepared", "sent"}) + additional_send
+            assert sum(row["kind"] == "attempt.owner_retry" for row in settled["worker_events"]) == 1 + additional_send
+            if retry_cut == "prepared":
+                assert sum(row["kind"] == "attempt.undispatched_retry" for row in settled["worker_events"]) == 1
+            if retry_cut:
+                [admission] = [
+                    row["body"]["generation_deadline"] for row in journal.replay(str(workspace), "swarm", root["id"])
+                    if row["kind"] == "batch.resumed" and row["body"].get("retry_request") == args["request_id"]
+                ]
+                assert root_admission["generation_deadline"] == admission
         root_result = cli("swarm", "status", root["id"])
-        assert root_result["state"] == "completed" and root_result["generation"] == generation + 1
+        assert root_result["state"] == "completed" and root_result["generation"] == generation + 1 + additional_send
         assert root_result["members"][0]["result"]["summary"] == "Lead retained the exact original review."
+        if retry_cut:
+            assert root_result["members"][1] == root_admission["members"][1]
         status = cli("budget", "show", budget, "--attempts")
         states = sorted(row["state"] for row in status["attempts"])
-        assert states == ["settled"] * (6 + 2 * len(intermediate)) + (["started"] if cut == "sent" else [])
+        assert states == ["settled"] * (6 + 2 * len(intermediate)) + ["started"] * (int(cut == "sent") + additional_send)
         assert (status["held"] > 0) == (cut == "sent")
         assert len(journal.streams(str(workspace), "swarm")) == len(chain)

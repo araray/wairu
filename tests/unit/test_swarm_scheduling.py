@@ -66,6 +66,37 @@ def test_persisted_cooldown_and_gradual_successful_probes(tmp_path):
         assert restarted.snapshot(batch, 2)[0]["capacity"] == expected
 
 
+def test_takeover_retires_only_abandoned_tickets_in_the_recovered_batch(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    abandoned = JournalWriter(journal, "repo", "parent", "swarm")
+    live = JournalWriter(journal, "repo", "parent", "swarm")
+    with abandoned.claim(), live.claim():
+        scheduler.start_generation(abandoned.id, 3)
+        scheduler.start_generation(live.id, 2)
+        previous = scheduler.bind(abandoned.id, 3, 1, 5000)
+        live_member = scheduler.bind(live.id, 2, 1, 5000)
+        assert scheduler.poll("abandoned-active", previous, "p", "m") == 0
+        assert scheduler.poll("live", live_member, "p", "m") == 0
+        assert scheduler.poll("complete", previous, "p", "m") == 0
+        scheduler.finish("complete", "completed")
+        assert scheduler.poll("also-active", previous, "p", "m") == 0
+        assert scheduler.poll("abandoned-queued", previous, "p", "m") > 0
+
+    with abandoned.claim(), live.claim():
+        scheduler.start_generation(abandoned.id, 3, recover_existing=True)
+        assert scheduler.poll("replacement", previous, "p", "m") == 0
+        assert scheduler.snapshot(live.id, 2)[0]["active"] == 1
+        report = scheduler.snapshot(abandoned.id, 3)[0]
+        assert (report["active"], report["queued"]) == (1, 0)
+        with journal.transaction() as db:
+            states = dict(db.execute("SELECT id,state FROM swarm_slots WHERE batch=?", (abandoned.id,)))
+        assert states == {
+            "replacement": "active", "complete": "completed", "abandoned-active": "abandoned",
+            "also-active": "abandoned", "abandoned-queued": "abandoned",
+        }
+
+
 def hold_slots(path, batch, ready):
     journal = SessionJournal(path)
     with JournalWriter(journal, "repo", "parent", "swarm", batch).claim():
