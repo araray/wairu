@@ -458,7 +458,7 @@ class WairuAcp:
                     await bridge.send_text(question_notice(question, can_resume_form=self.elicit_form))
                 await self._show_background(bridge, anchor)
                 if not pending and (submission := await self._next_submission(session_id)):
-                    await bridge.send_text(_submission_hint(submission.turn_id))
+                    await bridge.send_text("\n\n" + _submission_hint(submission.turn_id))
                     if self.inbox_monitor:
                         self.noticed_followups[session_id, "prompt"] = submission.turn_id
                     meta = {"wairu.dev/promptSubmission": _prompt_submission({

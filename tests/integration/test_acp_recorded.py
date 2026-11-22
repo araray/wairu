@@ -1041,7 +1041,8 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
         foreign = await _new(connection, workspace)
         loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
         assert loaded.field_meta["wairu.dev/promptSubmission"] == {**expected, "state": "queued"}
-        assert f"resume {turn_id}" in _messages(cut_client, "agent_message_chunk")
+        replay = _messages(cut_client, "agent_message_chunk")
+        assert f"\n\nA companion prompt is queued. Enter `resume {turn_id}`" in replay
         for selector, selected_session in ((old["turn_id"], session_id), (turn_id, foreign)):
             with pytest.raises(acp.RequestError) as rejected:
                 await _prompt(connection, selected_session, f"resume {selector}")
