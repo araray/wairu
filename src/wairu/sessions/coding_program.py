@@ -17,7 +17,7 @@ from wairu.sessions.coding_program_contract import (
     owner_scope,
     program_effect,
 )
-from wairu.sessions.coding_receipts import UnsettledTurn
+from wairu.sessions.coding_receipts import ProgramApprovalRequired, UnsettledTurn
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
 from wairu.sessions.mutation_preview import MutationPreview
 from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES, ProgramFailure, program_runtime
@@ -156,7 +156,7 @@ async def _decide(store, workflow, sid, record, prompt):
 
 
 async def execute_coding_program(receipts, step, call, host, definition, approve, allowed):
-    profile = receipts.opened["program_profile"]
+    profile = receipts.program_profile
     owner = owner_scope(receipts.id, step, call)
     store = Workflows(receipts.journal, host.root)
     key = receipts.call_key(step, call["id"])
@@ -200,6 +200,9 @@ async def execute_coding_program(receipts, step, call, host, definition, approve
         pending = [(sid, record) for sid, record in report["steps"].items() if record["state"] == "awaiting_approval"]
         if pending:
             [(sid, record)] = pending
+            if approve is None:
+                tool = PROGRAM_TOOL if sid == _STEP else record["program_tool"]
+                raise ProgramApprovalRequired(workflow, sid, record["approval"], tool)
             await _decide(store, workflow, sid, record, prompt)
             require_grants()
         after = await store.run(workflow, host, program_owner=owner)

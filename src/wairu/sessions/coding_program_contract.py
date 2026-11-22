@@ -9,7 +9,9 @@ from wairu.sessions.turn_cancellation import cancellation_requested_in
 
 PROGRAM_TOOL = "run_program"
 PROGRAM_TURN_VERSION = 18
+HEADLESS_PROGRAM_TURN_VERSION = 19
 PROGRAM_WORKFLOW_VERSION = 13
+EXIT_PROGRAM_APPROVAL_REQUIRED = 5
 _ID = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 PROGRAM_TOOLS = frozenset({"files.patch_file", "files.read_file_lines"})

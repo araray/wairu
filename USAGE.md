@@ -2720,6 +2720,35 @@ The resumed turn reuses the saved model proposal, program result and
 native effect receipts where available. A cancelled or archived turn
 withdraws its remaining program offers.
 
+#### Review headless program proposals
+
+With the same `program_tools` setting, a recorded headless lite turn can
+also propose `run_program`.
+
+```sh
+wairu -p "Use a program to combine the evidence in reports" \
+  --engine lite --record-turn --output-format jsonl
+```
+
+The process exits with code 5 when an exact offer is ready. The JSONL
+result frame has `status: "approval_required"`, the `turn_id`, and an
+`approval` object with `workflow_id`, `step`, `digest` and `tool`.
+The JSON format returns the same identifiers. Review with the workflow
+CLI or attach AVUI, then record a decision.
+
+```sh
+wairu workflow approval "$workflow" "$step" "$digest" --review
+wairu workflow decide "$workflow" "$digest" approve
+wairu --resume-turn "$turn" --engine lite --output-format jsonl
+```
+
+On resume, pass the original route, configuration and permission
+options. A second offer may request approval of an exact patch diff.
+Program offers require explicit decisions even under `approve-all`.
+Unrecorded runs and `deny-all` omit the program tool. If the sandbox is
+unavailable, the ordinary recorded turn can continue with its native
+tools. `wairu turn show "$turn"` reports the program capability.
+
 #### Schedule a typed ritual
 
 Preview the ritual, then enroll its exact plan with a one-shot `--at`,

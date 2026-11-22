@@ -8,6 +8,7 @@ import os
 import sys
 from contextlib import contextmanager, redirect_stdout, suppress
 
+from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
 from wairu.sessions.tool_outcomes import tool_outcome_ok
@@ -50,6 +51,7 @@ class HeadlessJsonl:
         self.turn_id = None
         self.payload = None
         self.state = None
+        self.program_approval = None
         self.replayed = False
         self.broken = False
         self.attempt = None
@@ -71,12 +73,17 @@ class HeadlessJsonl:
             print("Error: could not write the headless JSONL stream", file=sys.stderr)
 
     def finish(self, exit_code):
-        statuses = {0: "ok", 3: "provider_unavailable", EXIT_INVALID_RESPONSE: "invalid_response", 130: "interrupted"}
+        statuses = {
+            0: "ok", 3: "provider_unavailable", EXIT_INVALID_RESPONSE: "invalid_response",
+            EXIT_PROGRAM_APPROVAL_REQUIRED: "approval_required", 130: "interrupted",
+        }
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
         if exit_code == 1 and self.state is not None:
             fields.update(status="unsettled", state=self.state)
         if exit_code in (0, EXIT_INVALID_RESPONSE) and self.payload is not None:
             fields.update(result=self.payload, replayed=self.replayed)
+        if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:
+            fields["approval"] = self.program_approval
         self.emit("result", **fields)
         return 1 if self.broken and exit_code == 0 else exit_code
 
@@ -108,6 +115,10 @@ class HeadlessJsonl:
         origin = {"at": at, "replayed": replayed}
         if kind == "turn.opened":
             self.emit("turn.opened", **origin)
+        elif kind == "program.admitted":
+            profile = body["profile"]
+            self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
+                      **origin)
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":
@@ -125,7 +136,11 @@ class HeadlessJsonl:
             self.emit("tool.approval", step=self._step(body, body["call_id"]), call_id=body["call_id"],
                       approved=body["approved"], **origin)
         elif kind == "effect.started":
-            self.emit("tool.started", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin)
+            program = (body.get("proof") or {}).get("program")
+            self.emit(
+                "tool.started", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin,
+                **({"workflow_id": program["workflow"]} if program else {}),
+            )
         elif kind == "tool.result":
             result = body["result"]
             self.emit("tool.settled", step=self._step(body, result["call_id"]), call_id=result["call_id"],

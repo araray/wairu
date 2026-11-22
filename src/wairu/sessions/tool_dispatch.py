@@ -1574,7 +1574,7 @@ class ToolDispatcher:
         output_reader = self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
-        if receipts and (profile := receipts.opened.get("program_profile")):
+        if receipts and (profile := receipts.program_profile):
             from wairu.sessions.coding_program import (
                 CodingProgram,
                 enroll_program_profile,
@@ -2668,7 +2668,7 @@ class ToolDispatcher:
         from wairu.plugins.swarm import NestedReviewSource
 
         program = None
-        if receipts.opened.get("program_profile"):
+        if receipts.program_profile:
             from wairu.sessions.coding_program import CodingProgram
 
             if type(source) is CodingProgram:
@@ -2692,7 +2692,8 @@ class ToolDispatcher:
                     )
 
                 ok, payload, error = await execute_coding_program(
-                    receipts, step, call, program.host, definition, approve, self._is_tool_allowed,
+                    receipts, step, call, program.host, definition,
+                    None if receipts.headless_program else approve, self._is_tool_allowed,
                 )
                 result = {"tool_name": call["name"], "call_id": call_id, "success": ok, "result": payload}
                 if error is not None:

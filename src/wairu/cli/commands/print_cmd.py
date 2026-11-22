@@ -28,6 +28,7 @@ Exit codes:
     1  fatal error (bad flags, empty prompt, turn failure)
     3  provider / llmcore unavailable
     4  response schema validation failed
+    5  a recorded program needs approval
 """
 
 from __future__ import annotations
@@ -45,6 +46,10 @@ from typing import TYPE_CHECKING, Any, Optional
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
+from wairu.sessions.coding_program_contract import (
+    EXIT_PROGRAM_APPROVAL_REQUIRED,
+    HEADLESS_PROGRAM_TURN_VERSION,
+)
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
@@ -52,6 +57,7 @@ from wairu.sessions.coding_receipts import (
     POOLED_CODING_RECEIPT_VERSION,
     STRUCTURED_CODING_VERSIONS,
     CodingReceipts,
+    ProgramApprovalRequired,
     UnsettledTurn,
 )
 from wairu.sessions.journal import contract_digest, default_journal
@@ -264,6 +270,10 @@ def print_command(
     persona_tool_allow = _resolve_persona_tool_allow(early_config)
 
     journaled = record_turn or resume_turn is not None
+    program_opt_in = (
+        journaled and isinstance(protocol_section, dict) and protocol_section.get("program_tools") is True
+        and permission_mode != "deny-all"
+    )
     if journaled and effective_engine != "lite":
         print("Error: recorded coding turns require the lite engine", file=sys.stderr)
         return EXIT_FATAL
@@ -359,6 +369,9 @@ def print_command(
                         version = BUDGETED_CODING_RECEIPT_VERSION
                     if response_schema:
                         version = STRUCTURED_CODING_VERSIONS[version]
+                    profile_version = version
+                    if program_opt_in:
+                        version = HEADLESS_PROGRAM_TURN_VERSION
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     asyncio.run(
@@ -366,6 +379,7 @@ def print_command(
                             "turn.opened",
                             "",
                             version=version,
+                            **({"program_profile_version": profile_version} if program_opt_in else {}),
                             **({"budget_id": budget} if budget is not None else {}),
                             **({"pool_name": pool} if pool is not None else {}),
                             **({"response_schema": response_schema.record} if response_schema else {}),
@@ -399,7 +413,25 @@ def print_command(
                     darwin_config=darwin_section,
                     grimoire_config=grimoire_section,
                     persona_tool_allow=persona_tool_allow,
+                    **({"program_config": early_config} if program_opt_in else {}),
                 )
+            )
+        return exit_code
+    except ProgramApprovalRequired as exc:
+        exit_code = EXIT_PROGRAM_APPROVAL_REQUIRED
+        if recorder and receipts and receipts.tail:
+            recorder.receipt("turn.suspended", receipts.tail)
+        if stream:
+            stream.program_approval = exc.approval
+        elif output_format == "json":
+            print(json.dumps({"turn_id": receipts.id, "state": exc.state, "approval": exc.approval}))
+        else:
+            offer = exc.approval
+            print(
+                f"{exc}\nInspect with wairu workflow approval {offer['workflow_id']} "
+                f"{offer['step']} {offer['digest']} --review\n"
+                f"After deciding, resume with wairu --resume-turn {receipts.id}",
+                file=sys.stderr,
             )
         return exit_code
     except UnsettledTurn as exc:
@@ -447,6 +479,7 @@ async def _run_headless(
     receipts: CodingReceipts | None = None,
     stream: HeadlessJsonl | None = None,
     response_schema: ResponseSchema | None = None,
+    program_config: dict | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -558,10 +591,17 @@ async def _run_headless(
             # lite headless path too (hidden from the model AND blocked at
             # dispatch), matching the darwin handler's persona gate.
             tool_allow=persona_tool_allow,
+            program_config=program_config,
             **enrollment,
         )
 
         try:
+            if receipts and receipts.headless_program:
+                if program_config is None:
+                    raise UnsettledTurn("contract_changed", "Resume with the original headless program policy")
+                if receipts.program_admission is None:
+                    profile = await dispatcher.program_admission(receipts.workspace)
+                    await receipts.add("program.admitted", "", profile=profile)
             system_prompt = _build_system_prompt(runtime, tools)
             response_options = {}
             if response_schema:

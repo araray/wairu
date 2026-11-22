@@ -13,6 +13,7 @@ from typing import Any
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.text_edits import file_revision
 from wairu.sessions.coding_program_contract import (
+    HEADLESS_PROGRAM_TURN_VERSION,
     PROGRAM_TOOL,
     PROGRAM_TURN_VERSION,
     owner_scope,
@@ -103,6 +104,14 @@ class UnsettledTurn(ValueError):
     def __init__(self, state: str, detail: str) -> None:
         self.state = state
         super().__init__(detail)
+
+
+class ProgramApprovalRequired(UnsettledTurn):
+    """The headless coordinator parked at an exact native approval."""
+
+    def __init__(self, workflow_id: str, step: str, digest: str, tool: str) -> None:
+        self.approval = {"workflow_id": workflow_id, "step": step, "digest": digest, "tool": tool}
+        super().__init__("program_approval_pending", f"Review the {tool} offer for {step} in workflow {workflow_id}")
 
 
 async def saved_history(client, session_id, *, allow_empty=False, for_archive=False) -> dict:
@@ -259,6 +268,7 @@ class CodingReceipts(JournalWriter):
         self.response_schema: ResponseSchema | None = None
         self.response_repair: dict[str, Any] | None = None
         self.opened: dict[str, Any] = {}
+        self.program_admission: dict[str, Any] | None = None
         self.steps: dict[int, dict[str, Any]] = {}
         self.step_sequences: dict[int, int] = {}
         self.results: dict[str, dict[str, Any]] = {}
@@ -320,6 +330,15 @@ class CodingReceipts(JournalWriter):
                     or not valid_profile(body.get("program_profile"))
                 ):
                     raise ValueError("Invalid recorded coding program profile")
+            elif version == HEADLESS_PROGRAM_TURN_VERSION:
+                version = body.get("program_profile_version")
+                if (
+                    self.stream_category != "coding" or self.parent
+                    or version not in (CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION,
+                                       POOLED_CODING_RECEIPT_VERSION, *STRUCTURED_CODING_VERSIONS.values())
+                    or {"program_profile", "editor_buffer_guard", "editor_edit_handoff"} & body.keys()
+                ):
+                    raise ValueError("Invalid headless coding program profile")
             elif {"program_profile_version", "program_profile"} & body.keys():
                 raise ValueError("Unsupported coding program profile")
             if version == SWARM_INTERACTIVE_RECEIPT_VERSION:
@@ -460,6 +479,14 @@ class CodingReceipts(JournalWriter):
                 ):
                     raise ValueError("Invalid background answer provenance")
             self.opened = body
+        elif kind == "program.admitted":
+            if (
+                not self.headless_program or self.program_admission is not None
+                or self.steps or self.inflight is not None or self.closed
+                or body.keys() != {"profile"} or (body["profile"] is not None and not valid_profile(body["profile"]))
+            ):
+                raise ValueError("Invalid headless program capability receipt")
+            self.program_admission = body
         elif kind == "turn.pool_admitted":
             from wairu.sessions.coding_pool import CodingPool
 
@@ -478,6 +505,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded structured response repair")
             self.response_repair = body
         elif kind == "attempt.started":
+            if self.headless_program and self.program_admission is None:
+                raise ValueError("The headless program capability has no admission receipt")
             self._check_question_boundary(body)
             if self.attached_steering:
                 from wairu.sessions.turn_steering import MAX_STEERS_PER_TURN, validate_steer_text
@@ -796,7 +825,7 @@ class CodingReceipts(JournalWriter):
                 call = next((call for call in self.steps.get(body["step"], {}).get("calls", ())
                              if call["id"] == body["call_id"] and call["name"] == PROGRAM_TOOL), None)
                 if (
-                    not self.opened.get("program_profile") or call is None or key in self.effects or key in self.results
+                    not self.program_profile or call is None or key in self.effects or key in self.results
                     or set(proof) != {"program"}
                     or not valid_effect(proof["program"], owner_scope(self.id, body["step"], call))
                 ):
@@ -1168,6 +1197,16 @@ class CodingReceipts(JournalWriter):
         return self.version in _INTERACTIVE_VERSIONS
 
     @property
+    def headless_program(self) -> bool:
+        return self.opened.get("version") == HEADLESS_PROGRAM_TURN_VERSION
+
+    @property
+    def program_profile(self) -> dict | None:
+        if self.headless_program:
+            return self.program_admission["profile"] if self.program_admission else None
+        return self.opened.get("program_profile")
+
+    @property
     def attached_steering(self) -> bool:
         return self.interactive and self.opened.get("attached_steering") is True
 
@@ -1468,6 +1507,10 @@ class CodingReceipts(JournalWriter):
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
+            **({"program_capability": {
+                "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
+                "bindings": self.program_profile["bindings"] if self.program_profile else [],
+            }} if self.headless_program else {}),
             "model_steps_settled": len(self.steps),
             "unsettled_model_step": self.inflight,
             **({"response_validation": (
