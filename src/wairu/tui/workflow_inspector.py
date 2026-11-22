@@ -77,6 +77,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             lines.append(f"Pinned revision {revision}")
         if cap := record.get("item_budget_nusd"):
             lines.append(f"Item spending limit {cap:,} nanoUSD")
+    if parent := record.get("program_step"):
+        lines.append(f"Call {record['ordinal']} of {parent} · {record['program_path']}")
     if source := record.get("map_source"):
         lines.extend((
             f"{record['map_count']} mapped items · roster from {source['step']}",
@@ -242,8 +244,8 @@ class WorkflowInspector(AgentTaskActionService):
                 if record["state"] == "awaiting_approval" and run["state"] != "cancelled"
                 else ""
             )
-            parent = record.get("map_step")
-            label = f"{sid} · {record['path']}" if parent else f"{sid} · {step['tool']}"
+            parent = record.get("map_step") or record.get("program_step")
+            label = f"{sid} · {record.get('path') or record['program_path']}" if parent else f"{sid} · {step['tool']}"
             node = AgentGraphNode(
                 sid,
                 label,
@@ -261,6 +263,8 @@ class WorkflowInspector(AgentTaskActionService):
         for sid, record in run["steps"].items():
             if record.get("map_count") and not previous_steps.get(sid, {}).get("map_count"):
                 self.graph.tree_view.expand(sid)
+            if (parent := record.get("program_step")) and sid not in previous_steps:
+                self.graph.tree_view.expand(parent)
 
     def _one_selected(self, node) -> bool:
         return (

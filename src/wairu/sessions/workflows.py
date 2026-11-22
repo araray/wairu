@@ -31,6 +31,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import compute_mutation_preview
+from wairu.sessions.program_sandbox import ProgramFailure, run_program
 from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -84,6 +85,7 @@ from wairu.sessions.workflow_plan import (
     OUTPUT_TYPES,
     PATCH,
     PRESENT,
+    PROGRAM,
     READ,
     REVIEW,
     ROSTER_TOOLS,
@@ -91,6 +93,16 @@ from wairu.sessions.workflow_plan import (
     condition_matches,
     mapped_call_limit,
     plan_version,
+    program_call_limit,
+)
+from wairu.sessions.workflow_programs import (
+    binding_digest,
+    binding_step,
+    introduce_binding,
+    program_exports,
+    program_request,
+    require_binding,
+    verify_binding_event,
 )
 from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
 
@@ -101,7 +113,7 @@ ACTIVE_STATES = frozenset({"ready", "awaiting_approval"})
 _OWNER = "local-operator"
 _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
-_SERVICE_STEPS = frozenset({ASK, COUNCIL, REVIEW, PRESENT})
+_SERVICE_STEPS = frozenset({ASK, COUNCIL, REVIEW, PRESENT, PROGRAM})
 _ROSTER_RECEIPTS = {GIT_CHANGED: validate_git_roster, INDEX_RANKED: validate_index_roster}
 _SEARCH_REVOKED = "ranked_search_revoked"
 _MAX_READ_CHARS = 8192
@@ -313,6 +325,10 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
         raise ValueError("Unknown or inconsistent workflow definition")
     if version >= 8 and plan.get("maximum_mapped_calls", 0) != mapped_call_limit(plan["steps"]):
         raise ValueError("Inconsistent mapped workflow call limit")
+    if version >= 12 and (
+        not plan.get("program_runtime") or plan.get("maximum_program_calls") != program_call_limit(plan["steps"])
+    ):
+        raise ValueError("Inconsistent workflow program limits")
     specs = {step["id"]: step for step in plan["steps"]}
     outcomes = {sid: {"state": "pending"} for sid in specs}
     cancelled = False
@@ -335,16 +351,32 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
                 raise ValueError("Unknown mapped workflow step")
             expand_map(run_id, spec, outcomes, body)
             continue
+        if kind == "step.program_call":
+            spec = specs.get(body["step"])
+            if spec is None or spec["tool"] != PROGRAM:
+                raise ValueError("Unknown workflow program")
+            introduce_binding(run_id, spec["id"], outcomes, body)
+            continue
         if kind not in {"step.approval_requested", "step.decided", "step.started", "step.finished", "step.evidence_started"}:
             raise ValueError("Unknown workflow receipt")
         if (record := outcomes.get(body.get("step"))) is None:
             raise ValueError("Unknown workflow step in receipt")
         if "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
+        elif "program_step" in record and kind != "step.evidence_started":
+            verify_binding_event(run_id, kind, body, record)
         elif kind == "step.evidence_started":
             raise ValueError("Evidence admission requires a mapped child")
         elif kind == "step.finished" and body.get("state") == "succeeded":
             spec = specs[body["step"]]
+            if spec["tool"] == PROGRAM:
+                calls = record.get("program_calls", [])
+                if (
+                    record["state"] != "running" or body.get("program_count") != len(calls)
+                    or any(outcomes[sid]["state"] != "succeeded" for sid in calls)
+                    or set(body.get("outputs", ())) != set(spec["exports"])
+                ):
+                    raise ValueError("Program settlement differs from its ordered call receipts")
             if validate := _ROSTER_RECEIPTS.get(spec["tool"]):
                 if record["state"] != "running" or set(body.get("outputs", ())) != set(spec["exports"]):
                     raise ValueError("Roster settlement lacks its exact request and exports")
@@ -391,6 +423,10 @@ class WorkflowApprovalError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class _ProgramPaused(Exception):
+    """The worker is awaiting a native decision and will replay its receipts."""
 
 
 class Workflows:
@@ -506,7 +542,9 @@ class Workflows:
         if review:
             request = record["request"]
             parent = record.get("map_step", sid)
-            tool = next(spec["tool"] for spec in run["plan"]["steps"] if spec["id"] == parent)
+            tool = record.get("program_tool") or next(
+                spec["tool"] for spec in run["plan"]["steps"] if spec["id"] == parent
+            )
             if contract_digest({"call_id": record["call_id"], "tool": tool, "request": request}) != approval:
                 raise WorkflowApprovalError("conflict", "The recorded request differs from the reviewed digest")
             result.update(tool=tool, request=request, call_id=record["call_id"])
@@ -836,7 +874,9 @@ class Workflows:
             await self._drive_map(writer, host, plan, outcomes, step, service_step, approval_ttl=approval_ttl)
             return
         if state == "running":
-            if tool in _SERVICE_STEPS:
+            if tool == PROGRAM:
+                await self._drive_program(writer, host, plan, outcomes, step, service_step, approval_ttl)
+            elif tool in _SERVICE_STEPS:
                 await self._execute_service(writer, outcomes, step, service_step, recovering=True)
             else:
                 await self._recover(writer, host, outcomes, step, record)
@@ -856,7 +896,7 @@ class Workflows:
             origin = outcomes[record["map_step"]]["expansion"]["source"]
             search_grant = origin.get("index", {}).get("search_id")
         try:
-            arguments = {
+            arguments = {} if tool == PROGRAM else {
                 key: bound_value(value, inputs, outcomes)
                 for key, value in step["arguments"].items()
             }
@@ -887,6 +927,8 @@ class Workflows:
                         else prepare_council(arguments, plan["council"])
                     )
                     request["item"] = item
+            elif tool == PROGRAM:
+                request = program_request(host, step, plan, outcomes)
             elif tool == ASK:
                 request = prepare_model(arguments, plan["model"], call_id)
             elif tool == COUNCIL:
@@ -930,6 +972,8 @@ class Workflows:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
             if mapped_target is not None and item is None and request["arguments"]["path"] != mapped_target:
                 raise ValueError("A mapped file changed its resolved path")
+            if "program_step" in record and request["arguments"]["path"] != record["program_arguments"]["path"]:
+                raise ValueError("A program binding changed its resolved path")
         except (OSError, ValueError, RuntimeError) as exc:
             await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
             return
@@ -979,10 +1023,78 @@ class Workflows:
         )
         if not started:
             return
-        if tool in _SERVICE_STEPS:
+        if tool == PROGRAM:
+            await self._drive_program(writer, host, plan, outcomes, step, service_step, approval_ttl)
+        elif tool in _SERVICE_STEPS:
             await self._execute_service(writer, outcomes, step, service_step, recovering=False)
         else:
             await self._execute(writer, host, outcomes, step, request)
+
+    async def _drive_program(self, writer, host, plan, outcomes, step, service_step, approval_ttl):
+        sid = step["id"]
+        record = outcomes[sid]
+        request = record["request"]
+        calls = record.get("program_calls", [])
+        ordinal = 0
+        if calls:
+            child = outcomes[calls[-1]]
+            if child["state"] == "awaiting_approval":
+                return
+            if child["state"] == "running":
+                await self._recover(writer, host, outcomes, binding_step(calls[-1], child), child)
+
+        async def call(tool, raw):
+            nonlocal ordinal
+            ordinal += 1
+            if ordinal > request["arguments"]["max_calls"]:
+                raise ProgramFailure("Program exceeded its native call limit")
+            digest = binding_digest(tool, raw)
+            identifier = f"{sid}:{ordinal}"
+            if child := outcomes.get(identifier):
+                if child["program_sha256"] != digest:
+                    raise ProgramFailure("Program replay did not reproduce the original binding")
+            else:
+                arguments = await asyncio.to_thread(require_binding, host, request["arguments"], tool, raw)
+                body = {
+                    "step": sid, "id": identifier, "tool": tool, "arguments": arguments,
+                    "call_id": workflow_call_id(writer.id, identifier), "program_sha256": digest,
+                }
+                await self._record_step(writer, identifier, "program_call", body, None)
+                introduce_binding(writer.id, sid, outcomes, body)
+                child = outcomes[identifier]
+            await self._drive_step(
+                writer, host, plan, outcomes, binding_step(identifier, child),
+                service_step, approval_ttl=approval_ttl,
+            )
+            if child["state"] == "awaiting_approval":
+                raise _ProgramPaused
+            if child["state"] != "succeeded":
+                raise ProgramFailure(f"Program binding {identifier} settled as {child['state']}")
+            return child["outputs"]
+
+        try:
+            value = await run_program(request["runtime"], request["arguments"], call)
+            if ordinal != len(record.get("program_calls", [])):
+                raise ProgramFailure("Program completed without consuming its original bindings")
+            exported = program_exports(value, ordinal)
+        except _ProgramPaused:
+            return
+        except JournalConflict:
+            raise
+        except (OSError, ValueError) as exc:
+            children = [outcomes[child] for child in record.get("program_calls", [])]
+            for identifier, child in zip(record.get("program_calls", []), children, strict=True):
+                if child["state"] not in _COMPLETE:
+                    await self._save(
+                        writer, outcomes, identifier, "finished", state="skipped", reason="program_ended",
+                    )
+            state = "unconfirmed" if any(child["state"] == "unconfirmed" for child in children) else "failed"
+            await self._save(writer, outcomes, sid, "finished", state=state, reason=str(exc)[:1024])
+            return
+        await self._save(
+            writer, outcomes, sid, "finished", state="succeeded", program_count=ordinal,
+            outputs={key: exported[key] for key in step["exports"]},
+        )
 
     async def _drive_map(self, writer, host, plan, outcomes, step, service_step, *, approval_ttl):
         sid = step["id"]

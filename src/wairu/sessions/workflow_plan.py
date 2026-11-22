@@ -7,6 +7,7 @@ import re
 from graphlib import CycleError, TopologicalSorter
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES
 
 MAX_STEPS = 32
 MAX_DEFINITION_BYTES = 128 * 1024
@@ -20,6 +21,10 @@ ASK = "model.ask"
 REVIEW = "swarm.review"
 PRESENT = "artifacts.present"
 COUNCIL = "council.review"
+PROGRAM = "program.run"
+PROGRAM_TOOLS = frozenset({READ, PATCH})
+MAX_PROGRAM_CALLS = 16
+MAX_PLAN_PROGRAM_CALLS = 128
 MAX_REVIEW_MEMBERS = 16
 MAPPED_FILE_TOOLS = frozenset({READ, PATCH, PRESENT})
 MAPPED_MODEL_TOOLS = frozenset({ASK, COUNCIL})
@@ -44,6 +49,7 @@ OUTPUT_TYPES = {
     REVIEW: {"batch": str, "count": int, "text": str},
     PRESENT: {"artifact": str, "bytes": int, "revision": str, "media_type": str, "label": str},
     COUNCIL: {"council": str, "rounds": int, "status": str, "recommendation": str, "text": str},
+    PROGRAM: {"result": dict, "text": str, "count": int},
 }
 GIT_ARGUMENTS = {
     "base": {"type": "string", "required": True},
@@ -73,6 +79,14 @@ COUNCIL_ARGUMENTS = {
     "question": {"type": "string", "required": True},
     "options": {"type": "array", "required": True},
     "evidence": {"type": "string"},
+}
+PROGRAM_ARGUMENTS = {
+    "path": {"type": "string", "required": True},
+    "source": {"type": "string", "required": True},
+    "tools": {"type": "array", "required": True},
+    "inputs": {"type": "object"},
+    "max_calls": {"type": "integer"},
+    "timeout_seconds": {"type": "integer"},
 }
 _TYPES = {"string": str, "integer": int, "boolean": bool}
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -171,7 +185,7 @@ def _graph(ritual, schemas: dict) -> dict[str, dict]:
         graph[step.id] = {
             "id": step.id,
             "tool": tool,
-            "arguments": arguments,
+            "arguments": dict(arguments),
             "exports": exports,
             "needs": needs,
             "when": spec.get("when", True),
@@ -227,6 +241,8 @@ def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
     tools = {step["tool"] for step in steps}
+    if PROGRAM in tools:
+        return 12
     if any("for_each" in step and step["tool"] in MAPPED_MODEL_TOOLS for step in steps):
         return 11
     if INDEX_RANKED in tools:
@@ -255,6 +271,41 @@ def mapped_call_limit(steps):
     return limit
 
 
+def program_call_limit(steps):
+    limit = sum(step["arguments"]["max_calls"] for step in steps if step["tool"] == PROGRAM)
+    if limit > MAX_PLAN_PROGRAM_CALLS:
+        raise ValueError(f"A workflow can reserve at most {MAX_PLAN_PROGRAM_CALLS} program calls")
+    return limit
+
+
+def _program_arguments(step, tools, inputs, graph, dependencies):
+    args = step["arguments"]
+    source, bindings = args["source"], args["tools"]
+    if type(source) is not str or not source.strip() or len(source.encode()) > MAX_PROGRAM_BYTES:
+        raise ValueError("A program needs a literal Python function body up to 16 KiB")
+    if (
+        not isinstance(bindings, list) or any(
+            type(item) is not str or item not in PROGRAM_TOOLS or item not in tools for item in bindings
+        ) or len(bindings) != len(set(bindings))
+    ):
+        raise ValueError("Program bindings must be distinct, available native read or patch grants")
+    if _value_type(args["path"], inputs, graph, dependencies) is not str or (
+        isinstance(args["path"], dict) and "step" in args["path"]
+    ):
+        raise ValueError("A program scope must come from the ritual or operator inputs")
+    payload = args.setdefault("inputs", {})
+    if not isinstance(payload, dict) or not all(_name(key) for key in payload):
+        raise ValueError("Program inputs must be named JSON values")
+    for value in payload.values():
+        if type(value) not in (str, int, bool, dict):
+            raise ValueError("Program inputs must be scalar values or typed references")
+        _value_type(value, inputs, graph, dependencies)
+    for field, default, cap in (("max_calls", 8, MAX_PROGRAM_CALLS), ("timeout_seconds", 10, 30)):
+        value = args.setdefault(field, default)
+        if type(value) is not int or not 1 <= value <= cap:
+            raise ValueError(f"Program {field} must be an integer from 1 to {cap}")
+
+
 def compile_workflow(
     ritual,
     inputs: dict,
@@ -266,6 +317,7 @@ def compile_workflow(
     council: dict | None = None,
     jobs: int = 1,
     discovery_runtime: str | None = None,
+    program_runtime: dict | None = None,
 ) -> dict:
     if not isinstance(inputs, dict) or any(
         not _name(key) or type(value) not in _TYPES.values() for key, value in inputs.items()
@@ -282,6 +334,8 @@ def compile_workflow(
         schemas[PRESENT] = PRESENT_ARGUMENTS
     if council is not None:
         schemas[COUNCIL] = COUNCIL_ARGUMENTS
+    if program_runtime is not None:
+        schemas[PROGRAM] = PROGRAM_ARGUMENTS
     graph = _graph(ritual, schemas)
     maximum_mapped_calls = mapped_call_limit(graph.values())
     discovery = any(step["tool"] in ROSTER_TOOLS for step in graph.values())
@@ -299,9 +353,11 @@ def compile_workflow(
     for step in graph.values():
         dependencies = set(step["needs"])
         schema = schemas[step["tool"]]
+        if step["tool"] == PROGRAM:
+            _program_arguments(step, tools, inputs, graph, dependencies)
         if "for_each" in step:
             _discovery_roster(step["for_each"], graph, dependencies)
-        for name, value in step["arguments"].items():
+        for name, value in (() if step["tool"] == PROGRAM else step["arguments"].items()):
             if "for_each" in step and name == map_argument(step["tool"]):
                 continue
             if step["tool"] == REVIEW and name == "items":
@@ -374,6 +430,7 @@ def compile_workflow(
         ready = sorted(sorter.get_ready(), key=ranks.__getitem__)
         ordered.extend(graph[name] for name in ready)
         sorter.done(*ready)
+    maximum_program_calls = program_call_limit(ordered)
     plan = {
         "version": plan_version(ordered, model=model is not None, jobs=jobs),
         "ritual": ritual.id,
@@ -387,6 +444,8 @@ def compile_workflow(
         **({"jobs": jobs} if jobs > 1 else {}),
         **({"discovery_runtime": discovery_runtime} if discovery else {}),
         **({"maximum_mapped_calls": maximum_mapped_calls} if maximum_mapped_calls else {}),
+        **({"program_runtime": program_runtime, "maximum_program_calls": maximum_program_calls}
+           if maximum_program_calls else {}),
     }
     if _size(plan) > MAX_DEFINITION_BYTES:
         raise ValueError("Workflow definition or inputs are too large")

@@ -30,6 +30,10 @@ def workflow_graph(store, run_id, *, shared=False):
                 {"id": child, "tool": step["tool"], "needs": []}
                 for child in mapped_ids(step["id"], record)
             )
+        steps.extend(
+            {"id": child, "tool": run["steps"][child]["program_tool"], "needs": []}
+            for child in record.get("program_calls", [])
+        )
         if step["tool"] != REVIEW or record["state"] != "running":
             continue
         try:
@@ -67,6 +71,7 @@ def _shared_graph(run):
         record = {key: source[key] for key in (
             "state", "call_id", "approval", "map_count", "map_source",
             "map_step", "ordinal", "path", "bound_revision", "git_roster", "index_roster", "item_budget_nusd",
+            "program_step", "program_path", "program_count",
         ) if key in source}
         for key in ("reason", "recovery"):
             if key in source:

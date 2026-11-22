@@ -2636,6 +2636,58 @@ digests even after the vector store is retired. Use
 that search. Previously admitted children can settle and keep their
 receipts.
 
+#### Run an isolated program inside a ritual
+
+Use `program.run` when a workflow needs to calculate tool arguments
+from structured results. The source is a Python function body with
+`inputs` and `tools`. Declare the directory, allowed native bindings,
+and the maximum number of calls in the ritual.
+
+```yaml
+id: team/report
+steps:
+  - id: compose
+    wairu:
+      tool: program.run
+      arguments:
+        path: reports
+        tools: [files.read_file_lines, files.patch_file]
+        max_calls: 3
+        timeout_seconds: 10
+        inputs: {separator: {input: separator}}
+        source: |
+          first = tools.read_file_lines(path="first.txt")
+          second = tools.read_file_lines(path="second.txt")
+          summary = inputs["separator"].join([first["text"], second["text"]])
+          patch = tools.patch_file(path="summary.txt", old_string="Pending", new_string=summary)
+          return {"summary": summary, "revision": patch["revision"]}
+      exports: [result, text, count]
+```
+
+Open the ritual with `--inputs` pointing to a JSON file such as
+`{"separator":" / "}`. The program first needs approval covering the exact
+source, inputs, directory, available bindings and runtime. The patch then
+needs a separate approval of its native diff at `compose:3`. Use
+`workflow approval "$run" compose:3 "$approval" --review` or the workflow
+attachment in AVUI. After deciding an approval, run the workflow again.
+
+The program executes in a fresh local Linux Bubblewrap process with
+distribution CPython and a private scratch directory. The workspace and
+host environment are unavailable inside the process. Use tool calls to
+access eligible files. Each binding takes named arguments with literal
+paths relative to the approved directory. The worker supports up to 16
+calls, bounded JSON values, and up to 30 seconds of elapsed program
+execution excluding time spent in native tools. The program's return
+value is available as `result.value` or as serialized JSON in `text`.
+
+When a native call pauses for approval or the coordinator exits, the
+next worker starts the same source over and consumes the original
+structured tool results in order. Changes to the sequence or arguments
+stop replay. An interrupted edit can settle from its observed approved
+post-image. Keep decisions that govern later calls deterministic across
+restarts. The planner reports the worker as unavailable if it cannot
+establish the isolation profile.
+
 #### Schedule a typed ritual
 
 Preview the ritual, then enroll its exact plan with a one-shot `--at`,

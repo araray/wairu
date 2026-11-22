@@ -134,10 +134,11 @@ async def _prepare(
     jobs: int,
 ) -> dict:
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.program_sandbox import program_runtime
     from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.tool_dispatch import _unique_json_fields
     from wairu.sessions.workflow_models import DEFAULT_OUTPUT_TOKENS, enroll_model, route_parts
-    from wairu.sessions.workflow_plan import MAX_DEFINITION_BYTES, compile_workflow
+    from wairu.sessions.workflow_plan import MAX_DEFINITION_BYTES, PROGRAM, compile_workflow
     from wairu.sessions.workflows import WorkflowTools
 
     values = {}
@@ -152,6 +153,11 @@ async def _prepare(
     section = config.get("wairu", {})
     runtime = build_grimoire_runtime(section.get("grimoire", {}), validate=False)
     grimoire = runtime.grimoire
+    ritual_spec = grimoire.get_ritual(ritual)
+    uses_program = any(
+        isinstance(block := (step.model_extra or {}).get("wairu"), dict) and block.get("tool") == PROGRAM
+        for step in ritual_spec.steps
+    )
     host = await WorkflowTools.load(Path.cwd().resolve(), config)
     model = council = None
     if any(value is not None for value in (model_route, council_preset, budget, model_tokens)):
@@ -188,7 +194,7 @@ async def _prepare(
                 enroll_council, client, ledger, selected, runtime, budget
             )
     plan = compile_workflow(
-        grimoire.get_ritual(ritual),
+        ritual_spec,
         values,
         host.tools,
         layer=grimoire.resolve_layer(ritual, "ritual"),
@@ -197,6 +203,7 @@ async def _prepare(
         council=council,
         jobs=jobs,
         discovery_runtime=host.discovery_digest,
+        program_runtime=await program_runtime() if uses_program else None,
     )
     await asyncio.to_thread(host.validate_static_paths, plan)
     return plan
