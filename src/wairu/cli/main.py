@@ -1019,6 +1019,11 @@ def daemon(
         "--worktree-handoffs",
         help="Serve scheduled worktree handoffs in the current repository (start only)",
     ),
+    workflow_schedules: bool = typer.Option(
+        False,
+        "--workflow-schedules",
+        help="Serve scheduled typed workflows in the current workspace (start only)",
+    ),
     provider: Optional[str] = typer.Option(
         None,
         "--provider",
@@ -1105,6 +1110,7 @@ def daemon(
         output=output,
         early_config=early_config,
         worktree_handoffs=worktree_handoffs,
+        workflow_schedules=workflow_schedules,
     )
 
 

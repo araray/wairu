@@ -2111,6 +2111,37 @@ The workflow reuses a recorded roster after a restart. Open a new run
 to include files added since discovery. If any offered file changes
 before swarm admission, the approval cannot start that batch.
 
+#### Schedule a typed ritual
+
+Preview the ritual, then enroll its exact plan with a one-shot `--at`,
+`--at` and `--every SECONDS`, or an IANA local-time rule. Add `--weekday`
+to a local-time rule to make it weekly.
+
+```sh
+wairu workflow plan team/review-parsers --model-route "$instance/$model" --budget "$budget"
+wairu workflow schedule preview --local-time 09:00 --timezone America/Sao_Paulo --weekday mon
+wairu workflow schedule create team/review-parsers --local-time 09:00 \
+  --timezone America/Sao_Paulo --weekday mon --expect "$plan_sha256" \
+  --model-route "$instance/$model" --budget "$budget"
+wairu daemon start --workflow-schedules
+```
+
+Use `wairu workflow schedule worker --once` to process one batch instead.
+`workflow schedule show` lists the next times and the latest run ID.
+Inspect that ID with `workflow show` or `workflow attach`, then answer
+its exact approvals. The worker resumes after a decision and expires
+unanswered offers after 24 hours by default. Set `--approval-ttl SECONDS`
+when creating the schedule to choose a different lifetime. A pending
+occurrence holds its place and later due times are recorded as skipped.
+
+Use `workflow schedule pause`, `resume`, `edit` or `delete` with the current
+`--revision` from `schedule show`. `edit --from-run RUN` can enroll another
+previously opened plan in this workspace. An unclaimed occurrence is
+cancelled when its schedule is edited, paused or deleted. A claimed run
+keeps its original approvals and plan. Use `workflow cancel RUN` to stop
+that run separately. If the worker reports a configuration block, restore
+the enrolled runtime policy and use `workflow run RUN` to resume it.
+
 #### Convene a model council
 
 Use `council.review` to give several model seats the same decision brief.

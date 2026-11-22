@@ -27,6 +27,7 @@ from avui.widgets import (
     TextWrap,
 )
 
+from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.tool_artifacts import ArtifactExpired
 from wairu.sessions.workflow_plan import PATCH, REVIEW
@@ -114,6 +115,8 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
     request = record["request"]
     heading = f"{step} · {tool}"
     approval = f"Approval {record['approval']}"
+    if expiry := record.get("approval_expires_at"):
+        heading += f"\nOffer expires {format_due(expiry)}"
     if tool == PATCH:
         proof = request["proof"]
         return _visible(
@@ -189,6 +192,10 @@ class WorkflowInspector(AgentTaskActionService):
         self.run_snapshot = run
         self.title.set_text(_visible(f"{run['plan']['ritual']} · {self.run_id}"))
         progress = f"{run['state'].replace('_', ' ').capitalize()} · journal #{run['through_seq']}"
+        if schedule := run.get("schedule"):
+            progress += f" · schedule r{schedule['revision']}"
+        if "worker" in run:
+            progress += " · worker blocked"
         if jobs := run["plan"].get("jobs"):
             progress += f" · {jobs} jobs"
         self.progress.set_text(progress)

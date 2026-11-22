@@ -62,6 +62,17 @@ async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypa
     resumed = schedules.change(spec["id"], 2, "resume", now=30)
     assert resumed["next_due_utc"] == 35
 
+    replacement = plan(host, [step("new", READ, {"path": "source.txt"})])
+    edited = schedules.change(
+        spec["id"], 3, "edit", rule=ScheduleRule(anchor_utc=35), plan=replacement, now=30
+    )
+    assert edited["plan_sha256"] == replacement["sha256"]
+    schedules.deliver(35)
+    ((replaced_run, _),) = schedules.due(35)
+    latest = schedules.workflows.show(replaced_run)
+    assert latest["plan"] == replacement and latest["schedule"]["revision"] == 4
+    assert schedules.workflows.show(run_id)["plan"] == definition
+
 
 @pytest.mark.asyncio
 async def test_scheduled_approval_parks_wakes_and_expires(schedules, monkeypatch):

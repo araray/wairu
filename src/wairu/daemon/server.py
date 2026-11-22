@@ -46,6 +46,7 @@ from wairu.sessions.recovery import (
 )
 
 if TYPE_CHECKING:
+    from wairu.sessions.workflow_schedules import RunOccurrence, WorkflowSchedules
     from wairu.sessions.worktree_handoffs import Review, WorktreeHandoffs
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,9 @@ class DaemonServer:
         self._handoffs: WorktreeHandoffs | None = None
         self._handoff_poll_seconds = 5
         self._last_handoff: dict[str, str] | None = None
+        self._workflow_schedules: WorkflowSchedules | None = None
+        self._workflow_poll_seconds = 5
+        self._last_workflow: dict[str, str] | None = None
 
         # Metrics
         self._iteration_count = 0
@@ -111,7 +115,11 @@ class DaemonServer:
     @property
     def is_running(self) -> bool:
         """Whether the daemon is currently running."""
-        return (self._session is not None or self._handoffs is not None) and not self._shutdown_event.is_set()
+        return (self._session is not None or self._queues_enabled) and not self._shutdown_event.is_set()
+
+    @property
+    def _queues_enabled(self) -> bool:
+        return self._handoffs is not None or self._workflow_schedules is not None
 
     async def start(
         self,
@@ -125,8 +133,10 @@ class DaemonServer:
         warm_up: bool = False,
         handoff_worker: tuple[WorktreeHandoffs, Review] | None = None,
         handoff_poll_seconds: int = 5,
+        workflow_worker: tuple[WorkflowSchedules, RunOccurrence] | None = None,
+        workflow_poll_seconds: int = 5,
     ) -> None:
-        """Serve an autonomous goal, the scheduled worktree queue, or both.
+        """Serve an autonomous goal and any enabled local scheduler queues.
 
         This is the main entry point. It runs until shutdown is requested
         or all iterations complete.
@@ -142,14 +152,21 @@ class DaemonServer:
             warm_up: Enable llmcore provider and embedding warm-up during startup.
             handoff_worker: Explicitly bound repository queue and enrolled review runner.
             handoff_poll_seconds: Delay between scans of the handoff queue.
+            workflow_worker: Explicitly bound local workflow schedule and runner.
+            workflow_poll_seconds: Delay between scans of the workflow queue.
         """
-        if not goal and handoff_worker is None:
-            raise ValueError("The daemon needs a goal or a worktree handoff queue")
+        if not goal and handoff_worker is None and workflow_worker is None:
+            raise ValueError("The daemon needs a goal or a scheduled queue")
         if handoff_worker is not None:
             if type(handoff_poll_seconds) is not int or not 1 <= handoff_poll_seconds <= 300:
                 raise ValueError("handoff_poll_seconds must be an integer between 1 and 300")
             self._handoffs = handoff_worker[0]
             self._handoff_poll_seconds = handoff_poll_seconds
+        if workflow_worker is not None:
+            if type(workflow_poll_seconds) is not int or not 1 <= workflow_poll_seconds <= 300:
+                raise ValueError("workflow_poll_seconds must be an integer between 1 and 300")
+            self._workflow_schedules = workflow_worker[0]
+            self._workflow_poll_seconds = workflow_poll_seconds
         self._started_at = datetime.now(timezone.utc)
 
         # Write PID file
@@ -188,6 +205,8 @@ class DaemonServer:
                     tasks.create_task(self._run_autonomous_loop())
                 if handoff_worker is not None:
                     tasks.create_task(self._run_handoff_loop(*handoff_worker))
+                if workflow_worker is not None:
+                    tasks.create_task(self._run_workflow_loop(*workflow_worker))
 
         except Exception as e:
             logger.error("Daemon error: %s", e, exc_info=True)
@@ -428,23 +447,37 @@ class DaemonServer:
             await self._save_checkpoint(status="completed")
             self._goal_finished = True
 
-        if self._handoffs is None:
+        if not self._queues_enabled:
             self._shutdown_event.set()
 
-    def _may_start_handoff(self) -> bool:
+    def _may_start_queue_item(self) -> bool:
         return not self._paused and not self._shutdown_event.is_set()
 
     async def _run_handoff_loop(self, queue: WorktreeHandoffs, review: Review) -> None:
+        def observed(result):
+            self._last_handoff = {"id": result["id"], "state": result["state"]}
+            if "schedule_id" in result:
+                self._last_handoff["schedule_id"] = result["schedule_id"]
+            logger.info("Scheduled worktree handoff %s: %s", result["id"], result["state"])
+
+        await self._run_scheduled_queue(queue, review, observed, self._handoff_poll_seconds)
+
+    async def _run_workflow_loop(self, queue: WorkflowSchedules, run: RunOccurrence) -> None:
+        def observed(result):
+            state = "worker_blocked" if "worker" in result else result["state"]
+            self._last_workflow = {"id": result["id"], "state": state, "schedule_id": result["schedule"]["id"]}
+            logger.info("Scheduled workflow %s: %s", result["id"], state)
+
+        await self._run_scheduled_queue(queue, run, observed, self._workflow_poll_seconds)
+
+    async def _run_scheduled_queue(self, queue, run, observed, poll_seconds) -> None:
         await self._ipc_ready.wait()
         while not self._shutdown_event.is_set():
-            if self._may_start_handoff():
-                async for result in queue.run_due(review, may_start=self._may_start_handoff):
-                    self._last_handoff = {"id": result["id"], "state": result["state"]}
-                    if "schedule_id" in result:
-                        self._last_handoff["schedule_id"] = result["schedule_id"]
-                    logger.info("Scheduled worktree handoff %s: %s", result["id"], result["state"])
+            if self._may_start_queue_item():
+                async for result in queue.run_due(run, may_start=self._may_start_queue_item):
+                    observed(result)
             try:
-                await asyncio.wait_for(self._shutdown_event.wait(), timeout=self._handoff_poll_seconds)
+                await asyncio.wait_for(self._shutdown_event.wait(), timeout=poll_seconds)
             except TimeoutError:
                 continue
 
@@ -461,7 +494,7 @@ class DaemonServer:
             start_serving=False,
         )
         try:
-            os.chmod(self.socket_path, 0o600 if self._handoffs is not None else 0o660)
+            os.chmod(self.socket_path, 0o600 if self._queues_enabled else 0o660)
             await self._ipc_server.start_serving()
             self._ipc_ready.set()
             logger.debug("IPC server listening on %s", self.socket_path)
@@ -605,6 +638,11 @@ class DaemonServer:
                 "poll_seconds": self._handoff_poll_seconds,
                 "last": self._last_handoff,
             } if self._handoffs is not None else None,
+            "workflow_schedules": {
+                "workspace": self._workflow_schedules.workspace,
+                "poll_seconds": self._workflow_poll_seconds,
+                "last": self._last_workflow,
+            } if self._workflow_schedules is not None else None,
             "last_response_preview": (self._last_response[:200] + "...")
             if len(self._last_response) > 200
             else self._last_response,
@@ -769,6 +807,7 @@ class DaemonServer:
 
         logger.info("Daemon stopped")
         self._handoffs = None
+        self._workflow_schedules = None
 
 
 def _ipc_dispatch_span(message: Any):

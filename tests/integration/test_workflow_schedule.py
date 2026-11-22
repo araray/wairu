@@ -1,0 +1,198 @@
+"""Qualify the installed worker, daemon, journal and model transport together."""
+
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import wairu
+from tests.integration.test_workflow_model import RITUAL
+from wairu.daemon.client import DaemonClient
+from wairu.sessions.schedule_rules import format_due
+
+HOST = """\
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter, SessionJournal
+
+record = JournalWriter.record
+async def cut_reply(self, command, kind, body, **kwargs):
+    if os.getenv("SCHEDULE_CUT") == "model_saved" and kind == "step.finished" and body.get("step") == "ask":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return await record(self, command, kind, body, **kwargs)
+
+append = SessionJournal.append_in_transaction
+def cut_delivery(self, db, **kwargs):
+    if os.getenv("SCHEDULE_CUT") == "before_cursor" and kwargs["kind"] == "schedule.delivered":
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return append(self, db, **kwargs)
+
+JournalWriter.record = cut_reply
+SessionJournal.append_in_transaction = cut_delivery
+main()
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises the daemon and cold process recovery")
+def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            packet = next(m["content"] for m in body["messages"] if m["role"] == "user")
+            assert '"evidence":"Scheduled evidence."' in packet and body.get("stream")
+            assert not body.get("tools") and body["model"] == fixture.MODEL
+            return "Checked by the scheduled reviewer."
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "evidence.txt").write_text("Scheduled evidence.\n")
+    note = root / "note.txt"
+    note.write_text("Pending\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    ritual = overlay / "rituals" / "summarize.ritual.yaml"
+    ritual.write_text(RITUAL)
+    harness = tmp_path / "wairu"
+    harness.write_text(f"#!{sys.executable}\n" + HOST)
+    harness.chmod(0o700)
+
+    script = Script()
+    with (
+        fixture.serve(script) as endpoint,
+        tempfile.TemporaryDirectory(prefix="wairu-ritual-") as ipc,
+    ):
+        socket_path = Path(ipc) / "wairu.sock"
+        pid_file = Path(ipc) / "wairu.pid"
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(
+                f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n"
+                f"\n[wairu.daemon]\nsocket_path={json.dumps(str(socket_path))}\n"
+                f"pid_file={json.dumps(str(pid_file))}\nworkflow_poll_seconds=1\n"
+            )
+        flags = ["--config", str(config)]
+        schedule = ("workflow", "schedule")
+
+        def cli(*args, status=0, cut=None):
+            child_env = {**env, **({"SCHEDULE_CUT": cut} if cut else {})}
+            code, expired, stdout, stderr = fixture.invoke(
+                harness, [*flags, *args], child_env, root, 45
+            )
+            assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            return json.loads(stdout) if stdout else None
+
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "80")["budget_id"]
+        authority = (
+            "team/summarize",
+            "--model-route",
+            f"deepseek/{fixture.MODEL}",
+            "--budget",
+            budget,
+        )
+        plan = cli("workflow", "plan", *authority)
+        due = int(time.time()) - 1
+        created = cli(
+            *schedule, "create", *authority, "--at", format_due(due), "--expect", plan["sha256"]
+        )
+        sid = created["id"]
+        assert created["last_run"] is None and not script.requests
+        cli(*schedule, "worker", "--once", cut="before_cursor", status=-signal.SIGKILL)
+        assert cli(*schedule, "show", sid)["last_run"] is None and cli("workflow", "list") == []
+        ritual.unlink()
+
+        client = DaemonClient(str(socket_path), timeout=1)
+
+        async def observed(process):
+            async with asyncio.timeout(30):
+                while process.poll() is None:
+                    try:
+                        status = await client.status()
+                        last = status["workflow_schedules"]["last"]
+                        if last and last["schedule_id"] == sid:
+                            return status
+                    except (ConnectionError, TimeoutError):
+                        pass
+                    await asyncio.sleep(0.1)
+            raise AssertionError("Daemon exited before offering the scheduled workflow")
+
+        argv = [str(harness), *flags, "daemon", "start", "--workflow-schedules"]
+        with subprocess.Popen(
+            argv,
+            cwd=root,
+            env={**env, "SCHEDULE_CUT": "model_saved"},
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                status = asyncio.run(observed(process))
+                last = status["workflow_schedules"]["last"]
+                assert (
+                    status["running"]
+                    and not status["goal_active"]
+                    and not status["heartbeat_running"]
+                )
+                assert (
+                    last["state"] == "awaiting_approval"
+                    and socket_path.stat().st_mode & 0o777 == 0o600
+                )
+                run = last["id"]
+                pending = cli("workflow", "show", run)
+                assert (
+                    pending["schedule"]["due_utc"] == due
+                    and pending["plan"] == plan
+                    and pending["claimed"]
+                )
+                assert not script.requests and note.read_text() == "Pending\n"
+                assert asyncio.run(client.pause())
+                approved = cli(
+                    "workflow", "decide", run, pending["steps"]["ask"]["approval"], "approve"
+                )
+                assert approved["steps"]["ask"]["state"] == "approved"
+                assert not script.requests and asyncio.run(client.status())["paused"]
+                assert asyncio.run(client.resume())
+                stdout, stderr = process.communicate(timeout=45)
+                assert process.returncode == -signal.SIGKILL, (stdout + stderr).decode(
+                    errors="replace"
+                )
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+
+        assert len(script.requests) == 1 and not script.failures
+        recovered = cli(*schedule, "worker", "--once")
+        assert recovered["id"] == run and recovered["steps"]["ask"]["state"] == "succeeded"
+        patch = recovered["steps"]["write"]
+        assert patch["state"] == "awaiting_approval" and note.read_text() == "Pending\n"
+        assert cli(*schedule, "worker", "--once") is None
+        cli("workflow", "decide", run, patch["approval"], "approve")
+        assert cli(*schedule, "worker", "--once")["state"] == "completed"
+        assert note.read_text() == "Checked by the scheduled reviewer.\n"
+        assert len(script.requests) == 1 and not script.failures
+        (attempt,) = cli("budget", "show", budget, "--attempts")["attempts"]
+        assert attempt["state"] == "settled"
+        assert [event["kind"] for event in cli(*schedule, "history", sid)] == [
+            "schedule.opened",
+            "schedule.delivered",
+        ]

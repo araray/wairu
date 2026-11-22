@@ -54,6 +54,7 @@ def daemon_command(
     config: Path | None = None,
     early_config: dict[str, Any] | None = None,
     worktree_handoffs: bool = False,
+    workflow_schedules: bool = False,
 ) -> None:
     """Dispatch daemon subcommand.
 
@@ -71,6 +72,7 @@ def daemon_command(
         config: Configuration file path.
         early_config: Pre-loaded config dict.
         worktree_handoffs: Serve this repository's scheduled queue.
+        workflow_schedules: Serve this workspace's typed workflow schedules.
     """
     # Load daemon config from the wairu config
     daemon_cfg = (early_config or {}).get("wairu", {}).get("daemon", {})
@@ -82,9 +84,11 @@ def daemon_command(
 
     if worktree_handoffs and action != "start":
         raise typer.BadParameter("--worktree-handoffs applies to daemon start")
+    if workflow_schedules and action != "start":
+        raise typer.BadParameter("--workflow-schedules applies to daemon start")
     if action == "start":
-        if not goal and not worktree_handoffs:
-            raise typer.BadParameter("Supply --goal, --worktree-handoffs, or both")
+        if not goal and not (worktree_handoffs or workflow_schedules):
+            raise typer.BadParameter("Supply --goal, --worktree-handoffs or --workflow-schedules")
         _start_daemon(
             goal=goal,
             provider=provider,
@@ -98,6 +102,8 @@ def daemon_command(
             warm_up=warm_up_enabled,
             worktree_handoffs=worktree_handoffs,
             handoff_poll_seconds=daemon_cfg.get("handoff_poll_seconds", 5),
+            workflow_schedules=workflow_schedules,
+            workflow_poll_seconds=daemon_cfg.get("workflow_poll_seconds", 5),
         )
 
     elif action == "stop":
@@ -145,6 +151,8 @@ def _start_daemon(
     warm_up: bool = False,
     worktree_handoffs: bool = False,
     handoff_poll_seconds: int = 5,
+    workflow_schedules: bool = False,
+    workflow_poll_seconds: int = 5,
 ) -> None:
     """Start the daemon server."""
     from wairu.daemon.server import DaemonServer, is_daemon_running
@@ -170,17 +178,27 @@ def _start_daemon(
 
     try:
         handoff_worker = None
+        worker_config = config_path.absolute() if config_path is not None else None
         if worktree_handoffs:
             from wairu.cli.commands.worktree_handoff import local_queue, review_handoff
 
             queue = local_queue()
-            review_config = config_path.absolute() if config_path is not None else None
-
             async def review(job, receipts):
-                return await review_handoff(job, receipts, review_config)
+                return await review_handoff(job, receipts, worker_config)
 
             handoff_worker = (queue, review)
             console.print(Text(f"Worktree handoffs: {queue.worktrees.origin}", style="dim"))
+        workflow_worker = None
+        if workflow_schedules:
+            from wairu.cli.commands.workflow import local_schedules, step_scheduled_workflow
+
+            schedules = local_schedules()
+
+            async def run_workflow(run, cursor):
+                return await step_scheduled_workflow(schedules.workflows, run, cursor, worker_config)
+
+            workflow_worker = (schedules, run_workflow)
+            console.print(Text(f"Workflow schedules: {schedules.workspace}", style="dim"))
         asyncio.run(
             server.start(
                 goal=goal,
@@ -193,6 +211,8 @@ def _start_daemon(
                 warm_up=warm_up,
                 handoff_worker=handoff_worker,
                 handoff_poll_seconds=handoff_poll_seconds,
+                workflow_worker=workflow_worker,
+                workflow_poll_seconds=workflow_poll_seconds,
             )
         )
     except KeyboardInterrupt:
@@ -200,7 +220,7 @@ def _start_daemon(
     except Exception as e:
         console.print(f"[red]Daemon failed:[/red] {e}")
         logger.exception("Daemon start failed")
-        if worktree_handoffs:
+        if worktree_handoffs or workflow_schedules:
             raise typer.Exit(1) from None
 
 
@@ -291,6 +311,11 @@ async def _show_status(socket_path: str, pid_file: str) -> None:
             table.add_row("Queue Poll", f"{handoffs['poll_seconds']}s")
             if last := handoffs.get("last"):
                 table.add_row("Last Handoff", f"{last['state']} · {last['id']}")
+        if workflows := status.get("workflow_schedules"):
+            table.add_row("Workflow Schedules", Text(workflows["workspace"]))
+            table.add_row("Workflow Poll", f"{workflows['poll_seconds']}s")
+            if last := workflows.get("last"):
+                table.add_row("Last Workflow", f"{last['state']} · {last['id']}")
 
         cost = status.get("total_cost", 0.0)
         table.add_row("Total Cost", f"${cost:.4f}" if cost > 0 else "N/A (local model)")
