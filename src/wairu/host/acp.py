@@ -40,7 +40,6 @@ from wairu import __version__
 from wairu.host.acp_questions import (
     BACKGROUND_ADDRESS,
     background_address,
-    background_answer_text,
     elicitation_answer,
     elicitation_schema,
     question_address,
@@ -50,7 +49,7 @@ from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.repl.session import REPLSession
-from wairu.sessions.background_questions import next_background_followup
+from wairu.sessions.background_questions import background_answer_text, next_background_followup
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal

@@ -16,8 +16,8 @@ from wairu.sessions.journal import JournalConflict, SessionJournal
 ANSWER = {"answers": [{"id": "note", "answer": {"text": "Include the migration note."}}]}
 
 
-async def opened_question(path, wait_seconds=0, *, parent="owner"):
-    journal, workspace = SessionJournal(path / "journal"), str(path)
+async def opened_question(path, wait_seconds=0, *, parent="owner", journal=None, answer_window_seconds=10):
+    journal, workspace = journal or SessionJournal(path / "journal"), str(path)
     turn = CodingReceipts(journal, workspace, parent=parent)
     await turn.open_interactive(
         llmcore_session_id=parent, display_prompt="Start", interactive_questions=True, question_version=3,
@@ -27,7 +27,7 @@ async def opened_question(path, wait_seconds=0, *, parent="owner"):
     await turn.add("attempt.started", "0", step=0, **turn.question_markers)
     call = {"id": "background", "name": questions.BACKGROUND_QUESTION_TOOL_NAME, "arguments": {
         "questions": [{"id": "note", "question": "Which note should I include?"}],
-        "timeout_seconds": wait_seconds, "answer_window_seconds": 10,
+        "timeout_seconds": wait_seconds, "answer_window_seconds": answer_window_seconds,
     }}
     await turn.add("attempt.settled", "0", step=0, calls=[call], text="", history="proof")
     spec = questions.question_spec(call["arguments"], background=True)

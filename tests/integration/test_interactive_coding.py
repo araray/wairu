@@ -1790,6 +1790,8 @@ def test_background_answer_waits_for_a_real_owner_avui_draft(workspace):
                 async with ready_socket(listener, endpoint, workspace) as client:
                     window = await client.read_background_question(origin.id, question["question_id"])
                     if do_answer:
+                        page = await client.background_question_page(origin.id, conversation=True, limit=1)
+                        assert page["questions"][0]["question_id"] == window["question_id"]
                         return await client.answer_background_question(
                             origin.id, question["question_id"], uuid4().hex, at=window["at"],
                             answer={"answers": [{"id": "note", "answer": {"text": BACKGROUND_ANSWER}}]},
@@ -1832,6 +1834,8 @@ def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(wor
     address = {"turn_id": origin.id, "question_id": question["question_id"]}
     token = question["question_id"][:12]
     f8 = b"\x1b[19~"
+    select_suffix = b"\x1b[1;2D" * 2
+    draft = b"Finish the local XX"
     reserved = []
 
     def return_to_draft():
@@ -1850,11 +1854,11 @@ def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(wor
     ]
     run_terminal_case(
         command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
-        [(b"F8 questions", LOCAL_DRAFT.encode()), (LOCAL_DRAFT.encode(), f8),
+        [(b"F8 questions", draft), (draft, select_suffix + f8),
          (BACKGROUND_TEXT.encode(), b"\r"),
          (b"Question 1 of 1", f"/answer {token} note {BACKGROUND_ANSWER}\r".encode()),
          (b"Draft answer saved", f"/submit {token}\r".encode()),
-         (b"Background answer queued.", return_to_draft), (LOCAL_DRAFT.encode(), b"\r"),
+         (b"Background answer queued.", return_to_draft), (b"\x1b[?25h", b"draft.\r"),
          (b"Local draft completed.", b""), (BACKGROUND_RESULT.encode(), b"\x11")],
         cwd=workspace, dimensions=(24, 80), line_input=False,
     )
@@ -1866,6 +1870,50 @@ def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(wor
     assert host.call("question.background.read", address)["state"] == "admitted"
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+
+
+def test_owner_avui_pages_past_the_legacy_cap_and_withdraws_the_selected_window(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_background_questions import close_question, opened_question
+    from wairu.sessions.user_questions import wait_for_question
+
+    profile = _question_profile(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("background_questions=true\n")
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+
+    async def populate():
+        windows = []
+        for _ in range(17):
+            origin, call, spec = await opened_question(workspace, journal=journal, answer_window_seconds=180)
+            payload = await wait_for_question(origin, 0, call, spec, None)
+            await close_question(origin, call, payload)
+            windows.append({"turn_id": origin.id, "question_id": payload["question_id"]})
+        return windows
+
+    windows = asyncio.run(populate())
+    selected = windows[-1]["question_id"][:12]
+    command = [
+        sys.executable, "-c",
+        "import sys; from pathlib import Path;"
+        "from tests.integration.test_interactive_coding import _interactive_host;"
+        "_interactive_host(Path.cwd(), sys.argv[1:], None, None, None, False, terminal=True)",
+        *profile, "--tui-backend", "avui",
+    ]
+    f8, down = b"\x1b[19~", b"\x1b[B"
+    run_terminal_case(
+        command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
+        [(b"F8 questions", f8), (b"Page 1", down * 8 + b"\r"),
+         # The terminal redraw sends only the page-number cell when the heading is otherwise identical.
+         (b"\x1b[1;29H\x1b[0m2", down * 9 + b"\r"), (b"\x1b[1;29H\x1b[0m3", b"\r"),
+         (b"Question 1 of 1", f"/withdraw {selected}\r".encode()),
+         (b"Question withdrawn", f8), (b"F8 questions", b"\x11")],
+        cwd=workspace, dimensions=(24, 80), line_input=False,
+    )
+    host = HostService(journal, str(workspace))
+    assert [host.call("question.background.read", address)["state"] for address in windows] == ["open"] * 16 + ["withdrawn"]
+    assert not (workspace / "requests").exists()
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):

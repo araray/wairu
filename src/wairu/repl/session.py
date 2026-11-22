@@ -389,7 +389,12 @@ class REPLSession:
         if self._resume_coding_turn and not self._resume_coding_turn.archive_request:
             opening = self._resume_coding_turn.opened
             await self._rebuild_transcript_from_llmcore(limit=opening["history"]["count"])
-            self._record_turn("user", opening["display_prompt"])
+            prompt = opening["display_prompt"]
+            if "background_reply" in opening:
+                from wairu.sessions.background_questions import background_answer_text
+
+                prompt = background_answer_text(prompt)
+            self._record_turn("user", prompt)
 
         # Initialize plugins + tool dispatcher (enables tool calling in REPL)
         await self._init_plugins_and_dispatcher()
@@ -824,10 +829,13 @@ class REPLSession:
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
             )
             if submission is not None:
+                from wairu.sessions.background_questions import BackgroundFollowup, background_answer_text
+
                 self._persona_overlay_pending = False
-                self._record_turn("user", display_prompt)
+                shown = background_answer_text(display_prompt) if isinstance(submission, BackgroundFollowup) else display_prompt
+                self._record_turn("user", shown)
                 if self._ui is not None:
-                    self._ui.attached_prompt(display_prompt)
+                    self._ui.attached_prompt(shown)
             self._recorded_pool = receipts.pool
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
             recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))

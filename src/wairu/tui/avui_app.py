@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -385,7 +386,7 @@ class WairuAvui:
             return "Close the current inspection view first"
         if self.pending is not None or self.pending_question is not None:
             return "Finish the current approval or question before opening other questions"
-        inbox = BackgroundInbox(self.session.background_question_store(), self._close_questions, self.status.set_text)
+        inbox = BackgroundInbox(self.session.background_question_store(), self._close_questions, self._question_accepted)
         self._mount_view(inbox.root, inbox.menu)
         self.question_inbox = inbox
         inbox.start()
@@ -398,6 +399,10 @@ class WairuAvui:
         if self.question_inbox is inbox and self.surface.tree is not None:
             self.question_inbox = None
             self._unmount_view(inbox.root)
+
+    def _question_accepted(self, message):
+        if self.pending is None and self.pending_question is None:
+            self.status.set_text(message)
 
     async def _open_evidence(self, args):
         from wairu.cli.commands.council import council_evidence_snapshot
@@ -700,6 +705,27 @@ class WairuAvui:
                         self.turn = asyncio.create_task(self._accept_attached_prompt(request))
             await asyncio.sleep(0.25)
 
+    def _can_announce_question(self):
+        return (self._background_enabled() and not self._inspection_open()
+                and (self.turn is None or self.turn.done())
+                and self.pending is None and self.pending_question is None)
+
+    async def _follow_question_offers(self):
+        announced = None
+        while True:
+            await asyncio.sleep(1)
+            if not self._can_announce_question():
+                continue
+            try:
+                page = await asyncio.to_thread(self.session.background_question_store().page, limit=1)
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+            if self._can_announce_question() and page["questions"]:
+                question = page["questions"][0]["question_id"]
+                if announced != question:
+                    self.status.set_text("Background question available · F8 questions")
+                    announced = question
+
     async def _accept_attached_prompt(self, request):
         try:
             await self.session.accept_attached_prompt(request)
@@ -763,6 +789,7 @@ class WairuAvui:
         self.session.attach_ui(self)
         follow_retries = asyncio.create_task(self._follow_retry_requests())
         follow_prompts = asyncio.create_task(self._follow_attached_prompts())
+        follow_questions = asyncio.create_task(self._follow_question_offers())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
                 self.turn = asyncio.create_task(self.session.resume_recorded_turn())
@@ -770,7 +797,8 @@ class WairuAvui:
         finally:
             follow_retries.cancel()
             follow_prompts.cancel()
-            await asyncio.gather(follow_retries, follow_prompts, return_exceptions=True)
+            follow_questions.cancel()
+            await asyncio.gather(follow_retries, follow_prompts, follow_questions, return_exceptions=True)
             if self.picker is not None:
                 self.picker.cancel()
             if self.question_inbox is not None:

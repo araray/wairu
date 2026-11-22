@@ -30,6 +30,20 @@ class BackgroundFollowup:
         return {"origin": self.origin, "question_id": self.question_id, "at": self.at, "command_id": self.command_id}
 
 
+def background_answer_text(prompt):
+    """Render an admitted background answer without its machine envelope."""
+    try:
+        items = json.loads(prompt.partition("\n")[2])["items"]
+        parts = ["Background answer"]
+        for item in items:
+            submitted = item["answer"]
+            answer = submitted["text"] if "text" in submitted else ", ".join(item["selected_labels"])
+            parts.append(f"{item['question']}\n{answer}")
+    except (ValueError, TypeError, KeyError):
+        return prompt
+    return "\n\n".join(parts)
+
+
 def install_background_questions(db):
     db.execute("""
         CREATE TRIGGER IF NOT EXISTS protect_background_question_profile BEFORE INSERT ON events
