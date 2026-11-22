@@ -12,11 +12,11 @@ import pytest
 
 import wairu
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import CoordinatorBusy, SessionJournal
 from wairu.sessions.program_sandbox import ProgramFailure, program_runtime
 from wairu.sessions.turn_cancellation import queue_cancel
 from wairu.sessions.workflow_views import workflow_graph
-from wairu.sessions.workflows import Workflows
+from wairu.sessions.workflows import WorkflowApprovalError, Workflows
 
 PROMPT = "Use a program to incorporate the saved evidence in the report."
 CALL_ID = "program-original"
@@ -194,3 +194,27 @@ async def test_program_bindings_respect_the_active_native_tool_catalog(tmp_path)
     schema = program_definition(host.tools).parameters
     assert schema["properties"]["tools"]["items"]["enum"] == ["files.read_file_lines"]
     assert await prepare_program_host({}, str(tmp_path), entries, {"run_program"}.__contains__, None) is None
+
+
+async def test_program_approval_adopts_the_durable_decision_after_a_busy_lease():
+    from wairu.sessions.coding_program import _decide
+
+    class RacingApproval:
+        attempts = 0
+
+        async def decide_receipt(self, workflow, digest, approved, *, step):
+            assert (workflow, digest, approved, step) == ("workflow", "offer", True, "program:2")
+            self.attempts += 1
+            if self.attempts == 1:
+                raise CoordinatorBusy("The companion holds the approval lease")
+            raise WorkflowApprovalError("conflict", "The companion denied this offer")
+
+        def approval_status(self, workflow, digest, *, step):
+            return {"state": "pending" if self.attempts < 2 else "denied"}
+
+    async def approve(step, record):
+        return True
+
+    store = RacingApproval()
+    await _decide(store, "workflow", "program:2", {"approval": "offer"}, approve)
+    assert store.attempts == 2

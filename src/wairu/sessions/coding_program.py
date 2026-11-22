@@ -18,7 +18,7 @@ from wairu.sessions.coding_program_contract import (
     program_effect,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn
-from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
 from wairu.sessions.mutation_preview import MutationPreview
 from wairu.sessions.program_sandbox import MAX_PROGRAM_BYTES, ProgramFailure, program_runtime
 from wairu.sessions.workflow_plan import MAX_PROGRAM_CALLS, PROGRAM, compile_workflow
@@ -133,17 +133,22 @@ async def _decide(store, workflow, sid, record, prompt):
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=0.1)
+            busy = False
             if done:
                 try:
                     await store.decide_receipt(workflow, digest, task.result(), step=sid)
+                except CoordinatorBusy:
+                    busy = True
                 except (JournalConflict, WorkflowApprovalError):
                     # A second terminal may already have decided this exact offer.
                     pass
             status = await asyncio.to_thread(store.approval_status, workflow, digest, step=sid)
             if status["state"] in {"approved", "denied"}:
                 return
-            if done or status["state"] != "pending":
+            if status["state"] != "pending" or (done and not busy):
                 raise UnsettledTurn("program_approval_changed", "The native program offer is no longer pending")
+            if busy:
+                await asyncio.sleep(0.05)
     finally:
         if not task.done():
             task.cancel()
