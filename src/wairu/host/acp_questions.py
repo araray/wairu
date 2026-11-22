@@ -1,18 +1,30 @@
 """Project recorded Wairu questions onto ACP form and text inputs."""
 
 import json
+import re
 
 from acp.schema import ElicitationSchema
 
 from wairu.sessions.user_questions import ANSWER_BYTES, validate_answer
 
+BACKGROUND_ADDRESS = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})/([a-f0-9]{64})@([1-9][0-9]{0,17})")
+
+
+def background_address(question):
+    return f"{question['turn_id']}/{question['question_id']}@{question['at']}"
+
 
 def question_address(question):
-    return {
+    address = {
         "turnId": question["turn_id"], "questionId": question["question_id"],
         "at": question["at"] if "at" in question else question["sequence"],
         "deadlineMs": question["deadline_ms"],
     }
+    if "stage" in question:
+        address["stage"] = question["stage"]
+    if "answer_deadline_ms" in question:
+        address["answerDeadlineMs"] = question["answer_deadline_ms"]
+    return address
 
 
 def elicitation_schema(question):
@@ -85,10 +97,15 @@ def question_notice(question, *, can_resume_form=False):
             example = {"text": "YOUR_ANSWER"}
         answers.append({"id": item.get("id"), "answer": example})
     example = {"answers": answers} if "questions" in question else answers[0]["answer"]
-    token = question["question_id"][:12]
+    background = "stage" in question
+    token = background_address(question) if background else question["question_id"][:12]
+    if background:
+        lines[0] = "Wairu has a recorded background question."
+        lines.extend(("", "If the answer window changes, send `questions` to get the current address."))
     if can_resume_form:
         lines.extend(("", "Send `resume` to reopen the editor form."))
-    lines.extend(("", "Replace the placeholders and send this text to answer and continue the same turn.",
-                  "", "```text", f"answer {token} {json.dumps(example)}", "```",
-                  "", f"Send `cancel {token}` to stop the recorded turn."))
+    lines.extend(("", "Replace the placeholders and send this text to answer.",
+                  "", "```text", f"answer {token} {json.dumps(example)}", "```"))
+    if not background:
+        lines.extend(("", f"Send `cancel {token}` to stop the recorded turn."))
     return "\n".join(lines)

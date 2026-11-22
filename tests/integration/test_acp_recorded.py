@@ -4,18 +4,25 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
+from threading import Event
 
 import pytest
 
 from tests.integration.test_interactive_coding import (
+    BACKGROUND_ANSWER,
+    BACKGROUND_RESULT,
+    BACKGROUND_TEXT,
     FORM_FIRST,
     FORM_LAST,
     FORM_NOTE,
+    LOCAL_DRAFT,
     NEXT_PROMPT,
     PROMPT,
     QUESTION_PROMPT,
     QUESTION_TEXT,
     _eventually,
+    _interactive_host,
     _question_profile,
     _start,
     _stop,
@@ -29,11 +36,17 @@ acp = pytest.importorskip("acp")
 schema = acp.schema
 workspace = coding_workspace
 
-_ENTRY = (
-    "from pathlib import Path; from threading import Event; "
-    "from tests.integration.test_interactive_coding import _interactive_host; "
-    "_interactive_host(Path.cwd(), ['acp'], None, Event(), None, False, terminal=True)"
-)
+_ENTRY = "from tests.integration.test_acp_recorded import _run_acp; _run_acp()"
+
+
+def _run_acp():
+    class ReachedAdmission:
+        def set(self):
+            Path("editor-background-admitted").touch()
+
+    crash = sys.argv[1] if len(sys.argv) > 1 else None
+    reached = ReachedAdmission() if crash == "background-admitted" else Event()
+    _interactive_host(Path.cwd(), ["acp"], crash, reached, None, False, terminal=True)
 
 
 class EditorClient:
@@ -81,8 +94,8 @@ class EditorClient:
         return self.form_reply
 
 
-def _connection(workspace, client):
-    return acp.spawn_agent_process(client, sys.executable, "-c", _ENTRY, cwd=workspace,
+def _connection(workspace, client, *arguments):
+    return acp.spawn_agent_process(client, sys.executable, "-c", _ENTRY, *arguments, cwd=workspace,
                                    env={**os.environ, "HOME": str(workspace)}, use_unstable_protocol=True)
 
 
@@ -116,6 +129,32 @@ def _turn(workspace, session_id):
 
 def _messages(client, kind):
     return "".join(update.content.text for _, update in client.updates if update.session_update == kind)
+
+
+def _background_profile(workspace):
+    _question_profile(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("background_questions=true\n")
+    (workspace / "background-question").touch()
+
+
+def _background_address(question):
+    return f"{question['turn_id']}/{question['question_id']}@{question['at']}"
+
+
+_BACKGROUND_REPLY = {"answers": [{"id": "note", "answer": {"text": BACKGROUND_ANSWER}}]}
+
+
+def _background_window(workspace, origin):
+    [request] = origin.questions.values()
+    host = HostService(origin.journal, str(workspace))
+    return host, host.call("question.background.read", {"turn_id": origin.id, "question_id": request["question_id"]})
+
+
+def _read_followup(workspace, origin, turn_id):
+    followup = CodingReceipts(origin.journal, str(workspace), turn_id, parent=origin.parent)
+    followup.load()
+    return followup
 
 
 async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace):
@@ -449,4 +488,172 @@ async def test_acp_composer_answers_the_live_terminal_owner(workspace, monkeypat
         await asyncio.to_thread(_stop, owner, output)
     turn.load()
     assert turn.closed and len(turn.question_resolutions) == 1
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+
+@pytest.mark.parametrize("forms", [False, True], ids=["composer", "native"])
+async def test_acp_late_background_answer_after_reconnect(workspace, forms):
+    _background_profile(workspace)
+    editor = EditorClient(workspace)
+    async with _connection(workspace, editor) as (connection, _):
+        session_id = await _new(connection, workspace, forms=forms)
+        result = await _prompt(connection, session_id, QUESTION_PROMPT)
+        assert result.stop_reason == "end_turn" and not editor.elicitations
+        origin = _turn(workspace, session_id)
+        _, window = _background_window(workspace, origin)
+        address = _background_address(window)
+        assert address in _messages(editor, "agent_message_chunk")
+    assert origin.closed["response"] == "Continuing while the note is pending."
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+    reopened = EditorClient(workspace, form_reply={"action": "accept", "content": {"q1_text": BACKGROUND_ANSWER}})
+    async with _connection(workspace, reopened) as (connection, _):
+        await _initialize(connection, forms=forms)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert address in _messages(reopened, "agent_message_chunk")
+        listing = await _prompt(connection, session_id, "questions")
+        [offer] = listing.field_meta["wairu.dev/backgroundQuestions"]["questions"]
+        assert _background_address(offer) == address and offer["state"] == "open"
+        other = (await connection.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+        submit = f"answer {address} {json.dumps(_BACKGROUND_REPLY)}"
+        for scope, invalid in (
+            (other, submit),
+            (session_id, f"question {address.rsplit('@', 1)[0]}@{window['at'] + 1}"),
+            (session_id, f"answer {address} {{}}"),
+        ):
+            with pytest.raises(acp.RequestError) as rejected:
+                await _prompt(connection, scope, invalid)
+            assert rejected.value.code == -32602
+        result = await _prompt(connection, session_id, f"question {address}")
+        if forms:
+            [(_, mode, metadata)] = reopened.elicitations
+            assert mode.session_id == session_id and mode.tool_call_id is None
+            assert metadata == {"turnId": origin.id, "questionId": window["question_id"], "at": window["at"],
+                                "stage": "background", "deadlineMs": window["deadline_ms"],
+                                "answerDeadlineMs": window["answer_deadline_ms"]}
+            assert BACKGROUND_TEXT == mode.requested_schema.properties["q1_text"].title
+        else:
+            assert not reopened.elicitations
+            assert result.field_meta["wairu.dev/backgroundQuestion"]["at"] == window["at"]
+            assert BACKGROUND_TEXT in _messages(reopened, "agent_message_chunk")
+            result = await _prompt(connection, session_id, submit)
+        receipt = result.field_meta["wairu.dev/questionCommand"]
+        assert receipt["followup_turn_id"] == result.field_meta["wairu.dev/turnId"]
+        assert receipt["state"] == "admitted"
+        assert BACKGROUND_RESULT in _messages(reopened, "agent_message_chunk")
+        replayed = await _prompt(connection, session_id, submit)
+        assert replayed.field_meta["wairu.dev/questionCommand"] == receipt
+        with pytest.raises(acp.RequestError) as exhausted:
+            await _prompt(connection, session_id, "resume")
+        assert exhausted.value.code == -32602
+    followup = _read_followup(workspace, origin, receipt["followup_turn_id"])
+    assert followup.opened["background_reply"] == {
+        "origin": origin.id, "question_id": window["question_id"], "at": window["at"], "command_id": receipt["command_id"],
+    }
+    assert followup.closed["response"] == BACKGROUND_RESULT
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+
+
+async def test_acp_queued_background_answer_waits_for_a_client_prompt_and_recovers_admission(workspace):
+    _background_profile(workspace)
+    async with _connection(workspace, EditorClient(workspace)) as (connection, _):
+        session_id = await _new(connection, workspace)
+        await _prompt(connection, session_id, QUESTION_PROMPT)
+    origin = _turn(workspace, session_id)
+    host, window = _background_window(workspace, origin)
+    receipt = host.call("question.background.answer", {
+        "turn_id": origin.id, "question_id": window["question_id"], "at": window["at"],
+        "command_id": "c0ffee00000000000000000000000000", "answer": _BACKGROUND_REPLY,
+    })
+    turn_id = receipt["followup_turn_id"]
+
+    cut_client = EditorClient(workspace)
+    async with _connection(workspace, cut_client, "background-admitted") as (connection, process):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert "A background answer is queued." in _messages(cut_client, "agent_message_chunk")
+        assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+        listing = await _prompt(connection, session_id, "questions")
+        assert listing.field_meta["wairu.dev/backgroundQuestions"]["followupTurnId"] == turn_id
+        draft = await _prompt(connection, session_id, LOCAL_DRAFT)
+        assert draft.field_meta["wairu.dev/turnId"] != turn_id
+        assert "Local draft completed." in _messages(cut_client, "agent_message_chunk")
+        assert _background_window(workspace, origin)[1]["state"] == "queued"
+        work = asyncio.create_task(_prompt(connection, session_id, "resume"))
+        try:
+            async with asyncio.timeout(20):
+                while not (workspace / "editor-background-admitted").exists():
+                    assert not work.done(), work.exception()
+                    await asyncio.sleep(0.05)
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+    followup = _read_followup(workspace, origin, turn_id)
+    assert followup.opened["background_reply"]["command_id"] == receipt["command_id"]
+    assert not followup.closed and not followup.steps
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+    resumed = EditorClient(workspace)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert BACKGROUND_ANSWER in _messages(resumed, "user_message_chunk")
+        result = await _prompt(connection, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == turn_id
+        assert BACKGROUND_RESULT in _messages(resumed, "agent_message_chunk")
+    followup.load()
+    assert followup.closed["response"] == BACKGROUND_RESULT
+    assert _background_window(workspace, origin)[1] == {**receipt, "state": "admitted"}
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+
+
+async def test_acp_timed_background_form_expires_into_a_new_answer_revision(workspace):
+    _background_profile(workspace)
+    (workspace / "timed-background").touch()
+    editor = EditorClient(workspace, hold=True, form_reply={"action": "accept", "content": {"q1_text": BACKGROUND_ANSWER}})
+    async with _connection(workspace, editor) as (connection, _):
+        session_id = await _new(connection, workspace, forms=True)
+        work = asyncio.create_task(_prompt(connection, session_id, QUESTION_PROMPT))
+        try:
+            await asyncio.wait_for(editor.question_ready.wait(), timeout=15)
+            assert (await work).stop_reason == "end_turn"
+        finally:
+            editor.answer.set()
+        [(_, mode, opened)] = editor.elicitations
+        assert mode.tool_call_id and opened["stage"] == "foreground"
+        origin = _turn(workspace, session_id)
+        _, window = _background_window(workspace, origin)
+        assert window["question_id"] == opened["questionId"] and window["at"] > opened["at"]
+        assert window["answer_deadline_ms"] > opened["deadlineMs"]
+        stale = _background_address({**window, "at": opened["at"]})
+        with pytest.raises(acp.RequestError) as rejected:
+            await _prompt(connection, session_id, f"answer {stale} {json.dumps(_BACKGROUND_REPLY)}")
+        assert rejected.value.code == -32602
+        assert _background_window(workspace, origin)[1]["state"] == "open"
+        result = await _prompt(connection, session_id, f"answer {_background_address(window)} {json.dumps(_BACKGROUND_REPLY)}")
+        assert result.field_meta["wairu.dev/questionCommand"]["state"] == "admitted"
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+
+
+async def test_acp_background_form_cancellation_leaves_original_window_open(workspace):
+    _background_profile(workspace)
+    editor = EditorClient(workspace, hold=True, form_reply={"action": "accept", "content": {"q1_text": BACKGROUND_ANSWER}})
+    async with _connection(workspace, editor) as (connection, _):
+        session_id = await _new(connection, workspace, forms=True)
+        await _prompt(connection, session_id, QUESTION_PROMPT)
+        origin = _turn(workspace, session_id)
+        _, window = _background_window(workspace, origin)
+        work = asyncio.create_task(_prompt(connection, session_id, f"question {_background_address(window)}"))
+        try:
+            await asyncio.wait_for(editor.question_ready.wait(), timeout=15)
+            await connection.cancel(session_id)
+            assert (await work).stop_reason == "cancelled"
+        finally:
+            editor.answer.set()
+        assert _background_window(workspace, origin)[1] == window
+    origin.load()
+    assert origin.closed and not origin.cancelled
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]

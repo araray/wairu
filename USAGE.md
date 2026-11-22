@@ -3125,6 +3125,26 @@ Wairu sends the answer through the original tool call and continues the
 recorded turn. Send `cancel` followed by the displayed ID to stop that turn.
 A second client can also answer through the shared workspace host.
 
+#### Answer a background question from the editor
+
+Set `background_questions = true` in the same protocol section. Wairu can
+finish the current turn while the answer window remains open. The editor
+shows background questions after the origin turn and when you reopen the
+conversation. Send `questions` to refresh the list, then paste the displayed
+`question TURN_ID/QUESTION_ID@REVISION` command to review one.
+
+Review opens a form in editors that advertise elicitation. For a text reply,
+use the displayed `answer TURN_ID/QUESTION_ID@REVISION JSON_ANSWER` template.
+Use `questions` again if a foreground question has moved to its background
+window and the address has changed.
+
+An accepted late answer reserves one follow-up. The editor runs it in the
+same prompt when the conversation is idle and the answer is first in the
+queue. If another client answered or the follow-up stayed queued, send
+`resume` to run it when ready. A normal prompt can finish first. After a
+disconnect, `resume` either runs the queued answer or reopens its already
+admitted turn.
+
 ### Share a companion host between local clients
 
 On Linux, run this from the original workspace and keep the process running
