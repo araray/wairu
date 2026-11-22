@@ -37,6 +37,7 @@ BUDGETED_INTERACTIVE_RECEIPT_VERSION = 11
 POOLED_CODING_RECEIPT_VERSION = 12
 POOLED_INTERACTIVE_RECEIPT_VERSION = 13
 SWARM_INTERACTIVE_RECEIPT_VERSION = 14
+RECORDED_PROJECT_BINDING = "stable-project-context-v2"
 _POOLED_VERSIONS = (POOLED_CODING_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
 _BUDGETED_INTERACTIVE_VERSIONS = (BUDGETED_INTERACTIVE_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION)
 _BUDGETED_VERSIONS = (
@@ -347,6 +348,10 @@ class CodingReceipts(JournalWriter):
                     self.instruction_sequence = sequence
             elif "workspace_instructions" in body:
                 raise ValueError("Unsupported workspace instruction receipt version")
+            if "binding_policy" in body and (
+                version not in _INTERACTIVE_VERSIONS or body["binding_policy"] != RECORDED_PROJECT_BINDING
+            ):
+                raise ValueError("Invalid recorded project binding policy")
             self.opened = body
         elif kind == "turn.pool_admitted":
             from wairu.sessions.coding_pool import CodingPool

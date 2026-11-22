@@ -17,6 +17,7 @@ from wairu.project_context import (
     DEFAULT_CONTEXT_FILE,
     ProjectContextConfig,
     build_project_context_block,
+    capture_project_context,
     collect_git_state,
     detect_project_info,
     find_context_file,
@@ -253,6 +254,19 @@ class TestCollectGitState:
         block = build_project_context_block(cwd=scratch_repo)
         assert "--- Repository state ---" in block
         assert "Project context" not in block
+
+    def test_replay_binding_uses_instructions_and_ignores_the_generated_dirty_count(self, scratch_repo):
+        notes = scratch_repo / "WAIRU.md"
+        notes.write_text("Uncommitted changes: record this instruction verbatim.")
+        original = capture_project_context(cwd=scratch_repo)
+        (scratch_repo / "new.txt").write_text("new checkout data")
+        modified = capture_project_context(cwd=scratch_repo)
+        assert "Uncommitted changes: 2 file(s)" in original.prompt
+        assert "Uncommitted changes: 3 file(s)" in modified.prompt
+        assert "record this instruction verbatim" in modified.binding
+        assert original.binding == modified.binding
+        notes.write_text("A different project instruction.")
+        assert capture_project_context(cwd=scratch_repo).binding != original.binding
 
     def test_git_key_disables_repository_state(self, scratch_repo):
         (scratch_repo / "WAIRU.md").write_text("project notes")

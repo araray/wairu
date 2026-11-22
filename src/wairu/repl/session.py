@@ -41,6 +41,7 @@ from wairu.sessions import signals as _signals
 from wairu.sessions.coding_archive import verify_archive_binding
 from wairu.sessions.coding_pool import bind_coding_pool, prepare_coding_pool
 from wairu.sessions.coding_receipts import (
+    RECORDED_PROJECT_BINDING,
     CodingReceipts,
     UnsettledTurn,
     archived_binding,
@@ -278,6 +279,7 @@ class REPLSession:
         # F3: project context (WAIRU.md) block, computed once at session
         # start and appended to every system prompt.
         self._project_context_block: str = ""
+        self._recorded_project_context: str = ""
         # F3: pre-image snapshot store backing /undo (set with the
         # dispatcher; None when tool calling is unavailable).
         self._undo_manager: Optional[Any] = None
@@ -666,10 +668,13 @@ class REPLSession:
         else:
             self._recorded_notice(message)
 
-    def _recorded_binding(self) -> str:
+    def _recorded_binding(self, policy: str | None = None) -> str:
+        project = ""
+        if not self._scoped_recorded_instructions():
+            project = self._recorded_project_context if policy == RECORDED_PROJECT_BINDING else self._project_context_block
         return contract_digest({
             "config": self._config,
-            "project_context": "" if self._scoped_recorded_instructions() else self._project_context_block,
+            "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
             "persona": self._active_persona.name if self._active_persona else None,
@@ -733,7 +738,8 @@ class REPLSession:
                 provider=self.provider, model=self.model,
                 persona=self._active_persona.name if self._active_persona else None,
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
-                options=options, binding=self._recorded_binding(),
+                options=options, binding_policy=RECORDED_PROJECT_BINDING,
+                binding=self._recorded_binding(RECORDED_PROJECT_BINDING),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"compaction": compaction} if compaction else {}),
                 **context_options,
@@ -769,7 +775,7 @@ class REPLSession:
         dispatcher = self._tool_dispatcher
         if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
-        if self._recorded_binding() != opened["binding"]:
+        if self._recorded_binding(opened.get("binding_policy")) != opened["binding"]:
             raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
         if instructions := opened.get("workspace_instructions"):
             from wairu.workspace_instructions import instruction_scope
@@ -2051,16 +2057,16 @@ class REPLSession:
         Best-effort: any failure degrades to no project context.
         """
         try:
-            from wairu.project_context import build_project_context_block
+            from wairu.project_context import capture_project_context
 
             section: dict[str, Any] = {}
             if isinstance(self._config, dict):
                 wairu_section = self._config.get("wairu", {})
                 if isinstance(wairu_section, dict):
                     section = wairu_section.get("project", {})
-            return build_project_context_block(
-                config=section, **({"include_context_file": False} if self._scoped_recorded_instructions() else {}),
-            )
+            snapshot = capture_project_context(config=section, include_context_file=not self._scoped_recorded_instructions())
+            self._recorded_project_context = snapshot.binding
+            return snapshot.prompt
         except Exception as e:
             logger.debug(f"Project context skipped: {e}")
             return ""
