@@ -21,6 +21,7 @@ import os
 import signal
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar, Protocol
 
@@ -123,6 +124,47 @@ async def _terminate_command(transport: asyncio.SubprocessTransport, capture: _C
         await asyncio.shield(capture.closed)
 
 
+async def run_local_command(
+    command: str | list[str],
+    *,
+    timeout_seconds: int,
+    output_limit: int,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run shell text or exact argv with bounded output and process-group cancellation."""
+    capture = _CommandCapture(output_limit)
+    loop = asyncio.get_running_loop()
+    options = {
+        "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
+        "start_new_session": os.name == "posix",
+    }
+    if isinstance(command, str):
+        pending = loop.subprocess_shell(lambda: capture, command, stdin=None, **options)
+    else:
+        pending = loop.subprocess_exec(lambda: capture, *command, stdin=asyncio.subprocess.DEVNULL, **options)
+    spawn = asyncio.create_task(pending)
+    try:
+        transport, _ = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        transport, _ = await spawn
+        await _terminate_command(transport, capture)
+        raise
+
+    try:
+        await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
+    except TimeoutError:
+        await _terminate_command(transport, capture)
+        return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+    except asyncio.CancelledError:
+        await _terminate_command(transport, capture)
+        raise
+    else:
+        return capture.result(transport.get_returncode())
+    finally:
+        transport.close()
+
+
 class ShellPlugin(WairuPlugin):
     """Built-in plugin for shell and filesystem operations.
 
@@ -194,38 +236,9 @@ class ShellPlugin(WairuPlugin):
         effective_timeout = timeout if timeout > 0 else self.timeout
 
         try:
-            capture = _CommandCapture(self.max_output)
-            spawn = asyncio.create_task(
-                asyncio.get_running_loop().subprocess_shell(
-                    lambda: capture,
-                    command,
-                    stdin=None,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=os.name == "posix",
-                )
+            result = await run_local_command(
+                command, timeout_seconds=effective_timeout, output_limit=self.max_output,
             )
-            try:
-                transport, _ = await asyncio.shield(spawn)
-            except asyncio.CancelledError:
-                # Cancellation during process creation still owns the new child.
-                transport, _ = await spawn
-                await _terminate_command(transport, capture)
-                raise
-
-            try:
-                await asyncio.wait_for(asyncio.shield(capture.closed), effective_timeout)
-            except TimeoutError:
-                await _terminate_command(transport, capture)
-                result = capture.result(-1, timeout_diagnostic=f"Command timed out after {effective_timeout}s")
-            except asyncio.CancelledError:
-                await _terminate_command(transport, capture)
-                raise
-            else:
-                result = capture.result(transport.get_returncode())
-            finally:
-                transport.close()
-
         except Exception as e:
             logger.error("run_command failed: %s", e)
             return {

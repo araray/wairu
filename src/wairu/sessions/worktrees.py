@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -14,12 +16,14 @@ from wairu.git_environment import repository_environment
 from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal
 
 _CATEGORY = "worktree"
+VERIFIED_WORKTREE_CATEGORY = "worktree-verified"
 _ASSIGNMENT_BRANCHES = "refs/heads/wairu/assignments/"
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 _PATH_DIFF = (
     "--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv",
 )
+_VERIFIER_PREVIEW_LIMIT = 16_384
 
 
 def _git(
@@ -69,6 +73,37 @@ def _owned_path(raw: str) -> str:
     return path.as_posix()
 
 
+def _verifier_runs(events: list[dict]) -> dict[str, dict]:
+    runs = {}
+    for event in events:
+        body = event["body"]
+        if event["kind"] == "worktree.verification_started":
+            runs[body["run"]] = {**body, "admitted_seq": event["seq"], "state": "unconfirmed"}
+        elif event["kind"] == "worktree.verification_finished":
+            runs[body["run"]].update(body, seq=event["seq"])
+    return runs
+
+
+def _check_verifiers(events, base, head, sequences, *, required, approving=True):
+    if required and not sequences:
+        raise ValueError("Approval requires a passing verification receipt")
+    if any(type(seq) is not int or seq < 1 for seq in sequences) or len(set(sequences)) != len(sequences):
+        raise ValueError("Choose distinct verification receipt sequences")
+    if not sequences:
+        return
+    runs = _verifier_runs(events)
+    latest = {}
+    for run in runs.values():
+        if (run["base"], run["head"]) == (base, head):
+            latest[tuple(run["argv"])] = run
+    eligible = {
+        run["seq"] for run in latest.values() if "seq" in run and (not approving or run["state"] == "passed")
+    }
+    if not set(sequences) <= eligible:
+        requirement = "passing" if approving else "finished"
+        raise ValueError(f"Verification is stale or lacks a {requirement} receipt for the exact base and head")
+
+
 class Worktrees:
     """An assignment is scoped to one Git common directory and one registered path."""
 
@@ -84,11 +119,22 @@ class Worktrees:
         if not _ASSIGNMENT_ID.fullmatch(assignment):
             raise ValueError("Expected a Wairu worktree assignment ID")
         try:
-            events = list(self.journal.replay(self.workspace, _CATEGORY, assignment))
+            with self.journal.transaction() as db:
+                row = db.execute(
+                    "SELECT category FROM streams WHERE id=? AND workspace=? AND category IN (?, ?)",
+                    (assignment, self.workspace, _CATEGORY, VERIFIED_WORKTREE_CATEGORY),
+                ).fetchone()
+            if not row:
+                raise ValueError("Unknown stream in this workspace")
+            events = list(self.journal.replay(self.workspace, row["category"], assignment))
         except (FileNotFoundError, UninitializedJournal) as exc:
             raise ValueError("Unknown worktree assignment in this repository") from exc
         if not events or events[0]["kind"] != "worktree.reserved":
             raise ValueError("Missing worktree assignment manifest")
+        manifest = events[0]["body"]
+        gated = row["category"] == VERIFIED_WORKTREE_CATEGORY
+        if bool(manifest.get("require_verification")) != gated or manifest["version"] != (2 if gated else 1):
+            raise ValueError("Unsupported worktree assignment policy")
         return events
 
     def _append(
@@ -96,7 +142,8 @@ class Worktrees:
     ) -> int:
         return self.journal.append(
             stream=manifest["assignment"], workspace=self.workspace, parent=manifest["target"],
-            category=_CATEGORY, expected_tail=tail, command=command, kind=kind, body=body,
+            category=VERIFIED_WORKTREE_CATEGORY if manifest.get("require_verification") else _CATEGORY,
+            expected_tail=tail, command=command, kind=kind, body=body,
         )
 
     def _registered(self) -> list[dict[str, bytes]]:
@@ -186,7 +233,9 @@ class Worktrees:
             raise ValueError("The reserved worktree does not match its clean checkout at the pinned base")
         self._append(manifest, 1, "ready", "worktree.ready", {})
 
-    def create(self, path: Path, target: str, owned_paths: list[str]) -> dict[str, Any]:
+    def create(
+        self, path: Path, target: str, owned_paths: list[str], require_verification: bool = False,
+    ) -> dict[str, Any]:
         target = target if target.startswith("refs/heads/") else f"refs/heads/{target}"
         _git(self.origin, "check-ref-format", target)
         owned = sorted({_owned_path(raw) for raw in owned_paths}) or ["."]
@@ -202,7 +251,8 @@ class Worktrees:
             assignment = uuid.uuid4().hex
             baseline = _tree_status(self.origin)
             manifest = {
-                "version": 1,
+                "version": 2 if require_verification else 1,
+                **({"require_verification": True} if require_verification else {}),
                 "assignment": assignment,
                 "origin": str(self.origin),
                 "path": str(path),
@@ -232,6 +282,7 @@ class Worktrees:
         events = self._events(assignment)
         manifest = events[0]["body"]
         state, head, dirty = self._live_tree(manifest)
+        verifications = _verifier_runs(events)
         return {
             **manifest,
             "provisioned": len(events) > 1,
@@ -247,15 +298,24 @@ class Worktrees:
                 {"seq": event["seq"], **event["body"]}
                 for event in events if event["kind"] == "worktree.prepared"
             ],
+            **({"verifications": [
+                {key: value for key, value in run.items() if key not in {"stdout", "stderr"}}
+                for run in verifications.values()
+            ]} if verifications else {}),
             "through_seq": events[-1]["seq"],
         }
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
         try:
-            rows = self.journal.streams(self.workspace, _CATEGORY, limit=limit)
+            rows = [
+                row for category in (_CATEGORY, VERIFIED_WORKTREE_CATEGORY)
+                for row in self.journal.streams(self.workspace, category, limit=limit)
+            ]
         except (FileNotFoundError, UninitializedJournal):
             return []
-        return [self.show(row["id"]) for row in rows]
+        rows.sort(key=lambda row: row["id"])
+        rows.sort(key=lambda row: row["created"], reverse=True)
+        return [self.show(row["id"]) for row in rows[:limit]]
 
     def bind_worker(self, assignment: str) -> dict[str, Any]:
         current = self.show(assignment)
@@ -279,6 +339,96 @@ class Worktrees:
         if self._ref(manifest["target"]) != base:
             raise ValueError("Target advanced. Rebase in the assignment and review against the new base")
 
+    def _check_ancestry(self, manifest, base, head):
+        for ancestor, descendant in ((manifest["base"], base), (base, head)):
+            if _git(self.origin, "merge-base", "--is-ancestor", ancestor, descendant, allowed=(0, 1)).returncode:
+                raise ValueError("The assignment must descend from the current target and original base")
+
+    def verification(self, assignment: str, run: str) -> dict[str, Any]:
+        runs = _verifier_runs(self._events(assignment))
+        if run not in runs:
+            raise ValueError("Unknown verifier run for this assignment")
+        return runs[run]
+
+    def verify(
+        self, assignment: str, base: str, head: str, argv: list[str], timeout: int, run: str | None = None,
+    ) -> dict[str, Any]:
+        run = uuid.uuid4().hex if run is None else run
+        if not _ASSIGNMENT_ID.fullmatch(run):
+            raise ValueError("A verifier run ID must be 32 lowercase hexadecimal characters")
+        if not _OID.fullmatch(base) or not _OID.fullmatch(head):
+            raise ValueError("Verification requires the exact base and head object IDs")
+        if not argv or not argv[0] or any("\x00" in arg for arg in argv) or not 1 <= timeout <= 3600:
+            raise ValueError("Choose verifier arguments and a timeout of 1 to 3600 seconds")
+        request = {"run": run, "base": base, "head": head, "argv": argv, "timeout_seconds": timeout}
+        lease_id = uuid.uuid5(uuid.NAMESPACE_URL, f"wairu:verify:{self.workspace}:{assignment}:{run}")
+        lease = JournalWriter(self.journal, self.workspace, "", _CATEGORY, lease_id.hex)
+        with lease.claim():
+            with self.coordinator.claim(wait_seconds=10):
+                events = self._events(assignment)
+                manifest = events[0]["body"]
+                if previous := _verifier_runs(events).get(run):
+                    if any(previous[key] != value for key, value in request.items()):
+                        raise ValueError("Verifier run ID already belongs to different inputs")
+                    return previous
+                self._check_revisions(manifest, base, head)
+                self._check_ancestry(manifest, base, head)
+                pin = f"refs/wairu/worktrees/{assignment}/verifiers/{run}"
+                pin_head = self._ref(pin)
+                self._transaction(
+                    f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
+                    f"create {pin} {head}" if pin_head is None else f"verify {pin} {head}",
+                )
+                admitted = self._append(
+                    manifest, events[-1]["seq"], f"verify:{run}", "worktree.verification_started", request,
+                )
+            result = self._execute_verifier(head, argv, timeout)
+            with self.coordinator.claim(wait_seconds=10):
+                tail = self._events(assignment)[-1]["seq"]
+                seq = self._append(
+                    manifest, tail, f"verify:{run}:result", "worktree.verification_finished", {"run": run, **result},
+                )
+        return {**request, "admitted_seq": admitted, "seq": seq, **result}
+
+    def _execute_verifier(self, head: str, argv: list[str], timeout: int) -> dict[str, Any]:
+        from wairu.plugins.builtin.shell import run_local_command
+
+        empty = {"returncode": None, "stdout": "", "stderr": "", "timed_out": False}
+        with tempfile.TemporaryDirectory(prefix="wairu-verify-", ignore_cleanup_errors=True) as storage:
+            checkout = Path(storage) / "checkout"
+            hooks = Path(storage) / "hooks"
+            hooks.mkdir()
+
+            def unchanged() -> bool:
+                current = _exact_oid(_git(checkout, "rev-parse", "--verify", "HEAD").stdout)
+                status = _git(checkout, "status", "--porcelain=v1", "-z", "--untracked-files=no",
+                              "--ignore-submodules=none").stdout
+                return current == head and not status
+
+            try:
+                _git(self.origin, "clone", "--quiet", "--shared", "--no-checkout", "--no-tags", "--",
+                     str(self.common), str(checkout))
+                _git(checkout, "-c", f"core.hooksPath={hooks}", "checkout", "--quiet", "--detach", head)
+                if not unchanged():
+                    raise ValueError("The verifier could not get the exact tracked snapshot")
+                result = asyncio.run(run_local_command(
+                    argv, timeout_seconds=timeout, output_limit=_VERIFIER_PREVIEW_LIMIT,
+                    cwd=checkout, env=repository_environment(),
+                ))
+            except (OSError, ValueError) as exc:
+                return {**empty, "state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
+            try:
+                preserved = unchanged()
+            except ValueError:
+                preserved = False
+            if result["timed_out"]:
+                state = "timed_out"
+            elif result["returncode"] != 0:
+                state = "failed"
+            else:
+                state = "passed" if preserved else "snapshot_changed"
+            return {**result, "state": state}
+
     def review(
         self,
         assignment: str,
@@ -287,6 +437,7 @@ class Worktrees:
         reviewer: str,
         decision: str,
         checks: list[str],
+        verifications: tuple[int, ...] = (),
     ) -> dict[str, Any]:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Review requires the exact base and head object IDs")
@@ -298,9 +449,10 @@ class Worktrees:
             if len(events) == 1:
                 raise ValueError("The assignment has not finished provisioning")
             self._check_revisions(manifest, base, head)
-            for ancestor, descendant in ((manifest["base"], base), (base, head)):
-                if _git(self.origin, "merge-base", "--is-ancestor", ancestor, descendant, allowed=(0, 1)).returncode:
-                    raise ValueError("Review requires an assignment descended from the current target and original base")
+            self._check_ancestry(manifest, base, head)
+            approving = decision == "approve"
+            _check_verifiers(events, base, head, verifications,
+                             required=bool(manifest.get("require_verification") and approving), approving=approving)
             changed = _git(self.origin, "diff", *_PATH_DIFF, base, head, "--").stdout
             paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
             if not paths:
@@ -317,6 +469,7 @@ class Worktrees:
             result = {
                 "base": base, "head": head, "reviewer": reviewer.strip(), "decision": decision,
                 "checks": checks, "paths": paths, "touched_paths": touched,
+                **({"verifications": sorted(verifications)} if verifications else {}),
             }
             reviews = [event for event in events if event["kind"] == "worktree.reviewed"]
             if reviews and reviews[-1]["body"] == result:
@@ -350,6 +503,8 @@ class Worktrees:
                 if reviews[-1]["seq"] != review_seq:
                     raise ValueError("The requested review was superseded")
                 self._check_revisions(manifest, base, head)
+                _check_verifiers(events, base, head, reviewed["body"].get("verifications", ()),
+                                 required=bool(manifest.get("require_verification")))
                 self._transaction(
                     f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
                     f"verify {pin} {head}", f"create {branch} {head}", f"create {marker} {head}",
@@ -359,6 +514,7 @@ class Worktrees:
             result = {
                 "review_seq": review_seq, "target": manifest["target"], "base": base,
                 "head": head, "branch": branch,
+                **({"verifications": reviewed["body"]["verifications"]} if reviewed["body"].get("verifications") else {}),
             }
             seq = self._append(
                 manifest, events[-1]["seq"], f"prepare:{review_seq}", "worktree.prepared", result,

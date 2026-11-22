@@ -8,6 +8,7 @@ from pathlib import Path
 
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.worktrees import VERIFIED_WORKTREE_CATEGORY
 
 ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 WORKTREE_READS = frozenset({"read_file_lines"})
@@ -76,10 +77,11 @@ def review_progress(journal, bindings):
     with journal.transaction() as db:
         rows = db.execute(f"""SELECT e.stream, s.workspace, e.kind, e.seq, e.body FROM events e
             JOIN streams s ON s.id=e.stream
-            WHERE s.category='worktree' AND e.stream IN ({placeholders})
+            WHERE s.category IN ('worktree', ?) AND e.stream IN ({placeholders})
               AND e.kind IN ('worktree.reviewed','worktree.prepared')
               AND e.seq=(SELECT max(latest.seq) FROM events latest
-                         WHERE latest.stream=e.stream AND latest.kind=e.kind)""", tuple(scopes)).fetchall()
+                         WHERE latest.stream=e.stream AND latest.kind=e.kind)""",
+                          (VERIFIED_WORKTREE_CATEGORY, *scopes)).fetchall()
     reviews, published = {}, {}
     for row in rows:
         assignment = row["stream"]
@@ -89,6 +91,7 @@ def review_progress(journal, bindings):
         if row["kind"] == "worktree.reviewed":
             reviews[assignment] = {
                 "seq": row["seq"], "decision": body["decision"], "base": body["base"], "head": body["head"],
+                **({"verifications": body["verifications"]} if body.get("verifications") else {}),
             }
         else:
             published[assignment] = {"review_seq": body["review_seq"], "branch": body["branch"]}

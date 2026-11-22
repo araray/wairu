@@ -67,6 +67,8 @@ def _summary(record: dict) -> str:
         review = worktree.get("review")
         if review:
             lines.append(f"Review #{review['seq']} · {review['decision']}")
+            if receipts := review.get("verifications"):
+                lines.append("Verifier receipts " + ", ".join(f"#{seq}" for seq in receipts))
             if branch := review.get("published_branch"):
                 lines.extend(("Prepared branch", branch))
         else:

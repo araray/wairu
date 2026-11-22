@@ -1,7 +1,13 @@
 """Real Git worktrees, durable assignment state and isolation at the CLI boundary."""
 
 import json
+import os
+import signal
 import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -270,3 +276,176 @@ def test_prepare_checks_git_refs_atomically_and_recovers_a_committed_publication
     assert git(origin, "rev-parse", restored["branch"]) == head
     assert git(origin, "rev-parse", "refs/heads/target") == new_target
     assert command("show", aid)["prepared"] == [restored]
+
+
+def verification_args(assignment, base, head, *argv, options=()):
+    return ("verify", assignment, "--base", base, "--head", head, *options, "--", *argv)
+
+
+def approval_args(assignment, base, head, *verification):
+    receipts = [arg for seq in verification for arg in ("--verification", str(seq))]
+    return ("review", assignment, "--base", base, "--head", head, "--reviewer", "release reviewer",
+            "--decision", "approve", *receipts)
+
+
+def test_verifier_runs_from_pinned_clean_snapshot_and_gates_publication(workspace, tmp_path, monkeypatch):
+    origin, _ = workspace
+    (origin / "owner-note").write_text("keep")
+    path = tmp_path / "candidate"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--require-verification")
+    aid, base = assignment["assignment"], assignment["base"]
+    assert assignment["version"] == 2 and assignment["require_verification"]
+    assert command("list")[0]["assignment"] == aid
+    head = write_commit(path, "left.txt", "verified candidate\n")
+    missing = call(*approval_args(aid, base, head), "--check", "operator said yes")
+    assert missing.exit_code != 0 and "passing verification" in missing.output
+
+    # Check the exact argv and immutable bytes and create a disposable test artifact.
+    candidate = "verified candidate\n"
+    argv = (sys.executable, "-c", "import os, sys; from pathlib import Path; "
+            "assert sys.argv[1] == '$KEEP;literal'; "
+            f"assert Path('left.txt').read_text() == {candidate!r}; "
+            "assert not Path('owner-note').exists(); "
+            "Path('test-cache').write_text('disposable'); "
+            "print('verifier marker'); print('x' * 20_000); "
+            "raise SystemExit(int(os.getenv('WAIRU_CHECK_FAIL', '0')))", "$KEEP;literal")
+    passed = command(*verification_args(aid, base, head, *argv))
+    assert passed["state"] == "passed" and passed["returncode"] == 0
+    assert passed["argv"] == list(argv)
+    assert passed["stdout"].startswith("verifier marker") and "truncated at" in passed["stdout"]
+    assert command("verification", aid, passed["run"]) == passed
+    assert "stdout" not in command("show", aid)["verifications"][0]
+    assert not (path / "test-cache").exists() and not (origin / "test-cache").exists()
+    assert (origin / "owner-note").read_text() == "keep"
+    assert git(path, "rev-parse", "HEAD") == head
+    assert git(path, "status", "--porcelain") == ""
+    first = command(*approval_args(aid, base, head, passed["seq"]))
+
+    monkeypatch.setenv("WAIRU_CHECK_FAIL", "7")
+    failed = call(*verification_args(aid, base, head, *argv))
+    assert failed.exit_code == 1
+    failure = json.loads(failed.output)
+    assert failure["returncode"] == 7
+    stale = call("prepare", aid, "--review", first["seq"])
+    assert stale.exit_code != 0 and "Verification is stale" in stale.output
+    assert not git(origin, "branch", "--list", "wairu/reviewed/*")
+    rejected_verdict = command(
+        "review", aid, "--base", base, "--head", head, "--reviewer", "release reviewer",
+        "--decision", "changes-requested", "--verification", failure["seq"],
+    )
+    assert rejected_verdict["verifications"] == [failure["seq"]]
+
+    monkeypatch.delenv("WAIRU_CHECK_FAIL")
+    replacement = command(*verification_args(aid, base, head, *argv))
+    rejected = call(*approval_args(aid, base, head, passed["seq"]))
+    assert rejected.exit_code != 0 and "Verification is stale" in rejected.output
+    renewed = command(*approval_args(aid, base, head, replacement["seq"]))
+    prepared = command("prepare", aid, "--review", renewed["seq"])
+    assert prepared["verifications"] == [replacement["seq"]]
+    assert git(origin, "rev-parse", prepared["branch"]) == head
+
+    new_head = write_commit(path, "left.txt", "new change\n")
+    rejected = call(*approval_args(aid, base, new_head, replacement["seq"]))
+    assert rejected.exit_code != 0 and "Verification is stale" in rejected.output
+
+
+@pytest.mark.parametrize("scenario", ["timed_out", "snapshot_changed", "unavailable"])
+def test_unqualified_verifier_outcomes_remain_inspectable(workspace, tmp_path, scenario):
+    path = tmp_path / "checkout"
+    assignment = command("create", path, "--target", "main", "--require-verification")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "new file contents\n")
+    argv = {
+        "timed_out": (sys.executable, "-c", "import time; time.sleep(45)"),
+        "snapshot_changed": (sys.executable, "-c", "from pathlib import Path; Path('left.txt').write_text('not tested')"),
+        "unavailable": (str(tmp_path / "missing-executable"),),
+    }[scenario]
+    result = call(*verification_args(aid, base, head, *argv, options=("--timeout", "1")))
+    assert result.exit_code == 1
+    receipt = json.loads(result.output)
+    assert receipt["state"] == scenario
+    assert command("verification", aid, receipt["run"]) == receipt
+    assert call(*approval_args(aid, base, head, receipt["seq"])).exit_code != 0
+    assert (path / "left.txt").read_text() == "new file contents\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises a real SIGKILL cut")
+def test_interrupted_verifier_keeps_its_identity_and_never_runs_twice(workspace, tmp_path):
+    origin, journal = workspace
+    path = tmp_path / "checkout"
+    assignment = command("create", path, "--target", "main", "--require-verification")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "new candidate\n")
+    counter = tmp_path / "invocations"
+    run = "a" * 32
+    argv = (sys.executable, "-c", "import sys; from pathlib import Path; "
+            "with_log = Path(sys.argv[1]); "
+            "with_log.write_text((with_log.read_text() if with_log.exists() else '') + 'ran' + chr(10))",
+            str(counter))
+    args = verification_args(aid, base, head, *argv, options=("--run-id", run))
+    cut = """
+import os
+import signal
+from pathlib import Path
+from wairu.cli.commands import worktree
+from wairu.cli.main import main
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.worktrees import Worktrees
+worktree.default_journal = lambda: SessionJournal(Path(os.environ["WAIRU_TEST_JOURNAL"]))
+append = Worktrees._append
+def terminate_before_receipt(self, manifest, tail, command, kind, body):
+    if kind == "worktree.verification_finished":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return append(self, manifest, tail, command, kind, body)
+Worktrees._append = terminate_before_receipt
+main()
+"""
+    import wairu
+
+    env = {**os.environ, "WAIRU_TEST_JOURNAL": str(journal.path.parent),
+           "PYTHONPATH": str(Path(wairu.__file__).resolve().parents[1])}
+    interrupted = subprocess.run(
+        [sys.executable, "-c", cut, "worktree", *args], cwd=origin, env=env, capture_output=True, timeout=20,
+    )
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr.decode()
+    unapplied = command("verification", aid, run)
+    assert unapplied["state"] == "unconfirmed" and "seq" not in unapplied
+    reopened = call(*args)
+    assert reopened.exit_code == 1 and json.loads(reopened.output) == unapplied
+    assert counter.read_text() == "ran\n"
+    assert call(*approval_args(aid, base, head, unapplied["admitted_seq"])).exit_code != 0
+    recorded = command(*verification_args(aid, base, head, *argv))
+    assert recorded["state"] == "passed" and counter.read_text() == "ran\nran\n"
+    assert command(*approval_args(aid, base, head, recorded["seq"]))["verifications"] == [recorded["seq"]]
+
+
+def test_newer_verifier_admission_wins_even_if_an_older_pass_finishes_last(workspace, tmp_path, monkeypatch):
+    origin, journal = workspace
+    path = tmp_path / "checkout"
+    assignment = command("create", path, "--target", "main", "--require-verification")
+    aid, base = assignment["assignment"], assignment["base"]
+    head = write_commit(path, "left.txt", "candidate change\n")
+    original = Worktrees(journal, origin)
+    newer = Worktrees(journal, origin)
+    running, release = threading.Event(), threading.Event()
+
+    def held(*_):
+        running.set()
+        if not release.wait(8):
+            raise TimeoutError("The later verifier did not finish while the first was running")
+        return {"state": "passed", "returncode": 0, "stdout": "", "stderr": "", "timed_out": False}
+
+    monkeypatch.setattr(original, "_execute_verifier", held)
+    argv = [sys.executable, "-c", "raise SystemExit(1)"]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(original.verify, aid, base, head, argv, 10)
+        try:
+            assert running.wait(5)
+            latest = newer.verify(aid, base, head, argv, 10)
+        finally:
+            release.set()
+        previous = future.result(timeout=10)
+    assert latest["state"] == "failed" and previous["state"] == "passed"
+    assert previous["admitted_seq"] < latest["admitted_seq"] < latest["seq"] < previous["seq"]
+    denied = call(*approval_args(aid, base, head, previous["seq"]))
+    assert denied.exit_code != 0 and "Verification is stale" in denied.output

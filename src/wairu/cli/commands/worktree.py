@@ -13,13 +13,14 @@ from wairu.sessions.worktrees import Worktrees
 app = typer.Typer(help="Manage Git worktree assignments and prepare reviewed changes.")
 
 
-def _run(command: str, *args) -> None:
+def _run(command: str, *args):
     try:
         worktrees = Worktrees(default_journal(), Path.cwd())
         result = getattr(worktrees, command)(*args)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result))
+    return result
 
 
 @app.command()
@@ -27,9 +28,10 @@ def create(
     path: Path,
     target: Annotated[str, typer.Option(help="Local target branch to pin.")],
     owns: Annotated[list[str] | None, typer.Option(help="Owned repository-relative path.")] = None,
+    require_verification: Annotated[bool, typer.Option(help="Require a passing verifier receipt for approval.")] = False,
 ) -> None:
     """Reserve and check out a private branch in an unused directory."""
-    _run("create", path, target, owns or [])
+    _run("create", path, target, owns or [], require_verification)
 
 
 @app.command()
@@ -51,6 +53,27 @@ def retry(assignment: str) -> None:
 
 
 @app.command()
+def verify(
+    assignment: str,
+    argv: Annotated[list[str], typer.Argument(help="Exact command and arguments after --.")],
+    base: Annotated[str, typer.Option(help="Current target commit.")],
+    head: Annotated[str, typer.Option(help="Exact assignment commit to verify.")],
+    timeout: Annotated[int, typer.Option(min=1, max=3600, help="Command timeout in seconds.")] = 120,
+    run: Annotated[str | None, typer.Option("--run-id", help="Reuse this run ID to reopen its receipt.")] = None,
+) -> None:
+    """Run a verifier in a temporary checkout and record the outcome."""
+    result = _run("verify", assignment, base, head, argv, timeout, run)
+    if result["state"] != "passed":
+        raise typer.Exit(1)
+
+
+@app.command()
+def verification(assignment: str, run: str) -> None:
+    """Inspect the retained result and bounded output of a verifier run."""
+    _run("verification", assignment, run)
+
+
+@app.command()
 def review(
     assignment: str,
     base: Annotated[str, typer.Option(help="Exact target commit reviewed.")],
@@ -58,9 +81,12 @@ def review(
     reviewer: Annotated[str, typer.Option(help="Reviewer identity to record.")],
     decision: Annotated[str, typer.Option(help="Use approve or changes-requested.")],
     check: Annotated[list[str] | None, typer.Option(help="Reported test result or evidence.")] = None,
+    verification: Annotated[
+        list[int] | None, typer.Option(help="Verifier receipt sequence. Approval requires a passing result."),
+    ] = None,
 ) -> None:
     """Record a verdict against the exact diff, with optional test evidence."""
-    _run("review", assignment, base, head, reviewer, decision, check or [])
+    _run("review", assignment, base, head, reviewer, decision, check or [], tuple(verification or ()))
 
 
 @app.command()
