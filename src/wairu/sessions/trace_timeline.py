@@ -152,8 +152,9 @@ def project_coding_timeline(rows, needed=()):
                 if body.get(field) in (
                     "compacted", "below_watermark", "no_closed_source", "no_eligible_cut", "budget_unavailable",
                     "compaction_unavailable", "no_reduction", "still_over_budget", "validated", "interrupted",
-                    "summary_unavailable", "timed_out", "provider_error", "input_limit_exceeded", "invalid_output",
-                    "no_additional_reduction", "projection_limit_exceeded", "context_refused",
+                    "summary_unavailable", "timed_out", "provider_error", "input_limit_exceeded", "budget_denied",
+                    "no_additional_reduction", "projection_limit_exceeded", "context_refused", "budget_unconfirmed",
+                    "incompatible_route_request", "route_mismatch", "output_limit_exceeded", "invalid_citations_or_response",
                 ):
                     entry[field] = body[field]
             for field in ("before_tokens", "after_tokens", "watermark_tokens"):

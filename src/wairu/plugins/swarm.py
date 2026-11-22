@@ -915,7 +915,8 @@ class LocalSwarm:
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
-                        **({"worker_compaction": compaction} if compaction else {}),
+                        **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
+                           if compaction else {}),
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
@@ -1191,6 +1192,8 @@ class LocalSwarm:
                         **({"member_control": 1} if controls else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                         **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),
+                        **({"worker_compaction_binding": manifest["worker_compaction_binding"]}
+                           if "worker_compaction_binding" in manifest else {}),
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),

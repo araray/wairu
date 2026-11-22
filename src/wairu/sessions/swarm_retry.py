@@ -15,7 +15,7 @@ from wairu.sessions.journal import (
 
 
 def needs_replay_authority(member):
-    if member["state"] == "started" or member.get("sent_messages"):
+    if (member["state"] == "started" and member.get("dispatch_state") != "before_first_request") or member.get("sent_messages"):
         return True
     # Only the latest parked checkpoint is retried. Earlier instructions
     # in that checkpoint are already part of its saved conversation.

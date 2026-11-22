@@ -8,7 +8,7 @@ from functools import partial
 from typing import Any
 
 from wairu.sessions.coding_pool import CodingPool
-from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
@@ -31,6 +31,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WAKE_INPUTS,
     GUARDED_WORKER_INPUTS,
     GUARDED_WORKER_TRANSPORT,
+    RecordedWorker,
 )
 from wairu.sessions.swarm_wake import admit_wake
 from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, worktree_progress
@@ -106,6 +107,12 @@ class SwarmReceipts(JournalWriter):
                       AND kind='batch.opened' AND json_extract(body,'$.worker_checkpoint.version') IS NOT NULL
                       AND json_extract(body,'$.worker_checkpoint.version') IS NOT json_extract(NEW.body,'$.worker_checkpoint'))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the recorded buffered worker checkpoint'); END""")
+            if kind == "batch.opened" and "worker_compaction_binding" in body:
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_worker_compaction_binding BEFORE INSERT ON events
+                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+                      AND kind='batch.opened' AND json_extract(body,'$.worker_compaction_binding') IS NOT NULL
+                      AND json_extract(body,'$.worker_compaction_binding') IS NOT json_extract(NEW.body,'$.worker_compaction_binding'))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires the recorded worker compaction binding'); END""")
             if kind == "batch.opened" and "pool_binding" in body:
                 db.execute("CREATE INDEX IF NOT EXISTS spend_attempts_by_owner ON spend_attempts(budget,owner)")
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_pool_binding BEFORE INSERT ON events
@@ -217,12 +224,39 @@ def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
 
 def _worker_compaction(body):
     if "worker_compaction" not in body:
+        if "worker_compaction_binding" in body:
+            raise ValueError("Worker compaction binding has no admission")
         return None
     from wairu.sessions.swarm_compaction import validate_worker_compaction
 
     if not (body.get("worker_transport") or body.get("worker_checkpoint")):
         raise ValueError("Worker compaction requires recorded native transport")
-    return validate_worker_compaction(body["worker_compaction"])
+    admission = validate_worker_compaction(body["worker_compaction"])
+    if body.get("worker_compaction_binding") != contract_digest(admission):
+        raise ValueError("Worker compaction differs from its admitted binding")
+    return admission
+
+
+def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source_count):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        for member in members:
+            if member["state"] != "started":
+                continue
+            ordinal = member["ordinal"]
+            worker = RecordedWorker(
+                journal, workspace, opened["session_id"], batch, ordinal,
+                member.get("generation", 1), member["stream_origin"], opened.get("budget_id"), None,
+                forked=bool(opened.get("fork")) or ordinal <= source_count,
+            )
+            sent = db.execute(
+                """SELECT 1 FROM streams s JOIN events e ON s.id=e.stream
+                   WHERE s.id=? AND s.workspace=? AND s.category='swarm-turn' AND s.parent=?
+                     AND e.kind='attempt.started' LIMIT 1""",
+                (worker.turn_id(0), workspace, worker.parent),
+            ).fetchone()
+            if sent is None:
+                member["dispatch_state"] = "before_first_request"
 
 
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:
@@ -348,6 +382,7 @@ def read_swarm(
                 or body.get("pool_binding") != pool_binding
                 or body.get("worktree_binding") != opened.get("worktree_binding")
                 or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
+                or body.get("worker_compaction_binding") != opened.get("worker_compaction_binding")
             ):
                 raise ValueError("The resumed batch changed its worker protocol")
             state = "open"
@@ -412,6 +447,8 @@ def read_swarm(
             for attempt in [member, *member.get("history", [])]:
                 if found := counts.get((member["ordinal"], attempt.get("generation", 1))):
                     attempt["file_reads"] = found
+    if compaction:
+        _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
         for member in members:

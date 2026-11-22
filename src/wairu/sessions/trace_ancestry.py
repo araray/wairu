@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 
@@ -79,11 +80,10 @@ def _row(db, receipts, scope, sequence, body):
         (through, source, receipts.workspace, receipts.parent, category),
     ).fetchone()
     if category == "swarm-turn" and event is not None:
-        import json
-
         opening = json.loads(event["body"])
         if (
-            event["kind"] != "turn.opened" or through != 1 or scope != "handoff" or not body.get("automatic")
+            event["kind"] != "turn.opened" or through != 1 or scope != "handoff"
+            or (body.get("automatic") or {}).get("turn") != source
             or opening.get("llmcore_session_id") != receipts.worker.session
             or any(opening.get("worker", {}).get(field) != receipts.opened["worker"][field]
                    for field in ("batch", "member", "origin"))
