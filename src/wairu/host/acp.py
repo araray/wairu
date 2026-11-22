@@ -341,7 +341,7 @@ class WairuAcp:
                 pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
                 if pending and (question := await self._pending_question(pending)) and question["state"] == "pending":
                     bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
-                    await bridge.send_text(question_notice(question))
+                    await bridge.send_text(question_notice(question, can_resume_form=self.elicit_form))
             await self._command_palette(session_id)
             self.sessions.add(session_id)
             return LoadSessionResponse()
@@ -394,9 +394,9 @@ class WairuAcp:
 
     async def _question_command(self, turn, text):
         parts = text.split(maxsplit=2)
-        answering = parts[0] == "/answer"
+        answering = parts[0].lstrip("/") == "answer"
         if len(parts) != (3 if answering else 2):
-            raise _invalid("Use /answer QUESTION_ID JSON_ANSWER" if answering else "Use /cancel QUESTION_ID")
+            raise _invalid("Use answer QUESTION_ID JSON_ANSWER" if answering else "Use cancel QUESTION_ID")
         token = parts[1]
         target = None
         if not answering and turn:
@@ -410,7 +410,7 @@ class WairuAcp:
         method = "turn.cancel"
         if answering:
             if question["state"] != "pending":
-                raise _invalid("The question deadline passed. Use /resume to settle the expiry.")
+                raise _invalid("The question deadline passed. Enter resume to settle the expiry.")
             try:
                 answer = json.loads(parts[2])
                 validate_answer(question, answer)
@@ -440,12 +440,13 @@ class WairuAcp:
         session = None
         try:
             pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
-            question_command = text.split(maxsplit=1)[0] in ("/answer", "/cancel")
+            command = text.split(maxsplit=1)[0]
+            question_command = command in ("/answer", "/cancel") or (pending and command in ("answer", "cancel"))
             if question_command:
                 bridge.question_command = await self._question_command(pending, text)
-            resume = question_command or text.strip() == "/resume"
+            resume = bool(question_command or text.strip() == "/resume" or (pending and text.strip() == "resume"))
             if bool(pending) != resume:
-                raise _invalid("Use /resume for the pending recorded turn" if pending else "There is no pending turn to resume")
+                raise _invalid("Enter resume for the pending recorded turn" if pending else "There is no pending turn to resume")
             bridge.tools = self.replayed_tools.pop(session_id, {})
             receipt = None
             if pending:
@@ -492,17 +493,17 @@ class WairuAcp:
                     await bridge.send_text(question_notice(question))
                     meta["wairu.dev/pendingQuestion"] = question_address(question)
                 else:
-                    await bridge.send_text("Use /resume to continue the recorded turn.")
+                    await bridge.send_text("Enter resume to continue the recorded turn.")
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if bridge.question_command and bridge.question_command["state"] == "answered":
                 self.replayed_tools[bridge.session_id] = bridge.tools
-                await bridge.send_text("Answer recorded. Use /resume if the recorded turn still needs to continue.")
+                await bridge.send_text("Answer recorded. Enter resume if the recorded turn still needs to continue.")
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if bridge.question_command and bridge.question_command["state"] == "queued":
                 self.replayed_tools[bridge.session_id] = bridge.tools
-                await bridge.send_text("Stop requested. Use /resume if the recorded turn still needs to finish stopping.")
+                await bridge.send_text("Stop requested. Enter resume if the recorded turn still needs to finish stopping.")
                 return PromptResponse(stop_reason="cancelled", field_meta=meta)
-            raise RequestError.internal_error({**meta, "message": "The turn remains pending. Use /resume to recover it.",
+            raise RequestError.internal_error({**meta, "message": "The turn remains pending. Enter resume to recover it.",
                                                "state": (receipts.blocked or {}).get("state", "pending")})
         response = receipts.closed["response"]
         streamed = "".join(bridge.stream)

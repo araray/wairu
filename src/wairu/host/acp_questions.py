@@ -60,7 +60,7 @@ def elicitation_answer(question, content):
     return result
 
 
-def question_notice(question):
+def question_notice(question, *, can_resume_form=False):
     lines = ["Wairu is waiting for an answer to the recorded question."]
     answers = []
     for item in question.get("questions", [question]):
@@ -80,7 +80,9 @@ def question_notice(question):
         answers.append({"id": item.get("id"), "answer": example})
     example = {"answers": answers} if "questions" in question else answers[0]["answer"]
     token = question["question_id"][:12]
-    lines.extend(("", "Replace the placeholders and send this command to answer and continue the same turn.",
-                  "", "```text", f"/answer {token} {json.dumps(example)}", "```",
-                  "", f"Send `/cancel {token}` to stop the recorded turn."))
+    if can_resume_form:
+        lines.extend(("", "Send `resume` to reopen the editor form."))
+    lines.extend(("", "Replace the placeholders and send this text to answer and continue the same turn.",
+                  "", "```text", f"answer {token} {json.dumps(example)}", "```",
+                  "", f"Send `cancel {token}` to stop the recorded turn."))
     return "\n".join(lines)

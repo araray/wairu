@@ -270,7 +270,7 @@ async def test_acp_recovers_the_original_elicitation_after_a_process_kill(worksp
         assert not resumed.elicitations
         text = _messages(resumed, "agent_message_chunk")
         assert question["question_id"][:12] in text and (FORM_FIRST if grouped else QUESTION_TEXT) in text
-        result = await _prompt(connection, session_id, "/resume")
+        result = await _prompt(connection, session_id, "resume")
         assert result.stop_reason == "end_turn" and "wairu.dev/pendingQuestion" not in result.field_meta
 
     assert resumed.elicitations == first.elicitations
@@ -324,7 +324,7 @@ async def test_acp_text_answer_continues_the_same_parked_question(workspace, for
                 await _prompt(connection, session_id, invalid)
             assert rejected.value.code == -32602
         assert (workspace / "requests").read_text().splitlines() == ["ask"]
-        result = await _prompt(connection, session_id, f'/answer {token} {{"choice_id":"brief"}}')
+        result = await _prompt(connection, session_id, f'answer {token} {{"choice_id":"brief"}}')
         assert result.stop_reason == "end_turn" and result.field_meta["wairu.dev/turnId"] == turn.id
     turn.load()
     [resolution] = turn.question_resolutions.values()
@@ -400,7 +400,7 @@ async def test_acp_stops_a_turn_at_the_original_question(workspace, native):
         else:
             parked = await _prompt(connection, session_id, QUESTION_PROMPT)
             token = parked.field_meta["wairu.dev/pendingQuestion"]["questionId"][:12]
-            stopped = await _prompt(connection, session_id, f"/cancel {token}")
+            stopped = await _prompt(connection, session_id, f"cancel {token}")
             assert stopped.stop_reason == "cancelled"
     turn = _turn(workspace, session_id)
     assert turn.cancelled and turn.archived and not turn.question_resolutions and not turn.closed
