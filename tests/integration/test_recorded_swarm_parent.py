@@ -4,6 +4,7 @@ import inspect
 import json
 import shlex
 import signal
+import sqlite3
 import sys
 import time
 from hashlib import sha256
@@ -22,11 +23,13 @@ from pathlib import Path
 
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import SwarmReceipts
 
 cut = os.environ.get('WAIRU_SWARM_TEST_CUT')
 add = CodingReceipts.add
 record = SwarmReceipts.record
+write = JournalWriter.record
 
 async def coding(self, kind, key, **body):
     if (cut in ('partial-saved', 'partial-council') and kind == 'attempt.settled' and self.category == 'swarm-turn'
@@ -34,7 +37,8 @@ async def coding(self, kind, key, **body):
         (Path(os.environ['WAIRU_SWARM_TEST_MARKERS']) / f'worker-saved-{self.worker.member}').touch()
         await asyncio.Event().wait()
     await add(self, kind, key, **body)
-    if (cut in ('slot', 'fork-slot') and kind == 'effect.started' and (body.get('proof') or {}).get('swarm')
+    if (cut in ('slot', 'fork-slot', 'fork-compact', 'fork-compact-published')
+        and kind == 'effect.started' and (body.get('proof') or {}).get('swarm')
         or cut == 'retry-authorized' and kind == 'attempt.owner_retry' and self.category == 'swarm-turn'):
         os.killpg(os.getpid(), signal.SIGKILL)
 
@@ -44,14 +48,21 @@ async def swarm(self, command, kind, body, **options):
         or cut == 'sealed' and kind == 'batch.closed' and 'coding_result' in body):
         os.killpg(os.getpid(), signal.SIGKILL)
 
+async def journal(self, command, kind, body, **options):
+    result = await write(self, command, kind, body, **options)
+    if cut == 'worker-compaction-published' and self.category == 'coding-context' and body.get('automatic'):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return result
+
 CodingReceipts.add = coding
 SwarmReceipts.record = swarm
+JournalWriter.record = journal
 main()
 """
 
 
 @pytest.mark.parametrize("cut", [
-    "pending", "slot", "fork-slot", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
+    "pending", "slot", "fork-slot", "fork-compact", "fork-compact-published", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
     "partial-saved", "partial-council", "sealed",
 ])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
@@ -62,6 +73,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     import replacement as fixture
     from replacement_swarm import ITEMS, PROMPT, Peer, SwarmScript, finding
     from replacement_swarm_recovery import PENDING, InterruptedSwarm
+
+    from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
 
     council = cut == "partial-council"
     if council:
@@ -97,9 +110,14 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         worker_traces.mkdir()
         trace_workers = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-http")
     question = "Which recovered check should govern release?"
-    fork_warmup = int(cut == "fork-slot")
+    compact = cut.startswith("fork-compact")
+    published_cut = cut == "fork-compact-published"
+    fork_warmup = 2 if compact else int(cut == "fork-slot")
     seed_prompt = "Record the settled baseline for this workspace."
     seed_reply = "Q06_PARENT_BASELINE_RECORDED"
+    archived = seed_reply + "\n" + "archived evidence " * 100 if compact else seed_reply
+    recent_prompt, recent_reply = "Retain this recent parent instruction.", "Q06_RECENT_PARENT_RECORDED"
+    summary_sources = []
     voters = dict(zip((fixture.MODEL, f"{fixture.MODEL}-review"), PENDING, strict=True))
 
     class ParentSwarm(SwarmScript):
@@ -108,7 +126,18 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         def answer(self, body):
             message = body["messages"][-1]["content"]
             if fork_warmup and message == seed_prompt:
-                return seed_reply
+                return archived
+            if compact and message == recent_prompt:
+                return recent_reply
+            if compact and message.endswith(SUMMARY_QUERY):
+                assert [item["role"] for item in body["messages"]] == ["system", "user"]
+                assert not body.get("tools") and not body.get("stream") and recent_prompt not in message
+                excerpts = [json.loads(line) for line in message.splitlines() if line.startswith('{"source":')]
+                first, old = excerpts
+                assert first["text"] == seed_prompt and old["head"].startswith(seed_reply)
+                summary_sources.append(old["source"])
+                return json.dumps({"entries": [{"kind": "verification", "text": "Recorded baseline.",
+                                               "citations": [{"source": old["source"], "quote": seed_reply}]}]})
             if not council or question not in message:
                 return super().answer(body)
             path = voters[body["model"]]
@@ -131,12 +160,17 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
 
         def answer_parent(self, messages, tools):
             answer = super().answer_parent(messages, tools)
-            if cut == "fork-slot" and isinstance(answer, tuple) and answer[0] == "q06_delegate":
+            if fork_warmup and isinstance(answer, tuple) and answer[0] == "q06_delegate":
                 answer[2]["fork"] = True
             return answer
 
         def answer_worker(self, path, messages, advertised):
-            if fork_warmup:
+            if compact:
+                contents = [row["content"] for row in messages]
+                assert recent_prompt in contents and recent_reply in contents and archived not in contents
+                assert any(seed_prompt in content and "handoff from settled conversation" in content.lower()
+                           for content in contents)
+            elif fork_warmup:
                 contents = [row["content"] for row in messages]
                 assert seed_prompt in contents and seed_reply in contents
             return super().answer_worker(path, messages, advertised)
@@ -158,6 +192,14 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert status == 0 and not expired, error.decode(errors="replace")
             return json.loads(output)
 
+        if compact:
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "384")["budget_id"]
+            with (tmp_path / "wairu.toml").open("a") as stream:
+                stream.write(
+                    '\n[wairu.swarm_compaction]\nauto="model"\nthreshold=0.0001\nkeep_recent=2\n'
+                    f'summary_route="deepseek:{fixture.MODEL}"\nsummary_budget="{budget}"\n'
+                )
+
         def refuse_council(reason, *args, cwd=workspace):
             sent = len(script.requests)
             status, expired, output, error = fixture.invoke(host, [*config, *args], env, cwd, timeout)
@@ -165,13 +207,13 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert status != 0 and not expired and reason in " ".join(diagnostic.replace("│", " ").split()), diagnostic
             assert len(script.requests) == sent
 
-        def reopen(*, approve=False, browse_effect=False):
+        def reopen(*, approve=False, browse_effect=False, recover_batch=None):
             traces = tmp_path / "reopened traces"
             args = ()
             if browse_effect:
                 traces.mkdir()
                 args = ("--trace-dir", str(traces))
-            if cut == "fork-slot":
+            if fork_warmup:
                 worker_traces.mkdir(exist_ok=True)
                 args = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-context")
             with tty("reopened", "--resume-turn", turn, *args) as peer:
@@ -179,6 +221,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     peer.terminal(b"/allow 1")
                     assert len(script.requests) == 1
                     peer.send(b"/allow 1\r")
+                if recover_batch:
+                    peer.terminal(b"swarm_pending")
+                    peer.send(f"/swarm recover {recover_batch} --generation 1\r".encode())
                 peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")
@@ -191,11 +236,14 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
 
         with tty("original", "--record-turns", "--session", "owner", *trace_workers, fault=cut) as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/swarm on --fork\r" if cut == "fork-slot" else b"/swarm on\r")
+            peer.send(b"/swarm on --fork\r" if fork_warmup else b"/swarm on\r")
             peer.terminal(b"Local swarm on.")
             if fork_warmup:
                 peer.send(seed_prompt.encode() + b"\r")
                 peer.terminal(seed_reply.encode())
+            if compact:
+                peer.send(recent_prompt.encode() + b"\r")
+                peer.terminal(recent_reply.encode())
             peer.send(PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
             assert len(script.requests) == 1 + fork_warmup
@@ -225,7 +273,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         turn = turn_row["id"]
         [call] = cli("turn", "show", turn)["calls"]
         batch = call.get("swarm_batch")
-        assert [row["id"] for row in cli("swarm", "list")] == ([] if cut in {"slot", "fork-slot", "pending"} else [batch])
+        assert [row["id"] for row in cli("swarm", "list")] == ([] if fork_warmup or cut in {"slot", "pending"} else [batch])
         requests_at_death = len(script.requests)
         if partial:
             assert requests_at_death == 7
@@ -296,7 +344,29 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.send(f"/swarm resume {batch} --generation 1{authority}\r".encode())
                 peer.terminal(ITEMS[PENDING[-1]].encode())
             assert len(script.requests) == (requests_at_death + 2 if cut == "partial" else 7)
-        if not inline:
+        if published_cut:
+            worker_traces.mkdir()
+            args = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-context")
+            with tty("after-publication", "--resume-turn", turn, *args, fault="worker-compaction-published") as peer:
+                assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
+            [opened] = cli("swarm", "list")
+            batch = opened["id"]
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            prior_cuts = journal.streams(str(workspace), "coding-context")
+            assert 1 <= len(prior_cuts) <= 3
+            assert summary_sources and not any(script.workers.values())
+            current = cli("swarm", "status", batch)
+            assert all(member["dispatch_state"] == "before_first_request" for member in current["members"])
+            with pytest.raises(sqlite3.IntegrityError, match="recorded worker compaction binding"):
+                journal.append(
+                    stream=batch, category="swarm", workspace=str(workspace), parent="owner",
+                    expected_tail=current["through_seq"], command="old-client-resume", kind="batch.resumed",
+                    body={"generation": 2, "ordinals": [1, 2, 3], "worker_checkpoint": 1,
+                          "steering": 1, "member_control": 1},
+                )
+            assert cli("swarm", "status", batch)["through_seq"] == current["through_seq"]
+            reopen(recover_batch=batch)
+        elif not inline:
             reopen(approve=cut == "pending", browse_effect=cut == "slot")
 
         [only_batch] = cli("swarm", "list")
@@ -306,7 +376,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         status = cli("turn", "show", turn)
         assert status["closed"] and status["calls"][0]["swarm_batch"] == batch
         roster = cli("swarm", "status", batch)
-        expected_generation = 3 if cut in {"partial-authorized", "partial-changed"} else 2 if cut == "open" or partial else 1
+        expected_generation = 3 if cut in {"partial-authorized", "partial-changed"} else 2 if cut == "open" or partial or published_cut else 1
         assert roster["generation"] == expected_generation
         assert [member["result"]["summary"] for member in roster["members"]] == [
             finding(path, token) for path, token in ITEMS.items()
@@ -316,9 +386,10 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert timeline["journal_tail"] == roster["through_seq"]
         assert timeline["batch_events"][-1]["parent_result_sealed"]
         assert timeline["batch_events"][-1]["generation"] == expected_generation
-        if cut == "fork-slot":
-            [path] = list(worker_traces.glob(f"swarm-{batch}-3-*.jsonl"))
-            joined = cli("swarm", "timeline", batch, "--member", "3", "--capture", str(path))
+        if fork_warmup:
+            paths = sorted(worker_traces.glob(f"swarm-{batch}-3-*.jsonl"))
+            capture_args = [arg for path in paths for arg in ("--capture", str(path))]
+            joined = cli("swarm", "timeline", batch, "--member", "3", *capture_args)
             first = next(row for row in joined["worker_events"] if row["kind"] == "attempt.started")
             [observation] = first["observed_in"]
             assert observation["input_basis"]["prefix"]["source"] == "parent_fork"
@@ -338,7 +409,19 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     count = roster["fork"]["messages"]
                     assert len(history) == count and count > 0
                     assert [item["prefix_position"] for item in history] == list(range(1, count + 1))
-                    assert all(item["status"] == "matched" for item in history)
+                    expected_history = ["replaced", "replaced", "matched", "matched"] if compact else ["matched"] * count
+                    assert [item["status"] for item in history] == expected_history
+            if compact:
+                [pressure] = [row for row in joined["worker_events"] if row["kind"] == "context.pressure"]
+                assert pressure["outcome"] == "compacted" and pressure["after_tokens"] < pressure["before_tokens"]
+                assert first["pressure_sequence"] == pressure["sequence"]
+                assert roster["worker_compaction"] == "model"
+                attempts = cli("budget", "show", budget, "--attempts")["attempts"]
+                assert attempts and len(attempts) == len(set(summary_sources)) == len(summary_sources)
+                assert all(row["owner"].startswith("handoff/") for row in attempts)
+                assert any(row["state"] == "settled" for row in attempts)
+                if not published_cut:
+                    assert len(summary_sources) == 3 and pressure["summary_outcome"] == "validated"
         if partial:
             batch_events = {entry["sequence"]: entry for entry in timeline["batch_events"]}
             first_resume = next(entry for entry in batch_events.values() if entry["kind"] == "batch.resumed")
@@ -388,7 +471,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 original = next(row for row in joined["worker_events"] if row["sequence"] == adopted["original_attempt_sequence"])
                 assert original["generation"] == 1 and original["observed_in"][0]["routes"]
         resumed_requests = 1 if saved_replies else 4 if cut == "partial-changed" else 3
-        expected = requests_at_death + resumed_requests if partial else 8 + fork_warmup
+        expected = requests_at_death + resumed_requests if partial else 8 + fork_warmup + len(summary_sources)
         assert len(script.requests) == expected and not script.failures
         if partial:
             assert roster["members"][0] == prior[0]

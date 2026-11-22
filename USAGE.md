@@ -945,6 +945,31 @@ possible charge. The retry receipt shows whether the parent admitted it,
 declined it, or advanced the generation directly. A request queued before
 the parent exits stays available to that conversation when it opens again.
 
+### Compact recorded swarm worker history
+
+Set a separate policy in trusted Wairu configuration to compact saved history
+inside recorded native workers. For a local extract, use `auto = "literal"`.
+For a model draft, select a configured native chat instance and an existing
+workspace budget.
+
+```toml
+[wairu.swarm_compaction]
+auto = "model"
+threshold = 0.8
+keep_recent = 8
+summary_route = "review-deepseek:deepseek-chat"
+summary_budget = "<workspace-budget-id>"
+```
+
+The summary route receives bounded excerpts of the worker's saved history,
+including older messages from an approved fork or continuation when covered by
+the cut. The worker keeps its own assignment and native tool route. The full
+conversation stays saved. Resume uses the batch's original policy and reuses any
+published handoff. Following a crash, use `/swarm recover` on the inspected
+generation. The worker timeline shows the decision and the original request
+boundary. Add `--trace-context` to a private worker capture to inspect the
+prepared replacement positions.
+
 ### Inspect swarm retries and retained results
 
 Run this from the workspace that admitted the batch. Get the batch ID from
