@@ -17,6 +17,10 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
 SCHEMA = "wairu.preview.bundle.v1"
+UNICODE_SOURCE = {
+    "requirement": "unicodedataplus==15.1.0",
+    "sha256": "df075018c0d901eac0153e54401ec4d72d44c2fec3543aae73ab203627307b04",
+}
 
 
 @dataclass(frozen=True)
@@ -257,6 +261,31 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
         _uv("venv", "--seed", "--no-python-downloads", "--python", python, resolver, cwd=scratch)
         interpreter = _python(resolver)
         runtime = _interpreter(interpreter)
+        # AVUI uses a fixed Unicode data release whose wheels do not cover this ABI.
+        unicode_lock = scratch / "unicode-source.txt"
+        unicode_lock.write_text(
+            f"{UNICODE_SOURCE['requirement']} --hash=sha256:{UNICODE_SOURCE['sha256']}\n",
+            encoding="utf-8",
+        )
+        _run(
+            [
+                interpreter,
+                "-I",
+                "-m",
+                "pip",
+                "--isolated",
+                "wheel",
+                "--no-deps",
+                "--require-hashes",
+                "--no-binary",
+                "unicodedataplus",
+                "--wheel-dir",
+                wheels,
+                "-r",
+                unicode_lock,
+            ],
+            cwd=scratch,
+        )
         projects = {}
         roots = []
         for name, source in {
@@ -288,6 +317,8 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
                 "--isolated",
                 "download",
                 "--only-binary=:all:",
+                "--find-links",
+                wheels,
                 "--dest",
                 wheels,
                 *roots,
@@ -295,7 +326,13 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
             cwd=scratch,
         )
         locked = _wheels(wheels)
-        manifest = {"schema": SCHEMA, "interpreter": runtime, "sources": projects, "wheels": locked}
+        manifest = {
+            "schema": SCHEMA,
+            "interpreter": runtime,
+            "sources": projects,
+            "source_distributions": [UNICODE_SOURCE],
+            "wheels": locked,
+        }
         (bundle / "manifest.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )

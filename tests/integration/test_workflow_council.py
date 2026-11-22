@@ -1,5 +1,6 @@
 """Verify a workflow-owned council through the installed CLI and a native SDK."""
 
+import importlib.util
 import json
 import os
 import signal
@@ -106,6 +107,12 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                     }
                 )
             primary = body["model"] == fixture.MODEL
+            if (
+                primary
+                and "For each viable option, identify an observable acceptance condition."
+                not in system
+            ):
+                raise ValueError("The voting request did not receive the bundled verifier role")
             if not primary and body["model"] != "deepseek-chat":
                 raise ValueError("Unexpected voting model")
             if (
@@ -173,15 +180,37 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         assert plan["version"] == 5
         assert plan["council"]["roster"]["max_model_calls"] == 5
 
-        def approve(**kwargs):
-            run = cli("workflow", "open", *options, "--expect", plan["sha256"], **kwargs)["id"]
+        def approve(*, terminal=False):
+            run = cli("workflow", "open", *options, "--expect", plan["sha256"])["id"]
             step = cli("workflow", "run", run)["steps"]["vote"]
             assert step["state"] == "awaiting_approval"
             assert step["request"]["arguments"]["evidence"]["text"] == "Recorded check passed."
-            cli("workflow", "decide", run, step["approval"], "approve")
+            role = step["request"]["council"]["roster"]["voter_roles"]["primary"]
+            assert role["id"] == "wairu/council/roles/verifier" and len(role["sha256"]) == 64
+            if terminal:
+                from tests.unit.test_avui_app import run_terminal_case
+
+                run_terminal_case(
+                    [str(harness), "--config", str(config), "workflow", "attach", run],
+                    {**env, "TERM": "xterm-256color"},
+                    [
+                        (b"Awaiting approval", b"\x1b[Ba"),
+                        (b"Verifier 1.0.0", b"\t\r"),
+                        (b"Approved vote", b"\x11"),
+                    ],
+                    cwd=workspace,
+                    dimensions=(28, 80),
+                    line_input=False,
+                )
+                approval = cli("workflow", "show", run)["steps"]["vote"]
+                assert (
+                    approval["approval"] == step["approval"] and approval["decision"] == "approved"
+                )
+            else:
+                cli("workflow", "decide", run, step["approval"], "approve")
             return run, step["call_id"]
 
-        run, council = approve()
+        run, council = approve(terminal=not pooled and importlib.util.find_spec("avui") is not None)
         drift, _ = approve()
         assert not script.requests
         cli("workflow", "run", run, cut="before_seal", status=-signal.SIGKILL)

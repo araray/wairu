@@ -127,6 +127,8 @@ def _approval_body(step: str, tool: str, record: dict) -> str:
     if discovery:
         count = len(request["review"]["files"])
         heading += f"\n{count} discovered files from {discovery['step']}"
+    for seat, role in request.get("council", {}).get("roster", {}).get("voter_roles", {}).items():
+        heading += f"\n{seat} · {role['name']} {role['version']}"
     effect = json.dumps(request, ensure_ascii=False, indent=2)
     return _visible(f"{heading}\n{approval}\n\n{effect}")
 
