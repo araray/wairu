@@ -58,7 +58,12 @@ from wairu.sessions.journal import JournalConflict, contract_digest, default_jou
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.turn_cancellation import queue_cancel
-from wairu.sessions.turn_submissions import validate_prompt
+from wairu.sessions.turn_submissions import (
+    TurnSubmission,
+    next_submission,
+    submission_status,
+    validate_prompt,
+)
 from wairu.sessions.user_questions import now_ms, validate_answer
 
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
@@ -71,6 +76,15 @@ _TURN_ID = re.compile(r"[a-f0-9]{32}")
 
 def _invalid(message):
     return RequestError.invalid_params({"message": message})
+
+
+def _prompt_submission(receipt):
+    return {"commandId": receipt["command_id"], "turnId": receipt["turn_id"], "at": receipt["at"],
+            "state": receipt["state"]}
+
+
+def _submission_hint(turn_id):
+    return f"A companion prompt is queued. Enter `resume {turn_id}` to run it."
 
 
 def _tool_id(turn, step, wire_id):
@@ -123,7 +137,10 @@ class EditorTurn:
         if self.followup:
             if self.question_command:
                 self.question_command = {**self.question_command, "state": "admitted"}
-            await self.send_text(background_answer_text(self.followup.text), user=True, message_id=f"{receipts.id}/turn.opened")
+            text = receipts.opened["display_prompt"]
+            if "background_reply" in receipts.opened:
+                text = background_answer_text(text)
+            await self.send_text(text, user=True, message_id=f"{receipts.id}/turn.opened")
 
     def recorded_trace_opened(self, path):
         self.trace = {"file": path.name} if path is not None else {"state": "unavailable"}
@@ -353,8 +370,8 @@ class WairuAcp:
         self.loading = set()
         self.active = {}
         self.replayed_tools = {}
-        self.background_monitor = None
-        self.noticed_background = {}
+        self.inbox_monitor = None
+        self.noticed_followups = {}
 
     def on_connect(self, connection):
         self.connection = connection
@@ -369,7 +386,7 @@ class WairuAcp:
         self.elicit_form = elicitation is not None and elicitation.form is not None
         session = client_capabilities.session if client_capabilities else None
         if session is not None and session.notices is not None:
-            self.background_monitor = asyncio.create_task(self._watch_background())
+            self.inbox_monitor = asyncio.create_task(self._watch_inbox())
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(load_session=True),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__))
@@ -405,7 +422,7 @@ class WairuAcp:
 
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
-            AvailableCommand(name="resume", description="Resume the pending turn or run a queued background answer"),
+            AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
             AvailableCommand(name="questions", description="Browse open background questions and queued answers"),
             AvailableCommand(name="question", description="Review a background question by its displayed address"),
             AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
@@ -432,17 +449,25 @@ class WairuAcp:
             except (FileNotFoundError, ValueError) as exc:
                 raise RequestError.resource_not_found() from exc
             self.replayed_tools.pop(session_id, None)
+            meta = None
             if anchor:
                 self.replayed_tools[session_id] = await self._replay(session_id, anchor)
+                bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
                 pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
                 if pending and (question := await self._pending_question(pending)) and question["state"] == "pending":
-                    bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
                     await bridge.send_text(question_notice(question, can_resume_form=self.elicit_form))
-                await self._show_background(EditorTurn(self.connection, session_id, self.workspace, self.read_buffer),
-                                            anchor)
+                await self._show_background(bridge, anchor)
+                if not pending and (submission := await self._next_submission(session_id)):
+                    await bridge.send_text(_submission_hint(submission.turn_id))
+                    if self.inbox_monitor:
+                        self.noticed_followups[session_id, "prompt"] = submission.turn_id
+                    meta = {"wairu.dev/promptSubmission": _prompt_submission({
+                        "command_id": submission.command_id, "turn_id": submission.turn_id, "at": submission.at,
+                        "state": "queued",
+                    })}
             await self._command_palette(session_id)
             self.sessions.add(session_id)
-            return LoadSessionResponse()
+            return LoadSessionResponse(field_meta=meta)
         finally:
             self.loading.discard(session_id)
 
@@ -495,26 +520,49 @@ class WairuAcp:
     async def _next_background(self, session_id):
         return await asyncio.to_thread(next_background_followup, self.journal, self.workspace, session_id)
 
-    async def _watch_background(self):
+    async def _next_submission(self, session_id):
+        return await asyncio.to_thread(next_submission, self.journal, self.workspace, session_id)
+
+    async def _select_followup(self, session_id, selected):
+        answer = await self._next_background(session_id)
+        if answer and selected in (None, answer.turn_id):
+            return answer
+        submission = await self._next_submission(session_id)
+        if submission and selected in (None, submission.turn_id):
+            return submission
+        if selected:
+            raise _invalid("That turn is no longer ready in this Wairu session. Reload the session before resuming")
+        raise _invalid("There is no pending turn, queued background answer or companion prompt to resume")
+
+    async def _watch_inbox(self):
         # Advisory only. Prompt and load handlers read the durable queue again.
         while True:
             await asyncio.sleep(1)
             for session_id in tuple(self.sessions - self.active.keys()):
                 try:
-                    followup = await self._next_background(session_id)
+                    answer = await self._next_background(session_id)
+                    submission = await self._next_submission(session_id)
                 except (JournalConflict, OSError, sqlite3.Error):
                     continue
-                if (followup and session_id in self.sessions and session_id not in self.active
-                        and self.noticed_background.get(session_id) != followup.turn_id):
-                    await self.connection.session_update(
-                        session_id, SessionUpdateNotice(severity="info", title="Wairu received a background answer"),
-                    )
-                    self.noticed_background[session_id] = followup.turn_id
+                notices = (
+                    ("answer", answer, "Wairu received a background answer", None),
+                    ("prompt", submission, "Wairu received a companion prompt",
+                     _submission_hint(submission.turn_id) if submission else None),
+                )
+                for kind, followup, title, description in notices:
+                    if session_id not in self.sessions or session_id in self.active:
+                        break
+                    key = (session_id, kind)
+                    if followup and self.noticed_followups.get(key) != followup.turn_id:
+                        await self.connection.session_update(
+                            session_id, SessionUpdateNotice(severity="info", title=title, description=description),
+                        )
+                        self.noticed_followups[key] = followup.turn_id
 
     async def close(self):
-        if self.background_monitor:
-            self.background_monitor.cancel()
-            await asyncio.gather(self.background_monitor, return_exceptions=True)
+        if self.inbox_monitor:
+            self.inbox_monitor.cancel()
+            await asyncio.gather(self.inbox_monitor, return_exceptions=True)
 
     def _check_conversation_turn(self, session_id, turn):
         with self.journal.transaction() as db:
@@ -564,8 +612,8 @@ class WairuAcp:
             lines.append(f"First page · `{start}`")
         if queued:
             lines.append("A background answer is queued. Send `resume` to continue with it.")
-            if self.background_monitor:
-                self.noticed_background[bridge.session_id] = queued
+            if self.inbox_monitor:
+                self.noticed_followups[bridge.session_id, "answer"] = queued
         if lines or explicit:
             await bridge.send_text("\n\n" + "\n".join(["Wairu background questions", "", *lines]) if lines else
                                    "There are no open background questions or runnable background answers.")
@@ -722,13 +770,19 @@ class WairuAcp:
                 question_command = command in ("/answer", "/cancel") or (pending and command in ("answer", "cancel"))
                 if question_command:
                     bridge.question_command = await self._question_command(pending, text)
-                resume = question_command or text.strip() in ("resume", "/resume")
+                selected = None
+                if name == "resume" and len(parts) > 1:
+                    if len(parts) == 2 and _TURN_ID.fullmatch(parts[1]):
+                        selected = parts[1]
+                    elif command == "/resume":
+                        raise _invalid("Use /resume or /resume TURN_ID")
+                resume = question_command or selected or text.strip() in ("resume", "/resume")
                 if pending and not resume:
                     raise _invalid("Enter resume for the pending recorded turn")
+                if pending and selected and selected != pending:
+                    raise _invalid("Resume the pending turn before starting another turn in this session")
                 if resume and not pending:
-                    bridge.followup = await self._next_background(session_id)
-                    if not bridge.followup:
-                        raise _invalid("There is no pending turn or queued background answer to resume")
+                    bridge.followup = await self._select_followup(session_id, selected)
             bridge.tools = self.replayed_tools.pop(session_id, {})
             receipt = None
             if pending:
@@ -745,7 +799,10 @@ class WairuAcp:
             if pending:
                 await session.resume_recorded_turn()
             elif bridge.followup:
-                if not session.accepts_background_replies:
+                if isinstance(bridge.followup, TurnSubmission):
+                    if not session.accepts_attached_prompts:
+                        raise _invalid("Enable accept_attached_prompts in the Wairu profile to run a companion prompt")
+                elif not session.accepts_background_replies:
                     raise _invalid("Enable background_questions in the original Wairu profile to resume this answer")
                 await session.accept_attached_prompt(bridge.followup)
             else:
@@ -770,6 +827,10 @@ class WairuAcp:
         meta = {"wairu.dev/turnId": receipts.id}
         if bridge.trace is not None:
             meta["wairu.dev/trace"] = bridge.trace
+        if command_id := receipts.opened.get("submission_id"):
+            status = await asyncio.to_thread(submission_status, self.journal, self.workspace, bridge.session_id, command_id)
+            if status and status["turn_id"] == receipts.id:
+                meta["wairu.dev/promptSubmission"] = _prompt_submission(status)
         if bridge.question_command:
             meta["wairu.dev/questionCommand"] = bridge.question_command
         if receipts.cancelled:

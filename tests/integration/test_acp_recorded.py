@@ -8,6 +8,7 @@ import stat
 import sys
 from pathlib import Path
 from threading import Event
+from uuid import uuid4
 
 import pytest
 
@@ -15,9 +16,11 @@ from tests.integration.test_interactive_coding import (
     BACKGROUND_ANSWER,
     BACKGROUND_RESULT,
     BACKGROUND_TEXT,
+    FIRST_STEER,
     FORM_FIRST,
     FORM_LAST,
     FORM_NOTE,
+    FRESH_ATTACHED,
     LOCAL_DRAFT,
     NEXT_PROMPT,
     PROMPT,
@@ -48,12 +51,12 @@ _ENTRY = "from tests.integration.test_acp_recorded import _run_acp; _run_acp()"
 def _run_acp():
     class ReachedAdmission:
         def set(self):
-            Path("editor-background-admitted").touch()
+            Path(f"editor-{crash}").touch()
 
     options = sys.argv[1:]
     command = ["acp", *(option for option in options if option.startswith("--"))]
     crash = next((option for option in options if not option.startswith("--")), None)
-    reached = ReachedAdmission() if crash == "background-admitted" else Event()
+    reached = ReachedAdmission() if crash in ("background-admitted", "submission-admitted") else Event()
     _interactive_host(Path.cwd(), command, crash, reached, None, False, terminal=True)
 
 
@@ -72,6 +75,7 @@ class EditorClient:
         self.streaming = asyncio.Event()
         self.question_ready = asyncio.Event()
         self.background_notice = asyncio.Event()
+        self.submission_notice = asyncio.Event()
         self.answer = asyncio.Event()
 
     async def session_update(self, session_id, update, **kwargs):
@@ -79,7 +83,10 @@ class EditorClient:
         if update.session_update == "agent_message_chunk" and "Response in progress." in update.content.text:
             self.streaming.set()
         if update.session_update == "notice":
-            self.background_notice.set()
+            if update.title == "Wairu received a companion prompt":
+                self.submission_notice.set()
+            else:
+                self.background_notice.set()
 
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         self.permissions.append(tool_call)
@@ -997,3 +1004,158 @@ async def test_acp_advises_only_subscribed_idle_editors_of_a_queued_background_a
         result = await _prompt(other, session_id, "resume")
         assert result.field_meta["wairu.dev/turnId"] == receipt["followup_turn_id"]
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+
+
+def _queue_companion_prompt(host, origin, text):
+    page = host.call("conversation.transcript", {"anchor_turn_id": origin.id, "limit": 80})
+    return host.call("turn.submit", {"anchor_turn_id": origin.id, "command_id": uuid4().hex,
+                                    "at": page["next_after"], "text": text})
+
+
+async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions(workspace):
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
+    first = EditorClient(workspace)
+    superseded_text = "A companion prompt that loses to an editor draft."
+    async with _connection(workspace, first) as (connection, _):
+        session_id = await _new(connection, workspace, notices=True)
+        await _prompt(connection, session_id, LOCAL_DRAFT)
+        origin = _turn(workspace, session_id)
+        host = HostService(origin.journal, origin.workspace)
+        old = _queue_companion_prompt(host, origin, superseded_text)
+        await asyncio.wait_for(first.submission_notice.wait(), timeout=10)
+        [(destination, notice)] = [(sid, item) for sid, item in first.updates if item.session_update == "notice"]
+        assert destination == session_id and f"resume {old['turn_id']}" in notice.description
+        assert superseded_text not in notice.model_dump_json()
+        assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+        await _prompt(connection, session_id, LOCAL_DRAFT)
+        assert host.call("turn.submit.status", {"anchor_turn_id": origin.id, "command_id": old["command_id"]}) == {
+            **old, "state": "superseded",
+        }
+        queued = _queue_companion_prompt(host, origin, FRESH_ATTACHED)
+
+    cut_client = EditorClient(workspace)
+    turn_id = queued["turn_id"]
+    expected = {"commandId": queued["command_id"], "turnId": turn_id, "at": queued["at"]}
+    async with _connection(workspace, cut_client, "submission-admitted") as (connection, process):
+        foreign = await _new(connection, workspace)
+        loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert loaded.field_meta["wairu.dev/promptSubmission"] == {**expected, "state": "queued"}
+        assert f"resume {turn_id}" in _messages(cut_client, "agent_message_chunk")
+        for selector, selected_session in ((old["turn_id"], session_id), (turn_id, foreign)):
+            with pytest.raises(acp.RequestError) as rejected:
+                await _prompt(connection, selected_session, f"resume {selector}")
+            assert rejected.value.code == -32602
+        assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, LOCAL_DRAFT]
+        work = asyncio.create_task(_prompt(connection, session_id, f"resume {turn_id}"))
+        try:
+            async with asyncio.timeout(20):
+                while not (workspace / "editor-submission-admitted").exists():
+                    assert not work.done(), work.exception()
+                    await asyncio.sleep(0.05)
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+    followup = _read_followup(workspace, origin, turn_id)
+    assert followup.opened["submission_id"] == queued["command_id"] and not followup.steps
+    assert host.call("turn.submit.status", {"anchor_turn_id": origin.id, "command_id": queued["command_id"]}) == {
+        **queued, "state": "admitted",
+    }
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, LOCAL_DRAFT]
+
+    recovered = EditorClient(workspace)
+    async with _connection(workspace, recovered) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        result = await _prompt(connection, session_id, f"resume {turn_id}")
+        assert result.field_meta["wairu.dev/turnId"] == turn_id
+        assert result.field_meta["wairu.dev/promptSubmission"] == {**expected, "state": "admitted"}
+        with pytest.raises(acp.RequestError) as settled:
+            await _prompt(connection, session_id, f"resume {turn_id}")
+        assert settled.value.code == -32602
+    assert _messages(recovered, "user_message_chunk").count(FRESH_ATTACHED) == 1
+    assert "Fresh attached prompt completed." in _messages(recovered, "agent_message_chunk")
+    followup.load()
+    assert followup.closed["response"] == "Fresh attached prompt completed."
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, LOCAL_DRAFT, FRESH_ATTACHED]
+
+
+async def test_acp_companion_prompt_requires_opt_in_and_accepts_bare_resume(workspace):
+    client = EditorClient(workspace)
+    async with _connection(workspace, client) as (connection, _):
+        session_id = await _new(connection, workspace)
+        await _prompt(connection, session_id, LOCAL_DRAFT)
+        origin = _turn(workspace, session_id)
+        host = HostService(origin.journal, origin.workspace)
+        queued = _queue_companion_prompt(host, origin, FRESH_ATTACHED)
+        with pytest.raises(acp.RequestError) as disabled:
+            await _prompt(connection, session_id, "resume")
+        assert "accept_attached_prompts" in disabled.value.data["message"]
+        assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
+        result = await _prompt(connection, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == queued["turn_id"]
+        assert result.field_meta["wairu.dev/promptSubmission"]["state"] == "admitted"
+    assert _messages(client, "user_message_chunk") == FRESH_ATTACHED
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, FRESH_ATTACHED]
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["background-first", "exact-companion-prompt"])
+async def test_acp_selects_between_a_companion_prompt_and_background_answer(workspace, exact):
+    _background_profile(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("accept_attached_prompts=true\n")
+    async with _connection(workspace, EditorClient(workspace)) as (connection, _):
+        session_id = await _new(connection, workspace)
+        await _prompt(connection, session_id, QUESTION_PROMPT)
+        origin = _turn(workspace, session_id)
+        host, window = _background_window(workspace, origin)
+        answer = host.call("question.background.answer", {
+            "turn_id": origin.id, "question_id": window["question_id"], "at": window["at"],
+            "command_id": uuid4().hex, "answer": _BACKGROUND_REPLY,
+        })
+        queued = _queue_companion_prompt(host, origin, FRESH_ATTACHED)
+        if exact:
+            accepted = await _prompt(connection, session_id, f"resume {queued['turn_id']}")
+            assert accepted.field_meta["wairu.dev/turnId"] == queued["turn_id"]
+            assert _background_window(workspace, origin)[1]["state"] == "queued"
+        result = await _prompt(connection, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == answer["followup_turn_id"]
+        submission = host.call("turn.submit.status", {"anchor_turn_id": origin.id, "command_id": queued["command_id"]})
+    assert submission["state"] == ("admitted" if exact else "superseded")
+    assert (workspace / "owner-prompts").exists() == exact
+    assert _background_window(workspace, origin)[1]["state"] == "admitted"
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+
+
+async def test_acp_companion_steering_moves_to_the_next_native_step(workspace):
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.persona]\ndefault="advice"\n[wairu.personas.advice]\ntool_allow=[]\n'
+                     '\n[wairu.protocol]\naccept_attached_prompts=true\n')
+    (workspace / "companion-live").touch()
+    client = EditorClient(workspace)
+    async with _connection(workspace, client) as (connection, _):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, NEXT_PROMPT))
+        try:
+            await asyncio.wait_for(client.streaming.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            assert turn.attached_steering and turn.provider_attempt["step"] == 0
+            host = HostService(turn.journal, turn.workspace)
+            command = {"turn_id": turn.id, "command_id": uuid4().hex}
+            correction = {**command, "at": turn.tail, "text": FIRST_STEER}
+            queued = host.call("turn.steer", correction)
+            assert queued["state"] == "queued" and queued["step"] is None
+            assert host.call("turn.steer", correction) == queued
+        finally:
+            (workspace / "live-more").touch()
+            (workspace / "live-finish").touch()
+        result = await work
+        assert result.field_meta["wairu.dev/turnId"] == turn.id
+        delivered = host.call("turn.steer.status", command)
+        assert delivered["state"] == "delivered" and delivered["step"] == 1
+        assert "Applied first correction." in _messages(client, "agent_message_chunk")
+    assert (workspace / "requests").read_text().splitlines() == ["after archive", FIRST_STEER]

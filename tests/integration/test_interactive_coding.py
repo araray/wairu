@@ -227,16 +227,17 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return tool_stream()
 
     provider.chat_completion.side_effect = reply
-    if crash == "background-admitted":
+    admission_field = {"background-admitted": "background_reply", "submission-admitted": "submission_id"}.get(crash)
+    if admission_field:
         original_add = CodingReceipts.add
 
-        async def cut_background_admission(self, kind, key, **body):
+        async def cut_admission(self, kind, key, **body):
             await original_add(self, kind, key, **body)
-            if kind == "turn.opened" and body.get("background_reply"):
+            if kind == "turn.opened" and body.get(admission_field):
                 reached.set()
                 await asyncio.Event().wait()
 
-        CodingReceipts.add = cut_background_admission
+        CodingReceipts.add = cut_admission
     if crash == "steer-pinned":
         original_add = CodingReceipts.add
 
