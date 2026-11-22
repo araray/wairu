@@ -37,9 +37,9 @@ def nested_binding(opened):
     return contract_digest({"effect": effect, "readers": readers}) if "root_batch" in effect else None
 
 
-def _worker(db, receipt, effect, *, current):
+def _worker(db, receipt, effect, *, current, retry_unknown=False):
     from wairu.sessions.swarm_inbox import _scope
-    from wairu.sessions.swarm_parent import coding_parent_start
+    from wairu.sessions.swarm_parent import coding_parent_start, require_parent_effect
     from wairu.sessions.swarm_streams import (
         GUARDED_PEER_EFFECTS,
         GUARDED_WAKE_INPUTS,
@@ -60,7 +60,10 @@ def _worker(db, receipt, effect, *, current):
     if not grant:
         raise ValueError("Nested review has no matching root grant")
     parent = SimpleNamespace(id=root, workspace=receipt.workspace, parent=receipt.parent)
-    coding_parent_start(db, parent, manifest["parent_effect"])
+    if current:
+        require_parent_effect(db, parent, manifest["parent_effect"])
+    else:
+        coding_parent_start(db, parent, manifest["parent_effect"])
     member, origin, iteration = (effect[name] for name in ("member", "origin", "iteration"))
     if (
         type(member) is not int or not 1 <= member <= len(manifest["items"])
@@ -68,6 +71,8 @@ def _worker(db, receipt, effect, *, current):
     ):
         raise ValueError("Invalid delegating worker coordinates")
     active = _scope(db, receipt.workspace, receipt.parent, root, require_steering=False) if current else None
+    if retry_unknown and (not active or active.get("retry_unknown") is not True):
+        raise ValueError("Retry the unknown child request through the original operator-approved root retry")
     generation = active["generation"] if active else origin
     source = RecordedWorker(
         receipt.journal, receipt.workspace, receipt.parent, root, member, generation, origin,
@@ -101,9 +106,9 @@ def _require_pending(db, effect):
         raise ValueError("Nested review is outside the active worker invocation")
 
 
-def nested_parent_start(db, receipt, effect, opened=None, *, current=False):
+def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retry_unknown=False):
     """Verify the exact native worker call with optional live ancestor fencing."""
-    source, root = _worker(db, receipt, effect, current=current)
+    source, root = _worker(db, receipt, effect, current=current, retry_unknown=retry_unknown)
     turn = source.turn(effect["iteration"])
     key = f"{effect['step']}/{effect['call_id']}"
     rows = db.execute(

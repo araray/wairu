@@ -1107,7 +1107,7 @@ class LocalSwarm:
                 guarded_wake = manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS
                 parent_effect = manifest.get("parent_effect")
                 nested_parent = parent_effect if "root_batch" in (parent_effect or {}) else None
-                if nested_parent and (nested_effect != nested_parent or retry_unknown or retry_request or restart):
+                if nested_parent and (nested_effect != nested_parent or retry_request or restart):
                     raise ValueError("Recover this review through its original delegating worker")
                 workflow_review = (parent_effect or {}).get("review")
                 if workflow_review and (
@@ -1815,7 +1815,7 @@ class NestedReviewSource:
         if admitted:
             if result := await swarm.reconcile_recorded_parent(effect):
                 return result
-            outcome = await swarm.resume(effect["batch"], nested_effect=effect)
+            outcome = await swarm.resume(effect["batch"], nested_effect=effect, retry_unknown=worker.retry_unknown)
         else:
             outcome = await swarm.run(
                 **call["arguments"], _parent_effect=effect, _delegated_route=worker.route,

@@ -12,7 +12,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal, contract_diges
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
-from wairu.sessions.swarm_nested import nested_binding
+from wairu.sessions.swarm_nested import nested_binding, nested_parent_start
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peer_wakes import (
@@ -92,8 +92,12 @@ class SwarmReceipts(JournalWriter):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
                 effect = manifest.get("parent_effect") or {}
-                if "workflow" in effect or ("root_batch" in effect and kind == "batch.resumed"):
+                if "workflow" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
+                elif "root_batch" in effect and kind == "batch.resumed":
+                    nested_parent_start(
+                        db, self, effect, manifest, current=True, retry_unknown=body.get("retry_unknown", False),
+                    )
             if worktrees:
                 reserve_worktrees(db, self.id, worktrees)
             if kind == "batch.opened" and "worker_transport" in body:

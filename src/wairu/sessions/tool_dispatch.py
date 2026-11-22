@@ -2486,7 +2486,16 @@ class ToolDispatcher:
                 or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
             ):
                 raise UnsettledTurn("contract_changed", "Nested reviews require their admitted execution policy")
-            payload = await source.run_recorded(receipts, step, call)
+            await self._emit_tool_activity(call["name"], call["arguments"], "start")
+            try:
+                payload = await source.run_recorded(receipts, step, call)
+            except StopBeforeDispatch:
+                raise asyncio.CancelledError(MEMBER_STOP) from None
+            except UnsettledTurn:
+                raise
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise UnsettledTurn("swarm_pending", "Could not verify the recorded nested review") from exc
+            await self._emit_tool_activity(call["name"], call["arguments"], "success" if payload.get("ok") else "error")
             result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
             executed.append(result)
         elif (

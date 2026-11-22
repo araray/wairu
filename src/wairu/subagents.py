@@ -250,8 +250,8 @@ def scope_tool_entries(
     Starting from the parent's own tool entries (so a subagent can never gain a
     tool the parent lacks), every candidate is filtered by, in order:
 
-    1. **Restricted names** — the delegation tools (``task`` / ``batch_task``)
-       are always dropped (depth-1 only, no recursion).
+    1. **Restricted names** — delegation tools are dropped from inherited
+       scopes. A recorded review can receive a separately admitted source.
     2. **Approval gate** — ``requires_approval`` tools are dropped (a worker
        runs unattended; there is no human to approve).
     3. **Parent persona allowlist** — when the parent runs under a persona tool
@@ -597,7 +597,11 @@ class SubagentRunner:
                 if self._recorded_worker:
                     if status := getattr(e, "state", None):
                         result.error = f"{status}: {e}"
-                        if not self._recorded_worker.guarded:
+                        if (
+                            not self._recorded_worker.guarded
+                            or (self._delegation and status == "swarm_pending")
+                            or (self._recorded_worker.nested_parent and status in {"outcome_unknown", "provider_outcome_unknown"})
+                        ):
                             result.recovery_state = status
                     break
                 if self._spend_guard and (status := self._spend_guard.failure_status(e)):
