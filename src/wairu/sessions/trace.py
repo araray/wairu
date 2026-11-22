@@ -401,6 +401,7 @@ class TraceRecorder:
 
         # The callback retains only the bounded basis and keyed expectations.
         basis = council_inputs[0] if council_inputs is not None else None
+        input_prefix = "facilitator_input" if context.get("participant") == "facilitator" else "council_input"
 
         def observe(observation):
             try:
@@ -408,7 +409,7 @@ class TraceRecorder:
             except ValueError:
                 return False
             if basis is not None and fields["phase"] == "resolved":
-                fields["council_input_basis"] = basis
+                fields[f"{input_prefix}_basis"] = basis
             if self._context_key is not None and (manifest := getattr(observation, "context_manifest", None)) is not None:
                 try:
                     fields["context_manifest"] = manifest_fields(manifest)
@@ -430,7 +431,7 @@ class TraceRecorder:
 
                     try:
                         if len(manifest.prepared_text) == 2:
-                            fields["council_input_matches"] = validate_council_input_matches({
+                            fields[f"{input_prefix}_matches"] = validate_council_input_matches({
                                 row.source: {"position": row.position, "status": row.status}
                                 for row in manifest.prepared_text
                             }, fields.get("messages"))
@@ -668,10 +669,12 @@ class TraceProjection:
                 raise ValueError("Context manifest requires an opted-in provider trace")
             if "http_observation" in row and (self.schema != _HTTP_SCHEMA or kind != "provider.observation"):
                 raise ValueError("HTTP observation requires an opted-in provider trace")
-            if ({"council_input_basis", "council_input_matches"} & row.keys()) and (
+            input_fields = {"council_input_basis", "council_input_matches",
+                            "facilitator_input_basis", "facilitator_input_matches"}
+            if (input_fields & row.keys()) and (
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):
-                raise ValueError("Council inputs require an opted-in voting seat trace")
+                raise ValueError("Council inputs require an opted-in council trace")
             if ({"worker_input_matches", "worker_history_matches"} & row.keys()) and (
                 self.worker is None or not self.context_comparison or kind != "provider.observation"
             ):

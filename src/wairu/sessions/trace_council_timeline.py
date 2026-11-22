@@ -91,6 +91,11 @@ class CouncilTimeline:
                 entry["attempt"] = attempt
         scope = _scope(entry)
         if phase == "started":
+            if role == "facilitator" and "round" in entry:
+                source_round = body.get("source_round")
+                seal = self._prior(body.get("source_seal_sequence"), "round.sealed")
+                if seal and _positive(source_round) and seal.get("round") == source_round == entry["round"] - 1:
+                    entry["source_seal_sequence"] = seal["sequence"]
             if boundary := self.owner_boundaries.get(scope[:2]):
                 entry["owner_boundary_sequence"] = boundary
             if retry := self.retries.get(scope):

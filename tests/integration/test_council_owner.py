@@ -255,6 +255,7 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
     assert all("return_sequence" not in row for row in starts[:2])
     seals = [row for row in events if row["kind"] == "round.sealed"]
     assert [len(row["sealed_seat_sequences"]) for row in seals] == [2, 2]
+    assert [row["source_seal_sequence"] for row in starts] == [seals[0]["sequence"]] * 3
     assert seals[-1]["facilitator_result_sequence"] == starts[-1]["return_sequence"]
     rendered = json.dumps(timeline)
     assert all(value not in rendered for value in ("Ship?", "owner-pass", "Can we revert?", "rationale", "reviewer"))

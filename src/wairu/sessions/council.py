@@ -424,7 +424,8 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
 
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
-    sort_brief_keys, trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None,
+    sort_brief_keys, ordinals, source_seal_sequence, workflow_owned,
+    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None,
 ) -> dict:
     prior = material["previous_round"]
     brief = json.dumps(
@@ -440,11 +441,25 @@ async def _facilitate(
         return {**receipt, "status": "no_source_ballots", "challenges": []}
     if guarded_stream:
         receipt["budget_owner"] = guard.owner
-    if not await publish(f"facilitator-start-{number}", "facilitator.started", receipt):
+    opening = dict(receipt)
+    if source_seal_sequence is not None:
+        opening["source_seal_sequence"] = source_seal_sequence
+    started = await publish(f"facilitator-start-{number}", "facilitator.started", opening)
+    if not started:
         return None
+    trace_inputs = None
+    if trace and trace.captures_council_inputs and type(started) is int and source_seal_sequence is not None:
+        from wairu.sessions.trace_council_inputs import facilitator_input_basis
+
+        try:
+            trace_inputs = facilitator_input_basis(
+                started, source_seal_sequence, number - 1, workflow_owned, material, ordinals,
+            )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass  # Optional provenance leaves the admitted request unchanged.
     reply = await _ask(
         llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
-        guarded_stream=guarded_stream, schedule=schedule,
+        guarded_stream=guarded_stream, schedule=schedule, trace_inputs=trace_inputs,
         trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
     )
     receipt.update(reply)
@@ -683,6 +698,7 @@ async def deliberate(
         elif intent and intent["action"] == "redirect":
             material["redirect_reason"] = intent["reason"]
     ordinals = {seat.name: pos for pos, seat in enumerate(seats, 1)}
+    source_seal_sequence = previous.seals[-1]["seq"] if previous and previous.seals else None
     voting_pools = {seat.name: seat.pool for seat in seats if seat.pool}
     live = owner_review and (previous is None or previous.live)
     pause_seq = None
@@ -1020,6 +1036,9 @@ async def deliberate(
                 await guard_for(f"round/{number}/facilitator{suffix}"),
                 publish,
                 sort_brief_keys=sort_brief_keys,
+                ordinals=ordinals,
+                source_seal_sequence=source_seal_sequence,
+                workflow_owned=workflow_owned,
                 trace=trace,
                 revision=revision,
                 attempt=moderator_attempt,
@@ -1099,6 +1118,7 @@ async def deliberate(
             )
             if not accepted:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
+            source_seal_sequence = accepted if type(accepted) is int else None
         if owner_review:
             recorded = await asyncio.to_thread(CouncilReview.read, writer)
             if number == rounds:

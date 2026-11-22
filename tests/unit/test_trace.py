@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.sessions.trace import TraceRecorder, inspect_trace
+from wairu.sessions.trace_provider import ProviderProjection
 
 
 def test_lagging_writer_accounts_for_each_dropped_event(tmp_path, monkeypatch):
@@ -118,3 +119,28 @@ def test_provider_projection_preserves_gaps_and_incomplete_attempts(tmp_path):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match="Invalid provider route label"):
         inspect_trace(path)
+
+
+@pytest.mark.parametrize(("scope", "basis", "error"), [
+    ({"participant": "seat", "seat": 1}, {}, "admission boundary"),
+    ({"round": 3}, {}, "different source round"),
+    ({}, {"source_seal_sequence": 6}, "input coverage"),
+    ({}, {"ballots": [{"seat": 2, "state": "included"}, {"seat": 1, "state": "withheld"}]}, "ballot state"),
+    ({}, {"ballots": [{"seat": 1, "state": "no_ballot"}, {"seat": 2, "state": "withheld"}]}, "no admitted ballot"),
+    ({}, {"passages": [{"origin": "git", "start": 3, "end": 2}]}, "common passage"),
+])
+def test_invalid_facilitator_input_basis_is_rejected(tmp_path, scope, basis, error):
+    path = tmp_path / "provider.jsonl"
+    write_provider_trace(path)
+    row = next(row for line in path.read_text().splitlines()
+               if (row := json.loads(line))["kind"] == "provider.observation")
+    row.update({"participant": "facilitator", "round": 2, "brief_revision": 1, **scope})
+    row["facilitator_input_basis"] = {
+        "facilitator_started_sequence": 6, "source_round": 1, "source_seal_sequence": 5,
+        "system_origin": "facilitator_role", "ballot_count": 2,
+        "ballots": [{"seat": 1, "state": "included"}, {"seat": 2, "state": "withheld"}],
+        "passage_count": 1, "passages": [{"origin": "git", "start": 0, "end": 2}],
+        **basis,
+    }
+    with pytest.raises(ValueError, match=error):
+        ProviderProjection().accept(row)

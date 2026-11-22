@@ -8,6 +8,7 @@ from wairu.sessions.trace_context import context_summary, validate_manifest
 from wairu.sessions.trace_council_inputs import (
     validate_council_input_basis,
     validate_council_input_matches,
+    validate_facilitator_input_basis,
 )
 from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
 
@@ -198,19 +199,26 @@ class ProviderProjection:
                     _DESTINATION, "http_observation"):
             if key in event:
                 item[key] = event[key]
-        if "council_input_basis" in row:
-            if scope.get("participant") != "seat" or phase != "resolved":
-                raise ValueError("Invalid council input admission boundary")
-            basis = validate_council_input_basis(row["council_input_basis"])
-            if self.include_context:
-                item["council_input_basis"] = basis
-            item["council_inputs_available"] = True
-        if "council_input_matches" in row:
-            if scope.get("participant") != "seat" or phase != "adapter_entered":
-                raise ValueError("Invalid council input observation boundary")
-            matches = validate_council_input_matches(row["council_input_matches"], event.get("messages"))
-            if self.include_context:
-                item["council_input_matches"] = matches
+        for role, prefix, validate_basis in (
+            ("seat", "council_input", validate_council_input_basis),
+            ("facilitator", "facilitator_input", validate_facilitator_input_basis),
+        ):
+            basis_key, matches_key = f"{prefix}_basis", f"{prefix}_matches"
+            if basis_key in row:
+                if scope.get("participant") != role or phase != "resolved":
+                    raise ValueError("Invalid council input admission boundary")
+                basis = validate_basis(row[basis_key])
+                if role == "facilitator" and basis["source_round"] + 1 != scope["round"]:
+                    raise ValueError("Facilitator inputs refer to a different source round")
+                if self.include_context:
+                    item[basis_key] = basis
+                item["council_inputs_available"] = True
+            if matches_key in row:
+                if scope.get("participant") != role or phase != "adapter_entered":
+                    raise ValueError("Invalid council input observation boundary")
+                matches = validate_council_input_matches(row[matches_key], event.get("messages"))
+                if self.include_context:
+                    item[matches_key] = matches
         context = None
         if "context_manifest" in row:
             if phase != "adapter_entered":

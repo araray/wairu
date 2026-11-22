@@ -1381,10 +1381,12 @@ earlier cut when a new handoff extends it. A refused adapter preflight, missing
 observation or unverified link has its own status. The report opens from the
 private trace alone. Shareable exports keep their existing metadata profile.
 
-### Inspect a council voter's prepared inputs
+<a id="inspect-a-council-voters-prepared-inputs"></a>
+
+### Inspect a council participant's prepared inputs
 
 Add `--trace-file FILE --trace-context` to `wairu council run` or `wairu council
-resume`. Choose a voting attempt from `wairu trace show FILE --tree` or use its
+resume`. Choose a voting or facilitator attempt from `wairu trace show FILE --tree` or use its
 provider attempt ID.
 
 ```sh
@@ -1400,9 +1402,16 @@ sampled passage’s source byte range, and any recorded Semantiscan ranks. A
 changed query leaves delivery of individual passages unresolved. Each fallback
 route has its own result.
 
+For a facilitator attempt, the report identifies its exact start and the
+preceding round seal. It shows which prior ballots were included, withheld by
+source scope or unavailable, and the byte ranges of passages granted to every
+voter. The same report shows the dedicated facilitator role and the two
+independent adapter-input checks. In the original workspace, `wairu trace
+timeline FILE --tree` follows the facilitator's start back to that source seal.
+
 The report opens from the trace alone. To recover exact role or source names,
-use the indicated `seat.started` sequence and opening or revision in the original
-council journal. Keep that journal in the original workspace. Shareable exports
+use the indicated start sequence and its opening, revision or source seal in
+the original council journal. Keep that journal in the original workspace. Shareable exports
 omit the admission pointers and input observations.
 
 <a id="inspect-http-exchanges-for-a-deepseek-attempt"></a>

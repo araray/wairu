@@ -1,4 +1,4 @@
-"""Trace joins for the private material admitted to a council voter."""
+"""Trace joins for the private material admitted to council participants."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from wairu.sessions.trace_context import _select_attempt
 
 MAX_PASSAGES = 24
 MAX_RANKS_PER_PASSAGE = 4
+MAX_BALLOTS = 24
 _SLOTS = ("system", "query")
 _ORIGINS = ("git", "worker_read", "exact_index", "ranked_index")
 _STATUSES = ("matched", "changed", "absent", "unavailable")
@@ -65,6 +66,69 @@ def validate_council_input_basis(basis):
     return basis
 
 
+def facilitator_input_basis(sequence, source_seal, source_round, workflow_owned, material, ordinals):
+    prior = material["previous_round"]
+    passages = material.get("source_passages", ())
+    ballots = []
+    for row in prior[:MAX_BALLOTS]:
+        status = row["status"]
+        if status in ("voted", "abstained"):
+            state = "included"
+        elif status == "withheld":
+            state = "withheld"
+        else:
+            state = "no_ballot"
+        ballots.append({"seat": ordinals[row["seat"]], "state": state})
+    return validate_facilitator_input_basis({
+        "facilitator_started_sequence": sequence,
+        "source_round": source_round,
+        "source_seal_sequence": source_seal,
+        "system_origin": "workflow_facilitator_role" if workflow_owned else "facilitator_role",
+        "ballot_count": len(prior),
+        "ballots": ballots,
+        "passage_count": len(passages),
+        "passages": [
+            {"origin": source_origin(row), "start": row["start"], "end": row["end"]}
+            for row in passages[:MAX_PASSAGES]
+        ],
+    })
+
+
+def validate_facilitator_input_basis(basis):
+    if not isinstance(basis, dict) or basis.keys() != {
+        "facilitator_started_sequence", "source_round", "source_seal_sequence", "system_origin",
+        "ballot_count", "ballots", "passage_count", "passages",
+    }:
+        raise ValueError("Invalid facilitator input basis")
+    start, seal = basis["facilitator_started_sequence"], basis["source_seal_sequence"]
+    ballot_count, ballots = basis["ballot_count"], basis["ballots"]
+    passage_count, passages = basis["passage_count"], basis["passages"]
+    if (
+        not _count(start, 1) or not _count(seal, 1) or seal >= start or not _count(basis["source_round"], 1)
+        or basis["system_origin"] not in ("facilitator_role", "workflow_facilitator_role")
+        or not _count(ballot_count, 2) or not isinstance(ballots, list) or len(ballots) != min(ballot_count, MAX_BALLOTS)
+        or not _count(passage_count) or not isinstance(passages, list) or len(passages) != min(passage_count, MAX_PASSAGES)
+    ):
+        raise ValueError("Invalid facilitator input coverage")
+    for seat, row in enumerate(ballots, 1):
+        if (
+            not isinstance(row, dict) or row.keys() != {"seat", "state"}
+            or not _count(row["seat"], 1) or row["seat"] != seat
+            or row["state"] not in ("included", "withheld", "no_ballot")
+        ):
+            raise ValueError("Invalid facilitator ballot state")
+    if ballot_count == len(ballots) and not any(row["state"] == "included" for row in ballots):
+        raise ValueError("Facilitator basis has no admitted ballot")
+    for row in passages:
+        if (
+            not isinstance(row, dict) or row.keys() != {"origin", "start", "end"}
+            or row["origin"] not in ("git", "index") or not _count(row["start"])
+            or not _count(row["end"], 1) or row["start"] >= row["end"]
+        ):
+            raise ValueError("Invalid facilitator common passage")
+    return basis
+
+
 def validate_council_input_matches(matches, message_count):
     if not isinstance(matches, dict) or matches.keys() != set(_SLOTS) or not _count(message_count):
         raise ValueError("Invalid council input match shape")
@@ -89,9 +153,11 @@ def validate_council_input_matches(matches, message_count):
 
 def inspect_council_inputs(trace, selector: str) -> dict:
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
-    if attempt.get("participant") != "seat":
-        raise ValueError("Choose a voting seat's provider attempt")
-    basis, matches = attempt.get("council_input_basis"), attempt.get("council_input_matches")
+    participant = attempt.get("participant")
+    if participant not in ("seat", "facilitator"):
+        raise ValueError("Choose a council participant's provider attempt")
+    prefix = "facilitator_input" if participant == "facilitator" else "council_input"
+    basis, matches = attempt.get(f"{prefix}_basis"), attempt.get(f"{prefix}_matches")
     if basis is None:
         status = "admission_unavailable"
     elif matches is not None:
@@ -104,35 +170,52 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         status = "producer_match_unavailable"
     return {
         "provider_attempt_number": number,
-        **{key: attempt[key] for key in ("round", "brief_revision", "seat", "attempt", "route_ordinal")},
+        **{key: attempt[key] for key in ("round", "brief_revision", "attempt", "route_ordinal")},
+        **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
     }
 
 
 def format_council_inputs(report: dict) -> str:
     status = report["status"].replace("_", " ")
+    facilitator = report.get("participant") == "facilitator"
+    participant = "facilitator" if facilitator else f"seat {report['seat']} · seat"
     lines = [
         f"Council inputs · attempt {report['provider_attempt_number']} · {status}",
-        f"Round {report['round']} · brief revision {report['brief_revision']} · seat {report['seat']} "
-        f"· seat attempt {report['attempt']} · route {report['route_ordinal']}",
+        f"Round {report['round']} · brief revision {report['brief_revision']} · {participant} "
+        f"attempt {report['attempt']} · route {report['route_ordinal']}",
     ]
     if basis := report["basis"]:
-        label = "bound Grimoire role" if basis["system_origin"] == "bound_role" else "base role"
-        lines.append(f"Seat start #{basis['seat_started_sequence']} · {label} · {basis['passage_count']} passages")
+        if facilitator:
+            label = basis["system_origin"].replace("_", " ")
+            lines.append(
+                f"Facilitator start #{basis['facilitator_started_sequence']} · "
+                f"source round {basis['source_round']} seal #{basis['source_seal_sequence']} · {label}"
+            )
+        else:
+            label = "bound Grimoire role" if basis["system_origin"] == "bound_role" else "base role"
+            lines.append(f"Seat start #{basis['seat_started_sequence']} · {label} · {basis['passage_count']} passages")
     if slots := report["adapter_slots"]:
         for slot in _SLOTS:
             row = slots[slot]
             position = f" · message {row['position']}" if row['position'] is not None else ""
             lines.append(f"{slot.capitalize()} at adapter input · {row['status']}{position}")
     if basis:
+        if facilitator:
+            lines.append(f"Previous round · {basis['ballot_count']} ballot records · {basis['passage_count']} common passages")
+            for row in basis["ballots"]:
+                lines.append(f"  Seat {row['seat']} · {row['state'].replace('_', ' ')}")
+            if omitted := basis["ballot_count"] - len(basis["ballots"]):
+                lines.append(f"  {omitted} more ballot records")
+        description = "Common passage" if facilitator else "Grant"
         for ordinal, row in enumerate(basis["passages"], 1):
             kind = row["origin"].replace("_", " ")
-            ranks = ", ".join(str(rank) for rank in row["ranks"])
-            lines.append(f"  Grant {ordinal} · {kind} · source bytes [{row['start']}, {row['end']})")
+            ranks = ", ".join(str(rank) for rank in row.get("ranks", ()))
+            lines.append(f"  {description} {ordinal} · {kind} · source bytes [{row['start']}, {row['end']})")
             if ranks:
                 omitted = row["rank_count"] - len(row["ranks"])
                 rest = f" · {omitted} more" if omitted else ""
                 lines.append(f"    Search ranks {ranks}{rest}")
         if omitted := basis["passage_count"] - len(basis["passages"]):
-            lines.append(f"  {omitted} more grants")
+            lines.append(f"  {omitted} more {description.lower()}s")
     return "\n".join(lines)

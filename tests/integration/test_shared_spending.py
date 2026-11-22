@@ -2703,8 +2703,10 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert ledger["settled"] == 44 and ledger["held"] == 0 and len(ledger["attempts"]) == 4
 
-def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipient(pinned_routes):
+def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipient(pinned_routes, monkeypatch):
+    import os
     import subprocess
+    import sys
     from pathlib import Path
     pytest.importorskip("semantiscan.indexing.passages")
     config, calls = pinned_routes
@@ -2718,9 +2720,11 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     git("commit", "-qm", "sources")
     budget = create("0.0005")
     base = ["--config", str(config), "council"]
+    trace_path = Path.cwd() / "scoped facilitator.jsonl"
     args = ["run", "--question", "Ship?", "--option", "A", "--option", "B", "--seat", f"reader={KIMI}",
             "--seat", f"critic={DEEP}", "--budget", budget, "--facilitator", DEEP, "--max-rounds", "2",
-            "--cite", "reader=guide[1].md:1-2", "--cite", "critic=secret.md:1-1", "--cite", "critic=guide[1].md:1-2"]
+            "--cite", "reader=guide[1].md:1-2", "--cite", "critic=secret.md:1-1", "--cite", "critic=guide[1].md:1-2",
+            "--trace-file", str(trace_path), "--trace-context"]
     responses = []
     async def respond(payload, default):
         wire = payload["messages"][-1]["content"]
@@ -2761,6 +2765,62 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     assert checked["review_seats"] == ["reader","critic"]
     claim = checked["seats"][0]["cited_claims"][0]
     assert claim["status"] == "unchanged" and not claim["in_successor"]
+
+    timeline = cli(["trace", "timeline", str(trace_path)])
+    [started] = [event for event in timeline["events"] if event["kind"] == "facilitator.started"]
+    first_seal = next(event for event in timeline["events"] if event["kind"] == "round.sealed")
+    assert started["source_seal_sequence"] == first_seal["sequence"]
+    [observation] = started["observed_in"]
+    [route] = observation["routes"]
+
+    isolated = trace_path.parent / "offline"
+    isolated.mkdir()
+    monkeypatch.chdir(isolated)
+    monkeypatch.setenv("HOME", str(isolated))
+    capture = cli(["trace", "show", str(trace_path)])
+    attempt = capture["provider_attempts"][route["number"] - 1]
+    assert attempt["participant"] == "facilitator" and attempt["council_inputs_available"]
+    assert "facilitator_input_basis" not in attempt and "facilitator_input_matches" not in attempt
+    info = cli(["trace", "inputs", str(trace_path), attempt["provider_attempt"]])
+    assert info["participant"] == "facilitator" and info["status"] == "observed", info
+    assert info["adapter_slots"] == {
+        "system": {"position": 1, "status": "matched"}, "query": {"position": 2, "status": "matched"},
+    }
+    assert info["basis"] == {
+        "facilitator_started_sequence": started["sequence"],
+        "source_round": 1, "source_seal_sequence": first_seal["sequence"], "system_origin": "facilitator_role",
+        "ballot_count": 2, "ballots": [{"seat": 1, "state": "included"}, {"seat": 2, "state": "withheld"}],
+        "passage_count": 1,
+        "passages": [{"origin": "git", "start": 0, "end": len("é keep the verifier running\nsecond part\n".encode())}],
+    }
+    export = isolated / "portable.json"
+    cli(["trace", "export", str(trace_path), "--output", str(export)])
+    for private in ("Ship?", "unshared rationale", "guide[1].md", "secret.md", "Run the verifier?"):
+        assert private not in trace_path.read_text() and private not in export.read_text()
+    for field in ("facilitator_input_basis", "facilitator_input_matches", "source_seal_sequence", "ballot_count"):
+        assert field not in export.read_text()
+    assert len(calls) == 5
+
+    if importlib.util.find_spec("avui"):
+        from tests.unit.test_avui_app import run_terminal_case
+
+        program = """import asyncio
+from wairu.tui.avui_app import WairuAvui
+
+class Session:
+    def get_transcript(self):
+        return []
+
+    def attach_ui(self, ui):
+        self.ui = ui
+
+asyncio.run(WairuAvui(Session()).run())
+"""
+        run_terminal_case(
+            [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color"},
+            [(b"Enter sends", f'/trace inputs "{trace_path}" {route["number"]}'.encode()),
+             (b"Seat 2 \xc2\xb7 withheld", b"/quit")], cwd=isolated, dimensions=(26, 92),
+        )
 
 
 async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_routes, monkeypatch):
