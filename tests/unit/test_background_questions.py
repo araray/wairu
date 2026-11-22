@@ -124,3 +124,16 @@ async def test_timed_background_question_keeps_a_foreground_answer_native(tmp_pa
     await close_question(turn, call, payload)
     assert host.call("question.background.answer", frame) == receipt
     assert not background.next_background_followup(turn.journal, turn.workspace, turn.parent)
+
+
+async def test_owner_returning_after_both_deadlines_reports_expired(tmp_path, monkeypatch):
+    turn, call, spec = await opened_question(tmp_path, wait_seconds=5)
+    request = questions.question_request(turn.id, 0, call, spec, questions.now_ms())
+    await turn.add("question.background.requested", turn.call_key(0, call["id"]), **request)
+    turn.load()
+    monkeypatch.setattr(questions, "now_ms", lambda: request["deadline_ms"] + 10_000)
+    result = await questions.wait_for_question(turn, 0, call, spec, None)
+    assert result == {"question_id": request["question_id"], "state": "expired",
+                      "questions": [{"id": "note", "state": "unanswered"}]}
+    host = HostService(turn.journal, turn.workspace)
+    assert host.call("question.background.list", {"turn_id": turn.id})["questions"] == []

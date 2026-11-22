@@ -47,6 +47,9 @@ QUESTION_TEXT = "Which format should I use?"
 FORM_FIRST = "Which sections should be included?"
 FORM_LAST = "What note should appear at the end?"
 FORM_NOTE = "Keep the compatibility note."
+BACKGROUND_TEXT = "Which migration note should I include?"
+BACKGROUND_ANSWER = "Mention single-question compatibility."
+BACKGROUND_RESULT = "The background note was applied."
 
 
 def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False):
@@ -63,12 +66,26 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     async def reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
-        if any(m.role == "user" and m.content == QUESTION_PROMPT for m in context):
+        if current.content.startswith("Operator's answer to a background question:\n"):
+            source = json.loads(current.content.split("\n", 1)[1])
+            assert source["items"] == [{"id": "note", "question": BACKGROUND_TEXT,
+                                        "answer": {"text": BACKGROUND_ANSWER}}]
+            assert not any(BACKGROUND_ANSWER in (m.content or "") for m in prior)
+            [reply] = [m for m in prior if m.role == "tool"]
+            native = json.loads(reply.content)
+            assert native["question_id"] == source["question_id"] and native["state"] == "pending"
+            with (root / "requests").open("a") as log:
+                log.write("background follow-up\n")
+            return {"message": {"role": "assistant", "content": BACKGROUND_RESULT}}
+        if current.content not in (LOCAL_DRAFT, FRESH_ATTACHED) and any(
+            m.role == "user" and m.content == QUESTION_PROMPT for m in context
+        ):
             assert sum(m.role == "user" and m.content == QUESTION_PROMPT for m in context) == 1
             feedback = [m for m in context if m.role == "tool"]
             expiry = (root / "expire-question").exists()
             form = (root / "question-form").exists()
-            tool_name = "ask_user_questions" if form else "ask_user_question"
+            background = (root / "background-question").exists()
+            tool_name = "ask_user_in_background" if background else "ask_user_questions" if form else "ask_user_question"
             with (root / "requests").open("a") as log:
                 log.write("answer feedback\n" if feedback else "ask\n")
             if not feedback:
@@ -82,6 +99,10 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                     "choices": [{"id": "brief", "label": "Brief"}, {"id": "full", "label": "Full"}],
                     **({"timeout_seconds": 5} if expiry else {}),
                 }
+                if background:
+                    arguments = {"questions": [{"id": "note", "question": BACKGROUND_TEXT}],
+                                 "timeout_seconds": 5 if (root / "timed-background").exists() else 0,
+                                 "answer_window_seconds": 180}
                 return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                     "id": "ask-format", "type": "function", "function": {
                         "name": tool_name, "arguments": json.dumps(arguments),
@@ -91,6 +112,9 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             source = context[context.index(answer) - 1]
             assert source.tool_calls[0]["id"] == answer.tool_call_id == "ask-format"
             payload = json.loads(answer.content)
+            if background:
+                assert payload["state"] == "pending" and payload["questions"] == [{"id": "note", "state": "pending"}]
+                return {"message": {"role": "assistant", "content": "Continuing while the note is pending."}}
             if form:
                 assert source.tool_calls[0]["function"]["name"] == tool_name
                 assert payload["state"] == "answered" and payload["questions"] == [
@@ -195,6 +219,16 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return tool_stream()
 
     provider.chat_completion.side_effect = reply
+    if crash == "background-admitted":
+        original_add = CodingReceipts.add
+
+        async def cut_background_admission(self, kind, key, **body):
+            await original_add(self, kind, key, **body)
+            if kind == "turn.opened" and body.get("background_reply"):
+                reached.set()
+                await asyncio.Event().wait()
+
+        CodingReceipts.add = cut_background_admission
     if crash == "steer-pinned":
         original_add = CodingReceipts.add
 
@@ -1646,6 +1680,139 @@ def test_attached_question_form_keeps_a_draft_and_recovers_one_complete_answer(w
     assert len(turn.questions) == len(turn.question_resolutions) == len(turn.results) == 1
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
     assert not (observer_home / ".local/share/wairu/journal").exists()
+
+
+def _closed_background_origin(workspace, *, timed=False):
+    profile = _question_profile(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("background_questions=true\n")
+    (workspace / "background-question").touch()
+    if timed:
+        (workspace / "timed-background").touch()
+    result = _complete(workspace, [*profile, "--no-tui"], initial=QUESTION_PROMPT)
+    assert "Continuing while the note is pending." in " ".join(result.split()), result
+    turn = _turn(workspace)
+    assert turn.closed is not None and turn.background_questions
+    [request] = turn.questions.values()
+    return profile, turn, request
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_background_answer_reconnect_and_owner_cut_admit_one_followup(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    profile, origin, question = _closed_background_origin(workspace)
+    token = question["question_id"][:12]
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    with TemporaryDirectory(prefix="wairu-background-") as directory, ExitStack() as stack:
+        endpoint = Path(directory) / "host.sock"
+        drop = _DROP_SUBMISSION_REPLY.replace('"turn.submit"', '"question.background.answer"')
+        listener = stack.enter_context(local_host(workspace, workspace, endpoint, command=(sys.executable, "-c", drop, "host")))
+        successor = None
+
+        def replace_listener():
+            nonlocal successor
+            assert listener.wait(timeout=5) == 97
+            successor = stack.enter_context(local_host(workspace, workspace, endpoint))
+            return b""
+
+        async def receipt():
+            async with ready_socket(successor, endpoint, workspace) as client:
+                return await client.read_background_question(origin.id, question["question_id"])
+
+        def continue_after_admission():
+            record = asyncio.run(receipt())
+            assert record["state"] == "queued" and record["stage"] == "background"
+            followup = CodingReceipts(origin.journal, str(workspace), record["followup_turn_id"], parent="owner")
+            owner, marker, output = _start(workspace, [*profile, "--no-tui"], crash="background-admitted")
+            try:
+                _eventually(owner, output, marker.is_set)
+            finally:
+                _stop(owner, output)
+            followup.load()
+            assert followup.opened["background_reply"]["origin"] == origin.id
+            assert not followup.steps and followup.inflight is None
+            assert asyncio.run(receipt())["state"] == "admitted"
+            assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+            result = _complete(workspace, [*profile, "--no-tui", "--resume-turn", followup.id])
+            assert BACKGROUND_RESULT in " ".join(result.split()), result
+            followup.load()
+            assert followup.closed["response"] == BACKGROUND_RESULT
+            assert asyncio.run(receipt())["followup_turn_id"] == followup.id
+            return b""
+
+        def line(command):
+            return command.encode() + b"\r"
+
+        command = [
+            sys.executable, "-c", "from wairu.cli.main import main; main()",
+            "turn", "attach", origin.id, "--socket", str(endpoint), "--conversation",
+        ]
+        run_terminal_case(
+            command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+            [
+                (b"Background question available", b"/questions\r"),
+                (BACKGROUND_TEXT.encode(), line(f"/question {token}")),
+                (b"Question 1 of 1", line(f"/answer {token} note {BACKGROUND_ANSWER}")),
+                (b"Draft answer saved", line(f"/submit {token}")),
+                (b"unavailable", replace_listener),
+                (b"watching conversation", b"\r"),
+                (b"Background answer queued", continue_after_admission),
+                (BACKGROUND_RESULT.encode(), b"\x11"),
+            ],
+            cwd=workspace, dimensions=(24, 80), line_input=False,
+        )
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+    assert len(origin.journal.streams(str(workspace), "coding")) == 2
+    assert not (observer / ".local/share/wairu/journal").exists()
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_background_answer_waits_for_a_real_owner_avui_draft(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    profile, origin, question = _closed_background_origin(workspace, timed=True)
+    with TemporaryDirectory(prefix="wairu-background-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, workspace, endpoint) as listener:
+            async def answer_or_read(do_answer=False):
+                async with ready_socket(listener, endpoint, workspace) as client:
+                    window = await client.read_background_question(origin.id, question["question_id"])
+                    if do_answer:
+                        return await client.answer_background_question(
+                            origin.id, question["question_id"], uuid4().hex, at=window["at"],
+                            answer={"answers": [{"id": "note", "answer": {"text": BACKGROUND_ANSWER}}]},
+                        )
+                    return window
+
+            def queue_while_owner_types():
+                receipt = asyncio.run(answer_or_read(do_answer=True))
+                assert receipt["state"] == "queued"
+                time.sleep(0.7)
+                assert asyncio.run(answer_or_read()) == receipt
+                assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+                return b"\r"
+
+            command = [
+                sys.executable, "-c",
+                "import sys; from pathlib import Path;"
+                "from tests.integration.test_interactive_coding import _interactive_host;"
+                "_interactive_host(Path.cwd(), sys.argv[1:], None, None, None, False, terminal=True)",
+                *profile, "--tui-backend", "avui",
+            ]
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
+                [(b"Enter sends", LOCAL_DRAFT.encode()), (LOCAL_DRAFT.encode(), queue_while_owner_types),
+                 (b"Local draft completed.", b""), (BACKGROUND_RESULT.encode(), b"\x11")],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+            assert asyncio.run(answer_or_read())["state"] == "admitted"
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+    assert len(origin.journal.streams(str(workspace), "coding")) == 3
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):

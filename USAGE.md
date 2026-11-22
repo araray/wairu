@@ -3112,6 +3112,33 @@ entries. `VALUE` is a `choice_id`, a `choice_ids` array, or `text`, expressed as
 a one-key object. Previously recorded turns keep their original tool catalog
 when resumed.
 
+To let the model send a question it can leave open while working, enable
+`background_questions = true` under `[wairu.protocol]`. This adds
+`ask_user_in_background` to new recorded Lite turns. A question may wait
+briefly for an immediate answer or open its background window straight away.
+The model can finish the turn while the window stays open.
+
+In a writable attached terminal, enter `/questions`, then `/question ID` to
+open a listed question. The form uses the same draft and `/submit` commands
+as a blocking form. `/withdraw ID` closes the selected unanswered window.
+A read-only listener can inspect both the form and its receipt. The list
+shows up to 16 open questions in the selected scope. To narrow the list, attach
+to the original turn without `--conversation`.
+
+An answer accepted before the foreground deadline goes back to the original
+tool call. A later answer accepted during the background window reserves one
+follow-up turn. If the answer reply is lost, reconnect and repeat `/submit`
+to recover that same receipt. The owner AVUI admits the follow-up when idle
+and after any local draft or active turn. A classic owner checks the queue
+before its next prompt. If the owner exits after admission, run
+`wairu run --resume-turn FOLLOWUP_TURN_ID` in the same session context.
+
+The corresponding SDK methods are `background_questions`,
+`read_background_question`, `answer_background_question`, and
+`withdraw_background_question`. Use the `at` from the reviewed window. The
+queued or admitted receipt identifies the follow-up without returning its
+answer text.
+
 On Linux, either scope also shows a **Live response** panel when the owner
 uses a supported recorded streaming profile. For native tool rounds, enable
 `[wairu.protocol] stream_tools = true` on a supported direct route and use the
