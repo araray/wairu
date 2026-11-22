@@ -2872,7 +2872,9 @@ retrying.
 If `worktree show` reports `retire_pending`, repeat the original command with
 the same sequence and commit. You can also cancel while the original
 registered checkout still exists. Use `retirement.request_seq` for cancellation.
-If a pin already exists, cancellation keeps it.
+If a pin already exists, cancellation keeps it. If Git still lists a missing
+checkout, inspect that registration and restore the original directory before
+retrying.
 
 ```bash
 wairu worktree cancel-retirement ASSIGNMENT --at REQUEST_SEQUENCE

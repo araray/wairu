@@ -358,6 +358,32 @@ w.retire(sys.argv[2], int(sys.argv[3]), sys.argv[4])
     assert not path.exists() and worktrees._ref(ref) == record["head"]
 
 
+def test_pending_retirement_preserves_a_missing_checkouts_git_registration(workspace, tmp_path, monkeypatch):
+    origin, journal = workspace
+    path, moved = tmp_path / "original", tmp_path / "moved"
+    record = command("create", path, "--target", "main")
+    options = record["assignment"], record["through_seq"], record["head"]
+    worktrees = Worktrees(journal, origin)
+    transaction = worktrees._transaction
+    with monkeypatch.context() as scope:
+        def move_after_pin(*commands):
+            transaction(*commands)
+            path.rename(moved)
+        scope.setattr(worktrees, "_transaction", move_after_pin)
+        with pytest.raises(ValueError, match="no longer points to"):
+            worktrees.retire(*options)
+    pending = worktrees.show(options[0])
+    assert pending["state"] == "retire_pending"
+    git_pointer = (moved / ".git").read_text()
+    with pytest.raises(ValueError, match="no longer points to"):
+        worktrees.retire(*options)
+    assert Path(git_pointer.removeprefix("gitdir: ").strip()).exists()
+    assert str(path) in git(origin, "worktree", "list", "--porcelain")
+    assert (moved / "left.txt").read_bytes() == b"base\n"
+    moved.rename(path)
+    assert worktrees.retire(*options)["state"] == "retired"
+
+
 def test_cancel_releases_a_reservation_and_journal_fences_do_not_assume_a_new_client(workspace, tmp_path, monkeypatch):
     origin, journal = workspace
     worktrees = Worktrees(journal, origin)

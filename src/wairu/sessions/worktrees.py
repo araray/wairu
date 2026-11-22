@@ -494,8 +494,6 @@ class Worktrees:
             raise ValueError("The original unlocked worktree is required for retirement")
         if row["HEAD"] != head.encode():
             raise ValueError("The worktree no longer points to the selected commit")
-        if allow_absent and "prunable" in row and not path.exists() and not path.is_symlink():
-            return location  # Only the exact recorded Git registration remains.
         state, current, _ = self._live_tree(manifest, status=False)
         if state != "ready" or current != head:
             raise ValueError("The original worktree no longer points to the selected commit")
