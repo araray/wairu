@@ -124,8 +124,12 @@ class HttpProjection:
             exchange[phase] = fields
 
     def attach(self, provider_attempts):
+        linked = set()
         for provider in provider_attempts:
-            attempt = self.attempts.pop(provider["provider_attempt"], None)
+            identifier = provider["provider_attempt"]
+            attempt = self.attempts.get(identifier)
+            if attempt is not None:
+                linked.add(identifier)
             scope = {key: provider[key] for key in ("attempt", "round", "brief_revision", "seat", "participant")
                      if key in provider}
             if attempt and (provider["provider_request"] != attempt["request"] or scope != attempt["scope"]
@@ -139,7 +143,7 @@ class HttpProjection:
             }.get(provider.get("http_observation"), "unavailable")
             provider["http"] = {"status": status, **_exchange_summary(attempt)}
         return [{"provider_attempt": identifier, **_exchange_summary(attempt)}
-                for identifier, attempt in self.attempts.items()]
+                for identifier, attempt in self.attempts.items() if identifier not in linked]
 
 
 def _exchange_summary(attempt):
@@ -157,7 +161,7 @@ def _exchange_summary(attempt):
             "exchange": exchange["exchange"],
             "request": {**request, "state": "buffered" if "byte_count" in request else "unavailable"},
             "response": {**headers, **response, "state": terminal.get("outcome", "unconfirmed")},
-            "samples": samples,
+            "samples": list(samples),
         })
     return {"missing_observations": attempt["missing_observations"], "exchange_limit": attempt["exchange_limit"],
             "exchanges": rows}

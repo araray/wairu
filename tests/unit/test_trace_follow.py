@@ -1,0 +1,109 @@
+"""Incremental validation and capture identity across trace updates."""
+
+import json
+
+import pytest
+
+from tests.unit.test_trace import write_provider_trace
+from wairu.sessions.trace import TraceProjection, inspect_trace
+from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
+from wairu.sessions.trace_http import HTTP_KIND
+from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
+
+
+def test_follow_merges_complete_records_once_and_keeps_previous_snapshots(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    path = tmp_path / "live.jsonl"
+    seed = tmp_path / "seed.jsonl"
+    write_provider_trace(seed)
+    rows = seed.read_bytes().splitlines(keepends=True)
+    assert json.loads(rows[0])["writer_liveness"] == WRITER_LOCK
+    resolved = next(index for index, line in enumerate(rows) if b'"phase":"resolved"' in line)
+    follower = TraceFollower(path)
+    accepted = []
+    accept = follower.projection.accept
+
+    def count(row):
+        accepted.append(row["seq"])
+        accept(row)
+
+    monkeypatch.setattr(follower.projection, "accept", count)
+    with path.open("wb", buffering=0) as producer:
+        assert hold_writer_lock(producer)
+        producer.write(b"".join(rows[:resolved + 1]))
+        first = follower.poll()
+        assert first.state == "following"
+        assert first.report["provider_attempts"][0]["outcome"] == "unconfirmed"
+        partial = rows[resolved + 1]
+        producer.write(partial[:-3])
+        assert follower.poll().report is None
+        assert follower.poll().report is None
+        producer.write(partial[-3:] + b"".join(rows[resolved + 2:]))
+        final = follower.poll()
+        assert final.terminal and final.state == "closed"
+        assert final.report == inspect_trace(path, include_context=True)
+    assert accepted == list(range(1, len(rows) + 1))
+    assert first.report["provider_attempts"][0]["phases"] == ["resolved"]
+    assert final.report["provider_attempts"][0]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("change", ["replace", "truncate", "rewrite"])
+def test_follow_rejects_changed_source(tmp_path, change):
+    path = tmp_path / "capture.jsonl"
+    seed = tmp_path / "seed.jsonl"
+    write_provider_trace(seed)
+    contents = b"".join(seed.read_bytes().splitlines(keepends=True)[:-1])
+    path.write_bytes(contents)
+    follower = TraceFollower(path)
+    before = follower.poll().report
+    if change == "replace":
+        other = tmp_path / "replacement.jsonl"
+        other.write_bytes(contents)
+        other.replace(path)
+    elif change == "truncate":
+        path.write_bytes(contents[:-1])
+    else:
+        path.write_bytes(contents[:-2] + b"]\n")
+    with pytest.raises(TraceSourceChanged):
+        follower.poll()
+    assert before["provider_attempts"][-1]["configured_instance"] == "fallback-seat"
+
+
+def test_follow_legacy_open_header_and_bounded_backlog(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.jsonl"
+    base = {"schema": "wairu.trace.v1", "run": "a" * 32}
+    path.write_text("".join(json.dumps({**base, "seq": pos, "kind": kind}) + "\n" for pos, kind in (
+        (1, "run.started"), (2, "attempt.started"), (3, "attempt.returned"),
+    )))
+    monkeypatch.setattr("wairu.sessions.trace_follow._RECORDS_PER_POLL", 2)
+    follower = TraceFollower(path)
+    assert follower.poll().state == "catching up"
+    assert follower.poll().state == "writer status unknown"
+    assert follower.poll().report is None
+
+
+def test_projection_joins_late_http_and_keeps_earlier_transport_evidence():
+    projection = TraceProjection()
+    base = {"schema": "wairu.trace.v4", "run": "c" * 32}
+    scope = {"attempt": 1, "provider_request": "a" * 32, "provider_attempt": "b" * 32}
+    http = {**scope, "kind": HTTP_KIND, "http_dropped_before": 0, "exchange": 1,
+            "http_phase": "progress", "byte_count": 10, "fragments": 1}
+    for seq, row in enumerate((
+        {"kind": "run.started"},
+        {**http, "http_sequence": 1, "http_elapsed_ns": 10},
+    ), 1):
+        projection.accept({**base, "seq": seq, **row})
+    orphan = projection.snapshot()
+    assert len(orphan["unlinked_http_attempts"]) == 1
+    projection.accept({**base, **scope, "seq": 3, "kind": "provider.observation", "route_ordinal": 1,
+                       "observation_sequence": 1, "observed_ns": 1, "dropped_before": 0,
+                       "phase": "adapter_entered", "streaming": True})
+    linked = projection.snapshot()
+    assert "unlinked_http_attempts" not in linked
+    projection.accept({**base, **http, "seq": 4, "http_sequence": 2, "http_elapsed_ns": 20,
+                       "byte_count": 20, "fragments": 2})
+    later = projection.snapshot()
+    first_exchange = linked["provider_attempts"][0]["http"]["exchanges"][0]
+    latest_exchange = later["provider_attempts"][0]["http"]["exchanges"][0]
+    assert [sample["byte_count"] for sample in first_exchange["samples"]] == [10]
+    assert [sample["byte_count"] for sample in latest_exchange["samples"]] == [10, 20]

@@ -47,6 +47,7 @@ from wairu.sessions.trace_links import (
     format_effect_link,
     inspect_local_effect,
 )
+from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,7 @@ class TraceRecorder:
             boundary="model_council" if self.council_id else "lite_dispatcher",
             fidelity="semantic",
             unix_time_ns=unix_time_ns,
+            **({"writer_liveness": WRITER_LOCK} if hold_writer_lock(self._file) else {}),
             **({"turn": turn} if turn else {}),
             **({"council": self.council_id} if self.council_id else {}),
             **({"context_comparison": True} if trace_context else {}),
@@ -445,6 +447,234 @@ class TraceRecorder:
             self._http_bodies.close()
 
 
+class TraceProjection:
+    """Incrementally validate and project the same records used for offline inspection."""
+
+    def __init__(self, *, include_context: bool = False):
+        self.include_context = include_context
+        self.kinds: Counter = Counter()
+        self.seq = self.gaps = 0
+        self.closed = False
+        self.run_id = self.turn_id = self.council_id = None
+        self.outcomes: Counter = Counter()
+        self.participants: dict[tuple[int, int, int], dict] = {}
+        self.provider_projection = ProviderProjection(include_context=include_context)
+        self.transport_projection = HttpProjection()
+        self.context_comparison = False
+        self.retention = None
+        self.context_bindings: dict[str, dict[int, int]] = {
+            "instruction": {}, "pressure": {}, "context_retry": {},
+        }
+        self.history_bindings: dict[int, dict] = {}
+        self.effect_links: dict[int, dict] = {}
+        self.schema = _SCHEMA
+        self.has_writer_lock = False
+
+    def accept_line(self, line: bytes) -> dict | None:
+        if len(line) > _RECORD_LIMIT:
+            raise ValueError("oversize trace record")
+        if self.closed:
+            raise ValueError("data after closed trace")
+        if not line.endswith(b"\n"):
+            return None
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError("invalid trace record")
+        self.accept(row)
+        return row
+
+    def _read_header(self, row):
+        self.has_writer_lock = row.get("writer_liveness") == WRITER_LOCK
+        self.run_id = row.get("run")
+        self.schema = row.get("schema")
+        if self.schema in _ATTEMPT_SCHEMAS and (
+            row.get("kind") != "run.started" or ("turn" in row and "council" in row)
+        ):
+            raise ValueError("Invalid provider trace header")
+        self.context_comparison = self.schema in _ATTEMPT_SCHEMAS and row.get("context_comparison") is True
+        if "http_bodies" in row:
+            if self.schema != _HTTP_SCHEMA:
+                raise ValueError("HTTP body retention requires an HTTP trace")
+            self.retention = body_policy(row["http_bodies"], row.get("unix_time_ns"))
+        if self.schema == _TURN_SCHEMA or (self.schema in _ATTEMPT_SCHEMAS and "turn" in row):
+            self.turn_id = row.get("turn")
+            if not isinstance(self.turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", self.turn_id):
+                raise ValueError("invalid trace turn identity")
+        elif self.schema == _COUNCIL_SCHEMA or (self.schema in _ATTEMPT_SCHEMAS and "council" in row):
+            self.council_id = row.get("council")
+            if (
+                row.get("kind") != "run.started"
+                or not isinstance(self.council_id, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", self.council_id)
+            ):
+                raise ValueError("Invalid council trace identity")
+
+    def accept(self, row):
+        if self.run_id is None:
+            self._read_header(row)
+        if (
+            self.schema not in (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, *_ATTEMPT_SCHEMAS)
+            or row.get("schema") != self.schema
+        ):
+            raise ValueError("invalid trace schema")
+        kind, number = row.get("kind"), row.get("seq")
+        if self.council_id:
+            allowed_kinds = _COUNCIL_KINDS | {"run.started", "run.closed"}
+            for field in ("brief_revision", "attempt"):
+                if field in row and (type(row[field]) is not int or row[field] < 1):
+                    raise ValueError("Invalid council revision or attempt")
+            if "status" in row:
+                if not isinstance(row["status"], str) or row["status"] not in _COUNCIL_STATUSES:
+                    raise ValueError("Invalid council trace outcome")
+                self.outcomes[row["status"]] += 1
+        else:
+            allowed_kinds = _KINDS | _RECEIPT_KINDS if self.turn_id else _KINDS
+        if self.schema in _ATTEMPT_SCHEMAS:
+            allowed_kinds = allowed_kinds | _PROVIDER_KINDS
+        if self.schema == _HTTP_SCHEMA:
+            allowed_kinds = allowed_kinds | {HTTP_KIND}
+        if (
+            type(number) is not int
+            or number <= self.seq
+            or row.get("run") != self.run_id
+            or not isinstance(kind, str)
+            or kind not in allowed_kinds
+            or not isinstance(self.run_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", self.run_id)
+        ):
+            raise ValueError("invalid trace sequence or run identity")
+        if (
+            kind in _RECEIPT_KINDS or (self.council_id and "journal_seq" in row)
+        ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
+            raise ValueError("invalid trace journal cursor")
+        if link := effect_link(row, turn_bound=self.turn_id is not None):
+            if self.effect_links.setdefault(link["journal_seq"], link) != link:
+                raise ValueError("Conflicting tool links at the same journal sequence")
+        for source, bindings in self.context_bindings.items():
+            if (field := f"{source}_sequence") not in row:
+                continue
+            attempt, at = row.get("attempt"), row[field]
+            if (
+                kind != "attempt.started" or self.turn_id is None or type(attempt) is not int
+                or attempt < 1 or type(at) is not int or at < 1 or attempt in bindings
+            ):
+                raise ValueError(f"Invalid trace {source} binding")
+            bindings[attempt] = at
+        if "history_ancestry" in row:
+            attempt = row.get("attempt")
+            if (
+                kind != "attempt.started" or self.turn_id is None or not self.context_comparison
+                or type(attempt) is not int or attempt < 1 or attempt in self.history_bindings
+            ):
+                raise ValueError("Invalid trace history ancestry binding")
+            ancestry = validate_ancestry(row["history_ancestry"])
+            if self.include_context:
+                self.history_bindings[attempt] = ancestry
+            else:
+                self.history_bindings[attempt] = {"coverage": ancestry["coverage"], "cuts": len(ancestry["cuts"])}
+        if kind in _PROVIDER_KINDS:
+            if ("participant" in row) != bool(self.council_id):
+                raise ValueError("Invalid provider trace host")
+            if "context_manifest" in row and (not self.context_comparison or kind != "provider.observation"):
+                raise ValueError("Context manifest requires an opted-in provider trace")
+            if "http_observation" in row and (self.schema != _HTTP_SCHEMA or kind != "provider.observation"):
+                raise ValueError("HTTP observation requires an opted-in provider trace")
+            if ({"council_input_basis", "council_input_matches"} & row.keys()) and (
+                not self.context_comparison or not self.council_id or kind != "provider.observation"
+            ):
+                raise ValueError("Council inputs require an opted-in voting seat trace")
+            self.provider_projection.accept(row)
+        elif kind == HTTP_KIND:
+            if ("participant" in row) != bool(self.council_id):
+                raise ValueError("Invalid HTTP observation host")
+            self.transport_projection.accept(row, validate_scope(row))
+        if self.council_id and kind in {
+            "seat.started",
+            "seat.returned",
+            "facilitator.started",
+            "facilitator.returned",
+        }:
+            round_number, ordinal = row.get("round"), row.get("ordinal")
+            role, event = kind.split(".")
+            elapsed = row.get("elapsed_ns")
+            if (
+                type(round_number) is not int
+                or not 1 <= round_number <= 3
+                or type(elapsed) is not int
+                or elapsed < 0
+                or (role == "seat" and (type(ordinal) is not int or ordinal < 1))
+                or (role == "facilitator" and ordinal is not None)
+            ):
+                raise ValueError("Invalid council participant observation")
+            key = (round_number, ordinal or 0, row.get("attempt", 1))
+            item = self.participants.setdefault(
+                key,
+                {
+                    "round": round_number,
+                    "role": role,
+                    **({"ordinal": ordinal} if ordinal else {}),
+                    **{k: row[k] for k in ("brief_revision", "attempt") if k in row},
+                    "outcome": "unconfirmed",
+                    "duration_ns": None,
+                },
+            )
+            if event == "started":
+                item["started_ns"] = elapsed
+            else:
+                item["outcome"] = row.get("status", "unconfirmed")
+                if "started_ns" in item:
+                    if elapsed < item["started_ns"]:
+                        raise ValueError("Invalid council participant duration")
+                    item["duration_ns"] = elapsed - item["started_ns"]
+            if "journal_seq" in row:
+                item["journal_seq"] = row["journal_seq"]
+            if "late_at" in row:
+                if (
+                    event != "returned" or type(row["late_at"]) is not int
+                    or not 0 < row["late_at"] < row.get("journal_seq", 0)
+                ):
+                    raise ValueError("Invalid council pause cursor")
+                item["late_at"] = row["late_at"]
+        self.gaps += number - self.seq - 1
+        self.kinds[kind] += 1
+        self.seq = number
+        self.closed = kind == "run.closed"
+        if self.closed and self.gaps != row.get("dropped"):
+            raise ValueError("trace drop count disagrees with sequence gaps")
+
+    def snapshot(self) -> dict:
+        attempt_report = self.provider_projection.result() if self.schema in _ATTEMPT_SCHEMAS else {}
+        orphans = self.transport_projection.attach(attempt_report["provider_attempts"]) if self.schema == _HTTP_SCHEMA else []
+        return {
+            "schema": self.schema,
+            "run": self.run_id,
+            **({"turn_id": self.turn_id} if self.turn_id else {}),
+            **(
+                {
+                    "council_id": self.council_id,
+                    "outcomes": dict(self.outcomes),
+                    "participants": [self.participants[key].copy() for key in sorted(self.participants)],
+                }
+                if self.council_id
+                else {}
+            ),
+            "closed": self.closed,
+            "missing_events": self.gaps,
+            "counts": dict(self.kinds),
+            **({"effect_links": list(self.effect_links.values())} if self.effect_links else {}),
+            **attempt_report,
+            **({"http_bodies": self.retention} if self.retention else {}),
+            **({"unlinked_http_attempts": orphans} if orphans else {}),
+            **({"context_comparison": True} if self.context_comparison else {}),
+            **({"history_bindings": [{"attempt": key, "ancestry": value} for key, value in self.history_bindings.items()]}
+               if self.history_bindings else {}),
+            **{
+                f"{source}_bindings": [{"attempt": attempt, "journal_seq": at} for attempt, at in bindings.items()]
+                for source, bindings in self.context_bindings.items() if bindings
+            },
+        }
+
+
 def inspect_trace(
     path: Path | BinaryIO,
     *,
@@ -452,216 +682,15 @@ def inspect_trace(
     on_record: Callable[[dict], None] | None = None,
 ) -> dict:
     """Summarize a partial or closed run without echoing untrusted file contents."""
-    kinds: Counter = Counter()
-    seq = gaps = 0
-    closed = False
-    run_id = turn_id = council_id = None
-    outcomes: Counter = Counter()
-    participants: dict[tuple[int, int, int], dict] = {}
-    provider_projection = ProviderProjection(include_context=include_context)
-    transport_projection = HttpProjection()
-    context_comparison = False
-    retention = None
-    context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}, "context_retry": {}}
-    history_bindings: dict[int, dict] = {}
-    effect_links: dict[int, dict] = {}
-    schema = _SCHEMA
+    projection = TraceProjection(include_context=include_context)
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         while line := stream.readline(_RECORD_LIMIT + 1):
-            if len(line) > _RECORD_LIMIT:
-                raise ValueError("oversize trace record")
-            if closed:
-                raise ValueError("data after closed trace")
-            if not line.endswith(b"\n"):
+            row = projection.accept_line(line)
+            if row is None:
                 break
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("invalid trace record")
-            if run_id is None:
-                run_id = row.get("run")
-                schema = row.get("schema")
-                if schema in _ATTEMPT_SCHEMAS and (
-                    row.get("kind") != "run.started" or ("turn" in row and "council" in row)
-                ):
-                    raise ValueError("Invalid provider trace header")
-                context_comparison = schema in _ATTEMPT_SCHEMAS and row.get("context_comparison") is True
-                if "http_bodies" in row:
-                    if schema != _HTTP_SCHEMA:
-                        raise ValueError("HTTP body retention requires an HTTP trace")
-                    retention = body_policy(row["http_bodies"], row.get("unix_time_ns"))
-                if schema == _TURN_SCHEMA or (schema in _ATTEMPT_SCHEMAS and "turn" in row):
-                    turn_id = row.get("turn")
-                    if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
-                        raise ValueError("invalid trace turn identity")
-                elif schema == _COUNCIL_SCHEMA or (schema in _ATTEMPT_SCHEMAS and "council" in row):
-                    council_id = row.get("council")
-                    if (
-                        row.get("kind") != "run.started"
-                        or not isinstance(council_id, str)
-                        or not re.fullmatch(r"[0-9a-f]{32}", council_id)
-                    ):
-                        raise ValueError("Invalid council trace identity")
-            if (
-                schema not in (_SCHEMA, _TURN_SCHEMA, _COUNCIL_SCHEMA, *_ATTEMPT_SCHEMAS)
-                or row.get("schema") != schema
-            ):
-                raise ValueError("invalid trace schema")
-            kind, number = row.get("kind"), row.get("seq")
-            if council_id:
-                allowed_kinds = _COUNCIL_KINDS | {"run.started", "run.closed"}
-                for field in ("brief_revision", "attempt"):
-                    if field in row and (type(row[field]) is not int or row[field] < 1):
-                        raise ValueError("Invalid council revision or attempt")
-                if "status" in row:
-                    if not isinstance(row["status"], str) or row["status"] not in _COUNCIL_STATUSES:
-                        raise ValueError("Invalid council trace outcome")
-                    outcomes[row["status"]] += 1
-            else:
-                allowed_kinds = _KINDS | _RECEIPT_KINDS if turn_id else _KINDS
-            if schema in _ATTEMPT_SCHEMAS:
-                allowed_kinds = allowed_kinds | _PROVIDER_KINDS
-            if schema == _HTTP_SCHEMA:
-                allowed_kinds = allowed_kinds | {HTTP_KIND}
-            if (
-                type(number) is not int
-                or number <= seq
-                or row.get("run") != run_id
-                or not isinstance(kind, str)
-                or kind not in allowed_kinds
-                or not isinstance(run_id, str)
-                or not re.fullmatch(r"[0-9a-f]{32}", run_id)
-            ):
-                raise ValueError("invalid trace sequence or run identity")
-            if (
-                kind in _RECEIPT_KINDS or (council_id and "journal_seq" in row)
-            ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
-                raise ValueError("invalid trace journal cursor")
-            if link := effect_link(row, turn_bound=turn_id is not None):
-                if effect_links.setdefault(link["journal_seq"], link) != link:
-                    raise ValueError("Conflicting tool links at the same journal sequence")
-            for source, bindings in context_bindings.items():
-                if (field := f"{source}_sequence") not in row:
-                    continue
-                attempt, at = row.get("attempt"), row[field]
-                if (
-                    kind != "attempt.started" or turn_id is None or type(attempt) is not int
-                    or attempt < 1 or type(at) is not int or at < 1 or attempt in bindings
-                ):
-                    raise ValueError(f"Invalid trace {source} binding")
-                bindings[attempt] = at
-            if "history_ancestry" in row:
-                attempt = row.get("attempt")
-                if (
-                    kind != "attempt.started" or turn_id is None or not context_comparison
-                    or type(attempt) is not int or attempt < 1 or attempt in history_bindings
-                ):
-                    raise ValueError("Invalid trace history ancestry binding")
-                ancestry = validate_ancestry(row["history_ancestry"])
-                if include_context:
-                    history_bindings[attempt] = ancestry
-                else:
-                    history_bindings[attempt] = {"coverage": ancestry["coverage"], "cuts": len(ancestry["cuts"])}
-            if kind in _PROVIDER_KINDS:
-                if ("participant" in row) != bool(council_id):
-                    raise ValueError("Invalid provider trace host")
-                if "context_manifest" in row and (not context_comparison or kind != "provider.observation"):
-                    raise ValueError("Context manifest requires an opted-in provider trace")
-                if "http_observation" in row and (schema != _HTTP_SCHEMA or kind != "provider.observation"):
-                    raise ValueError("HTTP observation requires an opted-in provider trace")
-                if ({"council_input_basis", "council_input_matches"} & row.keys()) and (
-                    not context_comparison or not council_id or kind != "provider.observation"
-                ):
-                    raise ValueError("Council inputs require an opted-in voting seat trace")
-                provider_projection.accept(row)
-            elif kind == HTTP_KIND:
-                if ("participant" in row) != bool(council_id):
-                    raise ValueError("Invalid HTTP observation host")
-                transport_projection.accept(row, validate_scope(row))
-            if council_id and kind in {
-                "seat.started",
-                "seat.returned",
-                "facilitator.started",
-                "facilitator.returned",
-            }:
-                round_number, ordinal = row.get("round"), row.get("ordinal")
-                role, event = kind.split(".")
-                elapsed = row.get("elapsed_ns")
-                if (
-                    type(round_number) is not int
-                    or not 1 <= round_number <= 3
-                    or type(elapsed) is not int
-                    or elapsed < 0
-                    or (role == "seat" and (type(ordinal) is not int or ordinal < 1))
-                    or (role == "facilitator" and ordinal is not None)
-                ):
-                    raise ValueError("Invalid council participant observation")
-                key = (round_number, ordinal or 0, row.get("attempt", 1))
-                item = participants.setdefault(
-                    key,
-                    {
-                        "round": round_number,
-                        "role": role,
-                        **({"ordinal": ordinal} if ordinal else {}),
-                        **{k: row[k] for k in ("brief_revision", "attempt") if k in row},
-                        "outcome": "unconfirmed",
-                        "duration_ns": None,
-                    },
-                )
-                if event == "started":
-                    item["started_ns"] = elapsed
-                else:
-                    item["outcome"] = row.get("status", "unconfirmed")
-                    if "started_ns" in item:
-                        if elapsed < item["started_ns"]:
-                            raise ValueError("Invalid council participant duration")
-                        item["duration_ns"] = elapsed - item["started_ns"]
-                if "journal_seq" in row:
-                    item["journal_seq"] = row["journal_seq"]
-                if "late_at" in row:
-                    if (
-                        event != "returned" or type(row["late_at"]) is not int
-                        or not 0 < row["late_at"] < row.get("journal_seq", 0)
-                    ):
-                        raise ValueError("Invalid council pause cursor")
-                    item["late_at"] = row["late_at"]
-            gaps += number - seq - 1
-            kinds[kind] += 1
-            seq = number
-            closed = kind == "run.closed"
-            if closed and gaps != row.get("dropped"):
-                raise ValueError("trace drop count disagrees with sequence gaps")
             if on_record is not None:
                 on_record(row)
-    attempt_report = provider_projection.result() if schema in _ATTEMPT_SCHEMAS else {}
-    orphans = transport_projection.attach(attempt_report["provider_attempts"]) if schema == _HTTP_SCHEMA else []
-    return {
-        "schema": schema,
-        "run": run_id,
-        **({"turn_id": turn_id} if turn_id else {}),
-        **(
-            {
-                "council_id": council_id,
-                "outcomes": dict(outcomes),
-                "participants": [participants[key] for key in sorted(participants)],
-            }
-            if council_id
-            else {}
-        ),
-        "closed": closed,
-        "missing_events": gaps,
-        "counts": dict(kinds),
-        **({"effect_links": list(effect_links.values())} if effect_links else {}),
-        **attempt_report,
-        **({"http_bodies": retention} if retention else {}),
-        **({"unlinked_http_attempts": orphans} if orphans else {}),
-        **({"context_comparison": True} if context_comparison else {}),
-        **({"history_bindings": [{"attempt": key, "ancestry": value} for key, value in history_bindings.items()]}
-           if history_bindings else {}),
-        **{
-            f"{source}_bindings": [{"attempt": attempt, "journal_seq": at} for attempt, at in bindings.items()]
-            for source, bindings in context_bindings.items() if bindings
-        },
-    }
+    return projection.snapshot()
 
 
 def format_trace(summary: dict) -> str:

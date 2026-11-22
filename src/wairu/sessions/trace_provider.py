@@ -221,9 +221,9 @@ class ProviderProjection:
 
     def result(self):
         return {
-            "provider_attempts": list(self.attempts.values()),
+            "provider_attempts": [{**item, "phases": list(item["phases"])} for item in self.attempts.values()],
             "provider_capture": {
                 "missing_observations": self.missing,
-                "unavailable_calls": self.unavailable,
+                "unavailable_calls": list(self.unavailable),
             },
         }
