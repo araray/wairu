@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from tests.integration.test_interactive_coding import (
+    _ARCHIVE_HOST,
     BACKGROUND_ANSWER,
     BACKGROUND_RESULT,
     BACKGROUND_TEXT,
@@ -37,7 +38,7 @@ from tests.integration.test_interactive_coding import workspace as coding_worksp
 from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
 from wairu.host.service import HostService
-from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_export import export_shareable_trace
@@ -58,7 +59,8 @@ def _run_acp():
     options = sys.argv[1:]
     command = ["acp", *(option for option in options if option.startswith("--"))]
     crash = next((option for option in options if not option.startswith("--")), None)
-    cuts = {"background-admitted", "submission-admitted", "provider-feedback", "response-saved/1"}
+    cuts = {"background-admitted", "submission-admitted", "provider-feedback", "response-saved/1",
+            "shell-before-receipt", "fork", "model"}
     reached = ReachedBoundary() if crash in cuts else Event()
     _interactive_host(Path.cwd(), command, crash, reached, None, False, terminal=True)
 
@@ -578,6 +580,145 @@ async def test_acp_reuses_a_saved_reply_before_resending(preauthorize, workspace
         assert (await work).field_meta["wairu.dev/turnId"] == turn.id
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
+async def test_acp_archives_an_uncertain_shell_effect_and_recovers_the_reserved_fork(workspace):
+    from llmcore.models import ChatSession
+
+    async with _connection(workspace, EditorClient(workspace), "shell-before-receipt") as (connection, process):
+        session_id = await _new(connection, workspace)
+        initial = await _prompt(connection, session_id, LOCAL_DRAFT)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await _wait_for_cut(work, workspace / "editor-shell-before-receipt")
+            journal = SessionJournal(workspace / ".local/share/wairu/journal")
+            turn_id = pending_interactive(journal, str(workspace), session_id)
+            assert turn_id and turn_id != initial.field_meta["wairu.dev/turnId"]
+            turn = CodingReceipts(journal, str(workspace), turn_id, parent=session_id)
+            turn.load()
+            assert turn.opened["history"]["count"] > 0 and "2/run_command" not in turn.results
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    first_cursor = turn.tail
+    effect = {"step": 2, "sequence": turn.effect_sequences["2/run_command"], "tool": "run_command"}
+    source = workspace / "sessions" / (turn.opened["llmcore_session_id"] + ".json")
+    source_before = source.read_bytes()
+    requests = (workspace / "requests").read_bytes()
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+
+    archiver = EditorClient(workspace)
+    async with _connection(workspace, archiver, "fork") as (connection, process):
+        foreign = await _new(connection, workspace)
+        loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        opened = loaded.field_meta["wairu.dev/turnArchive"]
+        assert opened["unconfirmed"] == {"model_step": None, "session_hook": False, "effect_count": 1, "effects": [effect]}
+        outcome = await _prompt(connection, session_id, "resume")
+        review = outcome.field_meta["wairu.dev/turnArchive"]
+        at = review["reviewed_at"]
+        assert at > first_cursor and review["unconfirmed"] == opened["unconfirmed"]
+        assert "Unconfirmed run_command" in _messages(archiver, "agent_message_chunk")
+        assert "verify.py" not in json.dumps(review)
+        decision = f"archive {turn_id} {at}"
+        for target, invalid in ((foreign, decision), (session_id, f"archive {turn_id} {first_cursor}")):
+            with pytest.raises(acp.RequestError) as rejected:
+                await _prompt(connection, target, invalid)
+            assert rejected.value.code == -32602
+        work = asyncio.create_task(_prompt(connection, session_id, decision))
+        try:
+            await _wait_for_cut(work, workspace / "editor-fork")
+            turn.load()
+            assert turn.archive_request and turn.archived is None
+            reserved_path = workspace / "sessions" / (turn.archive_request["destination_session"] + ".json")
+            assert reserved_path.exists()
+            assert (workspace / "requests").read_bytes() == requests
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    recovered = EditorClient(workspace)
+    async with _connection(workspace, recovered) as (connection, _):
+        await _initialize(connection)
+        loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        reserved = loaded.field_meta["wairu.dev/turnArchive"]
+        assert reserved["state"] == "reserved" and reserved["reviewed_at"] == at < reserved["through_seq"]
+        assert (await _prompt(connection, session_id, "archive-review")).field_meta["wairu.dev/turnArchive"] == reserved
+        env = {**os.environ, "HOME": str(workspace)}
+        async with connect_host(workspace, command=_ARCHIVE_HOST, env=env, read_only=True) as viewer:
+            assert await viewer.inspect_archive(initial.field_meta["wairu.dev/turnId"], conversation=True) == reserved
+            with pytest.raises(HostError) as denied:
+                await viewer.archive_turn(turn_id, at=at)
+            assert denied.value.error["code"] == "forbidden"
+        async with connect_host(workspace, command=_ARCHIVE_HOST, env=env) as companion:
+            finished = await companion.archive_turn(turn_id, at=at)
+            assert await companion.inspect_archive(turn_id) == finished
+        assert finished["state"] == "archived" and finished["unconfirmed"] == review["unconfirmed"]
+        assert (await _prompt(connection, session_id, decision)).field_meta["wairu.dev/turnArchive"] == finished
+        assert (workspace / "requests").read_bytes() == requests
+        successor = await _prompt(connection, session_id, FRESH_ATTACHED)
+        assert successor.field_meta["wairu.dev/turnId"] not in {turn_id, initial.field_meta["wairu.dev/turnId"]}
+    turn.load()
+    assert turn.archived["destination_session"] == reserved_path.stem and not turn.closed
+    assert source.read_bytes() == source_before
+    messages = ChatSession.model_validate_json(reserved_path.read_text()).messages
+    assert [m.content for m in messages if m.role != "system"] == [
+        LOCAL_DRAFT, "Local draft completed.", FRESH_ATTACHED, "Fresh attached prompt completed.",
+    ]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+async def test_acp_archive_preserves_a_queued_stop_and_rejects_the_wrong_pinned_store(workspace):
+    async with _connection(workspace, EditorClient(workspace), "model") as (connection, process):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, NEXT_PROMPT))
+        try:
+            await _wait_for_cut(work, workspace / "editor-model")
+            turn = _turn(workspace, session_id)
+            assert turn.opened["history"]["count"] == 0 and turn.initial_input["store"]
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    profile_path = workspace / "fixture.toml"
+    original = profile_path.read_text()
+    old_store, other_store = (json.dumps(str(workspace / name)) for name in ("sessions", "other-sessions"))
+    profile_path.write_text(original.replace(f"path={old_store}", f"path={other_store}"))
+    decision = f"archive {turn.id} {turn.tail}"
+    try:
+        async with _connection(workspace, EditorClient(workspace)) as (connection, _):
+            await _initialize(connection)
+            await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+            with pytest.raises(acp.RequestError) as refused:
+                await _prompt(connection, session_id, decision)
+            assert refused.value.code == -32602 and "original Wairu profile" in refused.value.data["message"]
+        turn.load()
+        assert turn.inflight == 0 and not turn.archive_request
+    finally:
+        profile_path.write_text(original)
+
+    command = uuid4().hex
+    host = HostService(turn.journal, turn.workspace)
+    host.call("turn.cancel", {"turn_id": turn.id, "at": turn.tail, "command_id": command})
+    async with _connection(workspace, EditorClient(workspace)) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        with pytest.raises(acp.RequestError) as stop_won:
+            await _prompt(connection, session_id, decision)
+        assert "A stop is queued" in stop_won.value.data["message"]
+        assert (await _prompt(connection, session_id, "resume")).stop_reason == "cancelled"
+    turn.load()
+    assert turn.archived and turn.cancelled["command_id"] == command
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
 
 
 async def test_acp_cancel_commits_native_stop_before_pending_edit(workspace):

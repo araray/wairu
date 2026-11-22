@@ -24,6 +24,7 @@ from avui.widgets import (
 
 from wairu.host.client import attach_host
 from wairu.host.protocol import HostError
+from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
     QuestionFormDraft,
@@ -69,6 +70,7 @@ class TurnObserver:
         self.steering = None
         self.unconfirmed_steer = None
         self.provider_retry_review = None
+        self.archive_review = None
         self.question = None
         self.question_block = None
         self.question_form = None
@@ -176,6 +178,8 @@ class TurnObserver:
                 status = TranscriptStatus.FAILED
         elif kind == "recovery.blocked" and row.get("state") == "provider_outcome_unknown":
             text = "Model request unsettled · enter /recovery to inspect it"
+        elif kind == "recovery.blocked" and row.get("state") == "outcome_unknown":
+            text = "Unconfirmed operation · enter /archive-review to inspect the verified history"
         else:
             text = _SYSTEM_ROWS[kind]
         timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
@@ -295,6 +299,12 @@ class TurnObserver:
                 if len(rest) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
                     raise ValueError("Use /retry-provider CURSOR from /recovery")
                 await self._authorize_provider_retry(int(rest[0]))
+            elif command == "/archive-review" and not rest:
+                await self._review_archive()
+            elif command == "/archive":
+                if len(rest) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
+                    raise ValueError("Use /archive CURSOR from /archive-review")
+                await self._archive_turn(int(rest[0]))
             elif command in FORM_COMMANDS:
                 await self._answer_question(draft)
             elif command == "/questions":
@@ -343,6 +353,8 @@ class TurnObserver:
                 raise ValueError("Steering unavailable on this host")
             if method == "turn.provider_retry.authorize":
                 raise ValueError("This shared host does not authorize provider resends")
+            if method == "turn.archive":
+                raise ValueError("This shared host does not archive turns")
             if method in ("question.answer", "question.form.answer", "question.background.answer",
                           "question.background.withdraw"):
                 raise ValueError("This shared host does not accept answers")
@@ -446,6 +458,30 @@ class TurnObserver:
         except OSError as exc:
             raise ValueError("Reply unavailable. Repeat the same /retry-provider command after reconnecting") from exc
         self.status.set_text(f"Resend authorized · journal #{receipt['sequence']} · resume from the owner client")
+
+    async def _review_archive(self):
+        client = self._connected("turn.archive.inspect")
+        review = await client.inspect_archive(self.turn_id, conversation=self.conversation)
+        self.archive_review = None
+        if review is None:
+            self.status.set_text("No pending turn to archive in this view")
+            return
+        detail = describe_archive(review)
+        if review["state"] != "archived" and "turn.archive" in client.hello["capabilities"]:
+            self.archive_review = review["turn_id"], review["reviewed_at"]
+            detail += f"\n/archive {review['reviewed_at']} continues from the verified prefix."
+        self.model.append_block(TranscriptRole.SYSTEM, detail, int(datetime.now().timestamp() * 1000))
+
+    async def _archive_turn(self, at):
+        client = self._connected("turn.archive")
+        if not self.archive_review or self.archive_review[1] != at:
+            raise ValueError("Use /archive-review to inspect the exact cursor first")
+        turn_id, _ = self.archive_review
+        try:
+            archived = await client.archive_turn(turn_id, at=at)
+        except OSError as exc:
+            raise ValueError("Archive reply unavailable. Repeat the same /archive command after reconnecting") from exc
+        self.model.append_block(TranscriptRole.SYSTEM, describe_archive(archived), int(datetime.now().timestamp() * 1000))
 
     async def _refresh_question(self, client, *, reconnect=False):
         methods = client.hello["capabilities"]

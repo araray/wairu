@@ -52,6 +52,7 @@ from wairu.host.service import HostService
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.repl.session import REPLSession
 from wairu.sessions.background_questions import background_answer_text, next_background_followup
+from wairu.sessions.coding_archive import describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
@@ -100,6 +101,13 @@ def _provider_recovery_hint(snapshot, *, blocked=False):
     elif blocked:
         hint += f" Inspect the recorded turn with `wairu turn show {snapshot['turn_id']}`."
     return hint
+
+
+def _archive_hint(review):
+    detail = describe_archive(review)
+    if review["state"] != "archived":
+        detail += f"\n\nEnter `archive {review['turn_id']} {review['reviewed_at']}` to continue from the verified prefix."
+    return detail
 
 
 def _tool_id(turn, step, wire_id):
@@ -377,7 +385,7 @@ class WairuAcp:
         self.edit_handoff = edit_handoff
         self.trace_options = trace_options or {}
         self.journal = default_journal()
-        self.host = HostService(self.journal, self.workspace)
+        self.host = HostService(self.journal, self.workspace, config_path=config)
         self.initialized = False
         self.read_buffer = False
         self.elicit_form = False
@@ -440,6 +448,8 @@ class WairuAcp:
             AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
             AvailableCommand(name="recovery", description="Inspect an unsettled model request"),
             AvailableCommand(name="retry-provider", description="Authorize a resend at the reviewed turn and cursor"),
+            AvailableCommand(name="archive-review", description="Inspect the verified-prefix archive and uncertain effects"),
+            AvailableCommand(name="archive", description="Archive the reviewed turn and continue from its pre-turn history"),
             AvailableCommand(name="questions", description="Browse open background questions and queued answers"),
             AvailableCommand(name="question", description="Review a background question by its displayed address"),
             AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
@@ -474,10 +484,17 @@ class WairuAcp:
                 if pending and (question := await self._pending_question(pending)) and question["state"] == "pending":
                     await bridge.send_text(question_notice(question, can_resume_form=self.elicit_form))
                 if pending:
-                    snapshot = await self._provider_recovery(pending)
+                    turn = CodingReceipts(self.journal, self.workspace, pending, parent=session_id)
+                    await asyncio.to_thread(turn.load)
+                    snapshot = turn.provider_recovery_status()
                     if snapshot["recovery"]:
                         await bridge.send_text("\n\n" + _provider_recovery_hint(snapshot))
                         meta["wairu.dev/providerRecovery"] = snapshot
+                    review = inspect_archive(turn)
+                    if review and (review["state"] == "reserved" or review["unconfirmed"]["effect_count"]
+                                   or review["unconfirmed"]["session_hook"]):
+                        await bridge.send_text("\n\n" + _archive_hint(review))
+                        meta["wairu.dev/turnArchive"] = review
                 await self._show_background(bridge, anchor)
                 if not pending and (submission := await self._next_submission(session_id)):
                     await bridge.send_text("\n\n" + _submission_hint(submission.turn_id))
@@ -519,6 +536,9 @@ class WairuAcp:
                     if turn == anchor:
                         latest[identifier] = status
                     await self.connection.session_update(session_id, update)
+                elif kind == "turn.archived":
+                    await bridge.send_text("\n\nTurn archived. Subsequent prompts use its verified pre-turn conversation.",
+                                           message_id=f"{turn}/turn.archived")
             if not page["has_more"]:
                 return latest
             args.update(after_position=page["next_after"], through_position=page["through_position"])
@@ -572,6 +592,28 @@ class WairuAcp:
         else:
             await bridge.send_text(f"Resend authorization recovered at journal #{receipt['sequence']}.")
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providerRetry": receipt})
+
+    async def _archive_review(self, bridge, turn_id):
+        review = None
+        if turn_id:
+            review = (await asyncio.to_thread(self.host.call, "turn.archive.inspect", {"turn_id": turn_id}))["archive"]
+        await bridge.send_text(_archive_hint(review) if review else "There is no pending turn to archive in this Wairu session.")
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/turnArchive": review})
+
+    async def _archive_turn(self, bridge, parts, pending):
+        if len(parts) != 3 or not _TURN_ID.fullmatch(parts[1]) or not re.fullmatch(r"[1-9][0-9]{0,18}", parts[2]):
+            raise _invalid("Use archive TURN_ID CURSOR from archive-review")
+        turn_id, at = parts[1], int(parts[2])
+        await asyncio.to_thread(self._check_conversation_turn, bridge.session_id, turn_id)
+        try:
+            result = await asyncio.to_thread(self.host.call, "turn.archive", {"turn_id": turn_id, "at": at})
+        except HostError as exc:
+            raise _invalid(str(exc)) from exc
+        if pending == turn_id:
+            self.replayed_tools.pop(bridge.session_id, None)
+        review = result["archive"]
+        await bridge.send_text(describe_archive(review))
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/turnArchive": review})
 
     async def _select_followup(self, session_id, selected):
         answer = await self._next_background(session_id)
@@ -800,6 +842,10 @@ class WairuAcp:
                 return await self._recovery_command(bridge, pending)
             if name == "retry-provider" and (pending or command.startswith("/") or len(parts) > 1):
                 return await self._retry_provider(bridge, parts)
+            if name == "archive-review" and len(parts) == 1:
+                return await self._archive_review(bridge, pending)
+            if name == "archive" and (command.startswith("/") or (len(parts) > 1 and _TURN_ID.fullmatch(parts[1]))):
+                return await self._archive_turn(bridge, parts, pending)
             if name == "question" and len(parts) == 1:
                 anchor = await asyncio.to_thread(self._anchor, session_id)
                 page = await self._background_listing(anchor)
@@ -891,6 +937,12 @@ class WairuAcp:
             return PromptResponse(stop_reason="cancelled", field_meta=meta)
         if not receipts.closed:
             blocked = receipts.blocked or {}
+            review = inspect_archive(receipts)
+            if review and (review["state"] == "reserved" or blocked.get("state") == "outcome_unknown"):
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                await bridge.send_text("\n\n" + _archive_hint(review))
+                meta["wairu.dev/turnArchive"] = review
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
             snapshot = receipts.provider_recovery_status()
             if snapshot["recovery"] and blocked.get("state") in {
                 "provider_outcome_unknown", "history_changed", "history_unavailable", "provider_retry_changed",

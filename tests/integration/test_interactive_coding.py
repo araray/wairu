@@ -285,6 +285,17 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             await asyncio.Event().wait()
 
         LLMCore.fork_session = after_fork
+    if crash == "archive-noise":
+        from wairu.sessions import coding_archive
+
+        complete_archive = coding_archive.complete_archive
+
+        async def noisy_archive(*args):
+            print("Archive fixture Python output", flush=True)
+            os.write(1, b"Archive fixture native output\n")
+            return await complete_archive(*args)
+
+        coding_archive.complete_archive = noisy_archive
 
     class Prompt:
         def __init__(self, **kwargs):
@@ -313,6 +324,13 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return
     result = CliRunner().invoke(app, ["--config", "fixture.toml", *command])
     output.put((result.exit_code, result.output, repr(result.exception)))
+
+
+def _run_archive_host():
+    _interactive_host(Path.cwd(), ["host", *sys.argv[1:]], "archive-noise", asyncio.Event(), None, False, terminal=True)
+
+
+_ARCHIVE_HOST = (sys.executable, "-c", "from tests.integration.test_interactive_coding import _run_archive_host; _run_archive_host()")
 
 
 def _start(root, command, *, crash=None, initial=False):
@@ -759,6 +777,48 @@ def test_attached_terminal_authorizes_a_reviewed_resend_without_dispatch(workspa
     assert "Verified the edit." in _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    _seed_conversation(workspace)
+    profile = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    process, marker, output = _start(workspace, profile, crash="shell-before-receipt", initial=True)
+    try:
+        turn = _eventually(process, output, lambda: _pending(workspace))
+        [pending] = turn.status()["pending_approvals"]
+        _command(["turn", "decide", turn.id, pending["request_id"], "allow",
+                  "--session", "owner", "--at", str(pending["sequence"])])
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+
+    turn.load()
+    at = turn.tail
+    requests = (workspace / "requests").read_text()
+    with TemporaryDirectory(prefix="wairu-archive-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, workspace, endpoint, command=_ARCHIVE_HOST):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation"]
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
+                [(b"watching conversation", b"/archive-review\r"),
+                 (b"Unconfirmed run_command", f"/archive {at}\r".encode()),
+                 (b"Turn archived. The next prompt", b"\x11")],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+    turn.load()
+    assert turn.archived["reviewed_at"] == at and turn.archived["message_count"] == 4
+    assert (workspace / "requests").read_text() == requests
+    assert "Verified conversation continued." in _complete(workspace, profile, initial=NEXT_PROMPT)
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
 
 
 def test_interactive_pending_preview_survives_death_and_rejects_changed_file(workspace, monkeypatch):
