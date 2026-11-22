@@ -64,6 +64,9 @@ def _summary(record: dict) -> str:
         lines.append(f"Role SHA256 {role['sha256']}")
         lines.append(f"System SHA256 {role['system_sha256']}")
     if worktree := record.get("worktree"):
+        if handoff := worktree.get("handoff"):
+            state = handoff["state"].replace("_", " ")
+            lines.append(f"Handoff {handoff['id'][:8]} · {state}")
         verification = worktree.get("verification_round")
         if verification:
             round_label = f"Verifier round {verification['round'][:8]} · {verification['state']}"

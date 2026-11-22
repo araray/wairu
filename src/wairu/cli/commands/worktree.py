@@ -8,11 +8,13 @@ from typing import Annotated
 
 import typer
 
+from wairu.cli.commands.worktree_handoff import app as handoff_app
 from wairu.sessions.journal import default_journal
 from wairu.sessions.worktree_verifiers import read_profile
 from wairu.sessions.worktrees import Worktrees
 
 app = typer.Typer(help="Manage Git worktree assignments and prepare reviewed changes.")
+app.add_typer(handoff_app, name="handoff")
 
 
 def _run(command: str, *args):

@@ -2107,6 +2107,33 @@ with an unknown outcome, use `council show` and the existing
 A new verifier round requires its own council. An approving verdict must
 cite the current closed memo.
 
+#### Queue verification and council review
+
+Use an assignment with a destination-bound reviewer profile. Commit the
+candidate and enqueue its exact base and head. Omit `--at` to make it
+eligible immediately.
+
+```sh
+wairu worktree handoff enqueue "$assignment" --base "$base" --head "$head" \
+  --at 2027-01-15T19:00:00Z
+wairu worktree handoff worker
+wairu worktree handoff show "$handoff"
+```
+
+Run the worker in the same Git repository under the account that owns the
+workspace budget. It can run in a terminal or under a service supervisor.
+`worker --once` processes one batch of up to 20 due handoffs. `handoff run ID`
+selects a particular due handoff. Repeating the same enqueue returns the
+original job. A restarted worker reuses the verifier round and council.
+
+`handoff show` reports the verifier receipts and the closed council ID.
+A failed or unconfirmed check ends that occurrence. A blocked council
+includes its expected ID. Resolve the configuration or the council's
+recorded retry decision, then use `handoff retry ID` to requeue that stage.
+`handoff cancel ID` cancels a job while no worker owns it. The recorded
+recommendation feeds the same explicit `worktree review` and
+`worktree prepare` commands.
+
 #### Give a swarm worker a writable worktree
 
 Create a clean managed worktree for each writer and grant its ID in the lite

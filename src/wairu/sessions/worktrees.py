@@ -13,7 +13,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from wairu.git_environment import repository_environment
-from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal, contract_digest
+from wairu.sessions.journal import (
+    JournalWriter,
+    SessionJournal,
+    UninitializedJournal,
+    contract_digest,
+)
 from wairu.sessions.worktree_advice import council_advice, review_packet, review_patch
 from wairu.sessions.worktree_verifiers import (
     PROFILED_WORKTREE_CATEGORY,
@@ -541,6 +546,27 @@ class Worktrees:
 
     def reviewer_profile(self, assignment: str) -> dict | None:
         return self._events(assignment)[0]["body"].get("reviewer_profile")
+
+    def handoff_inputs(self, assignment: str, base: str, head: str) -> dict:
+        """Validate a scheduled candidate without starting either verifier or council."""
+        if not _OID.fullmatch(base) or not _OID.fullmatch(head):
+            raise ValueError("A handoff requires the exact base and head object IDs")
+        with self.coordinator.claim(wait_seconds=10):
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            if len(events) == 1:
+                raise ValueError("The assignment has not finished provisioning")
+            reviewers = manifest.get("reviewer_profile")
+            if not reviewers or reviewers["version"] != 2:
+                raise ValueError("Scheduled handoff requires destination-bound reviewers and a pinned verifier profile")
+            self._check_revisions(manifest, base, head)
+            self._check_ancestry(manifest, base, head)
+            self._changed_paths(manifest, base, head)
+            return {
+                "assignment": assignment, "base": base, "head": head,
+                "verifier_profile_sha256": manifest["verification_profile"]["sha256"],
+                "reviewer_profile_sha256": reviewers["sha256"],
+            }
 
     def council_packet(self, assignment: str, base: str, head: str, verifications: list[int]) -> dict:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):

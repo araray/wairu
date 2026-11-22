@@ -1,0 +1,171 @@
+"""Qualify a scheduled worktree handoff through real CLI processes and Git."""
+
+import importlib.util
+import json
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+import wairu
+
+HOST = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.journal import JournalWriter
+
+record = JournalWriter.record
+async def cut_stage(self, command, kind, body, **kwargs):
+    if kind == os.getenv("CUT_HANDOFF_STAGE"):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    await record(self, command, kind, body, **kwargs)
+
+JournalWriter.record = cut_stage
+main()
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises cold process recovery")
+def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    origin = tmp_path / "repo"
+    origin.mkdir()
+    checkout = tmp_path / "assignment"
+    owner_note = origin / "owner.txt"
+    (origin / "left.txt").write_text("original\n")
+    owner_note.write_text("committed\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", "base")
+    owner_note.write_text("owner staged\n")
+    fixture.git(origin, "add", "owner.txt")
+    baseline = fixture.snapshot(origin), fixture.git_state(origin)
+
+    host = tmp_path / "wairu-host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    counter = tmp_path / "verifier-invocations"
+    profile = tmp_path / "checks.toml"
+    argv = [sys.executable, "-c",
+            "import sys; assert open('left.txt').read() == 'candidate\\n'; "
+            "assert open('owner.txt').read() == 'committed\\n'; open(sys.argv[1], 'a').write('checked\\n')",
+            str(counter)]
+    profile.write_text(f'version=1\n[[checks]]\nname="candidate"\nargv={json.dumps(argv)}\ntimeout_seconds=10\n')
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            brief = json.loads(next(m["content"] for m in body["messages"] if m["role"] == "user"))
+            evidence = brief["review_evidence"]
+            if ("+candidate" not in evidence["diff"] or "owner staged" in evidence["diff"]
+                or evidence["verifications"][0]["state"] != "passed" or body.get("tools")):
+                raise ValueError("The scheduled review received invalid candidate evidence")
+            choice = "approve" if body["model"] == fixture.MODEL else "changes-requested"
+            return json.dumps({"choice": choice, "rationale": "Scoped change.",
+                               "strongest_objection": "Check other callers.", "verification": "Read the named receipt."})
+
+    script = Script()
+    with fixture.serve(script) as base_url:
+        env, _ = fixture.configure("wairu", tmp_path, base_url)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(
+                '\n[wairu.council.presets.release]\nrevision=1\n'
+                'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n',
+            )
+
+        def invoke(*args, status=0, cut=None):
+            local_env = {**env, **({"CUT_HANDOFF_STAGE": cut} if cut else {})}
+            code, expired, stdout, stderr = fixture.invoke(
+                host, ["--config", str(config), *args], local_env, origin, 45,
+            )
+            assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            return json.loads(stdout) if stdout else None
+
+        def commit(contents, title):
+            (checkout / "left.txt").write_text(contents)
+            fixture.git(checkout, "add", "left.txt")
+            fixture.git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", title)
+            return fixture.git(checkout, "rev-parse", "HEAD").strip()
+
+        budget = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+        created = invoke("worktree", "create", str(checkout), "--target", "main", "--owns", "left.txt",
+                         "--verifier-profile", str(profile), "--reviewer-preset", "release", "--review-budget", budget)
+        assignment, base = created["assignment"], created["base"]
+        head = commit("candidate\n", "candidate")
+        transition = ("worktree", "handoff")
+        enqueue = (*transition, "enqueue", assignment, "--base", base, "--head", head)
+        future = invoke(*enqueue, "--at", "2041-01-01T00:00:00Z")
+        assert future == invoke(*enqueue, "--at", "2041-01-01T01:00:00+01:00")
+        assert invoke(*transition, "worker", "--once") is None
+        assert invoke(*transition, "run", future["id"], status=1) == future
+        assert not counter.exists() and not script.requests
+
+        job = invoke(*enqueue)
+        assert job == invoke(*enqueue)
+        run = (*transition, "run", job["id"])
+        invoke(*run, cut="handoff.verified", status=-signal.SIGKILL)
+        assert invoke(*transition, "show", job["id"])["state"] == "verifying"
+        assert counter.read_text() == "checked\n" and not script.requests
+
+        admitted_config = config.read_text()
+        config.write_text(admitted_config.replace(f"{base_url}/v1", f"{base_url}/moved/v1"))
+        try:
+            blocked = invoke(*run, status=1)
+            assert blocked["state"] == "review_blocked" and blocked["block"]["council"]
+            assert invoke(*transition, "worker", "--once") is None
+            assert counter.read_text() == "checked\n" and not script.requests
+        finally:
+            config.write_text(admitted_config)
+        assert invoke(*transition, "retry", job["id"])["state"] == "reviewing"
+        invoke(*run, cut="handoff.reviewed", status=-signal.SIGKILL)
+        at_cut = invoke(*transition, "show", job["id"])
+        assert at_cut["state"] == "reviewing"
+        assert at_cut["verification"]["round"] == job["verifier_round"]
+        assert counter.read_text() == "checked\n" and len(script.requests) == 2
+        [council] = invoke("council", "list")
+        memo = invoke("council", "show", council["id"])
+        assert len(memo["rounds"]) == 1 and memo["recommendation"] is None and memo["status"] == "unresolved"
+
+        settled = invoke(*transition, "worker", "--once")
+        assert settled == invoke(*run)
+        assert settled["state"] == "reviewed" and settled["council"]["id"] == council["id"]
+        assert memo["review_evidence"]["sha256"] == settled["council"]["evidence_sha256"]
+        assert invoke(*transition, "worker", "--once") is None
+        worktree = invoke("worktree", "show", assignment)
+        assert worktree["reviews"] == [] and worktree["prepared"] == []
+        cancelled = invoke(*transition, "cancel", future["id"])
+        assert cancelled["state"] == "cancelled"
+        assert invoke(*transition, "cancel", future["id"]) == cancelled
+
+        next_head = commit("candidate two\n", "new candidate")
+        stale_job = invoke(*transition, "enqueue", assignment, "--base", base, "--head", next_head)
+        commit("candidate three\n", "supersede candidate")
+        stale = invoke(*transition, "worker", "--once")
+        assert stale["id"] == stale_job["id"] and stale["state"] == "candidate_stale"
+        from wairu.sessions.journal import SessionJournal
+        from wairu.sessions.swarm_worktrees import worktree_progress
+
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        binding = {"assignment": assignment, "common": str(origin / ".git"), "path": str(checkout),
+                   "base": base, "owned_paths": ["left.txt"]}
+        progress = worktree_progress(journal, [binding])[assignment]
+        assert progress["handoff"] == {"id": stale_job["id"], "due_utc": None, "state": "candidate_stale"}
+        if importlib.util.find_spec("avui") is not None:
+            from wairu.tui.swarm_inspector import _summary
+
+            assert f"Handoff {stale_job['id'][:8]} · candidate stale" in _summary({"worktree": {**binding, **progress}})
+        assert not script.failures and len(script.requests) == 2 and counter.read_text() == "checked\n"
+        assert (fixture.snapshot(origin), fixture.git_state(origin)) == baseline

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.worktree_handoffs import handoff_progress
 from wairu.sessions.worktree_verifiers import (
     PROFILED_WORKTREE_CATEGORY,
     ROUND_STARTED,
@@ -17,7 +18,11 @@ from wairu.sessions.worktree_verifiers import (
     round_summary,
     verifier_runs,
 )
-from wairu.sessions.worktrees import BOUND_REVIEWER_WORKTREE_CATEGORY, REVIEWER_WORKTREE_CATEGORY, WORKTREE_CATEGORIES
+from wairu.sessions.worktrees import (
+    BOUND_REVIEWER_WORKTREE_CATEGORY,
+    REVIEWER_WORKTREE_CATEGORY,
+    WORKTREE_CATEGORIES,
+)
 
 ASSIGNMENT_ID = re.compile(r"[0-9a-f]{32}")
 WORKTREE_READS = frozenset({"read_file_lines"})
@@ -84,6 +89,8 @@ def worktree_progress(journal, bindings):
     scopes = {binding["assignment"]: binding["common"] for binding in bindings if binding}
     placeholders = ",".join("?" for _ in scopes)
     with journal.transaction() as db:
+        db.execute("BEGIN")
+        handoffs = handoff_progress(db, scopes)
         rows = db.execute(f"""SELECT e.stream, s.workspace, e.kind, e.seq,
                    CASE WHEN e.kind=? THEN json_remove(e.body, '$.stdout', '$.stderr') ELSE e.body END AS body
             FROM events e
@@ -96,7 +103,8 @@ def worktree_progress(journal, bindings):
             ORDER BY e.seq""", (VERIFIER_FINISHED, *WORKTREE_CATEGORIES, *scopes, PROFILED_WORKTREE_CATEGORY,
                                REVIEWER_WORKTREE_CATEGORY, BOUND_REVIEWER_WORKTREE_CATEGORY,
                                ROUND_STARTED, VERIFIER_STARTED, VERIFIER_FINISHED)).fetchall()
-    progress, published, verification_events = {}, {}, {}
+    progress = {assignment: {"handoff": state} for assignment, state in handoffs.items()}
+    published, verification_events = {}, {}
     for row in rows:
         assignment = row["stream"]
         if row["workspace"] != scopes[assignment]:
