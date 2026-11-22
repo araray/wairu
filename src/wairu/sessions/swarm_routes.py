@@ -37,6 +37,7 @@ class MemberRoute:
     grant: str
     provider: str  # Adapter identity used in the producer's usage envelope.
     instance: str | None = None
+    destination_revision: str | None = None
 
     def __post_init__(self):
         split_route(self.grant)
@@ -45,6 +46,11 @@ class MemberRoute:
         if self.instance is not None:
             if not isinstance(self.instance, str) or not re.fullmatch(r"[\w.-]+", self.instance):
                 raise ValueError("Invalid configured swarm instance")
+        if self.destination_revision is not None and (
+            not self.instance or not isinstance(self.destination_revision, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", self.destination_revision)
+        ):
+            raise ValueError("Invalid native swarm destination revision")
 
     @property
     def model(self) -> str:
@@ -60,7 +66,13 @@ class MemberRoute:
             "grant": self.grant,
             "provider": self.provider,
             **({"instance": self.instance} if self.instance else {}),
+            **({"destination_revision": self.destination_revision} if self.destination_revision else {}),
         }
+
+    def destination_bindings(self) -> dict[str, str]:
+        if self.destination_revision:
+            return {f"{self.provider}:{self.model}#{self.instance}": self.destination_revision}
+        return {}
 
 
 WorkerRoute = MemberRoute | CodingPool
@@ -69,7 +81,8 @@ WorkerRoute = MemberRoute | CodingPool
 def read_member_route(record: dict) -> WorkerRoute:
     if isinstance(record, dict):
         fields = set(record)
-        if fields in ({"grant", "provider"}, {"grant", "provider", "instance"}):
+        if fields in ({"grant", "provider"}, {"grant", "provider", "instance"},
+                      {"grant", "provider", "instance", "destination_revision"}):
             return MemberRoute(**record)
         if fields == {"grant", "pool"} and (name := pool_grant(record["grant"])):
             return CodingPool.from_record(name, record["pool"])

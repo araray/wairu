@@ -167,6 +167,8 @@ def request_retry(journal, workspace, parent, batch, generation, cursor, members
         if receipt := previous(db):
             return receipt
         roster = read_swarm(journal, workspace, batch)
+        if "workflow" in roster:
+            raise ValueError("Resume this review through its original workflow")
         if roster["session_id"] != parent:
             raise ValueError("Retry belongs to a different parent session")
         if (roster["generation"], roster["through_seq"]) != (generation, cursor):

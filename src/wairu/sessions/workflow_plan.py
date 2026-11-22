@@ -13,6 +13,8 @@ MAX_DEFINITION_BYTES = 128 * 1024
 READ = "files.read_file_lines"
 PATCH = "files.patch_file"
 ASK = "model.ask"
+REVIEW = "swarm.review"
+MAX_REVIEW_MEMBERS = 16
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
     PATCH: {"path": str, "revision": str},
@@ -24,10 +26,16 @@ OUTPUT_TYPES = {
         "prompt_tokens": int,
         "completion_tokens": int,
     },
+    REVIEW: {"batch": str, "count": int, "text": str},
 }
 MODEL_ARGUMENTS = {
     "instruction": {"type": "string", "required": True},
     "evidence": {"type": "string"},
+}
+REVIEW_ARGUMENTS = {
+    "description": {"type": "string", "required": True},
+    "prompt_template": {"type": "string", "required": True},
+    "items": {"type": "array", "required": True},
 }
 _TYPES = {"string": str, "integer": int, "boolean": bool}
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -146,14 +154,28 @@ def compile_workflow(
     schemas = {name: tool.parameters for name, tool in tools.items()}
     if model is not None:
         schemas[ASK] = MODEL_ARGUMENTS
+        schemas[REVIEW] = REVIEW_ARGUMENTS
     graph = _graph(ritual, schemas)
-    if model is not None and not any(step["tool"] == ASK for step in graph.values()):
-        raise ValueError("Model authority requires a model.ask workflow step")
+    review = any(step["tool"] == REVIEW for step in graph.values())
+    if model is not None and not (review or any(step["tool"] == ASK for step in graph.values())):
+        raise ValueError("Model authority requires a model.ask or swarm.review workflow step")
+    if review and (READ not in tools or tools[READ].requires_approval):
+        raise ValueError("Workflow reviews require the native file reader")
     ranks = {name: index for index, name in enumerate(graph)}
     for step in graph.values():
         dependencies = set(step["needs"])
         schema = schemas[step["tool"]]
         for name, value in step["arguments"].items():
+            if step["tool"] == REVIEW and name == "items":
+                if (
+                    not isinstance(value, list)
+                    or not 2 <= len(value) <= MAX_REVIEW_MEMBERS
+                    or any(
+                        _value_type(item, inputs, graph, dependencies) is not str for item in value
+                    )
+                ):
+                    raise ValueError("A review needs a fixed roster of 2 to 16 string items")
+                continue
             if _value_type(value, inputs, graph, dependencies) is not _TYPES.get(
                 schema[name].get("type")
             ):
@@ -166,6 +188,10 @@ def compile_workflow(
             ):
                 raise ValueError(
                     "A model instruction must be declared directly or supplied by the operator"
+                )
+            if step["tool"] == REVIEW and isinstance(value, dict) and "step" in value:
+                raise ValueError(
+                    "Review instructions must be declared directly or supplied by the operator"
                 )
         _condition(step["when"], inputs, graph, dependencies)
         if not dependencies <= graph.keys():
@@ -183,7 +209,7 @@ def compile_workflow(
         ordered.extend(graph[name] for name in ready)
         sorter.done(*ready)
     plan = {
-        "version": 2 if model is not None else 1,
+        "version": 3 if review else 2 if model is not None else 1,
         "ritual": ritual.id,
         "ritual_version": ritual.version,
         "layer": layer,
@@ -198,6 +224,8 @@ def compile_workflow(
 
 
 def bound_value(value, inputs: dict, outcomes: dict):
+    if isinstance(value, list):
+        return [bound_value(item, inputs, outcomes) for item in value]
     if not isinstance(value, dict):
         return value
     if "input" in value:

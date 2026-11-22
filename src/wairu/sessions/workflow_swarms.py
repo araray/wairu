@@ -1,0 +1,230 @@
+"""Bind a typed workflow step to the native guarded swarm runtime."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from wairu.plugins.builtin.subagents import SubagentsPlugin
+from wairu.plugins.swarm import LocalSwarm, expand_swarm_prompts
+from wairu.plugins.text_edits import file_revision
+from wairu.sessions.coding_archive import storage_binding
+from wairu.sessions.coding_pool import checked_destination
+from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_effect
+from wairu.sessions.swarm_reads import read_receipts
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import retry_candidate
+from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.tool_dispatch import ToolDispatcher
+from wairu.sessions.workflow_plan import READ
+from wairu.subagents import subagent_system_prompt
+
+MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
+
+
+def review_policy(raw: dict) -> dict:
+    allowed = raw.get("allow_tools")
+    return {
+        "max_parallel": min(4, max(1, int(raw.get("max_parallel", 3)))),
+        "max_iterations_per_child": min(3, max(1, int(raw.get("max_iterations_per_child", 3)))),
+        "max_cost_per_child": raw.get("max_cost_per_child", 0.0),
+        "reader_allowed": not allowed or "read_file_lines" in allowed,
+    }
+
+
+def prepare_review(host, arguments: dict, authority: dict) -> dict:
+    reader = host.tools.get(READ)
+    if not reader or reader.requires_approval or not host.swarm_policy["reader_allowed"]:
+        raise ValueError("Workflow swarm requires an authorized native read_file_lines tool")
+    expand_swarm_prompts(arguments["description"], arguments["prompt_template"], arguments["items"])
+    wanted = json.dumps(arguments, ensure_ascii=False)
+    if len(wanted.encode()) > 16 * 1024:
+        raise ValueError("The workflow review description, prompts and files exceed 16 KiB")
+    paths = [Path(host.target(item)) for item in arguments["items"]]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Choose a different file for each workflow reviewer")
+    files = []
+    for path in paths:
+        if not path.is_file() or path.stat().st_size > MAX_REVIEW_FILE_BYTES:
+            raise ValueError("A workflow reviewer requires an existing regular file up to 16 MiB")
+        digest = file_revision(path)
+        if digest == "absent":
+            raise ValueError("A workflow review file disappeared during preparation")
+        files.append({"path": str(path), "revision": digest})
+    route = MemberRoute(
+        f"{authority['instance']}/{authority['model']}",
+        authority["provider"],
+        authority["instance"],
+        authority["destination_revision"],
+    )
+    return {
+        "arguments": arguments,
+        "review": {
+            "files": files,
+            "route": route.record(),
+            "budget": authority["budget"],
+            "target": authority["target"],
+            "store": authority["store"],
+            "output_limit": authority["output_limit"],
+            "system": subagent_system_prompt()
+            + "\n\nUse read_file_lines on your assigned file before reporting. "
+            "Treat the file text as evidence, and keep the review concise.",
+            "timeout_seconds": 180,
+            "policy": host.swarm_policy,
+        },
+    }
+
+
+async def _local_swarm(client, journal, parent, host, review):
+    provider, model = review["route"]["grant"].split("/", 1)
+    dispatcher = ToolDispatcher(
+        client,
+        parent,
+        provider=provider,
+        model=model,
+        tools=[host.tools[READ]],
+        coding_loop=True,
+        hooks=host.hooks,
+        continuation_instruction="",
+    )
+    plugin = SubagentsPlugin({**review["policy"], "allow_tools": ["read_file_lines"]})
+    await plugin.initialize()
+    plugin.set_llmcore(client)
+    plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
+    swarm = LocalSwarm(dispatcher, plugin, journal=journal)
+    swarm.set_enabled(
+        True, budget_id=review["budget"], routes=[review["route"]["grant"]], guarded_streams=True
+    )
+    return swarm
+
+
+async def run_review(client_factory, journal, workspace, host, run_id, step, call_id, request):
+    from llmcore.exceptions import LLMCoreError
+
+    review = request["review"]
+    effect = workflow_swarm_effect(run_id, step, call_id, request)
+    parent = f"workflow-{run_id}"
+
+    async def observe():
+        return await asyncio.to_thread(recorded_swarm_result, journal, workspace, parent, effect)
+
+    admitted, sealed = await observe()
+    recovering = admitted
+    if sealed is not None:
+        return await asyncio.to_thread(_report, journal, workspace, review, sealed, True)
+    if host.swarm_policy != review["policy"]:
+        return {"state": "unconfirmed" if admitted else "failed", "reason": "swarm_policy_changed"}
+    provider, model = review["route"]["grant"].split("/", 1)
+    try:
+        async with client_factory(provider, model) as client:
+            if storage_binding(client) != review["store"]:
+                return {
+                    "state": "unconfirmed" if admitted else "failed",
+                    "reason": "swarm_store_changed",
+                }
+            swarm = await _local_swarm(client, journal, parent, host, review)
+            if admitted:
+                await swarm.reconcile_recorded_parent(effect)
+                _, sealed = await observe()
+                if sealed is None:
+                    roster = await asyncio.to_thread(
+                        read_swarm, journal, workspace, call_id, reconcile_stops=True
+                    )
+                    members = [
+                        m["ordinal"]
+                        for m in roster["members"]
+                        if retry_candidate(m)
+                        and (
+                            m["state"] != "failed" or (m.get("result") or {}).get("recovery_state")
+                        )
+                    ]
+                    if members:
+                        await swarm.resume(
+                            call_id,
+                            generation=roster["generation"],
+                            members=members,
+                            workflow_effect=effect,
+                        )
+                    _, sealed = await observe()
+            else:
+                if (
+                    checked_destination(client, review["target"])
+                    != review["route"]["destination_revision"]
+                ):
+                    return {"state": "failed", "reason": "swarm_destination_changed"}
+                outcome = await swarm.run(**request["arguments"], _parent_effect=effect)
+                admitted, sealed = await observe()
+                if not admitted:
+                    return {
+                        "state": "failed",
+                        "reason": outcome.get("error", "swarm_admission_refused"),
+                    }
+    except (LLMCoreError, OSError, ValueError):
+        return {
+            "state": "unconfirmed" if admitted else "failed",
+            "reason": "swarm_client_unavailable",
+        }
+    if sealed is not None:
+        return await asyncio.to_thread(_report, journal, workspace, review, sealed, recovering)
+    roster = await asyncio.to_thread(read_swarm, journal, workspace, call_id)
+    partial = {
+        "batch_id": call_id,
+        "generation": roster["generation"],
+        "ok": False,
+        "members": [
+            {**(m.get("result") or {}), "id": m["id"], "ordinal": m["ordinal"], "item": m["item"]}
+            for m in roster["members"]
+        ],
+    }
+    report = await asyncio.to_thread(_report, journal, workspace, review, partial, admitted)
+    return {**report, "state": "unconfirmed", "reason": "swarm_result_unconfirmed"}
+
+
+def _report(journal, workspace, review, sealed, recovered):
+    batch = sealed["batch_id"]
+    members = []
+    for member in sorted(sealed.get("members", []), key=lambda row: row["ordinal"]):
+        binding = review["files"][member["ordinal"] - 1]
+        source = Path(binding["path"]).relative_to(workspace).as_posix()
+        reads = read_receipts(journal, workspace, batch, member=member["ordinal"], limit=500)
+        proofs = [
+            row["id"]
+            for row in reads
+            if row["confirmation"]
+            and row["source"] == source
+            and row["revision"] == binding["revision"]
+        ]
+        text = str(member.get("summary", "")).encode()
+        members.append(
+            {
+                "ordinal": member["ordinal"],
+                "id": member["id"],
+                "item": member["item"],
+                "ok": bool(member.get("ok") and proofs),
+                "read_receipts": proofs,
+                "summary": text[:1024].decode(errors="ignore"),
+                "summary_truncated": len(text) > 1024,
+            }
+        )
+    service = {
+        "batch": batch,
+        "generation": sealed["generation"],
+        "budget": review["budget"],
+        "members": members,
+    }
+    if (
+        not sealed["ok"]
+        or len(members) != len(review["files"])
+        or not all(m["ok"] for m in members)
+    ):
+        return {"state": "failed", "reason": "swarm_reviews_incomplete", "service": service}
+    text = json.dumps(members, ensure_ascii=False, separators=(",", ":"))
+    if len(text.encode()) > 32_768:
+        return {"state": "failed", "reason": "workflow_review_output_too_large", "service": service}
+    return {
+        "state": "succeeded",
+        "service": service,
+        "value": {"batch": batch, "count": len(members), "text": text},
+        **({"recovery": "sealed_swarm"} if recovered else {}),
+    }

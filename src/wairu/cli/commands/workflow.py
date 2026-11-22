@@ -16,9 +16,9 @@ from wairu.sessions.journal import default_journal
 
 app = typer.Typer(help="Run typed Grimoire workflows with durable local tool receipts.")
 InputFile = Annotated[Path | None, typer.Option(help="A JSON object binding workflow inputs.")]
-ModelRoute = Annotated[str | None, typer.Option(help="Exact INSTANCE/MODEL for model.ask steps.")]
+ModelRoute = Annotated[str | None, typer.Option(help="Exact INSTANCE/MODEL for model and swarm steps.")]
 ModelBudget = Annotated[
-    str | None, typer.Option(help="Workspace spending budget for model.ask steps.")
+    str | None, typer.Option(help="Workspace spending budget for model and swarm steps.")
 ]
 ModelTokens = Annotated[
     int | None,

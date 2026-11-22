@@ -381,6 +381,10 @@ class FilesPlugin(WairuPlugin):
         if not resolved.is_file():
             return {"error": f"Not a file: {path}"}
 
+        if pinned := getattr(getattr(self, "worker_checkout", None), "read_revision", None):
+            if expected and expected != pinned:
+                return {"error": "This review requires its admitted file revision"}
+            expected = pinned
         try:
             return read_line_page(resolved, offset, limit, column, expected, budget, stop)
         except OSError as exc:

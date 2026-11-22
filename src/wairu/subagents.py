@@ -388,6 +388,7 @@ class SubagentRunner:
         system_prompt: Optional[str] = None,
         continuation: Optional[str] = None,
         recorded_worker: RecordedWorker | None = None,
+        hooks: Any = None,
     ) -> None:
         self._llmcore = llmcore
         self._member_route = member_route
@@ -397,6 +398,7 @@ class SubagentRunner:
         self._checkout = recorded_worker.checkout if recorded_worker else None
         self._request_schedule = request_schedule
         self._spend_guard = spend_guard
+        self._hooks = hooks
         self._parent_session_id = str(parent_session_id)
         # Defense in depth: even if a caller passed unscoped entries, strip the
         # delegation tools and approval-gated tools here too.
@@ -510,6 +512,7 @@ class SubagentRunner:
             request_schedule=self._request_schedule,
             member_route=self._member_route,
             coding_pool=pool,
+            hooks=self._hooks,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
             approval_callback=self._approve_worktree_edit if self._checkout else None,

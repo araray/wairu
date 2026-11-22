@@ -2020,6 +2020,38 @@ destination and spending receipt. An admitted attempt with no matching
 reply stays unconfirmed and keeps its hold or charge. A request interrupted
 before spending admission can resume with the original approval.
 
+#### Delegate a review swarm
+
+Use `swarm.review` to send a fixed roster of independent file reviews
+through Wairu's native swarm. Each worker reads one distinct workspace
+file at the revision shown in the approval.
+
+```yaml
+- id: review
+  wairu:
+    tool: swarm.review
+    arguments:
+      description: Review the parser and its tests.
+      prompt_template: Inspect {{item}} and summarize the highest-priority finding.
+      items: [src/parser.py, tests/test_parser.py]
+    exports: [batch, count, text]
+```
+
+Use the same `--model-route` and `--budget` options as a model step.
+`--model-tokens` caps output per worker request within the shared budget.
+Run the workflow to inspect the offered files and revisions, then use
+`workflow decide` to approve the batch. The roster accepts two to sixteen
+files. The result's `text` export is a JSON array in roster order, with
+each finding and its confirmed read receipts. Use a reference such as
+`{step: review, output: text}` to feed the result into a later step.
+
+Inspect the batch with `wairu swarm status "$batch"` using the workflow
+step's `call_id` or exported `batch`. After interruption, use
+`wairu workflow run "$run"` to recover under the original approval.
+An incomplete batch retains its member receipts for inspection. Dependent
+steps require a complete batch with a confirmed read of every assigned
+revision. A proposed edit still has its own diff approval.
+
 ### init
 
 ```bash

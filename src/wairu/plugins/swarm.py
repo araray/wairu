@@ -515,6 +515,7 @@ class LocalSwarm:
 
     def _resolve_routes(
         self, choices: list, budget_id: str | None, *, inherited: bool = False, guarded_stream: bool = False,
+        output_cap: int | None = None,
     ) -> list[WorkerRoute]:
         for grant in choices:
             if not isinstance(grant, str) or (not inherited and grant not in self.route_grants):
@@ -524,6 +525,8 @@ class LocalSwarm:
             limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)[
                 "output_token_limit"
             ]
+            if output_cap is not None:
+                limit = min(limit, output_cap)
         resolved = {
             grant: self.plugin.preview_member_route(grant, limit, **({"guarded_stream": True} if guarded_stream else {}))
             for grant in dict.fromkeys(choices)
@@ -532,6 +535,7 @@ class LocalSwarm:
 
     def _check_source_route(
         self, route: WorkerRoute, authority: str, budget_id: str | None, *, guarded_stream: bool = False,
+        output_cap: int | None = None,
     ) -> WorkerRoute:
         if authority == "parent" and not self.allow_fork:
             raise ValueError(
@@ -539,6 +543,7 @@ class LocalSwarm:
             )
         (resolved,) = self._resolve_routes(
             [route.grant], budget_id, inherited=authority != "grant", guarded_stream=guarded_stream,
+            output_cap=output_cap,
         )
         if isinstance(route, CodingPool):
             if route != resolved:
@@ -549,7 +554,7 @@ class LocalSwarm:
             raise ValueError(
                 "The original configured route now resolves to a different provider or instance"
             )
-        return resolved
+        return route if isinstance(route, MemberRoute) and route.destination_revision else resolved
 
     async def _continuations(self, receipt, requests, policy, budget_id, scoped):
         sources, routes, items, packets = [], [], [], []
@@ -722,6 +727,7 @@ class LocalSwarm:
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
+        workflow_review = (_parent_effect or {}).get("review")
         if guarded and items and not fork and not choices:
             if len(self.route_grants) != 1:
                 return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
@@ -752,7 +758,17 @@ class LocalSwarm:
                 elif choices:
                     routes = await asyncio.to_thread(
                         self._resolve_routes, choices, budget_id, guarded_stream=guarded,
+                        output_cap=workflow_review["output_limit"] if workflow_review else None,
                     )
+                    if workflow_review:
+                        bound = read_member_route(workflow_review["route"])
+                        if not isinstance(bound, MemberRoute) or any(
+                            not isinstance(route, MemberRoute) or route.record() != {
+                                key: value for key, value in bound.record().items() if key != "destination_revision"
+                            } for route in routes
+                        ):
+                            raise ValueError("The workflow review route changed")
+                        routes = [bound] * len(routes)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             selected_roles = await asyncio.to_thread(
@@ -837,9 +853,9 @@ class LocalSwarm:
                             )
                     except Exception as exc:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
-                deadline = time.time() + GENERATION_SECONDS
+                deadline = time.time() + (workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS)
                 controls = self._can_stop_members()
-                steering = guarded or self._can_steer()
+                steering = not workflow_review and (guarded or self._can_steer())
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
                 group = self.peer_group
@@ -881,7 +897,7 @@ class LocalSwarm:
                         **({"member_control": 1} if controls else {}),
                         **({"route_schedule": 1} if schedule else {}),
                         **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
-                        **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded else {}),
+                        **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded and steering else {}),
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded and _wake_request else {}),
                         "session_id": receipt.parent,
@@ -912,8 +928,9 @@ class LocalSwarm:
                     budget_id=budget_id,
                     stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
                     buffered_checkpoint=bool(worker_checkpoint),
-                    guarded_steering=guarded,
+                    guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
+                    workflow_review=workflow_review,
                     guarded_wake=bool(guarded and _wake_request),
                     recorded_parent=_parent_effect is not None,
                     checkouts=checkout_mounts,
@@ -962,6 +979,7 @@ class LocalSwarm:
         generation: int | None = None,
         retry_request: dict | None = None,
         restart: bool = False,
+        workflow_effect: dict | None = None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
@@ -1017,6 +1035,11 @@ class LocalSwarm:
                 guarded_peers = manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS
                 guarded_wake = manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS
                 parent_effect = manifest.get("parent_effect")
+                workflow_review = (parent_effect or {}).get("review")
+                if workflow_review and (
+                    workflow_effect != parent_effect or retry_unknown or retry_request or restart
+                ):
+                    raise ValueError("Resume this review through its original workflow")
                 if parent_effect:
                     _, previous = await asyncio.to_thread(
                         recorded_swarm_result, self.journal, receipt.workspace, receipt.parent, parent_effect,
@@ -1090,6 +1113,7 @@ class LocalSwarm:
                                 authority,
                                 budget_id,
                                 guarded_stream=guarded,
+                                output_cap=workflow_review["output_limit"] if workflow_review else None,
                             )
                             if requested
                             else None
@@ -1105,7 +1129,7 @@ class LocalSwarm:
                 )
                 receipt.tail = roster["through_seq"]
                 receipt.generation = roster["generation"] + 1
-                deadline = time.time() + GENERATION_SECONDS
+                deadline = time.time() + (workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS)
                 controls = self._can_stop_members()
                 version = roster.get("member_control")
                 if version is not None and (version != 1 or not controls):
@@ -1191,6 +1215,7 @@ class LocalSwarm:
                     guarded_peers=guarded_peers,
                     guarded_wake=guarded_wake,
                     recorded_parent=parent_effect is not None,
+                    workflow_review=workflow_review,
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
@@ -1415,6 +1440,7 @@ class LocalSwarm:
         checkouts: dict[int, WorkerCheckout] | None = None,
         worktree_scope: tuple[list, list[dict]] | None = None,
         worktree_system: str | None = None,
+        workflow_review: dict | None = None,
     ) -> dict[str, Any]:
         state = "failed"
         parent_result = None
@@ -1461,6 +1487,9 @@ class LocalSwarm:
                     )
                     for ordinal in ordinals
                 ]
+                if workflow_review:
+                    for guard in guards:
+                        guard.output_limit = min(guard.output_limit, workflow_review["output_limit"])
             histories = None
             if sources:
                 histories = [
@@ -1504,6 +1533,8 @@ class LocalSwarm:
                     systems.append(None)  # A legacy continuation verifies its stored system.
                 else:
                     systems.append(default_system)
+            if workflow_review:
+                systems = [workflow_review["system"]] * len(items)
             result = await asyncio.wait_for(
                 self.plugin.review_items(
                     description,
@@ -1521,6 +1552,7 @@ class LocalSwarm:
                     **({"history": history} if history else {}),
                     **({"recorded_workers": recorded_workers} if recorded_workers else {}),
                     **({"worktree_scope": worktree_scope} if worktree_scope else {}),
+                    **({"review_files": [workflow_review["files"][n - 1] for n in ordinals]} if workflow_review else {}),
                 ),
                 timeout=max(0, deadline - time.time()),
             )

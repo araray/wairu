@@ -1,4 +1,4 @@
-"""Join a recorded coding call to the one swarm batch it may admit."""
+"""Join a recorded coding call or workflow step to its one admitted swarm batch."""
 
 from __future__ import annotations
 
@@ -50,8 +50,57 @@ def swarm_effect(turn, step, call, batch=None):
     }
 
 
-def require_parent_effect(db, receipt, effect):
+def workflow_swarm_effect(run, step, call_id, request):
+    return {"workflow": run, "step": step, "batch": call_id, "call_id": call_id,
+            "request_sha256": contract_digest(request), "review": request["review"]}
+
+
+def _require_workflow_effect(db, receipt, effect, opened):
+    run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
+    if receipt.parent != f"workflow-{run}" or effect["batch"] != receipt.id:
+        raise ValueError("Swarm batch differs from the workflow's recorded parent")
+    row = db.execute(
+        """SELECT opening.body AS opening, started.body AS started, decision.body AS decision
+           FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+           JOIN events started ON started.stream=s.id AND started.command=? AND started.kind='step.started'
+           JOIN events decision ON decision.stream=s.id AND decision.command=? AND decision.kind='step.decided'
+           WHERE s.id=? AND s.workspace=? AND s.category='workflow' AND opening.kind='workflow.opened'""",
+        (f"started:{step}", f"decision:{step}", run, receipt.workspace),
+    ).fetchone()
+    if row is None or db.execute(
+        "SELECT 1 FROM events WHERE stream=? AND (kind='workflow.cancelled' OR command=?)",
+        (run, f"finished:{step}"),
+    ).fetchone() is not None:
+        raise ValueError("Swarm batch has no live workflow approval")
+    plan, started, decision = (json.loads(row[key]) for key in ("opening", "started", "decision"))
+    request = started["request"]
+    if (
+        plan["plan"]["version"] != 3
+        or not any(node["id"] == step and node["tool"] == "swarm.review" for node in plan["plan"]["steps"])
+        or started["call_id"] != call_id
+        or decision["state"] != "approved"
+        or decision["approval"] != contract_digest({"call_id": call_id, "tool": "swarm.review", "request": request})
+        or effect != workflow_swarm_effect(run, step, call_id, request)
+    ):
+        raise ValueError("Swarm batch differs from the approved workflow request")
+    if opened is not None and (
+        any(opened.get(key) != value for key, value in request["arguments"].items())
+        or opened.get("budget_id") != request["review"]["budget"]
+        or opened.get("member_routes") != [request["review"]["route"]] * len(opened["items"])
+        or any(
+            key in opened for key in (
+                "steering", "peer_messages", "peer_group", "worktree_binding", "fork", "continuations",
+            )
+        )
+    ):
+        raise ValueError("Swarm admission differs from the approved roster or route")
+
+
+def require_parent_effect(db, receipt, effect, *, opened=None):
     """Verify the live parent admission inside the batch-opening transaction."""
+    if "workflow" in effect:
+        _require_workflow_effect(db, receipt, effect, opened)
+        return
     parent = db.execute(
         "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='coding'",
         (effect["turn"], receipt.workspace),

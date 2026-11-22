@@ -31,9 +31,11 @@ from wairu.sessions.workflow_plan import (
     OUTPUT_TYPES,
     PATCH,
     READ,
+    REVIEW,
     bound_value,
     condition_matches,
 )
+from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
 
 CATEGORY = "workflow"
 _OWNER = "local-operator"
@@ -51,6 +53,7 @@ class WorkflowTools:
         self.root = root
         self.files = files
         self.tools = tools
+        self._swarm_settings = config.get("subagents", {})
         hooks = config.get("hooks", {})
         self.hooks = build_hook_runner(hooks)
         self.has_tool_hooks = bool(
@@ -100,6 +103,10 @@ class WorkflowTools:
         catalog.register_plugin("wairu", tools.values())
         return cls(root, section, files, tools)
 
+    @property
+    def swarm_policy(self) -> dict:
+        return review_policy(self._swarm_settings)
+
     def target(self, value: str) -> str:
         if not value.strip() or "\x00" in value:
             raise ValueError("Choose a workflow target within this workspace")
@@ -110,9 +117,14 @@ class WorkflowTools:
         for step in plan["steps"]:
             if step["tool"] == ASK:
                 continue
-            value = step["arguments"]["path"]
-            if not isinstance(value, dict) or "input" in value:
-                self.target(bound_value(value, plan["inputs"], {}))
+            values = (
+                step["arguments"]["items"]
+                if step["tool"] == REVIEW
+                else [step["arguments"]["path"]]
+            )
+            for value in values:
+                if not isinstance(value, dict) or "input" in value:
+                    self.target(bound_value(value, plan["inputs"], {}))
 
     def prepare(self, tool: str, arguments: dict) -> dict:
         arguments = {**arguments, "path": self.target(arguments["path"])}
@@ -176,9 +188,14 @@ class WorkflowTools:
 
 def _project(events: list[dict]) -> dict:
     plan = events[0]["body"]["plan"]
-    if plan.get("version") != (2 if "model" in plan else 1) or plan.get(
-        "sha256"
-    ) != contract_digest({k: v for k, v in plan.items() if k != "sha256"}):
+    version = (
+        3
+        if any(step["tool"] == REVIEW for step in plan["steps"])
+        else (2 if "model" in plan else 1)
+    )
+    if plan.get("version") != version or plan.get("sha256") != contract_digest(
+        {k: v for k, v in plan.items() if k != "sha256"}
+    ):
         raise ValueError("Unknown or inconsistent workflow definition")
     outcomes = {step["id"]: {"state": "pending"} for step in plan["steps"]}
     cancelled = False
@@ -295,7 +312,18 @@ class Workflows:
                 raise ValueError("Workflow tool policy changed since admission")
             writer.tail = run["through_seq"]
 
-            async def model_step(request, recovering):
+            async def provider_step(step, call_id, request, recovering):
+                if step["tool"] == REVIEW:
+                    return await run_review(
+                        model_client,
+                        self.journal,
+                        self.workspace,
+                        host,
+                        run_id,
+                        step["id"],
+                        call_id,
+                        request,
+                    )
                 return await run_model(
                     model_client,
                     BudgetLedger(self.journal, self.workspace),
@@ -307,10 +335,10 @@ class Workflows:
             if "model" in plan and model_client is None:
                 raise ValueError("This workflow requires its configured guarded model client")
             for step in plan["steps"]:
-                await self._drive_step(writer, host, plan, run["steps"], step, model_step)
+                await self._drive_step(writer, host, plan, run["steps"], step, provider_step)
         return self.show(run_id)
 
-    async def _drive_step(self, writer, host, plan, outcomes, step, model_step):
+    async def _drive_step(self, writer, host, plan, outcomes, step, provider_step):
         sid, tool = step["id"], step["tool"]
         inputs = plan["inputs"]
         record = outcomes[sid]
@@ -325,9 +353,15 @@ class Workflows:
             )
             return
         if state == "running":
-            if tool == ASK:
-                await self._execute_model(
-                    writer, outcomes, step, model_step, record["request"], recovering=True
+            if tool in (ASK, REVIEW):
+                await self._execute_provider(
+                    writer,
+                    outcomes,
+                    step,
+                    provider_step,
+                    record["call_id"],
+                    record["request"],
+                    recovering=True,
                 )
             else:
                 await self._recover(writer, host, outcomes, step, record)
@@ -345,12 +379,14 @@ class Workflows:
             }
             if tool == ASK:
                 request = prepare_model(arguments, plan["model"], call_id)
+            elif tool == REVIEW:
+                request = await asyncio.to_thread(prepare_review, host, arguments, plan["model"])
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
         except (OSError, ValueError, RuntimeError) as exc:
             await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
             return
-        needs_approval = tool in (PATCH, ASK) or host.tools[tool].requires_approval
+        needs_approval = tool in (PATCH, ASK, REVIEW) or host.tools[tool].requires_approval
         if needs_approval:
             approval = contract_digest({"call_id": call_id, "tool": tool, "request": request})
             if state != "approved":
@@ -378,13 +414,17 @@ class Workflows:
         await self._save(
             writer, outcomes, sid, "started", state="running", call_id=call_id, request=request
         )
-        if tool == ASK:
-            await self._execute_model(writer, outcomes, step, model_step, request, recovering=False)
+        if tool in (ASK, REVIEW):
+            await self._execute_provider(
+                writer, outcomes, step, provider_step, call_id, request, recovering=False
+            )
         else:
             await self._execute(writer, host, outcomes, step, request)
 
-    async def _execute_model(self, writer, outcomes, step, model_step, request, *, recovering):
-        result = await model_step(request, recovering)
+    async def _execute_provider(
+        self, writer, outcomes, step, provider_step, call_id, request, *, recovering
+    ):
+        result = await provider_step(step, call_id, request, recovering)
         value = result.pop("value", None)
         if value is not None:
             result["outputs"] = {key: value[key] for key in step["exports"]}

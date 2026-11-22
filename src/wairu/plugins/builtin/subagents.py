@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Optional
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_route
@@ -59,6 +60,18 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_PARALLEL = 3
 _DEFAULT_MAX_ITERATIONS = 8
+
+
+class _ReviewFile:
+    def __init__(self, binding: dict) -> None:
+        self.path = Path(binding["path"])
+        self.read_revision = binding["revision"]
+
+    def resolve(self, path: str, allowed_dirs: list[str], *, write: bool = False) -> Path:
+        candidate = resolve_workspace_path(path, allowed_dirs)
+        if write or candidate != self.path or not candidate.is_file() or candidate.stat().st_size > 16 * 1024 * 1024:
+            raise PermissionError("The worker can read only its assigned regular file up to 16 MiB")
+        return candidate
 
 
 class SubagentsPlugin(WairuPlugin):
@@ -310,7 +323,7 @@ class SubagentsPlugin(WairuPlugin):
         spend_guard: BudgetGuard | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
-        *, review: bool = False, inbox=None, system_prompt=None, recorded_worker=None,
+        *, review: bool = False, inbox=None, system_prompt=None, recorded_worker=None, hooks=None,
     ) -> SubagentRunner:
         self._child_counter += 1
         return SubagentRunner(
@@ -334,6 +347,7 @@ class SubagentsPlugin(WairuPlugin):
             escalation_manager=self._escalation_manager,
             parent_usage_tally=getattr(self._parent_dispatcher, "usage_tally", None),
             on_activity=self._on_child_activity,
+            hooks=hooks,
         )
 
     def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:
@@ -507,6 +521,15 @@ class SubagentsPlugin(WairuPlugin):
             mounted.append((replace(td, handler=getattr(owner, td.name)), None))
         return mounted
 
+    @staticmethod
+    def _mount_review_file(path, entries):
+        mounted = []
+        for td, source in entries:
+            owner = copy(td.handler.__self__)
+            owner.worker_checkout = _ReviewFile(path)
+            mounted.append((replace(td, handler=getattr(owner, td.name)), source))
+        return mounted
+
     async def review_items(
         self,
         description: str,
@@ -525,6 +548,7 @@ class SubagentsPlugin(WairuPlugin):
         inboxes: list | None = None,
         recorded_workers: list | None = None,
         worktree_scope: tuple[list, list[dict]] | None = None,
+        review_files: list[dict] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
@@ -532,12 +556,13 @@ class SubagentsPlugin(WairuPlugin):
         runners = [
             self._runner_from_scope(
                 self._mount_worktree(worker.checkout, *worktree_scope)
-                if worker and worker.checkout else scoped,
+                if worker and worker.checkout else self._mount_review_file(review_file, scoped) if review_file else scoped,
                 self._max_iterations, prefix, guard, schedule,
                 route if isinstance(route, MemberRoute) else None,
                 review=True, inbox=inbox, system_prompt=system, recorded_worker=worker,
+                hooks=self._parent_dispatcher._hooks if review_file else None,
             )
-            for _, guard, schedule, route, prefix, inbox, system, worker in zip(
+            for _, guard, schedule, route, prefix, inbox, system, worker, review_file in zip(
                 items,
                 spend_guards if spend_guards is not None else [None] * len(items),
                 request_schedules if request_schedules is not None else [None] * len(items),
@@ -546,6 +571,7 @@ class SubagentsPlugin(WairuPlugin):
                 inboxes if inboxes is not None else [None] * len(items),
                 member_systems if member_systems is not None else [None] * len(items),
                 recorded_workers if recorded_workers is not None else [None] * len(items),
+                review_files if review_files is not None else [None] * len(items),
                 strict=True,
             )
         ]

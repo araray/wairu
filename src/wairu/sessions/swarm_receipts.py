@@ -83,7 +83,13 @@ class SwarmReceipts(JournalWriter):
 
         def admit(db):
             if kind == "batch.opened" and "parent_effect" in body:
-                require_parent_effect(db, self, body["parent_effect"])
+                require_parent_effect(db, self, body["parent_effect"], opened=body)
+            if kind == "batch.resumed" or (kind == "batch.closed" and body.get("coding_result") is not None):
+                opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
+                manifest = json.loads(opening["body"]) if opening else {}
+                effect = manifest.get("parent_effect") or {}
+                if "workflow" in effect:
+                    require_parent_effect(db, self, effect, opened=manifest)
             if worktrees:
                 reserve_worktrees(db, self.id, worktrees)
             if kind == "batch.opened" and "worker_transport" in body:
@@ -161,7 +167,9 @@ class SwarmReceipts(JournalWriter):
             f"{self.generation}:{command}",
             kind,
             {**body, "generation": self.generation},
-            before_insert=admit if kind in {"batch.opened", "batch.resumed"} else None,
+            before_insert=admit if kind in {"batch.opened", "batch.resumed"} or (
+                kind == "batch.closed" and body.get("coding_result") is not None
+            ) else None,
         )
 
     async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None) -> None:
@@ -420,7 +428,9 @@ def read_swarm(
                 member["sent_messages"].sort(
                     key=lambda msg: (msg["sequence"] is None, msg["sequence"] or msg.get("wake_sequence", 0)),
                 )
+    workflow = (opened.get("parent_effect") or {}).get("workflow")
     return {
+        **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(
             journal, workspace, opened["session_id"], batch, generation
         )} if "peer_messages" in opened else {}),

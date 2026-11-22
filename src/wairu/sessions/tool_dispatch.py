@@ -2211,6 +2211,8 @@ class ToolDispatcher:
             or (usage.adapter_provider, usage.configured_instance, usage.reported_model) != (
                 self._member_route.provider, self._member_route.instance, self._member_route.model,
             )
+            or (self._member_route.destination_revision is not None
+                and getattr(usage, "destination_revision", None) != self._member_route.destination_revision)
         ):
             raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
         return spend
@@ -3478,6 +3480,10 @@ class ToolDispatcher:
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
                 kwargs.update(target=route.target, provider_name=route.provider, model_name=route.model)
+                if destinations := route.destination_bindings():
+                    if self._spend_guard is None or not self._supports_chat_field("expected_destinations"):
+                        raise UnsettledTurn("contract_changed", "The worker requires guarded native destination binding")
+                    kwargs["expected_destinations"] = destinations
             if self._request_schedule is not None:
                 kwargs["request_schedule"] = self._request_schedule
             if self._spend_guard is not None:
