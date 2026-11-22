@@ -87,6 +87,13 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
             f"Scope {comparison['scope']} · {sum(comparison['omitted'].values())} omitted",
             f"Comparison SHA-256 {comparison['sha256']}",
         ))
+    if ranking := record.get("index_roster"):
+        lines.extend((
+            f"Ranked search {ranking['search_id']}",
+            f"Scope {ranking['scope']} · {sum(ranking['omitted'].values())} hits omitted",
+            f"Ranking SHA-256 {ranking['ranking_sha256']}",
+        ))
+        lines.extend(f"Rank {item['rank']} · {item['path']}" for item in ranking["items"])
     if artifact := record.get("artifact"):
         lines.extend(
             (

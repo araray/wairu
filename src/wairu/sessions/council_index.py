@@ -75,11 +75,12 @@ def register_index(export: Path, store: Path) -> dict:
 
 
 class RegisteredIndex:
-    def __init__(self, identifier: str):
+    def __init__(self, identifier: str, *, journal=None, workspace=None):
         if not isinstance(identifier, str) or not _REFERENCE.fullmatch(identifier):
             raise ValueError("Use a registered index ID from this workspace")
-        workspace = _workspace()
-        (event,) = default_journal().replay(workspace, _CATEGORY, identifier)
+        workspace = _workspace() if workspace is None else workspace
+        journal = default_journal() if journal is None else journal
+        (event,) = journal.replay(workspace, _CATEGORY, identifier)
         body = event["body"]
         if (
             event["kind"] != "index.registered"

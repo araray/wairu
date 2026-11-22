@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 
 from wairu.personas import default_persona_name, resolve_persona
@@ -16,6 +17,11 @@ from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.text_edits import file_revision
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_receipts import UnsettledTurn, reconcile_edit
+from wairu.sessions.council_search import (
+    SearchGrantRevoked,
+    inactive_search_grants,
+    require_search_grant,
+)
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_hook_runner, build_post_tool_summary
 from wairu.sessions.journal import (
     JournalConflict,
@@ -37,6 +43,7 @@ from wairu.sessions.workflow_discovery import (
     MAX_SCAN_ENTRIES,
     discover_files,
     pattern_parts,
+    roster_provenance,
     roster_revisions,
 )
 from wairu.sessions.workflow_git import (
@@ -44,6 +51,11 @@ from wairu.sessions.workflow_git import (
     git_arguments,
     prepare_git_roster,
     validate_git_roster,
+)
+from wairu.sessions.workflow_index import (
+    discover_index_files,
+    index_arguments,
+    validate_index_roster,
 )
 from wairu.sessions.workflow_maps import (
     artifact_scope,
@@ -61,6 +73,7 @@ from wairu.sessions.workflow_plan import (
     COUNCIL,
     GIT_CHANGED,
     GLOB,
+    INDEX_RANKED,
     MAX_REVIEW_MEMBERS,
     OUTPUT_TYPES,
     PATCH,
@@ -83,6 +96,8 @@ _OWNER = "local-operator"
 _COMPLETE = frozenset({"succeeded", "skipped", "failed", "denied", "unconfirmed"})
 _FAILED = frozenset({"failed", "denied", "unconfirmed"})
 _SERVICE_STEPS = frozenset({ASK, COUNCIL, REVIEW, PRESENT})
+_ROSTER_RECEIPTS = {GIT_CHANGED: validate_git_roster, INDEX_RANKED: validate_index_roster}
+_SEARCH_REVOKED = "ranked_search_revoked"
 _MAX_READ_CHARS = 8192
 _MAX_DIFF_BYTES = 64 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
@@ -176,8 +191,8 @@ class WorkflowTools:
         return str(resolve_workspace_path(str(relative), self.files.allowed_dirs))
 
     def definition(self, tool: str):
-        # Commit-based discovery uses the same file-enumeration grant as a glob.
-        return self.tools[GLOB if tool == GIT_CHANGED else tool]
+        # Verified rosters use the same file-enumeration grant as a glob.
+        return self.tools[GLOB if tool in _ROSTER_RECEIPTS else tool]
 
     def validate_static_paths(self, plan: dict) -> None:
         for step in plan["steps"]:
@@ -187,6 +202,8 @@ class WorkflowTools:
                 args = {key: bound_value(value, plan["inputs"], {}) for key, value in step["arguments"].items()}
                 if step["tool"] == GIT_CHANGED:
                     git_arguments(self, args)
+                elif step["tool"] == INDEX_RANKED:
+                    index_arguments(self, args)
                 else:
                     self.prepare(GLOB, args)
                 continue
@@ -236,7 +253,7 @@ class WorkflowTools:
             },
         }
 
-    async def invoke(self, tool: str, arguments: dict) -> dict:
+    async def invoke(self, tool: str, arguments: dict, *, journal=None) -> dict:
         definition = self.definition(tool)
         if self.hooks and not await asyncio.to_thread(
             self.hooks.run_pre_tool,
@@ -251,10 +268,16 @@ class WorkflowTools:
                 return {"success": False, "error": "The authorized file path changed"}
             if tool == GIT_CHANGED:
                 payload = await discover_git_files(self, **arguments)
+            elif tool == INDEX_RANKED:
+                if journal is None:
+                    raise ValueError("Ranked workflows require their scoped journal")
+                payload = await discover_index_files(self, journal, **arguments)
             elif tool == GLOB:
                 payload = await asyncio.to_thread(discover_files, self, **arguments)
             elif await asyncio.to_thread(_source_size, path) > _MAX_SOURCE_BYTES:
                 return {"success": False, "error": "The workflow source file exceeds 16 MiB"}
+        except SearchGrantRevoked:
+            return {"success": False, "error": _SEARCH_REVOKED}
         except (OSError, ValueError, RuntimeError) as exc:
             return {"success": False, "error": str(exc)}
         result = (
@@ -312,10 +335,12 @@ def _project(events: list[dict], run_id: str, workspace: str) -> dict:
             raise ValueError("Unknown workflow step in receipt")
         if "map_step" in record:
             validate_child_event(run_id, workspace, kind, body, record)
-        elif kind == "step.finished" and body.get("state") == "succeeded" and specs[body["step"]]["tool"] == GIT_CHANGED:
-            if record["state"] != "running" or set(body.get("outputs", ())) != set(specs[body["step"]]["exports"]):
-                raise ValueError("Git roster settlement lacks its exact request and exports")
-            validate_git_roster(body.get("collection"), body["outputs"], record["request"]["arguments"], workspace)
+        elif kind == "step.finished" and body.get("state") == "succeeded":
+            spec = specs[body["step"]]
+            if validate := _ROSTER_RECEIPTS.get(spec["tool"]):
+                if record["state"] != "running" or set(body.get("outputs", ())) != set(spec["exports"]):
+                    raise ValueError("Roster settlement lacks its exact request and exports")
+                validate(body.get("collection"), body["outputs"], record["request"]["arguments"], workspace)
         _apply(outcomes, body)
     last = events[-1]
     return {
@@ -589,6 +614,18 @@ class Workflows:
                             reason="approval_expired",
                         )
 
+            pending_searches = {
+                sid: record["search_grant"] for sid, record in outcomes.items()
+                if record["state"] == "awaiting_approval" and record.get("search_grant")
+            }
+            if pending_searches:
+                revoked = await asyncio.to_thread(
+                    inactive_search_grants, self.journal, self.workspace, set(pending_searches.values()),
+                )
+                for sid, grant in pending_searches.items():
+                    if grant in revoked:
+                        await self._save(writer, outcomes, sid, "finished", state="failed", reason=_SEARCH_REVOKED)
+
             scheduler = None
             if jobs > 1 and any(
                 step["tool"] == ASK and outcomes[step["id"]]["state"] in {"approved", "running"}
@@ -699,15 +736,16 @@ class Workflows:
 
     @staticmethod
     async def _yield_occurrence(writer, outcomes):
-        expiries = [
-            record["approval_expires_at"]
-            for record in outcomes.values()
-            if record["state"] == "awaiting_approval"
-        ]
+        waiting = [record for record in outcomes.values() if record["state"] == "awaiting_approval"]
+        grants = sorted({record["search_grant"] for record in waiting if record.get("search_grant")})
         await writer.record(
             f"yield:{writer.tail + 1}",
             YIELDED,
-            {"state": _state(outcomes), "approval_expiry": min(expiries, default=None)},
+            {
+                "state": _state(outcomes),
+                "approval_expiry": min((record["approval_expires_at"] for record in waiting), default=None),
+                **({"waiting_search_grants": grants} if grants else {}),
+            },
         )
 
     async def _drive_parallel(self, steps, outcomes, drive, jobs, has_tool_hooks):
@@ -793,6 +831,10 @@ class Workflows:
             return
         call_id = workflow_call_id(writer.id, sid)
         mapped_target = str(host.root / record["path"]) if "map_step" in record else None
+        search_grant = None
+        if mapped_target is not None:
+            origin = outcomes[record["map_step"]]["expansion"]["source"]
+            search_grant = origin.get("index", {}).get("search_id")
         try:
             arguments = {
                 key: bound_value(value, inputs, outcomes)
@@ -828,10 +870,8 @@ class Workflows:
                     }
                     upstream_record = outcomes[upstream]
                     pins = roster_revisions(upstream_record)
-                    if pins is not None:
-                        discovery["git"] = {
-                            key: upstream_record["collection"][key] for key in ("base", "head", "sha256")
-                        }
+                    discovery.update(roster_provenance(upstream_record))
+                    search_grant = discovery.get("index", {}).get("search_id")
                 request = await asyncio.to_thread(
                     prepare_review, host, arguments, plan["model"], discovery=discovery, expected_revisions=pins,
                 )
@@ -839,6 +879,10 @@ class Workflows:
                 request = await asyncio.to_thread(prepare_present, host, arguments)
             elif tool == GIT_CHANGED:
                 request = await prepare_git_roster(host, arguments)
+            elif tool == INDEX_RANKED:
+                args = await asyncio.to_thread(index_arguments, host, arguments)
+                search_grant = args["search_id"]
+                request = {"arguments": args}
             else:
                 request = await asyncio.to_thread(host.prepare, tool, arguments)
             if mapped_target is not None and request["arguments"]["path"] != mapped_target:
@@ -857,6 +901,7 @@ class Workflows:
                     outcomes,
                     sid,
                     "approval_requested",
+                    search_grant=search_grant,
                     state="awaiting_approval",
                     call_id=call_id,
                     approval=approval,
@@ -878,16 +923,19 @@ class Workflows:
                     reason="approved_request_changed",
                 )
                 return
-        await self._save(
+        started = await self._save(
             writer,
             outcomes,
             sid,
             "started",
+            search_grant=search_grant,
             state="running",
             call_id=call_id,
             request=request,
             **({"expires_at": int(time.time()) + RETENTION_SECONDS} if tool == PRESENT else {}),
         )
+        if not started:
+            return
         if tool in _SERVICE_STEPS:
             await self._execute_service(writer, outcomes, step, service_step, recovering=False)
         else:
@@ -906,7 +954,12 @@ class Workflows:
                 await self._save(writer, outcomes, sid, "finished", state="failed", reason=str(exc))
                 return
             body = {"step": sid, "state": "running", "call_id": workflow_call_id(writer.id, sid), "expansion": expansion}
-            await writer.record(f"expanded:{sid}", "step.expanded", body)
+            guard = expansion["source"].get("index", {}).get("search_id")
+            try:
+                await self._record_step(writer, sid, "expanded", body, guard)
+            except SearchGrantRevoked:
+                await self._save(writer, outcomes, sid, "finished", state="failed", reason=_SEARCH_REVOKED)
+                return
             expand_map(writer.id, step, outcomes, body)
         children = [(child, outcomes[child]) for child in mapped_ids(sid, record)]
 
@@ -950,7 +1003,10 @@ class Workflows:
             )
             return
         if tool == READ or tool in ROSTER_TOOLS:
-            recovery = {READ: "read_replayed", GLOB: "discovery_replayed", GIT_CHANGED: "git_comparison_replayed"}[tool]
+            recovery = {
+                READ: "read_replayed", GLOB: "discovery_replayed", GIT_CHANGED: "git_comparison_replayed",
+                INDEX_RANKED: "ranked_roster_replayed",
+            }[tool]
             await self._execute(writer, host, outcomes, step, request, recovery=recovery)
             return
         try:
@@ -980,7 +1036,10 @@ class Workflows:
 
     async def _execute(self, writer, host, outcomes, step, request, *, recovery=None):
         sid, tool = step["id"], step["tool"]
-        result = await host.invoke(tool, request["arguments"])
+        if tool == INDEX_RANKED:
+            result = await host.invoke(tool, request["arguments"], journal=writer.journal)
+        else:
+            result = await host.invoke(tool, request["arguments"])
         payload = result.get("result") or {}
         success = tool_outcome_ok(host.definition(tool).name, result)
         if success and tool == READ and "map_step" in outcomes[sid] and (
@@ -1039,27 +1098,38 @@ class Workflows:
                 reason="invalid_tool_output",
             )
             return
-        if step["tool"] == GIT_CHANGED:
-            validate_git_roster(
-                payload.get("collection"), outputs, outcomes[step["id"]]["request"]["arguments"], self.workspace,
-            )
+        tool = step["tool"]
+        if validate := _ROSTER_RECEIPTS.get(tool):
+            validate(payload.get("collection"), outputs, outcomes[step["id"]]["request"]["arguments"], self.workspace)
         await self._save(
             writer,
             outcomes,
             step["id"],
             "finished",
+            search_grant=payload["search_id"] if tool == INDEX_RANKED else None,
             state="succeeded",
             outputs=outputs,
-            **({"revision": payload["revision"]} if step["tool"] not in ROSTER_TOOLS else {}),
-            **({"collection": payload["collection"]} if step["tool"] == GIT_CHANGED else {}),
+            **({"revision": payload["revision"]} if tool not in ROSTER_TOOLS else {}),
+            **({"collection": payload["collection"]} if tool in _ROSTER_RECEIPTS else {}),
             **({"recovery": recovery} if recovery else {}),
         )
 
     @staticmethod
-    async def _save(writer, outcomes, sid, kind, **fields):
-        body = {"step": sid, **fields}
-        await writer.record(f"{kind}:{sid}", f"step.{kind}", body)
+    async def _record_step(writer, sid, kind, body, search_grant):
+        guard = partial(require_search_grant, workspace=writer.workspace, identifier=search_grant) if search_grant else None
+        await writer.record(f"{kind}:{sid}", f"step.{kind}", body, **({"before_insert": guard} if guard else {}))
+
+    async def _save(self, writer, outcomes, sid, kind, *, search_grant=None, **fields):
+        body = {"step": sid, **fields, **({"search_grant": search_grant} if search_grant else {})}
+        try:
+            await self._record_step(writer, sid, kind, body, search_grant)
+        except SearchGrantRevoked:
+            body = {"step": sid, "state": "failed", "reason": _SEARCH_REVOKED}
+            await self._record_step(writer, sid, "finished", body, None)
+            _apply(outcomes, body)
+            return False
         _apply(outcomes, body)
+        return True
 
 
 def _observed_revision(path: str) -> str | None:

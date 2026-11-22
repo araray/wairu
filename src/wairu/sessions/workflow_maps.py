@@ -9,13 +9,19 @@ from uuid import UUID, uuid5
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.workflow_artifacts import read_workflow_source
-from wairu.sessions.workflow_discovery import MAX_ROSTER_BYTES, is_roster_path, roster_revisions
+from wairu.sessions.workflow_discovery import (
+    MAX_ROSTER_BYTES,
+    is_roster_path,
+    roster_provenance,
+    roster_revisions,
+)
 from wairu.sessions.workflow_plan import MAX_MAPPED_ITEMS
 
 MAX_COLLECTION_BYTES = 256 * 1024
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _UNAVAILABLE = "mapped_source_unavailable"
 _GIT_DRIFT = "mapped_revision_differs_from_git_head"
+_INDEX_DRIFT = "mapped_revision_differs_from_ranked_search"
 
 
 def workflow_call_id(run_id, step_id):
@@ -26,23 +32,24 @@ def _roster(step, outcomes):
     source = step["for_each"]["step"]
     record = outcomes[source]
     roster = record.get("outputs", {}).get("files")
+    origin = roster_provenance(record)
     if (
         record["state"] != "succeeded" or not isinstance(roster, list)
         or len(roster) > MAX_MAPPED_ITEMS or not all(is_roster_path(item) for item in roster)
-        or roster != sorted(set(roster)) or sum(len(item.encode()) for item in roster) > MAX_ROSTER_BYTES
+        or len(roster) != len(set(roster)) or sum(len(item.encode()) for item in roster) > MAX_ROSTER_BYTES
+        or ("index" not in origin and roster != sorted(roster))
     ):
         raise ValueError("Mapped workflow requires a complete, ordered discovery roster")
-    binding = {"step": source, "call_id": record["call_id"], "sha256": contract_digest(roster)}
+    binding = {"step": source, "call_id": record["call_id"], "sha256": contract_digest(roster), **origin}
     pins = roster_revisions(record)
-    if pins is not None:
-        if set(pins) != set(roster):
-            raise ValueError("The mapped file list differs from its committed Git roster")
-        binding["git"] = {key: record["collection"][key] for key in ("base", "head", "sha256")}
+    if pins is not None and list(pins) != roster:
+        raise ValueError("The mapped file list differs from its verified roster")
     return binding, roster, pins or {}
 
 
 def freeze_items(host, step, outcomes):
     source, roster, pins = _roster(step, outcomes)
+    drift = _INDEX_DRIFT if "index" in source else _GIT_DRIFT
     if roster and (os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
         raise ValueError("Mapped workflow files require filesystem support for no-follow opens")
     items = []
@@ -56,18 +63,18 @@ def freeze_items(host, step, outcomes):
             items.append({"path": item, "error": _UNAVAILABLE})
         else:
             if item in pins and revision != pins[item]:
-                items.append({"path": item, "error": _GIT_DRIFT})
+                items.append({"path": item, "error": drift})
                 continue
             items.append({"path": item, "revision": revision})
     return {"source": source, "items": items}
 
 
-def _valid_item(item, path, expected):
+def _valid_item(item, path, expected, drift):
     return isinstance(item, dict) and item.get("path") == path and (
         (set(item) == {"path", "revision"} and isinstance(item["revision"], str) and _REVISION.fullmatch(item["revision"])
          and (expected is None or item["revision"] == expected))
         or item == {"path": path, "error": _UNAVAILABLE}
-        or (expected is not None and item == {"path": path, "error": _GIT_DRIFT})
+        or (expected is not None and item == {"path": path, "error": drift})
     )
 
 
@@ -75,13 +82,14 @@ def expand_map(run_id, step, outcomes, body):
     """Adopt the one expansion receipt and initialize its ordered child records."""
     sid = step["id"]
     source, roster, pins = _roster(step, outcomes)
+    drift = _INDEX_DRIFT if "index" in source else _GIT_DRIFT
     manifest = body.get("expansion")
     if (
         outcomes[sid]["state"] != "pending" or body.get("state") != "running"
         or body.get("call_id") != workflow_call_id(run_id, sid)
         or not isinstance(manifest, dict) or manifest.get("source") != source
         or not isinstance(items := manifest.get("items"), list) or len(items) != len(roster)
-        or not all(_valid_item(item, path, pins.get(path)) for item, path in zip(items, roster, strict=True))
+        or not all(_valid_item(item, path, pins.get(path), drift) for item, path in zip(items, roster, strict=True))
     ):
         raise ValueError("Invalid workflow expansion receipt")
     outcomes[sid].update(state="running", call_id=body["call_id"], expansion=manifest)

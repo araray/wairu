@@ -14,6 +14,7 @@ MAX_WORKFLOW_JOBS = 4
 READ = "files.read_file_lines"
 GLOB = "files.glob"
 GIT_CHANGED = "git.changed_files"
+INDEX_RANKED = "index.ranked_files"
 PATCH = "files.patch_file"
 ASK = "model.ask"
 REVIEW = "swarm.review"
@@ -24,11 +25,12 @@ MAPPED_TOOLS = frozenset({READ, PATCH, PRESENT})
 COLLECTION_OUTPUTS = {"count": int, "items": list, "text": str}
 MAX_MAPPED_ITEMS = 16
 MAX_MAPPED_CALLS = 128
-ROSTER_TOOLS = frozenset({GLOB, GIT_CHANGED})
+ROSTER_TOOLS = frozenset({GLOB, GIT_CHANGED, INDEX_RANKED})
 OUTPUT_TYPES = {
     READ: {"path": str, "revision": str, "text": str, "truncated": bool},
     GLOB: {"files": list, "count": int},
     GIT_CHANGED: {"files": list, "count": int, "base": str, "head": str, "omitted": int},
+    INDEX_RANKED: {"files": list, "count": int, "search_id": str, "ranking_sha256": str, "omitted": int},
     PATCH: {"path": str, "revision": str},
     ASK: {
         "text": str,
@@ -46,6 +48,11 @@ GIT_ARGUMENTS = {
     "base": {"type": "string", "required": True},
     "head": {"type": "string", "required": True},
     "path": {"type": "string"},
+}
+INDEX_ARGUMENTS = {
+    "search_id": {"type": "string", "required": True},
+    "path": {"type": "string"},
+    "limit": {"type": "integer"},
 }
 MODEL_ARGUMENTS = {
     "instruction": {"type": "string", "required": True},
@@ -197,7 +204,7 @@ def _discovery_roster(value, graph, dependencies):
         or (source := graph.get(value["step"])) is None
         or source["tool"] not in ROSTER_TOOLS or "files" not in source["exports"]
     ):
-        raise ValueError("Use an explicitly exported files.glob list or git.changed_files list as the workflow roster")
+        raise ValueError("Use an explicitly exported files.glob list, git.changed_files list or index.ranked_files list")
     dependencies.add(value["step"])
 
 
@@ -205,6 +212,8 @@ def plan_version(steps: list[dict], *, model: bool, jobs: int = 1) -> int:
     if type(jobs) is not int or not 1 <= jobs <= MAX_WORKFLOW_JOBS:
         raise ValueError(f"Workflow concurrency must be between 1 and {MAX_WORKFLOW_JOBS}")
     tools = {step["tool"] for step in steps}
+    if INDEX_RANKED in tools:
+        return 10
     if GIT_CHANGED in tools:
         return 9
     if any("for_each" in step for step in steps):
@@ -248,6 +257,7 @@ def compile_workflow(
     schemas = {name: tool.parameters for name, tool in tools.items()}
     if GLOB in tools:
         schemas[GIT_CHANGED] = GIT_ARGUMENTS
+        schemas[INDEX_RANKED] = INDEX_ARGUMENTS
     if model is not None:
         schemas[ASK] = MODEL_ARGUMENTS
         schemas[REVIEW] = REVIEW_ARGUMENTS
@@ -309,6 +319,8 @@ def compile_workflow(
                 )
             if step["tool"] == GIT_CHANGED and isinstance(value, dict) and "step" in value:
                 raise ValueError("Git workflow commits and scope must come from the ritual or operator inputs")
+            if step["tool"] == INDEX_RANKED and isinstance(value, dict) and "step" in value:
+                raise ValueError("Ranked workflow search ID, scope and limit must come from the ritual or operator inputs")
             if (
                 step["tool"] == ASK
                 and name == "instruction"

@@ -2561,6 +2561,42 @@ different working version fails that mapped item or prevents a swarm
 offer. Resume the run with the original commit IDs even if the branch
 has advanced.
 
+#### Use a ranked Semantiscan search as a file roster
+
+Use the `search_id` from [a ranked search](#cite-a-ranked-search-hit).
+For workflow file selection, publish each chunk's workspace-relative
+`source` and a `source_revision` of `sha256:<full-file-byte-digest>`.
+The workflow rereads selected chunks from the registered generation
+before recording the roster.
+
+```yaml
+steps:
+  - id: ranked
+    wairu:
+      tool: index.ranked_files
+      arguments: {search_id: {input: search}, path: docs, limit: 6}
+      exports: [files, count, omitted, ranking_sha256]
+  - id: pages
+    wairu:
+      tool: files.read_file_lines
+      for_each: {step: ranked, output: files}
+      arguments: {path: {item: true}, max_chars: 1200}
+      exports: [text, revision]
+      collect: [count, items]
+```
+
+Supply the ID as the `search` input. The roster keeps the first
+eligible hit for each file in search order. The local workflow report
+records the original ranks and counts omitted hits. The same roster
+can feed a native `swarm.review` via its `items` argument. Mapped
+operations verify the saved revision against the current file.
+
+Once the roster is saved, resume uses its recorded order and byte
+digests even after the vector store is retired. Use
+`wairu council index-search-revoke SEARCH_ID` to stop new work from
+that search. Previously admitted children can settle and keep their
+receipts.
+
 #### Schedule a typed ritual
 
 Preview the ritual, then enroll its exact plan with a one-shot `--at`,

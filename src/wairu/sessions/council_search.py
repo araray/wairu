@@ -11,7 +11,7 @@ from pathlib import Path
 from wairu.sessions.council_index import RegisteredIndex
 from wairu.sessions.journal import contract_digest, default_journal
 
-_CATEGORY = "council-index-search"
+SEARCH_CATEGORY = "council-index-search"
 _KIND = "index-search.observed"
 _REVOKED = "index-search.revoked"
 _MAX_VECTOR_BYTES = 256 * 1024
@@ -128,7 +128,7 @@ async def search_index(
         stream=identifier,
         workspace=workspace,
         parent="operator",
-        category=_CATEGORY,
+        category=SEARCH_CATEGORY,
         expected_tail=0,
         command="observe",
         kind=_KIND,
@@ -146,15 +146,47 @@ async def search_index(
 
 
 def _search(journal, workspace, identifier):
-    if not re.fullmatch(r"[a-f0-9]{64}", identifier):
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{64}", identifier):
         raise ValueError("Use a recorded search ID")
-    events = list(journal.replay(workspace, _CATEGORY, identifier))
+    events = list(journal.replay(workspace, SEARCH_CATEGORY, identifier))
     if not events or events[0]["kind"] != _KIND:
         raise ValueError("Expected a ranked evidence observation")
     body = events[0]["body"]
     if contract_digest({"workspace": workspace, **body}) != identifier:
         raise ValueError("Recorded search differs from its identity")
     return body, events[-1]["kind"]
+
+
+class SearchGrantRevoked(ValueError):
+    """The ranked observation can no longer authorize new work."""
+
+
+def read_search_grant(journal, workspace, identifier):
+    body, latest = _search(journal, workspace, identifier)
+    if latest != _KIND:
+        raise SearchGrantRevoked("The ranked search grant was revoked")
+    return body
+
+
+def require_search_grant(db, workspace, identifier):
+    row = db.execute(
+        "SELECT tail FROM streams WHERE workspace=? AND category=? AND id=?",
+        (workspace, SEARCH_CATEGORY, identifier),
+    ).fetchone()
+    if row is None or row["tail"] != 1:
+        raise SearchGrantRevoked("The ranked search grant was revoked before admission")
+
+
+def inactive_search_grants(journal, workspace, identifiers):
+    revoked = set()
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        for identifier in identifiers:
+            try:
+                require_search_grant(db, workspace, identifier)
+            except SearchGrantRevoked:
+                revoked.add(identifier)
+    return revoked
 
 
 def revoke_search(identifier):
@@ -164,7 +196,7 @@ def revoke_search(identifier):
         stream=identifier,
         workspace=workspace,
         parent="operator",
-        category=_CATEGORY,
+        category=SEARCH_CATEGORY,
         expected_tail=1,
         command="revoke",
         kind=_REVOKED,
@@ -186,10 +218,7 @@ def selected_searches(specs, seats):
         if seat not in seats:
             raise ValueError(f"Unknown citation recipient {seat}")
         if identifier not in observations:
-            body, latest = _search(journal, workspace, identifier)
-            if latest != _KIND:
-                raise ValueError("The ranked search grant was revoked")
-            observations[identifier] = body
+            observations[identifier] = read_search_grant(journal, workspace, identifier)
         body = observations[identifier]
         rank = int(number)
         if rank > len(body["candidates"]):
@@ -217,9 +246,7 @@ def check_search_grants(db, workspace, packet):
         for row in rows
     }
     for identifier in identifiers:
-        row = db.execute(
-            "SELECT tail FROM streams WHERE workspace=? AND category=? AND id=?",
-            (workspace, _CATEGORY, identifier),
-        ).fetchone()
-        if row is None or row["tail"] != 1:
-            raise ValueError("The ranked search grant was revoked before council admission")
+        try:
+            require_search_grant(db, workspace, identifier)
+        except SearchGrantRevoked as exc:
+            raise ValueError("The ranked search grant was revoked before council admission") from exc

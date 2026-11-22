@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from zoneinfo import ZoneInfoNotFoundError
 
+from wairu.sessions.council_search import SEARCH_CATEGORY
 from wairu.sessions.journal import CoordinatorBusy, UninitializedJournal
 from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import MAX_APPROVAL_TTL, ScheduleRule, local_owner_uid
@@ -271,7 +272,16 @@ class WorkflowSchedules:
                          AND json_extract(first.body,'$.schedule.owner_uid') IS ?
                          AND json_extract(first.body,'$.schedule.due_utc')<=?
                          AND last.kind NOT IN ('workflow.cancelled', ?)
-                         AND (last.kind!=? OR json_extract(last.body,'$.approval_expiry')<=?)
+                         AND (
+                           last.kind!=? OR json_extract(last.body,'$.approval_expiry')<=?
+                           OR EXISTS (
+                             SELECT 1 FROM json_each(last.body,'$.waiting_search_grants') waiting
+                             WHERE NOT EXISTS (
+                               SELECT 1 FROM streams grants WHERE grants.id=waiting.value
+                                 AND grants.workspace=s.workspace AND grants.category=? AND grants.tail=1
+                             )
+                           )
+                         )
                        ORDER BY json_extract(first.body,'$.schedule.due_utc'), s.id LIMIT ?""",
                         (
                             self.workspace,
@@ -281,6 +291,7 @@ class WorkflowSchedules:
                             WORKER_BLOCKED,
                             YIELDED,
                             now,
+                            SEARCH_CATEGORY,
                             BATCH_SIZE,
                         ),
                     )

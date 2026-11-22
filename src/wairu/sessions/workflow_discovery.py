@@ -16,6 +16,15 @@ def roster_revisions(record):
     return None
 
 
+def roster_provenance(record):
+    collection = record.get("collection")
+    if not collection:
+        return {}
+    if "search_id" in collection:
+        return {"index": {key: collection[key] for key in ("search_id", "ranking_sha256", "sha256")}}
+    return {"git": {key: collection[key] for key in ("base", "head", "sha256")}}
+
+
 def is_roster_path(item):
     if not isinstance(item, str) or "\x00" in item:
         return False

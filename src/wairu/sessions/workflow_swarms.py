@@ -63,7 +63,8 @@ def prepare_review(
         if digest == "absent":
             raise ValueError("A workflow review file disappeared during preparation")
         if expected_revisions is not None and expected_revisions.get(item) != digest:
-            raise ValueError(f"A workflow review file differs from its committed Git revision: {item!r}")
+            origin = "ranked search" if discovery and "index" in discovery else "committed Git"
+            raise ValueError(f"A workflow review file differs from its {origin} revision: {item!r}")
         files.append({"path": str(path), "revision": digest})
     route = MemberRoute(
         f"{authority['instance']}/{authority['model']}",
