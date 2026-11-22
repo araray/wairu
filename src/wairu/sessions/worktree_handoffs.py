@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import datetime
 
 from wairu.sessions.journal import (
     CoordinatorBusy,
+    JournalConflict,
     JournalWriter,
     UninitializedJournal,
     contract_digest,
@@ -26,19 +27,17 @@ _ID = re.compile(r"[0-9a-f]{32}")
 Review = Callable[[dict, list[int]], Awaitable[dict]]
 
 
-def scheduled_time(text: str) -> int:
-    """Normalize one explicit, timezone-qualified due instant to UTC epoch seconds."""
-    try:
-        due = datetime.fromisoformat(text)
-        if due.tzinfo is None or due.microsecond:
-            raise ValueError
-        return int(due.timestamp())
-    except (ValueError, OverflowError) as exc:
-        raise ValueError("Choose a due time with a UTC offset and whole seconds") from exc
+def handoff_opening(job: str, pins: dict, due: int | None) -> dict:
+    return {"version": 1, **pins, "due_utc": due, "verifier_round": uuid.uuid5(uuid.UUID(job), "verifier").hex}
 
 
-def _round_id(job: str) -> str:
-    return uuid.uuid5(uuid.UUID(job), "verifier").hex
+def local_owner_uid() -> int | None:
+    return os.geteuid() if hasattr(os, "geteuid") else None
+
+
+def _require_owner(state: dict) -> None:
+    if "schedule_id" in state and state["schedule_owner_uid"] != local_owner_uid():
+        raise ValueError("This scheduled handoff belongs to a different local operator")
 
 
 def handoff_progress(db, scopes: dict[str, str]) -> dict[str, dict]:
@@ -104,7 +103,11 @@ class WorktreeHandoffs:
             events = list(self.journal.replay(self.workspace, CATEGORY, job))
         except (FileNotFoundError, UninitializedJournal) as exc:
             raise ValueError("Unknown worktree handoff in this repository") from exc
-        if not events or events[0]["kind"] != "handoff.opened" or events[0]["body"].get("version") != 1:
+        if not events or events[0]["kind"] != "handoff.opened":
+            raise ValueError("Unknown worktree handoff protocol")
+        opening = events[0]["body"]
+        version = opening.get("version")
+        if version not in (1, 2) or (version == 2 and not {"schedule_id", "schedule_revision", "schedule_owner_uid"} <= opening.keys()):
             raise ValueError("Unknown worktree handoff protocol")
         return events
 
@@ -128,7 +131,7 @@ class WorktreeHandoffs:
             self.journal.append(
                 stream=job, workspace=self.workspace, parent=assignment, category=CATEGORY,
                 expected_tail=0, command="schedule", kind="handoff.opened",
-                body={"version": 1, **request, **pins, "verifier_round": _round_id(job)},
+                body=handoff_opening(job, pins, due),
             )
         return self.show(job)
 
@@ -150,10 +153,12 @@ class WorktreeHandoffs:
                         JOIN events first ON first.stream=s.id AND first.seq=1
                         JOIN events last ON last.stream=s.id AND last.seq=s.tail
                         WHERE s.workspace=? AND s.category=? AND last.kind IN (?, ?, ?, ?)
+                          AND (json_extract(first.body,'$.schedule_id') IS NULL
+                               OR json_extract(first.body,'$.schedule_owner_uid') IS ?)
                           AND (last.kind != 'handoff.opened' OR coalesce(json_extract(first.body,'$.due_utc'),?)<=?)
                         ORDER BY coalesce(json_extract(first.body,'$.due_utc'),
                                           cast(strftime('%s',s.created) AS integer)),s.created,s.id LIMIT ?""",
-                    (self.workspace, CATEGORY, *_READY, now, now, limit),
+                    (self.workspace, CATEGORY, *_READY, local_owner_uid(), now, now, limit),
                 )]
         except (FileNotFoundError, UninitializedJournal):
             return []
@@ -162,7 +167,11 @@ class WorktreeHandoffs:
         self, review: Review, *, may_start: Callable[[], bool] | None = None,
     ) -> AsyncIterator[dict]:
         """Process one bounded batch, checking the coordinator before each claim."""
-        for job in await asyncio.to_thread(self.due, int(time.time())):
+        from wairu.sessions.worktree_schedules import WorktreeSchedules
+
+        now = int(time.time())
+        await asyncio.to_thread(WorktreeSchedules(self.worktrees).deliver, now)
+        for job in await asyncio.to_thread(self.due, now):
             if may_start is not None and not may_start():
                 return
             try:
@@ -172,6 +181,7 @@ class WorktreeHandoffs:
 
     def control(self, job: str, action: str) -> dict:
         state = self.show(job)
+        _require_owner(state)
         writer = self._writer(job, state["assignment"])
         with writer.claim():
             state = self.show(job)
@@ -196,6 +206,7 @@ class WorktreeHandoffs:
 
     async def run(self, job: str, review: Review, *, now: int | None = None) -> dict:
         state = self.show(job)
+        _require_owner(state)
         writer = self._writer(job, state["assignment"])
         lock_id = uuid.uuid5(uuid.NAMESPACE_URL,
                              f"wairu:worktree-handoff-worker:{self.workspace}:{writer.parent}").hex
@@ -210,7 +221,13 @@ class WorktreeHandoffs:
                 return state
             writer.tail = state["through_seq"]
             if state["state"] == "queued":
-                await writer.record("start", "handoff.started", {})
+                try:
+                    await writer.record("start", "handoff.started", {})
+                except JournalConflict:
+                    current = self.show(job)
+                    if current["state"] == "cancelled":
+                        return current
+                    raise
             try:
                 binding = await asyncio.to_thread(
                     self.worktrees.handoff_inputs, state["assignment"], state["base"], state["head"],

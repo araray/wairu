@@ -93,47 +93,69 @@ class SessionJournal:
         before_insert: Callable[[sqlite3.Connection], None] | None = None,
     ) -> int:
         """Atomically admit, fence and persist a command or return its original sequence."""
+        with self.transaction(write=True) as db:
+            return self.append_in_transaction(
+                db, stream=stream, workspace=workspace, parent=parent, category=category,
+                expected_tail=expected_tail, command=command, kind=kind, body=body, before_insert=before_insert,
+            )
+
+    def append_in_transaction(
+        self,
+        db: sqlite3.Connection,
+        *,
+        stream: str,
+        workspace: str,
+        parent: str,
+        category: str,
+        expected_tail: int,
+        command: str,
+        kind: str,
+        body: dict[str, Any],
+        before_insert: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> int:
+        """Append an event as part of an existing journal write transaction."""
+        if not db.in_transaction:
+            raise ValueError("Appending requires an active journal transaction")
         payload = json.dumps(
             body, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
         )
         digest = hashlib.sha256((kind + "\0" + payload).encode()).hexdigest()
         now = datetime.now(timezone.utc).isoformat()
-        with self.transaction(write=True) as db:
-            row = db.execute("SELECT * FROM streams WHERE id=?", (stream,)).fetchone()
-            if row is None:
-                if expected_tail != 0:
-                    raise JournalConflict("Unknown stream at the expected revision")
-                db.execute(
-                    "INSERT INTO streams VALUES (?, ?, ?, ?, ?, 0)",
-                    (stream, workspace, parent, category, now),
-                )
-                tail = 0
-            else:
-                if (row["workspace"], row["parent"], row["category"]) != (
-                    workspace,
-                    parent,
-                    category,
-                ):
-                    raise JournalConflict("Stream outside the requested scope")
-                tail = row["tail"]
-                receipt = db.execute(
-                    "SELECT seq, digest FROM events WHERE stream=? AND command=?", (stream, command)
-                ).fetchone()
-                if receipt:
-                    if receipt["digest"] != digest:
-                        raise JournalConflict("Command ID already used for a different event")
-                    return receipt["seq"]
-            if tail != expected_tail:
-                raise JournalConflict("Stale journal revision")
-            if before_insert is not None:
-                before_insert(db)
-            seq = tail + 1
+        row = db.execute("SELECT * FROM streams WHERE id=?", (stream,)).fetchone()
+        if row is None:
+            if expected_tail != 0:
+                raise JournalConflict("Unknown stream at the expected revision")
             db.execute(
-                "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (stream, seq, command, digest, kind, now, payload),
+                "INSERT INTO streams VALUES (?, ?, ?, ?, ?, 0)",
+                (stream, workspace, parent, category, now),
             )
-            db.execute("UPDATE streams SET tail=? WHERE id=?", (seq, stream))
-            return seq
+            tail = 0
+        else:
+            if (row["workspace"], row["parent"], row["category"]) != (
+                workspace,
+                parent,
+                category,
+            ):
+                raise JournalConflict("Stream outside the requested scope")
+            tail = row["tail"]
+            receipt = db.execute(
+                "SELECT seq, digest FROM events WHERE stream=? AND command=?", (stream, command)
+            ).fetchone()
+            if receipt:
+                if receipt["digest"] != digest:
+                    raise JournalConflict("Command ID already used for a different event")
+                return receipt["seq"]
+        if tail != expected_tail:
+            raise JournalConflict("Stale journal revision")
+        if before_insert is not None:
+            before_insert(db)
+        seq = tail + 1
+        db.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (stream, seq, command, digest, kind, now, payload),
+        )
+        db.execute("UPDATE streams SET tail=? WHERE id=?", (seq, stream))
+        return seq
 
     def streams(self, workspace: str, category: str, *, limit: int = 50) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:

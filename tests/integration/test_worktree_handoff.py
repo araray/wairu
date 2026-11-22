@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -16,12 +17,13 @@ import pytest
 
 import wairu
 from wairu.daemon.client import DaemonClient
+from wairu.sessions.schedule_rules import format_due
 
 HOST = """
 import os
 import signal
 from wairu.cli.main import main
-from wairu.sessions.journal import JournalWriter
+from wairu.sessions.journal import JournalWriter, SessionJournal
 
 record = JournalWriter.record
 async def cut_stage(self, command, kind, body, **kwargs):
@@ -30,6 +32,13 @@ async def cut_stage(self, command, kind, body, **kwargs):
     await record(self, command, kind, body, **kwargs)
 
 JournalWriter.record = cut_stage
+append = SessionJournal.append_in_transaction
+def cut_delivery(self, db, **kwargs):
+    if kwargs["kind"] == os.getenv("CUT_HANDOFF_STAGE"):
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return append(self, db, **kwargs)
+
+SessionJournal.append_in_transaction = cut_delivery
 main()
 """
 
@@ -123,13 +132,13 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
                         os.killpg(process.pid, signal.SIGKILL)
                     process.communicate(timeout=5)
 
-        async def observed(client, process, job):
+        async def observed(client, process, identifier, *, key="id"):
             async with asyncio.timeout(30):
                 while True:
                     assert process.poll() is None
                     try:
                         status = await client.status()
-                        if (status["worktree_handoffs"]["last"] or {}).get("id") == job:
+                        if (status["worktree_handoffs"]["last"] or {}).get(key) == identifier:
                             return status
                     except (ConnectionError, TimeoutError):
                         pass
@@ -231,4 +240,36 @@ def test_due_handoff_reuses_both_settled_stages_without_repeating_effects(tmp_pa
 
             assert f"Handoff {stale_job['id'][:8]} · candidate stale" in _summary({"worktree": {**binding, **progress}})
         assert not script.failures and len(script.requests) == 2 and counter.read_text() == "checked\n"
+        assert (fixture.snapshot(origin), fixture.git_state(origin)) == baseline
+
+        recurring_head = commit("candidate\n", "Recurring candidate")
+        due = int(time.time()) - 5
+        schedule_cmd = (*transition, "schedule")
+        created = invoke(*schedule_cmd, "create", assignment, "--base", base, "--head", recurring_head,
+                         "--at", format_due(due), "--every", "600")
+        assert created["next_occurrences"][0] == format_due(due)
+        previous_jobs = invoke(*transition, "list")
+        with daemon(cut="schedule.delivered") as process:
+            stdout, stderr = process.communicate(timeout=45)
+            assert process.returncode == -signal.SIGKILL, (stdout + stderr).decode(errors="replace")
+        assert invoke(*schedule_cmd, "show", created["id"]) == created
+        assert invoke(*transition, "list") == previous_jobs
+        assert len(script.requests) == 2 and counter.read_text() == "checked\n"
+
+        with daemon() as process:
+            status = asyncio.run(observed(client, process, created["id"], key="schedule_id"))
+            last = status["worktree_handoffs"]["last"]
+            assert last["state"] == "reviewed"
+            condition = invoke(*schedule_cmd, "show", created["id"])
+            assert condition["last_handoff"] == last["id"] and condition["next_due_utc"] == due + 600
+            occurrence = invoke(*transition, "show", last["id"])
+            assert occurrence["due_utc"] == due and occurrence["schedule_revision"] == 1
+            assert invoke(*schedule_cmd, "pause", created["id"], "--revision", "1")["state"] == "paused"
+            history = invoke(*schedule_cmd, "history", created["id"])
+            assert [event["kind"] for event in history] == ["schedule.opened", "schedule.delivered", "schedule.pause"]
+            assert asyncio.run(client.stop())
+            stdout, stderr = process.communicate(timeout=15)
+            assert process.returncode == 0, (stdout + stderr).decode(errors="replace")
+        assert len(invoke(*transition, "list")) == len(previous_jobs) + 1
+        assert not script.failures and len(script.requests) == 4 and counter.read_text() == "checked\nchecked\n"
         assert (fixture.snapshot(origin), fixture.git_state(origin)) == baseline

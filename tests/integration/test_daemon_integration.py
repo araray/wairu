@@ -213,9 +213,10 @@ class TestDaemonIPCRoundtrip:
     async def test_completed_goal_leaves_queue_running_and_stop_drains_current_handoff(self, server, socket_path, tmp_path,
                                                                                     monkeypatch):
         from wairu.daemon.client import DaemonClient
+        from wairu.sessions.journal import SessionJournal
         from wairu.sessions.worktree_handoffs import WorktreeHandoffs
 
-        queue = WorktreeHandoffs(SimpleNamespace(origin=tmp_path, journal=None, workspace="fixture"))
+        queue = WorktreeHandoffs(SimpleNamespace(origin=tmp_path, journal=SessionJournal(tmp_path), workspace="fixture"))
         monkeypatch.setattr(queue, "due", lambda now: ["first", "second"])
         claimed = []
         active = asyncio.Event()

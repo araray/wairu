@@ -440,6 +440,8 @@ class DaemonServer:
             if self._may_start_handoff():
                 async for result in queue.run_due(review, may_start=self._may_start_handoff):
                     self._last_handoff = {"id": result["id"], "state": result["state"]}
+                    if "schedule_id" in result:
+                        self._last_handoff["schedule_id"] = result["schedule_id"]
                     logger.info("Scheduled worktree handoff %s: %s", result["id"], result["state"])
             try:
                 await asyncio.wait_for(self._shutdown_event.wait(), timeout=self._handoff_poll_seconds)

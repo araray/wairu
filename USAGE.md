@@ -2142,6 +2142,43 @@ recorded retry decision, then use `handoff retry ID` to requeue that stage.
 recommendation feeds the same explicit `worktree review` and
 `worktree prepare` commands.
 
+#### Create and manage a recurring handoff schedule
+
+Preview the next three UTC instants before enrolling a candidate. For a
+weekly schedule, add `--weekday mon` through `--weekday sun`.
+
+```sh
+wairu worktree handoff schedule preview --local-time 09:00 --timezone Europe/Lisbon
+wairu worktree handoff schedule create "$assignment" --base "$base" --head "$head" \
+  --local-time 09:00 --timezone Europe/Lisbon --weekday mon
+wairu daemon start --worktree-handoffs
+```
+
+Use `--at 2027-01-15T19:00:00Z --every 3600` for a fixed hourly interval.
+Omit `--every` for a single managed occurrence. Calendar schedules skip a
+nonexistent local time and use the first occurrence of a repeated time.
+For missed due times, the worker delivers the latest due occurrence and
+counts the earlier ones. It skips a new occurrence while the previous
+handoff is queued, running, or blocked at council review.
+
+```sh
+wairu worktree handoff schedule list
+wairu worktree handoff schedule show "$schedule"
+wairu worktree handoff schedule history "$schedule"
+wairu worktree handoff schedule pause "$schedule" --revision 1
+wairu worktree handoff schedule resume "$schedule" --revision 2
+```
+
+Use the current revision from `show` for each change. `edit` takes a
+replacement rule and can bind a new candidate with `--assignment`,
+`--base`, and `--head`. When Git has moved beyond the pinned candidate,
+the next scheduled tick suspends the schedule after observing the stale
+attempt. Edit it to enroll the new committed candidate. An edit, pause,
+or delete cancels an unclaimed occurrence and lets a claimed one settle.
+Resume starts at the next due time on the original rule. Delete retains
+the schedule history. The daemon and standalone handoff worker read the
+same schedules and share the occurrence receipts.
+
 #### Give a swarm worker a writable worktree
 
 Create a clean managed worktree for each writer and grant its ID in the lite

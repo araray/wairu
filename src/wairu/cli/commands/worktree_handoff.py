@@ -8,11 +8,14 @@ from typing import Annotated
 
 import typer
 
+from wairu.cli.commands.worktree_schedule import app as schedule_app
 from wairu.sessions.journal import default_journal
-from wairu.sessions.worktree_handoffs import WorktreeHandoffs, scheduled_time
+from wairu.sessions.schedule_rules import scheduled_time
+from wairu.sessions.worktree_handoffs import WorktreeHandoffs
 from wairu.sessions.worktrees import Worktrees
 
 app = typer.Typer(help="Queue pinned verification and review of exact worktree commits.")
+app.add_typer(schedule_app, name="schedule")
 
 
 def local_queue() -> WorktreeHandoffs:
