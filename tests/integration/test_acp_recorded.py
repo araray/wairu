@@ -666,6 +666,31 @@ async def test_acp_background_form_cancellation_leaves_original_window_open(work
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
 
 
+async def test_acp_background_form_releases_editor_when_companion_answers_first(workspace):
+    _background_profile(workspace)
+    editor = EditorClient(workspace, hold=True, form_reply={"action": "accept", "content": {"q1_text": "Later answer"}})
+    async with _connection(workspace, editor) as (connection, _):
+        session_id = await _new(connection, workspace, forms=True)
+        await _prompt(connection, session_id, QUESTION_PROMPT)
+        origin = _turn(workspace, session_id)
+        host, window = _background_window(workspace, origin)
+        work = asyncio.create_task(_prompt(connection, session_id, "question"))
+        try:
+            await asyncio.wait_for(editor.question_ready.wait(), timeout=15)
+            receipt = host.call("question.background.answer", {
+                "turn_id": origin.id, "question_id": window["question_id"], "at": window["at"],
+                "command_id": "c0ffee00000000000000000000000000", "answer": _BACKGROUND_REPLY,
+            })
+            released = await asyncio.wait_for(work, timeout=5)
+            assert released.stop_reason == "end_turn" and released.field_meta["wairu.dev/questionCommand"] == receipt
+            assert _background_window(workspace, origin)[1] == receipt
+        finally:
+            editor.answer.set()
+        result = await _prompt(connection, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == receipt["followup_turn_id"]
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+
+
 async def test_acp_advises_only_subscribed_idle_editors_of_a_queued_background_answer(workspace):
     _background_profile(workspace)
     informed, silent = EditorClient(workspace), EditorClient(workspace)

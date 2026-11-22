@@ -239,19 +239,27 @@ class EditorTurn:
             pass
         return None
 
-    async def inspect_background_form(self, question):
-        deadline = question.get("answer_deadline_ms", question["deadline_ms"])
-        self.background_form = asyncio.create_task(self.form_answer(question))
-        try:
-            return await asyncio.wait_for(self.background_form, timeout=max(0, deadline - now_ms()) / 1000)
-        except TimeoutError:
+    async def inspect_background_form(self, question, read_current):
+        if not self.elicit_form:
             return None
+        deadline = question.get("answer_deadline_ms", question["deadline_ms"])
+        task = self.background_form = asyncio.create_task(self.form_answer(question))
+        try:
+            while (time_left := (deadline - now_ms()) / 1000) > 0:
+                done, _ = await asyncio.wait({task}, timeout=min(0.25, time_left))
+                if done:
+                    return task.result()
+                current = await read_current()
+                if current["at"] != question["at"] or current["state"] not in ("open", "pending"):
+                    break
         except asyncio.CancelledError:
             if not self.cancel_id:
                 raise
-            return None
         finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             self.background_form = None
+        return None
 
     async def check_editor_buffer(self, preview):
         path = Path(preview.path)
@@ -496,19 +504,31 @@ class WairuAcp:
         turn, identifier, revision = match.groups()
         await asyncio.to_thread(self._check_conversation_turn, bridge.session_id, turn)
         params = {"turn_id": turn, "question_id": identifier}
+
+        async def read_current():
+            return await asyncio.to_thread(self.host.call, "question.background.read", params)
+
         try:
-            question = await asyncio.to_thread(self.host.call, "question.background.read", params)
+            question = await read_current()
             if question["at"] != int(revision):
                 raise _invalid("The question revision changed. Send questions to review the current address.")
             if command == "question":
                 if question["state"] not in ("open", "pending"):
                     raise _invalid("The answer window is closed or has already been answered")
-                answer = await bridge.inspect_background_form(question)
+                answer = await bridge.inspect_background_form(question, read_current)
+                if bridge.cancel_id:
+                    return PromptResponse(stop_reason="cancelled")
                 if answer is None:
-                    if not bridge.cancel_id:
+                    current = await read_current()
+                    if current["at"] == question["at"] and current["state"] in ("open", "pending"):
                         await bridge.send_text(question_notice(question))
-                    return PromptResponse(stop_reason="cancelled" if bridge.cancel_id else "end_turn",
-                                          field_meta={"wairu.dev/backgroundQuestion": question_address(question)})
+                        return PromptResponse(stop_reason="end_turn",
+                                              field_meta={"wairu.dev/backgroundQuestion": question_address(question)})
+                    if current["state"] in ("queued", "admitted"):
+                        bridge.question_command = current
+                        return await self._background_acknowledgment(bridge)
+                    await bridge.send_text("The answer window changed. Send `questions` for the current offers.")
+                    return PromptResponse(stop_reason="end_turn")
             else:
                 answer = json.loads(parts[2])
             if question["state"] in ("open", "pending"):
