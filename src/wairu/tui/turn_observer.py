@@ -68,6 +68,7 @@ class TurnObserver:
         self.unconfirmed_cancel = None
         self.steering = None
         self.unconfirmed_steer = None
+        self.provider_retry_review = None
         self.question = None
         self.question_block = None
         self.question_form = None
@@ -173,6 +174,8 @@ class TurnObserver:
             text = f"{row['tool']} · {row['state']}"
             if row["state"] == "failed":
                 status = TranscriptStatus.FAILED
+        elif kind == "recovery.blocked" and row.get("state") == "provider_outcome_unknown":
+            text = "Model request unsettled · enter /recovery to inspect it"
         else:
             text = _SYSTEM_ROWS[kind]
         timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
@@ -199,6 +202,8 @@ class TurnObserver:
                         hint = hint.replace("Ctrl+Q", "/cancel · Ctrl+Q")
                     if "turn.steer" in methods:
                         hint = hint.replace("Ctrl+Q", "/steer · Ctrl+Q")
+                    if "turn.provider_retry.inspect" in methods:
+                        hint = hint.replace("Ctrl+Q", "/recovery · Ctrl+Q")
                     self.help.set_text(hint)
                     while True:
                         async for page in self._pages(client):
@@ -284,6 +289,12 @@ class TurnObserver:
                 if not rest:
                     raise ValueError("Enter /steer followed by the correction")
                 await self._steer_turn(draft.split(maxsplit=1)[1])
+            elif command == "/recovery" and not rest:
+                await self._review_provider_recovery()
+            elif command == "/retry-provider":
+                if len(rest) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
+                    raise ValueError("Use /retry-provider CURSOR from /recovery")
+                await self._authorize_provider_retry(int(rest[0]))
             elif command in FORM_COMMANDS:
                 await self._answer_question(draft)
             elif command == "/questions":
@@ -330,6 +341,8 @@ class TurnObserver:
                 raise ValueError("Cancellation unavailable on this host")
             if method == "turn.steer":
                 raise ValueError("Steering unavailable on this host")
+            if method == "turn.provider_retry.authorize":
+                raise ValueError("This shared host does not authorize provider resends")
             if method in ("question.answer", "question.form.answer", "question.background.answer",
                           "question.background.withdraw"):
                 raise ValueError("This shared host does not accept answers")
@@ -400,6 +413,39 @@ class TurnObserver:
             raise
         self.unconfirmed_steer = None
         self._show_steering(receipt)
+
+    async def _review_provider_recovery(self):
+        client = self._connected("turn.provider_retry.inspect")
+        turn_id = self.turn_id
+        if self.conversation:
+            target = await client.cancellation_target(self.turn_id, conversation=True)
+            turn_id = target["turn_id"]
+        snapshot = await client.provider_recovery(turn_id) if turn_id else None
+        self.provider_retry_review = None
+        if not snapshot or not (recovery := snapshot["recovery"]):
+            self.status.set_text("No unsettled model request in this view")
+            return
+        at = snapshot["through_seq"]
+        detail = f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']} · review through #{at}"
+        if recovery["state"] == "authorized":
+            detail += "\nResend authorized. Resume from the owner client."
+        elif recovery["retry_eligible"] and "turn.provider_retry.authorize" in client.hello["capabilities"]:
+            self.provider_retry_review = (turn_id, at)
+            detail += f"\n/retry-provider {at} authorizes one resend. The first request may have incurred usage charges."
+        else:
+            detail += "\nResume from the owner client to check for a saved reply."
+        self.model.append_block(TranscriptRole.SYSTEM, detail, int(datetime.now().timestamp() * 1000))
+
+    async def _authorize_provider_retry(self, at):
+        client = self._connected("turn.provider_retry.authorize")
+        if not self.provider_retry_review or self.provider_retry_review[1] != at:
+            raise ValueError("Use /recovery to inspect the exact resend cursor first")
+        turn_id, _ = self.provider_retry_review
+        try:
+            receipt = await client.authorize_provider_retry(turn_id, at=at)
+        except OSError as exc:
+            raise ValueError("Reply unavailable. Repeat the same /retry-provider command after reconnecting") from exc
+        self.status.set_text(f"Resend authorized · journal #{receipt['sequence']} · resume from the owner client")
 
     async def _refresh_question(self, client, *, reconnect=False):
         methods = client.hello["capabilities"]

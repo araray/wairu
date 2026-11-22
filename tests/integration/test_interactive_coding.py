@@ -719,6 +719,48 @@ def test_operator_retries_answer_after_second_client_approved_the_settled_edit(w
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 
 
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_terminal_authorizes_a_reviewed_resend_without_dispatch(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    profile = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    process, marker, output = _start(workspace, profile, crash="provider-feedback", initial=True)
+    try:
+        turn = _eventually(process, output, lambda: _pending(workspace))
+        [pending] = turn.status()["pending_approvals"]
+        _command(["turn", "decide", turn.id, pending["request_id"], "allow",
+                  "--session", "owner", "--at", str(pending["sequence"])])
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+
+    turn.load()
+    at = turn.tail
+    with TemporaryDirectory(prefix="wairu-retry-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, workspace, endpoint):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation"]
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
+                [(b"watching conversation", b"/recovery\r"),
+                 (f"/retry-provider {at} authorizes".encode(), f"/retry-provider {at}\r".encode()),
+                 (b"Resend authorized", b"\x11")],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+    turn.load()
+    authorization = turn.pending_provider_retry
+    assert authorization["observed_sequence"] == at and authorization["step"] == 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    assert not (workspace / "checks").exists()
+    assert "Verified the edit." in _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
 def test_interactive_pending_preview_survives_death_and_rejects_changed_file(workspace, monkeypatch):
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
