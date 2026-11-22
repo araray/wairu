@@ -143,7 +143,7 @@ main()
         [capability] = [frame for frame in first if frame["type"] == "program.admitted"]
         assert capability["available"] and capability["bindings"] == tools
         assert cli("turn", "show", turn)["program_capability"] == {"state": "available", "bindings": tools}
-        assert SOURCE not in json.dumps(first) and len(model.requests) == 1
+        assert "tools.read_file_lines" not in json.dumps(first) and len(model.requests) == 1
         run = store.show(workflow)
         assert run["plan"]["program_runtime"] == sandbox and list(run["steps"]) == ["program"]
         assert offer["step"] == "program" and offer["tool"] == "run_program"
