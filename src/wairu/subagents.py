@@ -81,7 +81,7 @@ __all__ = [
 
 #: Tools a subagent may NEVER receive — the delegation tools themselves.
 #: Enforced so a worker cannot spawn further workers (depth-1 only).
-RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task", "agent_swarm"})
+RESTRICTED_TOOL_NAMES: frozenset[str] = frozenset({"task", "batch_task", "agent_swarm", "delegate_review"})
 
 #: Completion / escalation sentinels the worker is asked to emit.  Mirrors the
 #: convention already used by the dispatcher's tool-results continuation.
@@ -389,12 +389,14 @@ class SubagentRunner:
         continuation: Optional[str] = None,
         recorded_worker: RecordedWorker | None = None,
         hooks: Any = None,
+        delegation: Any = None,
     ) -> None:
         self._llmcore = llmcore
         self._member_route = member_route
         self._review = review
         self._inbox = inbox
         self._recorded_worker = recorded_worker
+        self._delegation = delegation
         self._checkout = recorded_worker.checkout if recorded_worker else None
         self._request_schedule = request_schedule
         self._spend_guard = spend_guard
@@ -508,7 +510,7 @@ class SubagentRunner:
             **({"tools": [td for td, _ in self._tool_entries]} if self._checkout else {}),
             sources=([] if self._checkout else [source]) + (
                 [self._inbox.peers] if self._inbox and self._inbox.peers else []
-            ),
+            ) + ([self._delegation] if self._delegation else []),
             spend_guard=self._spend_guard,
             request_schedule=self._request_schedule,
             member_route=self._member_route,

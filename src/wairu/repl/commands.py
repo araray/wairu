@@ -1023,6 +1023,7 @@ class REPLCommandHandler:
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
                 peer_group = None
+                nested_reviewers = None
                 routes, roles, worktrees = [], [], []
                 try:
                     while tokens:
@@ -1041,6 +1042,8 @@ class REPLCommandHandler:
                             budget_id = tokens.pop(0)
                         elif option == "--guarded-stream" and not guarded_streams:
                             guarded_streams = True
+                        elif option == "--nested-reviewers" and nested_reviewers is None and tokens:
+                            nested_reviewers = int(tokens.pop(0))
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
                             routes.append(tokens.pop(0))
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
@@ -1059,6 +1062,7 @@ class REPLCommandHandler:
                         **({"accept_attached_retries": True} if accept_retries else {}),
                         **({"accept_worker_wakes": True} if accept_wakes else {}),
                         **({"guarded_streams": True} if guarded_streams else {}),
+                        **({"nested_reviewers": nested_reviewers} if nested_reviewers is not None else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)

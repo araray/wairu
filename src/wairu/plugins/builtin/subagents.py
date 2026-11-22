@@ -325,6 +325,11 @@ class SubagentsPlugin(WairuPlugin):
         member_route: MemberRoute | None = None,
         *, review: bool = False, inbox=None, system_prompt=None, recorded_worker=None, hooks=None,
     ) -> SubagentRunner:
+        delegation = None
+        if recorded_worker and recorded_worker.nested_reviewers:
+            from wairu.plugins.swarm import NestedReviewSource
+
+            delegation = NestedReviewSource(self, recorded_worker)
         self._child_counter += 1
         return SubagentRunner(
             self._llmcore,
@@ -348,6 +353,7 @@ class SubagentsPlugin(WairuPlugin):
             parent_usage_tally=getattr(self._parent_dispatcher, "usage_tally", None),
             on_activity=self._on_child_activity,
             hooks=hooks,
+            delegation=delegation,
         )
 
     def preview_member_route(self, grant: str, output_limit: int | None, *, guarded_stream=False) -> WorkerRoute:

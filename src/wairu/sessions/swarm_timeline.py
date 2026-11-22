@@ -11,6 +11,7 @@ from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
 from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
 from wairu.sessions.swarm_roles import manifest_roles
 from wairu.sessions.swarm_routes import manifest_routes
@@ -149,7 +150,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         selected = captures.pop(stream, ())
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
-        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed)
+        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed, db, receipt, stream)
         delivery = partial(worker.turn(iteration).trace_input_delivery, db, limit=MAX_FEEDBACK) if selected else None
         for number, report, marks in selected:
             scope = report["worker"]
@@ -170,8 +171,9 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
     return events, sorted(summaries, key=lambda summary: summary["number"])
 
 
-def _project_worker(rows, starts, ordinal, origin, needed):
+def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn):
     observed = {}
+    children = {}
 
     def bound_rows():
         for row in rows:
@@ -180,11 +182,17 @@ def _project_worker(rows, starts, ordinal, origin, needed):
                 if type(generation) is not int or starts.get((ordinal, generation), {}).get("origin") != origin:
                     raise ValueError("Worker request is outside its admitted generation")
                 observed[row["seq"]] = starts[ordinal, generation]
+            if row["kind"] == "effect.started" and (effect := (row["body"].get("proof") or {}).get("nested_review")):
+                child = nested_child_in(db, owner, effect, member=ordinal, origin=origin, turn=turn, start=row["seq"])
+                if child:
+                    children[row["seq"]] = child
             yield row
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
     for sequence, start in observed.items():
         entries[sequence].update(generation=start["generation"], batch_start_sequence=start["sequence"])
+    for sequence, child in children.items():
+        entries[sequence]["nested_batch"] = child
     return entries, receipts, tail
 
 
@@ -230,6 +238,8 @@ def swarm_timeline_in(db, receipt, member, selected):
     if effect := manifest.get("parent_effect"):
         if "workflow" in effect:
             parent = workflow_parent_start(db, receipt, effect, manifest)
+        elif "root_batch" in effect:
+            parent = nested_parent_start(db, receipt, effect)
         else:
             parent = {"kind": "coding", "turn_id": effect["turn"], "step": effect["step"],
                       "start_sequence": coding_parent_start(db, receipt, effect)}
@@ -297,6 +307,11 @@ def format_swarm_batch_entry(entry, parent):
         if parent and parent["kind"] == "coding":
             lines.append(f"  Coding turn {parent['turn_id']} · step {parent['step']} · "
                          f"journal #{parent['start_sequence']}")
+        elif parent and parent["kind"] == "worker":
+            lines.extend((
+                f"  Delegated by member {parent['member']} · origin {parent['origin']} · root {parent['root_batch']}",
+                f"  Worker turn {parent['turn_id']} · step {parent['step']} · journal #{parent['start_sequence']}",
+            ))
         elif parent:
             lines.extend((
                 f"  Workflow {parent['run_id']} · step {parent['step']}",
@@ -324,6 +339,8 @@ def format_swarm_worker_entry(entry):
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
     if "generation" in entry:
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
+    if "nested_batch" in entry:
+        details += ("\n" if details else "") + f"  Nested review batch {entry['nested_batch']}"
     return f"{prefix} · {heading}" + ((sep or "\n") + details if details else "")
 
 

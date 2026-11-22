@@ -12,6 +12,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal, contract_diges
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
+from wairu.sessions.swarm_nested import nested_binding
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peer_wakes import (
@@ -71,6 +72,7 @@ class SwarmReceipts(JournalWriter):
                 raise ValueError("Guarded worker steering requires an input binding")
             _buffered_checkpoint(body)
             _worker_compaction(body)
+            _nested_binding(body)
             _guarded_peer_protocol(body)
             _guarded_wake_protocol(body)
             _wake_tool_protocol(body)
@@ -90,7 +92,7 @@ class SwarmReceipts(JournalWriter):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
                 effect = manifest.get("parent_effect") or {}
-                if "workflow" in effect:
+                if "workflow" in effect or ("root_batch" in effect and kind == "batch.resumed"):
                     require_parent_effect(db, self, effect, opened=manifest)
             if worktrees:
                 reserve_worktrees(db, self.id, worktrees)
@@ -113,6 +115,12 @@ class SwarmReceipts(JournalWriter):
                       AND kind='batch.opened' AND json_extract(body,'$.worker_compaction_binding') IS NOT NULL
                       AND json_extract(body,'$.worker_compaction_binding') IS NOT json_extract(NEW.body,'$.worker_compaction_binding'))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the recorded worker compaction binding'); END""")
+            if kind == "batch.opened" and "nested_binding" in body:
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_nested_review_binding BEFORE INSERT ON events
+                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+                      AND kind='batch.opened' AND json_extract(body,'$.nested_binding') IS NOT NULL
+                      AND json_extract(body,'$.nested_binding') IS NOT json_extract(NEW.body,'$.nested_binding'))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires the original nested review binding'); END""")
             if kind == "batch.opened" and "pool_binding" in body:
                 db.execute("CREATE INDEX IF NOT EXISTS spend_attempts_by_owner ON spend_attempts(budget,owner)")
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_pool_binding BEFORE INSERT ON events
@@ -238,6 +246,20 @@ def _worker_compaction(body):
     return admission
 
 
+def _nested_binding(body):
+    binding = nested_binding(body)
+    effect = body.get("parent_effect") or {}
+    if body.get("nested_binding") != binding or (binding and (
+        not body.get("worker_transport") or not body.get("budget_id")
+        or not isinstance(body.get("nested_reader_catalog"), list) or not body["nested_reader_catalog"]
+        or ("nested_reviewers" in body and (
+            not effect or "workflow" in effect or "root_batch" in effect or "member_worktrees" in body
+        ))
+    )):
+        raise ValueError("Invalid recorded nested review binding")
+    return binding
+
+
 def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source_count):
     with journal.transaction() as db:
         db.execute("BEGIN")
@@ -324,6 +346,7 @@ def read_swarm(
     transport = opened.get("worker_transport")
     checkpoint = _buffered_checkpoint(opened)
     compaction = _worker_compaction(opened)
+    nesting = _nested_binding(opened)
     guarded_inputs = opened.get("guarded_inputs")
     guarded_peers = _guarded_peer_protocol(opened)
     guarded_wake = _guarded_wake_protocol(opened)
@@ -384,6 +407,7 @@ def read_swarm(
                 or body.get("worktree_binding") != opened.get("worktree_binding")
                 or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
                 or body.get("worker_compaction_binding") != opened.get("worker_compaction_binding")
+                or body.get("nested_binding") != nesting
             ):
                 raise ValueError("The resumed batch changed its worker protocol")
             state = "open"
@@ -488,6 +512,9 @@ def read_swarm(
         **({"worker_transport": transport} if transport else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
+        **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
+        **({"delegated_by": {key: opened["parent_effect"][key] for key in ("root_batch", "member", "origin")}}
+           if "root_batch" in (opened.get("parent_effect") or {}) else {}),
         **({"guarded_inputs": guarded_inputs} if guarded_inputs else {}),
         **({"guarded_peer_effects": guarded_peers} if guarded_peers else {}),
         **({"guarded_wake_inputs": guarded_wake} if guarded_wake else {}),

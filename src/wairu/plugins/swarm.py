@@ -11,7 +11,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -26,6 +26,7 @@ from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_parent import recorded_swarm_result, validate_swarm_scope
+from wairu.sessions.swarm_nested import MAX_NESTED_REVIEWERS, TOOL as NESTED_REVIEW_TOOL, nested_binding, validate_nested_limit
 from wairu.sessions.swarm_peer_groups import read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
@@ -146,6 +147,7 @@ class LocalSwarm:
         self.worker_capture = worker_capture
         self._worker_compaction_config = worker_compaction_config or {}
         self.worker_compaction = None
+        self.nested_reviewers: int | None = None
         self.role_grants: tuple[str, ...] = ()
         self.worktree_grants: tuple[str, ...] = ()
         self.dispatcher = dispatcher
@@ -218,10 +220,15 @@ class LocalSwarm:
         roles: list[str] | None = None,
         guarded_streams: bool = False,
         worktree_grants: list[str] | None = None,
+        nested_reviewers: int | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
 
         compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
+        if enabled and nested_reviewers is not None:
+            validate_nested_limit(nested_reviewers)
+            if not guarded_streams or not budget_id or worktree_grants:
+                raise ValueError("Nested reviews require guarded read-only workers and a workspace budget")
         if enabled and worktree_grants:
             if any(not isinstance(key, str) or not ASSIGNMENT_ID.fullmatch(key) for key in worktree_grants):
                 raise ValueError("Supply managed worktree assignment IDs")
@@ -254,6 +261,7 @@ class LocalSwarm:
             revoke_peers(self.journal, receipt.workspace, receipt.parent, receipt.id, receipt.generation)
         self.allow_peers = enabled and allow_peers
         self.worker_compaction = compaction
+        self.nested_reviewers = nested_reviewers if enabled else None
         self.peer_group = peer_group if enabled else None
         self.accept_attached_retries = enabled and accept_attached_retries
         self.accept_worker_wakes = enabled and accept_worker_wakes
@@ -496,6 +504,7 @@ class LocalSwarm:
             "guarded_streams": self.guarded_streams, "history": history,
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
+            **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
         }
 
     def restore_recorded_scope(self, scope: dict) -> None:
@@ -692,14 +701,19 @@ class LocalSwarm:
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
+        _delegated_route: WorkerRoute | None = None,
+        _delegated_system: str | None = None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
         workflow_review = (_parent_effect or {}).get("review")
+        nested_parent = _parent_effect if _delegated_route else None
+        if self.nested_reviewers and (_parent_effect is None or workflow_review or nested_parent):
+            return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
         try:
             items, prompts, requests = _review_inputs(
                 description, prompt_template, items, resume_agent_ids,
-                minimum=1 if workflow_review and workflow_review.get("discovery") else 2,
+                minimum=1 if nested_parent or (workflow_review and workflow_review.get("discovery")) else 2,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
@@ -748,7 +762,9 @@ class LocalSwarm:
         try:
             try:
                 routes = []
-                if fork and self.plugin.supports_pinned_forks():
+                if nested_parent:
+                    routes = [_delegated_route] * len(items)
+                elif fork and self.plugin.supports_pinned_forks():
                     service = self.dispatcher.last_service or {}
                     instance, model_id = service.get("configured_instance"), service.get("model")
                     if not instance or not model_id:
@@ -815,7 +831,7 @@ class LocalSwarm:
                         "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
                         "worktree_binding": contract_digest({"members": bindings, "catalog": catalog, "system": system}),
                     }
-                if any(selected_roles) or requests or worker_store:
+                if any(selected_roles) or requests or worker_store or self.nested_reviewers or nested_parent:
                     scoped = freeze_readers(scoped)
                 sources, packets = [], []
                 if requests:
@@ -865,6 +881,16 @@ class LocalSwarm:
                     )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
+                if self.nested_reviewers:
+                    def pin_destination(route):
+                        if isinstance(route, CodingPool) or route.destination_revision:
+                            return route
+                        preview = self.dispatcher._llmcore.preview_chat_destination(route.target)
+                        if preview.status != "resolved" or not preview.revision:
+                            raise ValueError("The nested review route cannot pin its native destination")
+                        return replace(route, destination_revision=preview.revision)
+
+                    routes = await asyncio.to_thread(lambda: [pin_destination(route) for route in routes])
                 pooled = any(isinstance(route, CodingPool) for route in routes)
                 history = None
                 if fork:
@@ -895,6 +921,14 @@ class LocalSwarm:
                     wake=bool(_wake_request), native_wakes=bool(wake_tools),
                 ) if steering else None
                 route_records = [route.record() if route else None for route in routes]
+                nested = {}
+                if self.nested_reviewers or nested_parent:
+                    nested["nested_reader_catalog"] = reader_catalog(scoped)
+                    if self.nested_reviewers:
+                        nested["nested_reviewers"] = self.nested_reviewers
+                    if nested_parent:
+                        nested["nested_system"] = _delegated_system
+                    nested["nested_binding"] = nested_binding({**nested, "parent_effect": _parent_effect})
                 await receipt.record(
                     "open",
                     "batch.opened",
@@ -902,6 +936,7 @@ class LocalSwarm:
                         "version": SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1,
                         **role_manifest,
                         **worktree_manifest,
+                        **nested,
                         **(
                             {"continuations": sources, "member_prompts": prompts} if sources else {}
                         ),
@@ -946,7 +981,8 @@ class LocalSwarm:
                     history=history,
                     sources=sources,
                     packets=packets if role_manifest else None,
-                    default_system=worker_checkpoint["system"] if worker_checkpoint else role_manifest.get("default_system"),
+                    default_system=(worker_checkpoint["system"] if worker_checkpoint else
+                                    _delegated_system or role_manifest.get("default_system")),
                     routes=routes,
                     deadline=deadline,
                     controls=controls,
@@ -956,6 +992,8 @@ class LocalSwarm:
                     stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
                     buffered_checkpoint=bool(worker_checkpoint),
                     worker_compaction=compaction,
+                    nested_reviewers=self.nested_reviewers,
+                    nested_parent=nested_parent,
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
                     workflow_review=workflow_review,
@@ -1008,6 +1046,7 @@ class LocalSwarm:
         retry_request: dict | None = None,
         restart: bool = False,
         workflow_effect: dict | None = None,
+        nested_effect: dict | None = None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
@@ -1048,6 +1087,10 @@ class LocalSwarm:
                     scoped = freeze_readers(scoped)
                     if manifest["reader_catalog"] != reader_catalog(scoped):
                         raise ValueError("Worker reader schemas differ from the admitted catalog")
+                if "nested_binding" in manifest:
+                    scoped = freeze_readers(scoped)
+                    if manifest["nested_reader_catalog"] != reader_catalog(scoped):
+                        raise ValueError("Nested review reader schemas differ from the admitted catalog")
                 if manifest.get("policy") != policy:
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
@@ -1063,6 +1106,9 @@ class LocalSwarm:
                 guarded_peers = manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS
                 guarded_wake = manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS
                 parent_effect = manifest.get("parent_effect")
+                nested_parent = parent_effect if "root_batch" in (parent_effect or {}) else None
+                if nested_parent and (nested_effect != nested_parent or retry_unknown or retry_request or restart):
+                    raise ValueError("Recover this review through its original delegating worker")
                 workflow_review = (parent_effect or {}).get("review")
                 if workflow_review and (
                     workflow_effect != parent_effect or retry_unknown or retry_request or restart
@@ -1198,6 +1244,7 @@ class LocalSwarm:
                         **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),
                         **({"worker_compaction_binding": manifest["worker_compaction_binding"]}
                            if "worker_compaction_binding" in manifest else {}),
+                        **({"nested_binding": manifest["nested_binding"]} if "nested_binding" in manifest else {}),
                         **({"guarded_inputs": GUARDED_WORKER_INPUTS} if guarded_steering else {}),
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),
@@ -1228,7 +1275,8 @@ class LocalSwarm:
                     history=manifest.get("fork"),
                     sources=selected_sources if sources else None,
                     packets=packets,
-                    default_system=checkpoint["system"] if checkpoint else manifest.get("default_system"),
+                    default_system=(checkpoint["system"] if checkpoint else
+                                    manifest.get("nested_system") or manifest.get("default_system")),
                     routes=routes,
                     schedule=schedule == 1,
                     budget_id=budget_id,
@@ -1238,6 +1286,8 @@ class LocalSwarm:
                     } if guarded or checkpoint else None,
                     buffered_checkpoint=bool(checkpoint),
                     worker_compaction=manifest.get("worker_compaction"),
+                    nested_reviewers=manifest.get("nested_reviewers"),
+                    nested_parent=nested_parent,
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
@@ -1467,6 +1517,8 @@ class LocalSwarm:
         stream_origins: dict[int, int] | None = None,
         buffered_checkpoint: bool = False,
         worker_compaction=None,
+        nested_reviewers: int | None = None,
+        nested_parent: dict | None = None,
         retry_unknown: bool = False,
         guarded_steering: bool = False,
         guarded_peers: bool = False,
@@ -1542,6 +1594,8 @@ class LocalSwarm:
                     checkout=(checkouts or {}).get(ordinal),
                     capture=self.worker_capture,
                     compaction=worker_compaction,
+                    nested_reviewers=nested_reviewers,
+                    nested_parent=nested_parent,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
@@ -1690,3 +1744,84 @@ class LocalSwarm:
         for key in ("remaining_members", "unresolved_attempts"):
             parent.pop(key, None)
         return parent
+
+
+class NestedReviewSource:
+    """A worker-local native tool whose only execution path uses recorded receipts."""
+
+    name = "nested-review"
+
+    def __init__(self, plugin, worker: RecordedWorker) -> None:
+        self.plugin = plugin
+        self.worker = worker
+        self.tool = ToolDefinition(
+            name=NESTED_REVIEW_TOOL,
+            description="Delegate separate read-only review assignments for this task. "
+                        "The workers share this batch's configured route, reader scope and budget. Send this call alone.",
+            parameters={
+                "type": "object", "additionalProperties": False,
+                "required": ["description", "prompt_template", "items"],
+                "properties": {
+                    "description": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "prompt_template": {"type": "string", "pattern": r"\{\{item\}\}", "maxLength": 4096},
+                    "items": {
+                        "type": "array", "minItems": 1, "maxItems": worker.nested_reviewers, "uniqueItems": True,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 2048},
+                    },
+                },
+            },
+            handler=self.execute,
+            requires_approval=False,
+            risk_level="high",
+            exclusive=True,
+        )
+
+    def get_tool_definitions(self):
+        return [self.tool]
+
+    async def execute(self, _tool_name, _arguments):
+        raise ValueError("Nested reviews require the recorded native worker invocation")
+
+    async def run_recorded(self, turn, step, call):
+        from wairu.sessions.coding_receipts import UnsettledTurn
+        from wairu.sessions.swarm_nested import nested_effect
+
+        worker = self.worker
+        if turn.worker is not worker or not worker.nested_reviewers or not worker.guarded or worker.checkout:
+            raise UnsettledTurn("contract_changed", "The nested review lost its admitted worker grant")
+        ledger = BudgetLedger(worker.journal, worker.workspace)
+        spend = turn.steps[step]["spend"]
+        effect = nested_effect(turn, step, call)
+        proof = {"nested_review": effect}
+        key = turn.call_key(step, call["id"])
+        if key not in turn.effects:
+            await turn.add_call(
+                "effect.started", step, call["id"], call_id=call["id"], proof=proof,
+                before_insert=lambda db: turn.check_spend(ledger, spend, db=db),
+            )
+        elif turn.effects[key].get("proof") != proof:
+            raise UnsettledTurn("contract_changed", "The nested review invocation changed")
+
+        async def observe():
+            return await asyncio.to_thread(
+                recorded_swarm_result, worker.journal, worker.workspace, worker.parent, effect,
+            )
+
+        admitted, sealed = await observe()
+        if sealed is not None:
+            return sealed
+        swarm = LocalSwarm(self.plugin._parent_dispatcher, self.plugin, journal=worker.journal, worker_capture=worker.capture)
+        swarm.set_enabled(True, budget_id=worker.budget, routes=[worker.route.grant], guarded_streams=True)
+        if admitted:
+            if result := await swarm.reconcile_recorded_parent(effect):
+                return result
+            outcome = await swarm.resume(effect["batch"], nested_effect=effect)
+        else:
+            outcome = await swarm.run(
+                **call["arguments"], _parent_effect=effect, _delegated_route=worker.route,
+                _delegated_system=turn.opened["system_prompt"],
+            )
+        admitted, sealed = await observe()
+        if sealed is not None or not admitted:
+            return sealed if sealed is not None else outcome
+        raise UnsettledTurn("swarm_pending", f"Nested review {effect['batch']} has unsettled child requests")

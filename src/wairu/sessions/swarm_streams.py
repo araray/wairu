@@ -59,6 +59,8 @@ class RecordedWorker:
     checkout: WorkerCheckout | None = None
     capture: Callable[[RecordedWorkerTurn], AbstractAsyncContextManager[TraceRecorder | None]] | None = None
     compaction: dict | None = None
+    nested_reviewers: int | None = None
+    nested_parent: dict | None = None
 
     @property
     def guarded(self) -> bool:
@@ -118,10 +120,17 @@ class RecordedWorker:
             or admission.get("pool_binding") != manifest.get("pool_binding")
             or admission.get("worktree_binding") != manifest.get("worktree_binding")
             or manifest.get("worker_compaction") != self.compaction
+            or manifest.get("nested_reviewers") != self.nested_reviewers
+            or ((manifest.get("parent_effect") or {}).get("root_batch") is not None
+                and manifest["parent_effect"] != self.nested_parent)
             or worktree != (self.checkout.binding if self.checkout else None)
             or (not self.guarded and manifest.get("worker_checkpoint", {}).get("version") != BUFFERED_WORKER_CHECKPOINT)
         ):
             raise ValueError("The recorded worker's profile, budget or route differs from admission")
+        if self.nested_parent:
+            from wairu.sessions.swarm_nested import fence_nested_owner
+
+            fence_nested_owner(db, self)
 
     def turn(self, iteration: int) -> RecordedWorkerTurn:
         return RecordedWorkerTurn(self, iteration)
@@ -161,6 +170,16 @@ class RecordedWorkerTurn(CodingReceipts):
                 or body.get("compaction") != (self.worker.compaction or {}).get("policy")
             ):
                 raise ValueError("The recorded worker turn differs from its admitted identity")
+        if kind == "effect.started" and (body.get("proof") or {}).get("nested_review") is not None:
+            from wairu.sessions.swarm_nested import TOOL, nested_effect
+
+            step, call_id = body["step"], body["call_id"]
+            key = self.call_key(step, call_id)
+            calls = [call for call in self.steps.get(step, {}).get("calls", ())
+                     if call["id"] == call_id and call["name"] == TOOL]
+            if (not self.worker.nested_reviewers or self.worker.checkout or len(calls) != 1 or key in self.effects
+                or body["proof"] != {"nested_review": nested_effect(self, step, calls[0])}):
+                raise ValueError("Invalid recorded nested review effect binding")
         if kind == "turn.pool_admitted" and (pool is None or body.get("pool") != asdict(pool)):
             raise ValueError("The worker's provider pool differs from its roster")
         if kind == "attempt.started":

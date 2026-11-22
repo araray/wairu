@@ -2477,7 +2477,19 @@ class ToolDispatcher:
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
-        if (
+        from wairu.plugins.swarm import NestedReviewSource
+
+        if isinstance(receipts, RecordedWorkerTurn) and type(source) is NestedReviewSource:
+            if (
+                not self._is_tool_allowed(call["name"]) or call["name"] not in (advertised_names or ())
+                or moderation_reason is not None or definition.requires_approval
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+            ):
+                raise UnsettledTurn("contract_changed", "Nested reviews require their admitted execution policy")
+            payload = await source.run_recorded(receipts, step, call)
+            result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
+            executed.append(result)
+        elif (
             isinstance(receipts, RecordedWorkerTurn) and receipts.worker.peer_effects
             and isinstance(source, PeerMessenger) and moderation_reason is None
             and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
