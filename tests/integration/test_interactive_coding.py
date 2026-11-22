@@ -105,6 +105,14 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         if (root / "archived-prefix").exists():
             original = next(m for m in context if m.role == "user" and m.content == PROMPT)
             context = context[context.index(original):]
+        if (root / "steer-approval").exists():
+            feedback = [m for m in context if m.role == "tool"]
+            if feedback and feedback[-1].tool_call_id == "patch_file":
+                assert FIRST_STEER in current.content
+                assert not any(FIRST_STEER in (m.content or "") for m in context if m is not current)
+                (root / "steered-feedback").touch()
+            else:
+                assert FIRST_STEER not in current.content
         response = await respond(context=context, **kwargs)
         if not kwargs.get("stream"):
             return response
@@ -1336,6 +1344,52 @@ def test_attached_steering_pins_a_natural_stop_continuation_across_owner_death(w
     saved = (workspace / "sessions/owner.json").read_text()
     assert FIRST_STEER not in saved and SECOND_STEER not in saved
     assert not (observer / ".local/share/wairu/journal").exists()
+
+
+def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, monkeypatch):
+    monkeypatch.setenv("HOME", str(workspace))
+    _seed_conversation(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
+    (workspace / "steer-approval").touch()
+    (workspace / "verify.py").write_text("print('file checked')\n")
+    profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
+    owner, _, output = _start(workspace, profile, initial=True)
+    try:
+        turn = _eventually(owner, output, lambda: _pending(workspace))
+        [approval] = turn.status()["pending_approvals"]
+        command = uuid4().hex
+
+        async def queue_and_approve():
+            target = {"turn_id": turn.id, "request_id": approval["request_id"]}
+            async with connect_host(workspace, command=HOST) as client:
+                review = await client.call("interaction.read", **target)
+                at = review["through_seq"]
+                queued = await client.steer_turn(turn.id, command, at=at, text=FIRST_STEER)
+                assert queued["state"] == "queued"
+                assert review == await client.call("interaction.read", **target)
+                decision = await client.call(
+                    "interaction.decide", **target, at=at, approved=True, arguments_sha256=review["arguments_sha256"],
+                )
+                assert decision["sequence"] == at + 1
+
+        asyncio.run(queue_and_approve())
+        code, result, error = output.get(timeout=30)
+        assert code == 0 and "Verified the edit." in result, (result, error)
+
+        async def read_receipt():
+            async with connect_host(workspace, command=HOST, read_only=True) as client:
+                assert "turn.steer" not in client.hello["capabilities"]
+                return await client.turn_steering(turn.id, command)
+
+        assert (receipt := asyncio.run(read_receipt()))["state"] == "delivered"
+        assert receipt["step"] == 2 and "text" not in receipt
+        assert (workspace / "steered-feedback").exists()
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    finally:
+        _stop(owner, output)
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):

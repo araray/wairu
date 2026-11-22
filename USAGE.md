@@ -3042,6 +3042,22 @@ unconfirmed request or effect stays visible in `wairu turn show TURN_ID`.
 If the owner exits before the archive finishes, use
 `wairu run --resume-turn TURN_ID` to complete cancellation recovery.
 
+With attached prompt acceptance enabled, `/steer TEXT` sends a correction to
+an active recorded Lite turn in either attached view. Use a writable host and
+a native session that supports recorded model input and completion receipts.
+The owner reads corrections in order at the next model step. This preserves
+the request already sent and any approval currently displayed. If the current
+reply ends at a natural stop, a queued correction can prompt another model
+step in the same turn. Use the regular composer after the turn closes.
+
+The terminal displays whether the latest correction is queued, included in an
+admitted request, or delivered. Delivered means that Wairu settled the model
+step that carried it. An interrupted turn can leave delivery unconfirmed.
+Repeat the exact `/steer` command if its reply is lost. Each turn accepts up
+to eight corrections of up to 4,096 UTF-8 bytes each. From Python, get the
+exact turn ID and sequence with `cancellation_target`, submit with `steer_turn`,
+and read the receipt with `turn_steering`.
+
 On Linux, either scope also shows a **Live response** panel when the owner
 uses a supported recorded streaming profile. For native tool rounds, enable
 `[wairu.protocol] stream_tools = true` on a supported direct route and use the
