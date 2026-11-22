@@ -282,11 +282,15 @@ def print_command(
     if trace_http_bodies is not None and trace_file is None:
         print("Error: --trace-http-bodies requires --trace-file.", file=sys.stderr)
         return EXIT_FATAL
+    try:
+        response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
     recorder = None
     receipts = None
     exit_code = EXIT_FATAL
     try:
-        response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
         receipts = (
             CodingReceipts(
                 default_journal(), str(Path.cwd().resolve()), resume_turn,
@@ -559,12 +563,17 @@ async def _run_headless(
 
         try:
             system_prompt = _build_system_prompt(runtime, tools)
+            response_options = {}
             if response_schema:
                 system_prompt += "\n\n" + runtime.render("wairu/headless/response_schema", schema=response_schema.text)
+                response_options = {
+                    "response_schema": response_schema,
+                    "response_repair_instruction": runtime.render("wairu/headless/response_repair"),
+                }
             turn = await dispatcher.run_turn(
                 prompt, system_prompt, attachments=attachments,
                 **({"receipts": receipts} if receipts else {}),
-                **({"response_schema": response_schema} if response_schema else {}),
+                **response_options,
             )
         except UnsettledTurn:
             raise

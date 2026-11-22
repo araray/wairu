@@ -101,6 +101,7 @@ class TestBundledComposition:
             "wairu/council/facilitate",
             "wairu/headless/system",
             "wairu/headless/response_schema",
+            "wairu/headless/response_repair",
             "wairu/repl/system",
             "wairu/fly/system",
             "wairu/fly/iteration",

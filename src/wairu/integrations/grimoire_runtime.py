@@ -82,6 +82,7 @@ class RequiredSpell:
 REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     RequiredSpell("wairu/headless/system"),
     RequiredSpell("wairu/headless/response_schema", {"schema": '{"type":"object"}'}),
+    RequiredSpell("wairu/headless/response_repair"),
     RequiredSpell("wairu/council/independent_review"),
     RequiredSpell("wairu/council/facilitate"),
     RequiredSpell("wairu/repl/system"),

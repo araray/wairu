@@ -90,7 +90,7 @@ from wairu.sessions.mutation_preview import (
     mutation_target_path,
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
-from wairu.sessions.response_schema import REPAIR_REQUEST, AnswerCheck, ResponseSchema
+from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
@@ -1433,6 +1433,7 @@ class ToolDispatcher:
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
         question_prompt=None,
         response_schema: ResponseSchema | None = None,
+        response_repair_instruction: str = "",
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -1458,6 +1459,8 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        if response_schema and not response_repair_instruction:
+            raise ValueError("Structured output requires a correction instruction")
         if receipts and (
             (response_schema.record if response_schema else None)
             != (receipts.response_schema.record if receipts.response_schema else None)
@@ -1616,7 +1619,7 @@ class ToolDispatcher:
                 "tools": _runtime_tool_contract(advertised),
             }
             if response_schema:
-                runtime["response_repair_request"] = REPAIR_REQUEST
+                runtime["response_repair_request"] = response_repair_instruction
             legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
@@ -1718,7 +1721,7 @@ class ToolDispatcher:
             round_limit += 1
         for _round in range(start, round_limit):
             if _round == repair_step:
-                request_text, request_options, llmcore_tools = REPAIR_REQUEST, {}, None
+                request_text, request_options, llmcore_tools = response_repair_instruction, {}, None
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (

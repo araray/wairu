@@ -19,11 +19,6 @@ MAX_SCHEMA_BYTES = 64 * 1024
 MAX_ANSWER_BYTES = 1024 * 1024
 _DRAFT = "https://json-schema.org/draft/2020-12/schema"
 EXIT_INVALID_RESPONSE = 4
-REPAIR_REQUEST = (
-    "The previous final answer did not satisfy the JSON Schema. "
-    "Using the work already completed, return one corrected JSON value that matches the schema. "
-    "Do not call tools or add prose or code fences."
-)
 
 
 def _unique_fields(pairs):
