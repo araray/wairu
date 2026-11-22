@@ -40,6 +40,8 @@ from wairu import __version__
 from wairu.host.acp_questions import (
     BACKGROUND_ADDRESS,
     background_address,
+    background_page_cursors,
+    background_page_token,
     elicitation_answer,
     elicitation_schema,
     question_address,
@@ -63,6 +65,8 @@ _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _ACP_BUFFER = 16 * 1024 * 1024
 _REVIEW_BYTES = 128 * 1024
 _CHUNK_CHARS = 16 * 1024
+_BACKGROUND_PAGE_SIZE = 8
+_TURN_ID = re.compile(r"[a-f0-9]{32}")
 
 
 def _invalid(message):
@@ -397,7 +401,7 @@ class WairuAcp:
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
             AvailableCommand(name="resume", description="Resume the pending turn or run a queued background answer"),
-            AvailableCommand(name="questions", description="List open background questions and queued answers"),
+            AvailableCommand(name="questions", description="Browse open background questions and queued answers"),
             AvailableCommand(name="question", description="Review a background question by its displayed address"),
             AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
             AvailableCommand(name="cancel", description="Stop the recorded turn at its pending question"),
@@ -512,22 +516,47 @@ class WairuAcp:
             if conversation_parent(db, self.workspace, turn) != session_id:
                 raise _invalid("Use a turn from this Wairu session")
 
-    async def _background_listing(self, anchor, turn=None):
+    async def _background_listing(self, anchor, turn=None, *, after=0, through=None):
         if not anchor:
-            return {"questions": [], "has_more": False}
-        filters = {"turn_id": turn} if turn else {"anchor_turn_id": anchor}
-        return await asyncio.to_thread(self.host.call, "question.background.list", filters)
+            if after:
+                raise _invalid("There is no recorded conversation at this page")
+            return {"questions": [], "foreground": None, "through": 0, "next_after": None}
+        params = {"turn_id": turn} if turn else {"anchor_turn_id": anchor}
+        if through is not None:
+            params["through"] = through
+        try:
+            return await asyncio.to_thread(self.host.call, "question.background.page",
+                                           {**params, "after": after, "limit": _BACKGROUND_PAGE_SIZE})
+        except HostError as exc:
+            raise _invalid(str(exc)) from exc
 
-    async def _show_background(self, bridge, anchor, *, turn=None, explicit=False):
-        listing = await self._background_listing(anchor, turn)
+    def _background_scope(self, session_id, turn):
+        return {"workspace": self.workspace, "session": session_id, "turn": turn}
+
+    async def _show_background(self, bridge, anchor, *, turn=None, cursor=None, explicit=False):
+        scope = self._background_scope(bridge.session_id, turn)
+        try:
+            after, through = background_page_cursors(scope, cursor) if cursor else (0, None)
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
+        page = await self._background_listing(anchor, turn, after=after, through=through)
+        questions = ([page["foreground"]] if page["foreground"] else []) + page["questions"]
+        listing = {"questions": questions, "has_more": page["next_after"] is not None}
         followup = await self._next_background(bridge.session_id)
         queued = followup.turn_id if followup else None
         lines = [f"- {question['title']} · `question {background_address(question)}`"
                  for question in listing["questions"]]
-        if len(lines) == 1 and not listing["has_more"] and not turn:
+        if len(lines) == 1 and not listing["has_more"] and not turn and not after:
             lines.insert(0, "Send `question` to review the available form.")
-        if listing["has_more"]:
-            lines.append("Use `questions TURN_ID` to see questions from a specific turn.")
+        if (next_after := page["next_after"]) is not None:
+            token = background_page_token(scope, next_after, page["through"])
+            listing["nextPage"] = f"questions {turn or 'page'} {token}"
+            lines.append(f"Next page · `{listing['nextPage']}`")
+        if after:
+            if not lines:
+                lines.append("There are no open background questions on this page.")
+            start = f"questions {turn}" if turn else "questions"
+            lines.append(f"First page · `{start}`")
         if queued:
             lines.append("A background answer is queued. Send `resume` to continue with it.")
             if self.background_monitor:
@@ -536,6 +565,17 @@ class WairuAcp:
             await bridge.send_text("\n\n" + "\n".join(["Wairu background questions", "", *lines]) if lines else
                                    "There are no open background questions or runnable background answers.")
         return {**listing, **({"followupTurnId": queued} if queued else {})}
+
+    async def _list_question_pages(self, bridge, parts):
+        turn = parts[1] if len(parts) > 1 and parts[1] != "page" else None
+        cursor = parts[2] if len(parts) == 3 else None
+        if len(parts) > 1 and turn is None and not cursor:
+            raise _invalid("Use questions page CURSOR with the displayed page cursor")
+        if turn:
+            await asyncio.to_thread(self._check_conversation_turn, bridge.session_id, turn)
+        anchor = await asyncio.to_thread(self._anchor, bridge.session_id)
+        listing = await self._show_background(bridge, anchor, turn=turn, cursor=cursor, explicit=True)
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestions": listing})
 
     async def _background_command(self, bridge, command, parts):
         token = parts[1] if len(parts) > 1 else ""
@@ -647,23 +687,17 @@ class WairuAcp:
             parts = text.split(maxsplit=2)
             command = parts[0]
             name = command.removeprefix("/")
-            if name == "questions" and (command.startswith("/") or len(parts) == 1 or
-                                        (len(parts) == 2 and _SESSION_ID.fullmatch(parts[1]))):
-                if len(parts) == 3:
-                    raise _invalid("Use questions or questions TURN_ID")
-                turn = parts[1] if len(parts) == 2 else None
-                if turn:
-                    await asyncio.to_thread(self._check_conversation_turn, session_id, turn)
-                anchor = await asyncio.to_thread(self._anchor, session_id)
-                listing = await self._show_background(bridge, anchor, turn=turn, explicit=True)
-                return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestions": listing})
+            if name == "questions" and (command.startswith("/") or len(parts) == 1 or parts[1] == "page"
+                                        or (len(parts) == 2 and _SESSION_ID.fullmatch(parts[1]))
+                                        or (len(parts) == 3 and _TURN_ID.fullmatch(parts[1]))):
+                return await self._list_question_pages(bridge, parts)
 
             pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
             if name == "question" and len(parts) == 1:
                 anchor = await asyncio.to_thread(self._anchor, session_id)
-                listing = await self._background_listing(anchor)
-                offers = listing["questions"]
-                if len(offers) != 1 or listing["has_more"]:
+                page = await self._background_listing(anchor)
+                offers = ([page["foreground"]] if page["foreground"] else []) + page["questions"]
+                if len(offers) != 1 or page["next_after"] is not None:
                     current = await self._show_background(bridge, anchor, explicit=True)
                     return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/backgroundQuestions": current})
                 parts.append(background_address(offers[0]))

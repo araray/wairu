@@ -5,13 +5,29 @@ import re
 
 from acp.schema import ElicitationSchema
 
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.user_questions import ANSWER_BYTES, validate_answer
 
 BACKGROUND_ADDRESS = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})/([a-f0-9]{64})@([1-9][0-9]{0,17})")
+_BACKGROUND_PAGE = re.compile(r"([a-f0-9]{12})\.([1-9][0-9]{0,18})\.([1-9][0-9]{0,18})")
 
 
 def background_address(question):
     return f"{question['turn_id']}/{question['question_id']}@{question['at']}"
+
+
+def background_page_token(scope, after, through):
+    return f"{contract_digest(scope)[:12]}.{after}.{through}"
+
+
+def background_page_cursors(scope, token):
+    match = _BACKGROUND_PAGE.fullmatch(token)
+    if not match:
+        raise ValueError("Use the page cursor displayed with the question list")
+    fingerprint, after, through = match.groups()
+    if fingerprint != contract_digest(scope)[:12]:
+        raise ValueError("The question page belongs to a different conversation or turn scope")
+    return int(after), int(through)
 
 
 def question_address(question):

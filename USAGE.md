@@ -3151,6 +3151,11 @@ conversation. Send `questions` to refresh the list. Send `question` to review
 the only open form or paste the displayed `question TURN_ID/QUESTION_ID@REVISION`
 command to select a specific one.
 
+Copy the displayed **Next page** command to browse older open windows. That
+command can reopen the same page range after reconnecting to the conversation.
+Send `questions TURN_ID` to browse one origin turn or `questions` to
+refresh the conversation list.
+
 Review opens a form in editors that advertise elicitation. For a text reply,
 use the displayed `answer TURN_ID/QUESTION_ID@REVISION JSON_ANSWER` template.
 Use `questions` again if a foreground question has moved to its background
@@ -3345,9 +3350,12 @@ The model can finish the turn while the window stays open.
 In a writable attached terminal, enter `/questions`, then `/question ID` to
 open a listed question. The form uses the same draft and `/submit` commands
 as a blocking form. `/withdraw ID` closes the selected unanswered window.
-A read-only listener can inspect both the form and its receipt. The list
-shows up to 16 open questions in the selected scope. To narrow the list, attach
-to the original turn without `--conversation`.
+A read-only listener can inspect both the form and its receipt. On a host
+with paged discovery, use `/questions next` and `/questions back` to browse
+and `/questions refresh` to include newly opened windows. The terminal
+keeps the selected form across a listener restart. Older listeners offer
+the original list of up to 16 entries. Attach to the original turn without
+`--conversation` to narrow the scope.
 
 An answer accepted before the foreground deadline goes back to the original
 tool call. A later answer accepted during the background window reserves one

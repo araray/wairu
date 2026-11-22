@@ -25,6 +25,7 @@ from tests.integration.test_interactive_coding import (
     _eventually,
     _interactive_host,
     _question_profile,
+    _seed_background_windows,
     _start,
     _stop,
 )
@@ -717,6 +718,60 @@ async def test_acp_late_background_answer_after_reconnect(workspace, forms):
     assert followup.opened["background_reply"] == {
         "origin": origin.id, "question_id": window["question_id"], "at": window["at"], "command_id": receipt["command_id"],
     }
+    assert followup.closed["response"] == BACKGROUND_RESULT
+    assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
+
+
+async def test_acp_background_pages_survive_a_cold_reconnect_and_preserve_exact_scope(workspace):
+    _background_profile(workspace)
+    initial = EditorClient(workspace)
+    async with _connection(workspace, initial) as (connection, _):
+        session_id = await _new(connection, workspace, forms=True)
+        earlier = await _seed_background_windows(workspace, session_id, 16)
+        result = await _prompt(connection, session_id, QUESTION_PROMPT)
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        origin = CodingReceipts(journal, str(workspace), result.field_meta["wairu.dev/turnId"], parent=session_id)
+        origin.load()
+        _, window = _background_window(workspace, origin)
+        first = (await _prompt(connection, session_id, "questions")).field_meta["wairu.dev/backgroundQuestions"]
+        assert [item["question_id"] for item in first["questions"]] == [row["question_id"] for row in earlier[:8]]
+        assert first["has_more"] and first["nextPage"] in _messages(initial, "agent_message_chunk")
+        assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+
+    [newer] = await _seed_background_windows(workspace, session_id, 1)
+    reopened = EditorClient(workspace, form_reply={"action": "accept", "content": {"q1_text": BACKGROUND_ANSWER}})
+    async with _connection(workspace, reopened) as (connection, _):
+        await _initialize(connection, forms=True)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        other = (await connection.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+        token = first["nextPage"].split()[-1]
+        for scope, command in (
+            (other, first["nextPage"]),
+            (session_id, f"questions {earlier[0]['turn_id']} {token}"),
+            (session_id, "questions page invalid"),
+        ):
+            with pytest.raises(acp.RequestError) as refused:
+                await _prompt(connection, scope, command)
+            assert refused.value.code == -32602
+
+        second = (await _prompt(connection, session_id, first["nextPage"])).field_meta["wairu.dev/backgroundQuestions"]
+        assert [item["question_id"] for item in second["questions"]] == [row["question_id"] for row in earlier[8:]]
+        third = (await _prompt(connection, session_id, second["nextPage"])).field_meta["wairu.dev/backgroundQuestions"]
+        assert not third["has_more"] and "nextPage" not in third
+        [last] = third["questions"]
+        address = _background_address(last)
+        assert address == _background_address(window)
+        assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback"]
+        result = await _prompt(connection, session_id, f"question {address}")
+        [(_, _, metadata)] = reopened.elicitations
+        assert metadata["questionId"] == last["question_id"] and metadata["at"] == last["at"]
+        receipt = result.field_meta["wairu.dev/questionCommand"]
+        assert receipt["state"] == "admitted"
+        latest = (await _prompt(connection, session_id, f"questions {newer['turn_id']}")).field_meta[
+            "wairu.dev/backgroundQuestions"
+        ]
+        assert [item["question_id"] for item in latest["questions"]] == [newer["question_id"]]
+    followup = _read_followup(workspace, origin, receipt["followup_turn_id"])
     assert followup.closed["response"] == BACKGROUND_RESULT
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
 
