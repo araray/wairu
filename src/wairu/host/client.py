@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from base64 import b64decode
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from wairu.host.protocol import MAJOR, MAX_FRAME, MINOR, HostError
+from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_SWARM_VIEW, MINOR, HostError
 
 
 class HostConnectionError(ConnectionError):
@@ -22,6 +23,7 @@ class HostClient:
         self._writer = writer
         self._timeout = timeout
         self._lock = asyncio.Lock()
+        self._view_lock = asyncio.Lock()
         self._next = 0
         self._usable = True
         self.hello: dict[str, Any] = {}
@@ -83,6 +85,42 @@ class HostClient:
         ):
             raise HostConnectionError("The host hello has an incompatible shape")
         self.hello = hello
+
+    async def read_swarm_view(self, batch_id: str) -> dict[str, Any]:
+        """Read one immutable presentation across bounded frames on this pipe."""
+        async with self._view_lock:
+            return await self._read_swarm_view(batch_id)
+
+    async def _read_swarm_view(self, batch_id):
+        page = await self.call("swarm.view", batch_id=batch_id)
+        snapshot, size = page.get("snapshot_id"), page.get("size")
+        if not isinstance(snapshot, str) or type(size) is not int or not 0 < size <= MAX_SWARM_VIEW:
+            raise HostConnectionError("Invalid swarm snapshot envelope")
+        data = bytearray()
+        while True:
+            try:
+                chunk = b64decode(page["data"], validate=True)
+                after = len(data) + len(chunk)
+                next_offset = page["next_offset"]
+                if (
+                    page["snapshot_id"] != snapshot or page["size"] != size or page["offset"] != len(data)
+                    or not chunk or after > size or next_offset != (after if after < size else None)
+                ):
+                    raise ValueError("Invalid swarm snapshot page")
+                data.extend(chunk)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HostConnectionError("Invalid swarm snapshot page") from exc
+            if next_offset is None:
+                break
+            page = await self.call("swarm.view.page", snapshot_id=snapshot, offset=after)
+        try:
+            view = json.loads(data.decode("utf-8"))
+            if not isinstance(view, dict):
+                raise ValueError("Expected a swarm view object")
+        except (ValueError, RecursionError) as exc:
+            raise HostConnectionError("Invalid swarm snapshot contents") from exc
+        return view
+
 
 @asynccontextmanager
 async def connect_host(

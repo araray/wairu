@@ -10,6 +10,7 @@ from uuid import uuid4
 MAJOR = 1
 MINOR = 0
 MAX_FRAME = 256 * 1024
+MAX_SWARM_VIEW = 8 * 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 
 
@@ -67,7 +68,7 @@ def invalid_length_reply() -> bytes:
 
 class HostConnection:
     def __init__(self, service, instance: str):
-        self.service = service
+        self.service = service.for_connection()
         self.instance = instance
         self.negotiated = False
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
-from uuid import UUID
+from base64 import b64encode
+from uuid import UUID, uuid4
 
-from wairu.host.protocol import HostError, require_fields
+from wairu.host.protocol import MAX_SWARM_VIEW, HostError, require_fields
 from wairu.sessions.coding_receipts import CodingReceipts, decide_interactive_approval
 from wairu.sessions.journal import (
     CoordinatorBusy,
@@ -22,15 +24,21 @@ from wairu.sessions.swarm_addresses import (
 )
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop
-from wairu.sessions.swarm_inbox import validate_message_id, validate_message_text
+from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
+from wairu.sessions.swarm_peer_groups import revoke_peer_group
+from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
+from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.swarm_tree import inspect_swarm_tree
+from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
 
 _READ = ("session.list", "session.load", "session.read", "interaction.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
-         "swarm.address", "swarm.steer.status", "swarm.wake.status")
-_CONTROL = ("interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake")
+         "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.view", "swarm.view.page")
+_CONTROL = ("interaction.decide", "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
+            "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke")
+_VIEW_CHUNK = 128 * 1024
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -97,6 +105,10 @@ class HostService:
         self.workspace = workspace
         self.read_only = read_only
         self.capabilities = _READ if read_only else _READ + _CONTROL
+        self._view: tuple[str, bytes] | None = None
+
+    def for_connection(self):
+        return HostService(self.journal, self.workspace, read_only=self.read_only)
 
     def call(self, method: str, params: dict) -> dict:
         if method in _CONTROL and self.read_only:
@@ -147,6 +159,14 @@ class HostService:
                 batch = _stream_id(params["batch_id"], "batch_id")
                 self._scope("swarm", batch)
                 return inspect_swarm_tree(self.journal, self.workspace, batch)
+            case "swarm.view":
+                require_fields(params, ("batch_id",))
+                return self._open_view(_stream_id(params["batch_id"], "batch_id"))
+            case "swarm.view.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
+                offset = _number(params["offset"], "offset", 0, MAX_SWARM_VIEW)
+                return self._view_page(snapshot, offset)
             case "swarm.stop":
                 require_fields(params, ("batch_id", "member", "generation"))
                 batch = _stream_id(params["batch_id"], "batch_id")
@@ -168,13 +188,37 @@ class HostService:
                     raise HostError("not_found", "Unknown retry for this swarm")
                 return receipt
             case "swarm.address":
-                require_fields(params, ("worker_id",))
+                require_fields(params, ("worker_id",), ("batch_id",))
                 worker = params["worker_id"]
-                parent = self._scope("swarm", _member_batch(worker))["parent"]
+                parent = self._worker_parent(worker, params)
                 return inspect_worker_address(self.journal, self.workspace, parent, worker)
             case "swarm.steer" | "swarm.wake":
-                require_fields(params, ("worker_id", "target", "generation", "message_id", "text"))
+                require_fields(params, ("worker_id", "target", "generation", "message_id", "text"), ("batch_id",))
                 return self._message(params, wake=method == "swarm.wake")
+            case "swarm.steer.member":
+                require_fields(params, ("batch_id", "member", "generation", "message_id", "text"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                member = _number(params["member"], "member", 1, 128)
+                generation = _number(params["generation"], "generation", 1)
+                message, text = self._instruction(params)
+                parent = self._scope("swarm", batch)["parent"]
+                return submit_message(self.journal, self.workspace, parent, batch, member, generation, message, text)
+            case "swarm.peers.revoke":
+                require_fields(params, ("batch_id", "generation"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                generation = _number(params["generation"], "generation", 1)
+                parent = self._scope("swarm", batch)["parent"]
+                return revoke_peers(self.journal, self.workspace, parent, batch, generation)
+            case "swarm.peer_group.revoke" | "swarm.peer_wake.revoke":
+                grant_required = ("grant",) if method == "swarm.peer_wake.revoke" else ()
+                require_fields(params, ("batch_id", "group", *grant_required))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                group = _stream_id(params["group"], "group")
+                parent = self._peer_group_of(batch, group)
+                if grant_required:
+                    grant = _stream_id(params["grant"], "grant")
+                    return revoke_peer_wake(self.journal, self.workspace, parent, group, grant)
+                return revoke_peer_group(self.journal, self.workspace, parent, group)
             case "swarm.steer.status":
                 require_fields(params, ("worker_id", "message_id"))
                 worker, message = params["worker_id"], params["message_id"]
@@ -204,6 +248,42 @@ class HostService:
         if row is None:
             raise HostError("not_found", "Unknown stream in this workspace")
         return row
+
+    def _peer_group_of(self, batch, group):
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            parent = self._scope_in(db, "swarm", batch)["parent"]
+            row = db.execute(
+                "SELECT json_extract(body,'$.peer_group') AS peer_group FROM events "
+                "WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,),
+            ).fetchone()
+            if row is None or row["peer_group"] != group:
+                raise HostError("conflict", "The inspected batch is outside that peer group")
+            return parent
+
+    def _open_view(self, batch):
+        self._view = None
+        self._scope("swarm", batch)
+        view = project_swarm_view(batch, read_swarm_roster(self.journal, self.workspace, batch))
+        data = json.dumps(view, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if len(data) > MAX_SWARM_VIEW:
+            raise HostError("response_too_large", "Swarm roster exceeds the view byte limit")
+        snapshot = uuid4().hex
+        self._view = snapshot, data
+        return self._view_page(snapshot, 0)
+
+    def _view_page(self, snapshot, offset):
+        if self._view is None or self._view[0] != snapshot:
+            raise HostError("snapshot_gone", "Open a new swarm view on this connection")
+        data = self._view[1]
+        if offset >= len(data) or offset % _VIEW_CHUNK:
+            raise HostError("invalid_params", "Offset is outside the snapshot page boundaries")
+        chunk = data[offset:offset + _VIEW_CHUNK]
+        after = offset + len(chunk)
+        if after == len(data):
+            self._view = None
+        return {"snapshot_id": snapshot, "size": len(data), "offset": offset,
+                "next_offset": after if after < len(data) else None, "data": b64encode(chunk).decode("ascii")}
 
     def _page(self, category, stream, after, limit):
         with self.journal.transaction() as db:
@@ -300,11 +380,8 @@ class HostService:
             turn_id=turn,
         )
 
-    def _message(self, params, *, wake):
-        worker, target = params["worker_id"], params["target"]
-        origin = _member_batch(worker)
-        _member_batch(target)
-        generation = _number(params["generation"], "generation", 1)
+    @staticmethod
+    def _instruction(params):
         message, text = params["message_id"], params["text"]
         try:
             validate_message_id(message)
@@ -313,6 +390,21 @@ class HostService:
             raise HostError("invalid_params", "Message text must be valid UTF-8") from exc
         except ValueError as exc:
             raise HostError("invalid_params", str(exc)) from exc
-        parent = self._scope("swarm", origin)["parent"]
+        return message, text
+
+    def _message(self, params, *, wake):
+        worker, target = params["worker_id"], params["target"]
+        _member_batch(target)
+        generation = _number(params["generation"], "generation", 1)
+        message, text = self._instruction(params)
+        parent = self._worker_parent(worker, params)
         operation = request_wake if wake else submit_worker_message
         return operation(self.journal, self.workspace, parent, worker, target, generation, message, text)
+
+    def _worker_parent(self, worker, params):
+        parent = self._scope("swarm", _member_batch(worker))["parent"]
+        if "batch_id" in params:
+            anchor = _stream_id(params["batch_id"], "batch_id")
+            if self._scope("swarm", anchor)["parent"] != parent:
+                raise HostError("conflict", "The worker is outside the inspected parent session")
+        return parent

@@ -1,0 +1,264 @@
+"""Bounded presentation of the workspace's verified swarm roster."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from datetime import datetime, timezone
+
+from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.swarm_peer_groups import read_peer_group
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import (
+    batch_retries,
+    coordinator_available,
+    needs_replay_authority,
+    retry_candidate,
+)
+
+SWARM_VIEW = "wairu.swarm.view.v1"
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+
+def read_swarm_roster(journal, workspace, batch) -> dict:
+    roster = read_swarm(journal, workspace, batch)
+    roster["retry_requests"] = batch_retries(journal, workspace, batch)
+    if group := roster.get("peer_group"):
+        roster["peer_wake_grants"] = read_peer_group(
+            journal, workspace, roster["session_id"], group,
+        )["wake_grants"]
+    if any(m["state"] in {"queued", "failed", "started"} for m in roster["members"]):
+        roster["retry_available"] = coordinator_available(journal, workspace, batch)
+    if budget_id := roster.get("budget_id"):
+        try:
+            balance = BudgetLedger(journal, workspace).status(budget_id)
+            roster["budget_detail"] = (
+                f"Budget {budget_id} · {format_usd(balance['available'])} available · "
+                f"{format_usd(balance['held'])} held · {format_usd(balance['settled'])} settled"
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            roster["budget_detail"] = f"Budget {budget_id} unavailable: {exc}"
+    return roster
+
+
+def _summary(record: dict) -> str:
+    result = record.get("result") or {}
+    lines = []
+    if role := record.get("role"):
+        lines.append(f"Role {role['id']} · {role['name']} {role['version']} · {role['layer']}")
+        lines.append(f"Role SHA256 {role['sha256']}")
+        lines.append(f"System SHA256 {role['system_sha256']}")
+    if worktree := record.get("worktree"):
+        if handoff := worktree.get("handoff"):
+            state = handoff["state"].replace("_", " ")
+            lines.append(f"Handoff {handoff['id'][:8]} · {state}")
+        verification = worktree.get("verification_round")
+        if verification:
+            round_label = f"Verifier round {verification['round'][:8]} · {verification['state']}"
+            checks = verification["checks"]
+            if len(checks) == 1:
+                check = checks[0]
+                receipt = f" · #{check['seq']}" if "seq" in check else ""
+                round_label += f" · {check['name']}{receipt}"
+            lines.append(round_label)
+        review = worktree.get("review")
+        policy = worktree.get("reviewer_profile")
+        if review:
+            lines.append(f"Review #{review['seq']} · {review['decision']}")
+            shown_receipts = (
+                [check["seq"] for check in checks if "seq" in check]
+                if verification and review.get("verification_round") == verification["round"] else []
+            )
+            if (receipts := review.get("verifications")) and receipts != shown_receipts:
+                lines.append("Verifier receipts " + ", ".join(f"#{seq}" for seq in receipts))
+            if branch := review.get("published_branch"):
+                lines.extend(("Prepared branch", branch))
+            if council := review.get("council"):
+                voter = f" · {council['seat']}" if "seat" in council else ""
+                label = f"Council advice · {policy['name']} ·" if policy else "Council advice"
+                lines.append(f"{label} {council['id']} · memo #{council['seq']}{voter}")
+        else:
+            lines.append("Awaiting worktree review")
+            if policy:
+                lines.append(f"Reviewer profile {policy['name']} · {policy['sha256'][:8]}")
+        if verification and len(checks) > 1:
+            for check in checks:
+                receipt = f" · #{check['seq']}" if "seq" in check else ""
+                lines.append(f"{check['name']} · {check['state']}{receipt}")
+        lines.extend((
+            f"Worktree {worktree['assignment']} · {worktree['path']}",
+            f"Pinned base {worktree['base']}",
+            "Owned paths " + ", ".join(worktree["owned_paths"]),
+            f"wairu worktree show {worktree['assignment']}",
+        ))
+        if review:
+            lines.append(f"Reviewed base {review['base']}")
+            lines.append(f"Reviewed head {review['head']}")
+    if service := result.get("last_service"):
+        lines.append(f"Last service {service.get('provider') or '?'}/{service.get('model') or '?'}")
+        if (instance := service.get("configured_instance")) and instance != service.get("provider"):
+            lines.append(f"Configured instance {instance}")
+        if reported := service.get("reported_model"):
+            lines.append(f"Provider reported {reported}")
+    if spending := record.get("pool_spending"):
+        recent = spending["recent"][-5:]
+        lines.append(f"Pool attempts {spending['attempt_count']} · held {format_usd(spending['held_nusd'])}")
+        for attempt in recent:
+            lines.append(f"Generation {attempt['generation']} · {attempt['instance']}/{attempt['model']} · {attempt['state']}")
+        if omitted := spending["attempt_count"] - len(recent):
+            lines.append(f"Earlier attempts {omitted} · see budget history")
+    for msg in record.get("sent_messages", []):
+        target = msg.get("worker_id") or f"member {msg['member']}"
+        if wake := msg.get("wake_id"):
+            lines.append(f"Wake request {wake} for {target} · {msg['state']}")
+            if msg.get("sequence"):
+                lines.append(f"Message {msg['sequence']} · parked target {msg['wake_origin']}"
+                             f" · generation {msg['wake_origin_generation']}")
+            if msg.get("detail"):
+                lines.append(msg["detail"])
+        else:
+            lines.append(f"Sent {msg['sequence']} to {target} · {msg['state']}")
+        if msg.get("batch_id"):
+            lines.append(f"Target {msg['batch_id']}/{msg['member']} · generation {msg['target_generation']}")
+    for msg in record.get("messages", []):
+        attempts = ", ".join(f"g{a['generation']} {a['state']}" for a in msg["attempts"])
+        source = msg.get("source")
+        origin = (source.get("worker_id") or f"member {source['member']}") if source else "operator"
+        identity = msg.get("client_message_id", msg["message_id"])
+        lines.append(f"Message {msg['sequence']} · from {origin} · {identity} · {msg['state']}" +
+                     (f" · {attempts}" if attempts else ""))
+        if "worker_id" in msg:
+            lines.append(f"Addressed {msg['worker_id']} at {msg['target']}")
+        if "wake_id" in msg:
+            lines.append(f"Wake request {msg['wake_id']}")
+        if source and source.get("batch_id"):
+            lines.append(f"Sender {source['batch_id']}/{source['member']} · generation {source['generation']}")
+    lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
+    return "\n".join(lines)
+
+
+def _read_detail(batch, attempt, ordinal):
+    if counts := attempt.get("file_reads"):
+        return (
+            f"File reads · {counts['confirmed']} confirmed · {counts['unconfirmed']} unconfirmed\n"
+            f"/council reads {batch} --member {ordinal} --generation {attempt.get('generation', 1)}"
+        )
+    return ""
+
+
+def _clip(text: str, maximum: int) -> str:
+    safe = _CONTROL.sub("", text).encode("utf-8", errors="replace")
+    if len(safe) <= maximum:
+        return safe.decode("utf-8")
+    return safe[:maximum - 4].decode("utf-8", errors="ignore") + " …"
+
+
+def _node(identity, label, state, detail, *, parent=None):
+    return {
+        "id": identity, "parent": parent, "label": _clip(label, 512),
+        "state": state, "detail": _clip(detail, 4096),
+    }
+
+
+def _batch_detail(batch, roster, requests):
+    lines = [f"Batch {batch}", f"{roster['state']} · journal event {roster['through_seq']}"]
+    if grant := roster.get("peer_messages"):
+        state = "revoked" if roster.get("peer_messages_revoked") else "granted"
+        lines.append(f"Peer messages {state} · {grant['generation_limit']} per generation · {grant['pending_limit']} pending per member")
+    if group := roster.get("peer_group"):
+        state = "revoked" if roster.get("peer_group_revoked") else "granted"
+        lines.extend((f"Peer group {group} · {state}", f"/revoke-peer-group {group}"))
+        for grant in roster.get("peer_wake_grants", []):
+            state = "revoked" if grant["revoked"] or roster.get("peer_group_revoked") else (
+                "expired" if grant["expired"] else "granted"
+            )
+            lines.append(f"Wake grant {grant['id']} · {state} · {grant['activations']}/{grant['activation_limit']} activations")
+    if deadline := roster.get("generation_deadline"):
+        lines.append(f"Deadline {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}")
+    if balance := roster.get("budget_detail"):
+        lines.append(balance)
+    for request in requests:
+        members = ",".join(map(str, request["members"]))
+        text = f"Retry {request['state']} · g{request['generation']} · members {members}"
+        if request["admitted_generation"]:
+            text += f" · admitted as g{request['admitted_generation']}"
+        lines.extend([text, f"Request {request['id']}"])
+        if request["detail"]:
+            lines.append(request["detail"])
+    for route in roster.get("routes", []):
+        lines.append(
+            f"{route['provider']}/{route['model']} · {route['active']} active · "
+            f"{route['queued']} waiting · limit {route['capacity']}"
+        )
+    return "\n".join(lines)
+
+
+def project_swarm_view(batch, roster):
+    """Project the graph, action coordinates and displayed evidence together."""
+    generation = roster["generation"]
+    requests = roster.get("retry_requests", [])
+    retry_available = (
+        roster.get("retry_available", False) and not roster.get("delegated_by")
+        and not any(r["state"] == "queued" and r["generation"] == generation for r in requests)
+    )
+    nodes = [_node(batch, f"Generation {generation} · {roster['description'][:140]}",
+                   roster["state"], _batch_detail(batch, roster, requests))]
+    routes, eligible, retryable = {}, {}, {}
+    for route in roster.get("routes", []):
+        for field, phase in (("queued_members", "waiting for"), ("active_members", "using")):
+            for ordinal in route[field]:
+                routes[ordinal] = f"{phase} {route['provider']}/{route['model']}"
+
+    for member in roster["members"]:
+        ordinal, state, owner = member["ordinal"], member["state"], member["id"]
+        attempt = member.get("generation", 1)
+        if (
+            roster.get("member_control") == 1 and roster["state"] == "open"
+            and attempt == generation and state in {"queued", "started"}
+        ):
+            eligible[owner] = [ordinal, generation]
+        display = "outcome unknown" if (
+            state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available"))
+        ) else state
+        retry_hint = ""
+        if retry_available and retry_candidate(member):
+            unknown = needs_replay_authority(member)
+            retryable[owner] = [ordinal, unknown]
+            retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
+            if state == "queued":
+                display = "queued for recovery"
+        detail = (
+            f"Member {ordinal} · generation {attempt} · {display}",
+            f"Requested {member['requested_route']['grant']}" if "requested_route" in member else "",
+            f"Agent {member['agent_id']}" if member.get("agent_id") else "",
+            f"Head {owner} · generation {attempt}" if member.get("agent_id") and not member.get("continued_as") else "",
+            (f"Continues {member['source_id']} · generation {member['source_generation']}"
+             if member.get("source_id") else ""),
+            f"Continued in {member['continued_as']}" if member.get("continued_as") else "",
+            f"/address {member['agent_id']}" if member.get("continued_as") else "",
+            _read_detail(batch, member, ordinal), retry_hint, routes.get(ordinal),
+            member["item"][:1400], _summary(member),
+        )
+        role = member.get("role")
+        title = f"{ordinal} · " + (f"{role['name']} · " if role else "") + member["item"][:140]
+        nodes.append(_node(owner, title, display, "\n".join(filter(None, detail)), parent=batch))
+        for prior in member.get("history", [])[-5:]:
+            number = prior["generation"]
+            last_state = _summary(prior) or (
+                "Outcome unknown after start" if prior["state"] == "started" else f"Last recorded state: {prior['state']}"
+            )
+            details = (_read_detail(batch, prior, ordinal), last_state)
+            nodes.append(_node(f"{owner}/generation/{number}", f"Generation {number} · {prior['state']}",
+                               "failed" if prior["state"] == "started" else prior["state"],
+                               "\n".join(filter(None, details)), parent=owner))
+    return {
+        "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
+        "nodes": nodes, "eligible": eligible, "retryable": retryable,
+        "steering": roster.get("steering"), "peer_messages": bool(roster.get("peer_messages")),
+        "peer_group": roster.get("peer_group"),
+        "composer": bool(roster.get("steering") or retryable or any(
+            m.get("continued_as") or (m.get("result") or {}).get("transcript") for m in roster["members"]
+        )),
+        "retry_notice": f"Retry {requests[0]['state']} · generation {requests[0]['generation']}" if requests else None,
+    }

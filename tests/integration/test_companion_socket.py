@@ -7,6 +7,7 @@ import socket
 import stat
 import subprocess
 import sys
+from base64 import b64decode
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +18,7 @@ import pytest
 from wairu.host.client import HostConnectionError, attach_host
 from wairu.host.protocol import MAX_FRAME, HostError
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_receipts import SwarmReceipts
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 
@@ -128,3 +130,40 @@ def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
             assert process.wait(timeout=8) == 1
             assert "unrecognized file" in process.stderr.read().decode()
         assert endpoint.read_text() == "existing file"
+
+
+async def test_swarm_view_pages_freeze_full_roster_per_connection(tmp_path):
+    workspace, home = tmp_path / "project", tmp_path / "home"
+    workspace.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = SwarmReceipts(journal, str(workspace), "owner")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Review all 128 assignments",
+        "items": [f"worker {ordinal} " + "診" * 1100 for ordinal in range(1, 129)],
+        "member_control": 1,
+    })
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with batch.claim(), local_host(workspace, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace) as first, attach_host(endpoint) as second:
+                page = await first.call("swarm.view", batch_id=batch.id)
+                key = page["snapshot_id"]
+                assert page["size"] > MAX_FRAME and page["next_offset"] is not None
+                with pytest.raises(HostError) as foreign:
+                    await second.call("swarm.view.page", snapshot_id=key, offset=page["next_offset"])
+                assert foreign.value.error["code"] == "snapshot_gone"
+                await batch.member_event(128, None)
+                fresh = await second.read_swarm_view(batch.id)
+                assert fresh["nodes"][-1]["state"] == "started"
+                result = bytearray()
+                while True:
+                    assert page["offset"] == len(result) and page["snapshot_id"] == key
+                    result.extend(b64decode(page["data"], validate=True))
+                    if page["next_offset"] is None:
+                        break
+                    page = await first.call("swarm.view.page", snapshot_id=key, offset=page["next_offset"])
+                frozen = json.loads(result)
+                assert frozen["through_seq"] == 1 < fresh["through_seq"]
+                assert frozen["nodes"][-1]["state"] == "queued"
+                assert len(frozen["nodes"]) == len(fresh["nodes"]) == 129
+                assert fresh["nodes"][-1]["id"] == f"{batch.id}/128"
