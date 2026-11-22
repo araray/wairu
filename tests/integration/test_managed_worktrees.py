@@ -99,6 +99,29 @@ def test_worker_cannot_write_through_a_hard_link_to_the_origin(workspace, tmp_pa
     assert (origin / "left.txt").read_bytes() == b"base\n"
 
 
+def test_writer_continuation_refuses_staging_and_reverted_out_of_scope_commits(workspace, tmp_path):
+    origin, journal = workspace
+    worktrees = Worktrees(journal, origin)
+    path = tmp_path / "writer"
+    assignment = command("create", path, "--target", "main", "--owns", "left.txt")["assignment"]
+    binding = worktrees.bind_worker(assignment)
+    (path / "left.txt").write_text("worker edit\n")
+    seal = worktrees.worker_checkpoint(binding)
+    git(path, "add", "left.txt")
+    with pytest.raises(ValueError, match="unstaged or committed"):
+        worktrees.continue_worker(binding, seal)
+    git(path, "commit", "-qm", "owned edit")
+    assert worktrees.continue_worker(binding, seal)["checkpoint"] == {
+        **seal, "head": git(path, "rev-parse", "HEAD"),
+    }
+    for content in ("out of scope\n", "base\n"):
+        (path / "right.txt").write_text(content)
+        git(path, "add", "right.txt")
+        git(path, "commit", "-qm", "touch an unowned file")
+    with pytest.raises(ValueError, match="outside the assignment"):
+        worktrees.continue_worker(binding, seal)
+
+
 def test_reserved_assignment_retries_without_claiming_an_existing_directory(workspace, tmp_path, monkeypatch):
     origin, journal = workspace
     path = tmp_path / "reserved"
