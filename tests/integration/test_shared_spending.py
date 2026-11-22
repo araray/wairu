@@ -1566,6 +1566,8 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
 
     from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, revoke_peer_group
     from wairu.sessions.swarm_peers import PeerMessenger
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.sessions.trace_capture import WorkerCapture
 
     if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
         pytest.skip("requires llmcore saved native delivery evidence")
@@ -1579,6 +1581,9 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
     producer = await _create_llmcore(config, "kimi", "kimi-fixture")
     recipient = await make_guarded_swarm(config, consumer, journal, budget, "owner", "deepseek")
     sender = await make_guarded_swarm(config, producer, journal, budget, "owner", "kimi")
+    captures = config.parent / "recipient captures"
+    captures.mkdir()
+    recipient.worker_capture = WorkerCapture(captures, context=True)
     for swarm, route in ((recipient, DEEP), (sender, KIMI)):
         swarm.dispatcher.coding_loop = True
         swarm.set_enabled(True, budget_id=budget, routes=[route], peer_group=group, guarded_streams=True)
@@ -1672,6 +1677,16 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
                 "generation": 1, "group_id": group, "observation": "Cross-batch finding.",
                 "sequence": sent["sequence"],
             }]
+            paths = sorted(captures.glob(f"swarm-{ids['recipient']}-1-*.jsonl"))
+            timeline = inspect_swarm_timeline(journal, workspace, ids["recipient"], 1, captures=paths)
+            [observed] = [observation["input_basis"]["inbox_delivery"] for event in timeline["worker_events"]
+                          for observation in event.get("observed_in", ())
+                          if observation.get("input_basis", {}).get("inbox_delivery")]
+            assert observed == {"status": "verified", "entries": [{
+                "sequence": sent["sequence"], "queued_generation": 1, "attempt_generation": 1, "state": "delivered",
+                "source": {"kind": "peer", "batch_id": ids["sender"], "worker_id": worker, "member": 1, "generation": 1},
+            }]}
+            assert "Cross-batch finding" not in json.dumps(timeline)
             ledger = cli(["budget", "show", budget, "--attempts"])
             assert len(calls) == len(ledger["attempts"]) == 7
             assert all(attempt["state"] == "settled" for attempt in ledger["attempts"])
