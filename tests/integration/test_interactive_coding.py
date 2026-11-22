@@ -64,6 +64,17 @@ def _interactive_host(root, command, crash, reached, output, initial):
                 await asyncio.Event().wait()
             if kwargs.get("stream"):
                 async def chunks():
+                    if (root / "companion-live").exists():
+                        yield {"choices": [{"delta": {"content": "<ThIn"}}]}
+                        yield {"choices": [{"delta": {"content": "K>private preview</tHiNk>Response in progress."}}]}
+                        reached.set()
+                        while not (root / "live-more").exists():  # noqa: ASYNC110 - released by the terminal test process
+                            await asyncio.sleep(0.025)
+                        yield {"choices": [{"delta": {"content": " Another visible fragment."}}]}
+                        while not (root / "live-finish").exists():  # noqa: ASYNC110 - released by the terminal test process
+                            await asyncio.sleep(0.025)
+                        yield {"choices": [{"delta": {"content": " Final saved answer."}, "finish_reason": "stop"}]}
+                        return
                     yield {"choices": [{"delta": {"content": "Verified conversation "}}]}
                     if (root / "stream-quiet-close").exists():
                         return
@@ -668,6 +679,19 @@ def test_streamed_tool_proposals_need_a_complete_valid_group(workspace, case):
         process, marker, output = _start(workspace, command, crash="tool-stream-fragment", initial=True)
         try:
             _eventually(process, output, marker.is_set)
+            if hasattr(socket, "SO_PEERCRED"):
+                active = _turn(workspace)
+
+                async def preview():
+                    async with connect_host(
+                        workspace, command=HOST, read_only=True, env={**os.environ, "HOME": str(workspace)},
+                    ) as client:
+                        return await client.read_live_response(active.id)
+
+                assert asyncio.run(preview()) == {
+                    "turn_id": active.id, "attempt_seq": active.provider_attempt["sequence"],
+                    "state": "streaming", "offset": 0, "text": "Preparing a tool call. ",
+                }
         finally:
             _stop(process, output)
         turn = _turn(workspace)
@@ -735,6 +759,93 @@ def _text_only_profile(workspace):
     with (workspace / "fixture.toml").open("a") as config:
         config.write('\n[wairu.personas.advice]\ntool_allow=[]\n')
     return ["run", "--engine", "lite", "--session", "owner", "--persona", "advice", "--record-turns"]
+
+
+@pytest.mark.parametrize("finish", ["settle", "kill"])
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_avui_live_response_reconnects_without_confusing_preview_and_commit(workspace, monkeypatch, finish):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    profile = _text_only_profile(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    (workspace / "companion-live").touch()
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    owner, flowing, output = _start(workspace, profile, initial=NEXT_PROMPT)
+    try:
+        _eventually(owner, output, flowing.is_set)
+        turn = _turn(workspace)
+        assert not turn.steps and turn.closed is None
+        with TemporaryDirectory(prefix="wairu-live-") as directory, ExitStack() as stack:
+            endpoint = Path(directory) / "host.sock"
+            listener = stack.enter_context(local_host(workspace, workspace, endpoint, "--read-only"))
+            successor = None
+
+            async def read_live(host, *, conversation=False):
+                async with ready_socket(host, endpoint, workspace) as client:
+                    return await client.read_live_response(turn.id, conversation=conversation)
+
+            first = asyncio.run(read_live(listener))
+            assert first == {
+                "turn_id": turn.id, "attempt_seq": turn.provider_attempt["sequence"],
+                "state": "streaming", "offset": 0, "text": "Response in progress.",
+            }
+
+            def stop_listener():
+                listener.kill()
+                assert listener.wait(timeout=5) < 0 and owner.is_alive()
+                return b""
+
+            def replace_listener():
+                nonlocal successor
+                successor = stack.enter_context(local_host(workspace, workspace, endpoint))
+                assert asyncio.run(read_live(successor, conversation=True)) == first
+                assert _turn(workspace).tail == turn.tail
+                (workspace / "live-more").touch()
+                return b""
+
+            def end_owner():
+                if finish == "kill":
+                    owner.kill()
+                    owner.join(5)
+                    assert owner.exitcode < 0
+                else:
+                    (workspace / "live-finish").touch()
+                return b""
+
+            command = [
+                sys.executable, "-c", "from wairu.cli.main import main; main()",
+                "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation",
+            ]
+            marker = b"partial" if finish == "kill" else b"Final saved answer."
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [
+                    (b"Response in progress.", stop_listener),
+                    (b"unavailable", replace_listener),
+                    (b"Another visible fragment.", end_owner),
+                    (marker, b"\x11"),
+                ],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+            live = asyncio.run(read_live(successor))
+            assert "text" not in live
+            if finish == "kill":
+                assert live["state"] == "unavailable" and live["attempt_seq"] == first["attempt_seq"]
+                assert _turn(workspace).tail == turn.tail and _turn(workspace).closed is None
+                assert "provider_outcome_unknown" in _complete(workspace, [*profile, "--resume-turn", turn.id])
+            else:
+                code, text, failure = output.get(timeout=10)
+                assert code == 0 and "Final saved answer." in text, (text, failure)
+                assert live["state"] == "idle"
+                assert _turn(workspace).closed["response"] == (
+                    "Response in progress. Another visible fragment. Final saved answer."
+                )
+    finally:
+        _stop(owner, output)
+    assert not (observer / ".local/share/wairu/journal").exists()
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
 
 
 def test_reopen_an_exact_saved_stream_without_sending_again(workspace):

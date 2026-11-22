@@ -3011,6 +3011,14 @@ the pending approval. A position spans the conversation even when individual
 turn sequences start again at one. The observer keeps following after the
 current turn settles. Prompts are entered in the original Wairu session.
 
+On Linux, either scope also shows a **Live response** panel when the owner
+uses a supported recorded streaming profile. For native tool rounds, enable
+`[wairu.protocol] stream_tools = true` on a supported direct route and use the
+owner's TUI. Buffered routes continue through the committed transcript.
+The panel follows the producing attempt, including through a socket listener
+restart. A paused panel marks previously viewed text as partial. The saved
+response appears in the main transcript when the turn closes.
+
 In the Python example above, replace `connect_host(Path.cwd(), read_only=True)`
 with `attach_host(socket_path, workspace=Path.cwd())` and import `attach_host`
 from the same module. Set `socket_path` to the running host's path.
@@ -3025,6 +3033,11 @@ the Base64 ranges before decoding the resulting text as UTF-8.
 follow=True)` continues across turns until cancelled. Save the latest
 `next_after` as a conversation cursor. Each record also carries its source
 `turn_id` and `seq` for exact text or approval requests.
+`HostClient.read_live_response(turn_id)` reads one transient snapshot.
+Pass `conversation=True` to follow the active turn under that anchor.
+Use the snapshot's `turn_id`, `attempt_seq` and UTF-8 byte `offset` to decide
+whether to refresh the currently displayed text. Keep the committed replay
+cursor from the transcript pages.
 
 For an interrupted recorded review, call `swarm.tree` from any batch to find
 the original root. Call `swarm.retry` with the root `batch_id`, optional

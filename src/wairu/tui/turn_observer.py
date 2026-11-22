@@ -15,6 +15,7 @@ from avui.widgets import (
     AgentTranscriptModel,
     Label,
     Stack,
+    TextView,
     TranscriptRole,
     TranscriptStatus,
 )
@@ -43,6 +44,10 @@ class TurnObserver:
         self.latest_state = "open"
         self.client = None
         self.action = None
+        self.live_key = None
+        self.live_text = ""
+        self.live_offset = 0
+        self.live_visible = False
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
         self.composer = AgentComposer(
@@ -51,17 +56,59 @@ class TurnObserver:
         )
         self.composer.set_submission_handler(self._submit)
         self.status = Label("Connecting to shared host…")
+        self.live_heading = Label("")
+        self.live_body = TextView(WidgetConfig("live-response", focusable=False))
+        self.live_body.set_follow(True)
         number = "position" if conversation else "sequence"
         help_text = f"/review [{number}] · /allow {number} · /deny {number} · Ctrl+Q"
-        root = Stack(self.transcript, self.status, Label(help_text), self.composer)
-        root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(3)])
+        self.root = Stack(self.transcript, self.live_heading, self.live_body, self.status, Label(help_text), self.composer)
+        self._layout_live(False)
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
-        self.app.set_root(root)
+        self.app.set_root(self.root)
+
+    def _layout_live(self, visible):
+        self.root.set_tracks([
+            Length.fill(), Length.cells(1 if visible else 0), Length.cells(5 if visible else 0),
+            Length.cells(1), Length.cells(1), Length.cells(3),
+        ])
+
+    def _show_live(self, snapshot=None, *, disconnected=False):
+        state = snapshot["state"] if snapshot else "idle"
+        if not disconnected:
+            key = (snapshot["turn_id"], snapshot["attempt_seq"]) if state != "idle" else None
+            if key != self.live_key:
+                self.live_key = key
+                if self.live_text:
+                    self.live_body.set_text("")
+                self.live_text = ""
+                self.live_offset = 0
+            if state == "streaming":
+                if (snapshot["offset"], len(snapshot["text"].encode())) >= (
+                    self.live_offset, len(self.live_text.encode()),
+                ):
+                    if self.live_text != snapshot["text"]:
+                        self.live_text = snapshot["text"]
+                        self.live_body.set_text(self.live_text)
+                    self.live_offset = snapshot["offset"]
+        visible = bool(self.live_text)
+        if visible != self.live_visible:
+            self.live_visible = visible
+            self._layout_live(visible)
+        if visible:
+            heading = "Live response" if state == "streaming" else "Live response paused · partial"
+            if self.live_offset:
+                heading += " · earlier text clipped"
+            self.live_heading.set_text(heading)
 
     def _record(self, row):
         kind, position = row["kind"], row.get("position", row["seq"])
         turn_id = row.get("turn_id", self.turn_id)
+        if (
+            self.live_key and self.live_key[0] == turn_id
+            and kind in ("turn.closed", "archive.requested", "turn.archived", "recovery.blocked")
+        ):
+            self._show_live()
         if kind in ("turn.closed", "archive.requested", "turn.archived"):
             self.pending = {key: request for key, request in self.pending.items()
                             if request.get("turn_id", self.turn_id) != turn_id}
@@ -119,11 +166,18 @@ class TurnObserver:
                             if changed and not self.action:
                                 scope = f"turn {state}" if state else "watching conversation"
                                 self.status.set_text(f"Shared host connected · {scope}")
+                            if "session.live" in client.hello["capabilities"] and state in (None, "open"):
+                                self._show_live(await client.read_live_response(
+                                    self.turn_id, conversation=self.conversation,
+                                ))
+                            else:
+                                self._show_live()
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
                         await asyncio.sleep(0.5)
             except (OSError, HostError) as exc:
                 self.client = None
+                self._show_live(disconnected=True)
                 self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
             finally:
