@@ -85,6 +85,9 @@ class WairuAvui:
         self._settle_stream(TranscriptStatus.COMPLETE)
         self._append(TranscriptRole.SYSTEM, f"{tool_name} · {status}")
 
+    def attached_prompt(self, text: str) -> None:
+        self._append(TranscriptRole.USER, text)
+
     def system(self, markup: str) -> None:
         self._append(TranscriptRole.SYSTEM, Text.from_markup(markup).plain)
 
@@ -526,6 +529,43 @@ class WairuAvui:
             elif wake and self._retry_owner("accept_worker_wakes") is wake_owner:
                 self.turn = asyncio.create_task(self._accept_worker_wake(wake_owner, wake))
 
+    def _can_accept_prompt(self):
+        return (
+            getattr(self.session, "accepts_attached_prompts", False) is True
+            and (self.turn is None or self.turn.done())
+            and self.picker is None and self.evidence is None and self.trace_browser is None
+            and not self.composer.value.strip()
+        )
+
+    async def _follow_attached_prompts(self):
+        attempted, last_error = None, None
+        while True:
+            if self._can_accept_prompt():
+                try:
+                    request = await self.session.next_attached_prompt()
+                except Exception as exc:
+                    if str(exc) != last_error:
+                        self.error(f"Could not read attached prompts: {exc}")
+                        last_error = str(exc)
+                else:
+                    last_error = None
+                    if request and request.command_id != attempted and self._can_accept_prompt():
+                        attempted = request.command_id
+                        self.turn = asyncio.create_task(self._accept_attached_prompt(request))
+            await asyncio.sleep(0.25)
+
+    async def _accept_attached_prompt(self, request):
+        try:
+            await self.session.accept_attached_prompt(request)
+        except asyncio.CancelledError:
+            self._settle_stream(TranscriptStatus.CANCELLED)
+            self.status.set_text("Turn cancelled")
+            raise
+        except Exception as exc:
+            self.error(str(exc))
+        finally:
+            self._settle_stream(TranscriptStatus.COMPLETE)
+
     async def _accept_worker_wake(self, swarm, request) -> None:
         try:
             result = await swarm.accept_wake(request["id"])
@@ -576,13 +616,15 @@ class WairuAvui:
                 self._append(TranscriptRole(row["role"]), str(row.get("content", "")))
         self.session.attach_ui(self)
         follow_retries = asyncio.create_task(self._follow_retry_requests())
+        follow_prompts = asyncio.create_task(self._follow_attached_prompts())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
                 self.turn = asyncio.create_task(self.session.resume_recorded_turn())
             await self.app.run_until_stopped()
         finally:
             follow_retries.cancel()
-            await asyncio.gather(follow_retries, return_exceptions=True)
+            follow_prompts.cancel()
+            await asyncio.gather(follow_retries, follow_prompts, return_exceptions=True)
             if self.picker is not None:
                 self.picker.cancel()
             if self.pending is not None and not self.pending.done():

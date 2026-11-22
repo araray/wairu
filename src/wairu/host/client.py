@@ -18,6 +18,19 @@ class HostConnectionError(ConnectionError):
     """The connection lost framing, timed out, or stopped responding."""
 
 
+def _submission_reply(reply, command_id, *, at=None):
+    turn, position = reply.get("turn_id"), reply.get("at")
+    if (
+        reply.get("command_id") != UUID(command_id).hex
+        or not isinstance(turn, str) or len(turn) != 32
+        or type(position) is not int or position < 1
+        or (at is not None and position != at)
+        or reply.get("state") not in ("queued", "admitted", "superseded")
+    ):
+        raise HostConnectionError("Invalid submitted prompt receipt")
+    return reply
+
+
 class HostClient:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, timeout: float):
         self._reader = reader
@@ -121,13 +134,15 @@ class HostClient:
 
     async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:
         """Queue text at a settled conversation cursor using a caller-owned command ID."""
-        return await self.call(
+        reply = await self.call(
             "turn.submit", anchor_turn_id=anchor_turn_id, command_id=command_id, at=at, text=text,
         )
+        return _submission_reply(reply, command_id, at=at)
 
     async def turn_submission(self, anchor_turn_id: str, command_id: str) -> dict[str, Any]:
         """Read the durable prompt submission receipt without affecting execution."""
-        return await self.call("turn.submit.status", anchor_turn_id=anchor_turn_id, command_id=command_id)
+        reply = await self.call("turn.submit.status", anchor_turn_id=anchor_turn_id, command_id=command_id)
+        return _submission_reply(reply, command_id)
 
     async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
         method = "conversation.transcript" if conversation else "session.transcript"

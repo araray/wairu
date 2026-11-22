@@ -540,7 +540,7 @@ class REPLSession:
             display_error(f"Command error: {e}")
             logger.exception(f"Error handling command: {command}")
 
-    async def _chat(self, message: str) -> None:
+    async def _chat(self, message: str, *, submission=None) -> None:
         """
         Send a message through the cognitive cycle.
 
@@ -564,7 +564,8 @@ class REPLSession:
             self._recorded_notice("Recorded interactive turns require the lite dispatcher")
             return
         self._turn_count += 1
-        self._record_turn("user", message)
+        if submission is None:
+            self._record_turn("user", message)
 
         # F8: one-line Grimoire skill/recipe hint matched to this turn's intent
         # (no-op unless [wairu.grimoire.skills] is enabled). Planning hint only.
@@ -593,7 +594,9 @@ class REPLSession:
             self._turn_correlation_ids[self._turn_count] = correlation_id
             with correlation_scope(correlation_id):
                 # Run cognitive cycle iteration
-                response = await self._run_cognitive_cycle(message, route=route)
+                response = await self._run_cognitive_cycle(
+                    message, route=route, **({"submission": submission} if submission is not None else {}),
+                )
 
             if renderer is not None:
                 renderer.stop()
@@ -631,6 +634,24 @@ class REPLSession:
         return await asyncio.to_thread(
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
+
+    @property
+    def accepts_attached_prompts(self):
+        return (
+            self._record_coding_turns and self.active_engine == "lite" and self._tool_dispatcher is not None
+            and self._wairu_config_section("protocol").get("accept_attached_prompts") is True
+        )
+
+    async def next_attached_prompt(self):
+        from wairu.sessions.turn_submissions import next_submission
+
+        return await asyncio.to_thread(
+            next_submission, default_journal(), str(Path.cwd().resolve()), self.session_id,
+        )
+
+    async def accept_attached_prompt(self, submission):
+        if self.accepts_attached_prompts:
+            await self._chat(submission.text, submission=submission)
 
     async def _find_archive_binding(self, *, fallback=False):
         return await asyncio.to_thread(
@@ -684,11 +705,12 @@ class REPLSession:
         project = self._wairu_config_section("project")
         return self._record_coding_turns and project.get("enabled", True) and project.get("scoped_instructions") is True
 
-    async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options):
+    async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options, *, submission=None):
         from wairu.sessions.automatic_compaction import compaction_policy
 
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
+            stream=submission.turn_id if submission is not None else None,
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
             compaction = compaction_policy(self._wairu_config_section("compaction"))
@@ -734,6 +756,7 @@ class REPLSession:
                 self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
             )
             await receipts.open_interactive(
+                submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
                 provider=self.provider, model=self.model,
                 persona=self._active_persona.name if self._active_persona else None,
@@ -747,6 +770,11 @@ class REPLSession:
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
             )
+            if submission is not None:
+                self._persona_overlay_pending = False
+                self._record_turn("user", display_prompt)
+                if self._ui is not None:
+                    self._ui.attached_prompt(display_prompt)
             self._recorded_pool = receipts.pool
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
             recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
@@ -908,7 +936,7 @@ class REPLSession:
         except ValueError as exc:
             self._recorded_notice(str(exc))
 
-    async def _run_cognitive_cycle(self, user_message: str, route: Optional[Any] = None) -> str:
+    async def _run_cognitive_cycle(self, user_message: str, route: Optional[Any] = None, *, submission=None) -> str:
         """
         Run one iteration of the cognitive cycle.
 
@@ -963,24 +991,27 @@ class REPLSession:
                         section = self._persona_prompt_section()
                         if section:
                             message = f"{section}\n\n{message}"
-                    self._persona_overlay_pending = False
+                    if submission is None:
+                        self._persona_overlay_pending = False
                 system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
                 # F12: attach any images staged by /image to THIS turn only,
                 # then clear (a failed turn does not re-send them).  The kwarg
                 # is added ONLY when images are queued, so the text-only path
                 # calls run_turn byte-identically to before.
-                attachments = self._pending_attachments or None
-                self._pending_attachments = []
                 run_kwargs: dict[str, Any] = {
                     "provider": route.provider if route is not None else None,
                     "model": route.model if route is not None else None,
                 }
-                if attachments is not None:
-                    run_kwargs["attachments"] = attachments
+                if submission is None and self._pending_attachments:
+                    run_kwargs["attachments"] = self._pending_attachments
+                    self._pending_attachments = []
                 if self._swarm is not None and self._swarm.enabled and self._swarm.allow_fork:
                     await self._swarm.prepare_parent_turn(run_kwargs["provider"], run_kwargs["model"])
                 if self._record_coding_turns:
-                    return await self._open_recorded_turn(user_message, message, system_prompt, run_kwargs)
+                    return await self._open_recorded_turn(
+                        user_message, message, system_prompt, run_kwargs,
+                        **({"submission": submission} if submission is not None else {}),
+                    )
                 turn = await self._tool_dispatcher.run_turn(
                     message, system_prompt, **run_kwargs
                 )

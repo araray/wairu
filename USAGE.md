@@ -3009,7 +3009,28 @@ wairu turn attach TURN_ID --socket /path/to/host.sock --conversation
 In this view, `/review`, `/allow` and `/deny` use the position shown next to
 the pending approval. A position spans the conversation even when individual
 turn sequences start again at one. The observer keeps following after the
-current turn settles. Prompts are entered in the original Wairu session.
+current turn settles.
+
+To send prompts from that conversation view, use a writable host and enable
+prompt acceptance in the owner's profile.
+
+```toml
+[wairu.protocol]
+accept_attached_prompts = true
+```
+
+Open the original session with
+`wairu run --session SESSION --record-turns --engine lite --tui-backend avui`.
+In the attached terminal, type the prompt and press Enter when the conversation
+is settled. Use `/send TEXT` to send text that begins with a slash. The owner
+uses its normal model, tools, budget and approval policy. A draft in the
+owner's composer takes priority. If that draft becomes a turn, any prompt
+queued against the previous position is superseded.
+
+If a reply is lost, reconnect and resend the unchanged draft. That checks the
+original receipt and reserved turn ID. A prompt that was queued before the
+owner exited is still available when the same session reopens. Once the owner
+admits the prompt, use its recorded turn ID for normal recovery.
 
 On Linux, either scope also shows a **Live response** panel when the owner
 uses a supported recorded streaming profile. For native tool rounds, enable
@@ -3038,6 +3059,11 @@ Pass `conversation=True` to follow the active turn under that anchor.
 Use the snapshot's `turn_id`, `attempt_seq` and UTF-8 byte `offset` to decide
 whether to refresh the currently displayed text. Keep the committed replay
 cursor from the transcript pages.
+`HostClient.submit_turn(anchor_turn_id, command_id, at=cursor, text=prompt)`
+returns the durable submission receipt. Save the UUID, exact text and cursor
+before sending. Repeat those arguments after a lost response, or use
+`HostClient.turn_submission(anchor_turn_id, command_id)` to check current
+disposition. The status method also works on a read-only host.
 
 For an interrupted recorded review, call `swarm.tree` from any batch to find
 the original root. Call `swarm.retry` with the root `batch_id`, optional

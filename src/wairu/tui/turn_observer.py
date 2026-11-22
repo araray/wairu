@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from datetime import datetime
+from uuid import uuid4
 
 from avui import Application
 from avui.layout import Length
@@ -44,6 +45,9 @@ class TurnObserver:
         self.latest_state = "open"
         self.client = None
         self.action = None
+        self.ready_position = 0
+        self.unconfirmed_prompt = None
+        self.submission = None
         self.live_key = None
         self.live_text = ""
         self.live_offset = 0
@@ -60,8 +64,9 @@ class TurnObserver:
         self.live_body = TextView(WidgetConfig("live-response", focusable=False))
         self.live_body.set_follow(True)
         number = "position" if conversation else "sequence"
-        help_text = f"/review [{number}] · /allow {number} · /deny {number} · Ctrl+Q"
-        self.root = Stack(self.transcript, self.live_heading, self.live_body, self.status, Label(help_text), self.composer)
+        self.approval_hint = f"/review [{number}] · /allow {number} · /deny {number} · Ctrl+Q"
+        self.help = Label(self.approval_hint)
+        self.root = Stack(self.transcript, self.live_heading, self.live_body, self.status, self.help, self.composer)
         self._layout_live(False)
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
@@ -152,6 +157,10 @@ class TurnObserver:
                     if method not in client.hello["capabilities"]:
                         self.status.set_text("Shared host does not offer the requested transcript")
                         return
+                    if self.conversation and "turn.submit" in client.hello["capabilities"]:
+                        self.help.set_text("Enter sends · /review · /allow · /deny · Ctrl+Q")
+                    else:
+                        self.help.set_text(self.approval_hint)
                     while True:
                         async for page in self._pages(client):
                             for row in page["records"]:
@@ -159,6 +168,7 @@ class TurnObserver:
                             self.cursor = page["next_after"]
                             if page["has_more"]:
                                 continue
+                            self.ready_position = self.cursor
                             state = page.get("turn_state")
                             changed = self.client is None or self.latest_state != state
                             self.client = client
@@ -172,11 +182,16 @@ class TurnObserver:
                                 ))
                             else:
                                 self._show_live()
+                            if self.submission and self.submission["state"] == "queued" and not self.action:
+                                current = await client.turn_submission(self.turn_id, self.submission["command_id"])
+                                if current != self.submission:
+                                    self._show_submission(current)
                         # A lost decision reply may remain unconfirmed even
                         # after the original coordinator closes the turn.
                         await asyncio.sleep(0.5)
             except (OSError, HostError) as exc:
                 self.client = None
+                self.help.set_text(self.approval_hint)
                 self._show_live(disconnected=True)
                 self.status.set_text(f"Shared host unavailable · {exc}")
                 await asyncio.sleep(0.5)
@@ -197,6 +212,9 @@ class TurnObserver:
             command, *rest = words
             if command == "/quit" and not rest:
                 self.app.stop(reason="operator quit")
+            elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
+                text = draft.split(maxsplit=1)[1] if command == "/send" else draft
+                await self._send_prompt(text)
             elif command == "/review" and not rest and len(self.pending) == 1:
                 await self._review(next(iter(self.pending)))
             elif len(rest) == 1 and re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
@@ -209,7 +227,7 @@ class TurnObserver:
                     raise ValueError("Enter /review, /allow, or /deny")
             else:
                 coordinate = "position" if self.conversation else "sequence"
-                raise ValueError(f"Use /review [{coordinate}], /allow {coordinate}, or /deny {coordinate}")
+                raise ValueError(f"Use /review [{coordinate}], /allow {coordinate}, /deny {coordinate}, or /quit")
         except (OSError, ValueError) as exc:
             self.status.set_text(str(exc))
             done(False, str(exc))
@@ -222,8 +240,42 @@ class TurnObserver:
         if self.client is None:
             raise ValueError("Wait for the shared host to reconnect")
         if method not in self.client.hello["capabilities"]:
-            raise ValueError("Shared host is read-only" if method == "interaction.decide" else "Review unavailable")
+            if method == "interaction.decide":
+                raise ValueError("Shared host is read-only")
+            if method == "turn.submit":
+                raise ValueError("Prompt submission unavailable on this host")
+            raise ValueError("Review unavailable")
         return self.client
+
+    def _show_submission(self, receipt):
+        self.submission = receipt
+        label = {
+            "queued": "Prompt queued · waiting for owner",
+            "admitted": "Prompt admitted",
+            "superseded": "Prompt superseded by another turn",
+        }[receipt["state"]]
+        self.status.set_text(label)
+
+    async def _send_prompt(self, text):
+        client = self._connected("turn.submit")
+        if self.unconfirmed_prompt is not None:
+            old_text, command_id, at = self.unconfirmed_prompt
+            if old_text != text:
+                raise ValueError("Retry the unchanged prompt to check its receipt first")
+        else:
+            command_id, at = uuid4().hex, self.ready_position
+        try:
+            receipt = await client.submit_turn(self.turn_id, command_id, at=at, text=text)
+        except OSError as exc:
+            self.unconfirmed_prompt = (text, command_id, at)
+            raise ValueError("Prompt reply unavailable. Retry the unchanged draft after reconnecting") from exc
+        except HostError:
+            self.unconfirmed_prompt = None
+            raise
+        self.unconfirmed_prompt = None
+        self._show_submission(receipt)
+        if receipt["state"] == "superseded":
+            raise ValueError("Prompt superseded. Review the updated conversation before sending again")
 
     async def _review(self, seq):
         if self.unconfirmed is not None:

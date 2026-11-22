@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from uuid import uuid4
 
 import pytest
 from typer.testing import CliRunner
@@ -32,12 +33,15 @@ from wairu.sessions.coding_receipts import (
     pending_interactive,
 )
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
+from wairu.sessions.turn_submissions import next_submission
 
 workspace = coding_workspace
 NEXT_PROMPT = "Continue from the verified review."
+LOCAL_DRAFT = "Finish the local draft."
+FRESH_ATTACHED = "Handle this fresh attached prompt."
 
 
-def _interactive_host(root, command, crash, reached, output, initial):
+def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False):
     from llmcore.api import LLMCore
 
     from wairu.cli.main import app
@@ -51,6 +55,11 @@ def _interactive_host(root, command, crash, reached, output, initial):
     async def reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if current.content in {LOCAL_DRAFT, FRESH_ATTACHED}:
+            with (root / "owner-prompts").open("a") as log:
+                log.write(current.content + "\n")
+            response = "Local draft completed." if current.content == LOCAL_DRAFT else "Fresh attached prompt completed."
+            return {"message": {"role": "assistant", "content": response}}
         if current.content == NEXT_PROMPT:
             if (root / "archived-prefix").exists():
                 assert [m.content for m in prior] == ["Earlier prompt", "", "Old result", "Earlier answer"]
@@ -120,6 +129,24 @@ def _interactive_host(root, command, crash, reached, output, initial):
         return tool_stream()
 
     provider.chat_completion.side_effect = reply
+    if crash in {"attached-before", "attached-admitted"}:
+        from avui import Application
+
+        original_add = CodingReceipts.add
+
+        async def cut_admission(self, kind, key, **body):
+            if kind == "turn.opened" and body.get("submission_id"):
+                if crash == "attached-admitted":
+                    await original_add(self, kind, key, **body)
+                reached.set()
+                await asyncio.Event().wait()
+            await original_add(self, kind, key, **body)
+
+        async def pump_until_cut(self):
+            await asyncio.Event().wait()
+
+        CodingReceipts.add = cut_admission
+        Application.run_until_stopped = pump_until_cut
     if crash == "fork":
         fork_session = LLMCore.fork_session
 
@@ -146,6 +173,12 @@ def _interactive_host(root, command, crash, reached, output, initial):
             return "/quit"
 
     session.PromptSession = Prompt
+    if terminal:
+        from wairu.cli.main import main
+
+        sys.argv[1:] = ["--config", "fixture.toml", *command]
+        main()
+        return
     result = CliRunner().invoke(app, ["--config", "fixture.toml", *command])
     output.put((result.exit_code, result.output, repr(result.exception)))
 
@@ -759,6 +792,191 @@ def _text_only_profile(workspace):
     with (workspace / "fixture.toml").open("a") as config:
         config.write('\n[wairu.personas.advice]\ntool_allow=[]\n')
     return ["run", "--engine", "lite", "--session", "owner", "--persona", "advice", "--record-turns"]
+
+
+_DROP_SUBMISSION_REPLY = """
+import json
+import os
+from wairu.host.protocol import HostConnection
+from wairu.cli.main import main
+
+send = HostConnection.reply
+def reply(self, frame):
+    response = send(self, frame)
+    if json.loads(frame)["method"] == "turn.submit" and "result" in json.loads(response):
+        os._exit(97)
+    return response
+
+HostConnection.reply = reply
+main()
+"""
+
+
+def _submission_fixture(workspace):
+    _seed_conversation(workspace)
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    anchor = uuid4().hex
+    scope = {"stream": anchor, "workspace": str(workspace), "parent": "owner", "category": "coding"}
+    journal.append(**scope, expected_tail=0, command="open", kind="turn.opened", body={
+        "parent_session": "owner", "display_prompt": "Earlier prompt",
+    })
+    journal.append(**scope, expected_tail=1, command="settle", kind="turn.closed", body={"response": "Earlier answer"})
+    profile = ["run", "--engine", "lite", "--record-turns", "--session", "owner", "--tui-backend", "avui"]
+    return journal, anchor, profile
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_terminal_submits_once_through_lost_reply_and_owner_cuts(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.setenv("HOME", str(workspace))
+    journal, anchor, profile = _submission_fixture(workspace)
+    observer = workspace / "observer-home"
+    observer.mkdir()
+    with TemporaryDirectory(prefix="wairu-submit-") as directory, ExitStack() as stack:
+        endpoint = Path(directory) / "host.sock"
+        first = stack.enter_context(local_host(
+            workspace, workspace, endpoint, command=(sys.executable, "-c", _DROP_SUBMISSION_REPLY, "host"),
+        ))
+        successor, request, approval_position, owner_result = None, None, None, None
+
+        async def status():
+            async with ready_socket(successor, endpoint, workspace) as client:
+                return await client.turn_submission(anchor, request.command_id)
+
+        def replace_host():
+            nonlocal successor, request
+            assert first.wait(timeout=5) == 97
+            request = next_submission(journal, str(workspace), "owner")
+            assert request and request.text == PROMPT and request.at == 2
+            successor = stack.enter_context(local_host(workspace, workspace, endpoint))
+            assert asyncio.run(status())["state"] == "queued"
+            return b""
+
+        def reopen_owner():
+            nonlocal owner_result, approval_position
+            # Two successive AVUI owners use the ordinary inbox pump. The
+            # first dies before native admission, the second just after it.
+            for cut, expected in (("attached-before", "queued"), ("attached-admitted", "admitted")):
+                process, reached, result = _start(workspace, profile, crash=cut)
+                try:
+                    _eventually(process, result, reached.is_set)
+                    receipt = asyncio.run(status())
+                    assert (receipt["state"], receipt["turn_id"]) == (expected, request.turn_id)
+                    assert not (workspace / "requests").exists()
+                finally:
+                    _stop(process, result)
+            process, _, owner_result = _start(
+                workspace, ["run", "--engine", "lite", "--no-tui", "--resume-turn", request.turn_id],
+            )
+            stack.callback(_stop, process, owner_result)
+
+            def pending():
+                active = CodingReceipts(journal, str(workspace), request.turn_id, parent="owner")
+                active.load()
+                assert active.opened["submission_id"] == request.command_id
+                return active if active.requests and (workspace / "prompted").exists() else None
+
+            active = _eventually(process, owner_result, pending)
+
+            async def position():
+                async with ready_socket(successor, endpoint, workspace) as client:
+                    [approval] = [
+                        row async for page in client.conversation_pages(anchor) for row in page["records"]
+                        if row["turn_id"] == active.id and row["kind"] == "approval.requested"
+                    ]
+                    return approval["position"]
+
+            approval_position = asyncio.run(position())
+            return b""
+
+        command = [
+            sys.executable, "-c", "from wairu.cli.main import main; main()",
+            "turn", "attach", anchor, "--socket", str(endpoint), "--conversation",
+        ]
+        run_terminal_case(
+            command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+            [
+                (b"watching conversation", PROMPT.encode() + b"\r"),
+                (b"unavailable", replace_host),
+                (b"watching conversation", b"\r"),
+                (b"waiting for owner", reopen_owner),
+                (b"patch_file requires approval", b"/review\r"),
+                (b"+value = 2", lambda: f"/allow {approval_position}\r".encode()),
+                (b"Verified the edit.", b"\x11"),
+            ],
+            cwd=workspace, dimensions=(24, 80), line_input=False,
+        )
+        code, output, failure = owner_result.get(timeout=10)
+        assert code == 0 and "Verified the edit." in output, (output, failure)
+        assert asyncio.run(status())["state"] == "admitted"
+    assert len(journal.streams(str(workspace), "coding")) == 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert not (observer / ".local/share/wairu/journal").exists()
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_avui_owner_finishes_its_local_draft_before_accepting_a_fresh_attached_prompt(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    journal, anchor, profile = _submission_fixture(workspace)
+    first_command, second_command = uuid4().hex, uuid4().hex
+    with TemporaryDirectory(prefix="wairu-submit-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, workspace, endpoint) as listener:
+            async def submit(command_id, text):
+                async with ready_socket(listener, endpoint, workspace) as client:
+                    pages = [page async for page in client.conversation_pages(anchor)]
+                    return await client.submit_turn(anchor, command_id, at=pages[-1]["next_after"], text=text)
+
+            async def status(command_id):
+                async with ready_socket(listener, endpoint, workspace) as client:
+                    return await client.turn_submission(anchor, command_id)
+
+            def submit_while_editing():
+                receipt = asyncio.run(submit(first_command, "This queued prompt loses to the local draft."))
+                assert receipt["state"] == "queued"
+                time.sleep(0.8)
+                assert asyncio.run(status(first_command)) == receipt
+                assert not (workspace / "owner-prompts").exists()
+                return b"\r"
+
+            def submit_after_local_turn():
+                assert asyncio.run(status(first_command))["state"] == "superseded"
+                assert asyncio.run(submit(second_command, FRESH_ATTACHED))["state"] == "queued"
+                return b""
+
+            command = [
+                sys.executable, "-c",
+                "import sys; from pathlib import Path;"
+                "from tests.integration.test_interactive_coding import _interactive_host;"
+                "_interactive_host(Path.cwd(), sys.argv[1:], None, None, None, False, terminal=True)",
+                *profile,
+            ]
+            run_terminal_case(
+                command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
+                [
+                    (b"Enter sends", LOCAL_DRAFT.encode()),
+                    (LOCAL_DRAFT.encode(), submit_while_editing),
+                    (b"Local draft completed.", submit_after_local_turn),
+                    (b"Fresh attached prompt completed.", b"\x11"),
+                ],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
+            )
+            receipt = asyncio.run(status(second_command))
+            assert receipt["state"] == "admitted"
+            turn = CodingReceipts(journal, str(workspace), receipt["turn_id"], parent="owner")
+            turn.load()
+            assert turn.opened["display_prompt"] == FRESH_ATTACHED
+            assert turn.closed["response"] == "Fresh attached prompt completed."
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, FRESH_ATTACHED]
+    assert len(journal.streams(str(workspace), "coding")) == 3
 
 
 @pytest.mark.parametrize("finish", ["settle", "kill"])
