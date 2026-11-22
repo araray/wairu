@@ -36,6 +36,8 @@ persona allowlist, and usage tally).
 from __future__ import annotations
 
 import logging
+from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, Optional
 
@@ -44,6 +46,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_route
 from wairu.sessions.swarm_scheduling import MemberSchedule
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
 from wairu.subagents import (
     MemberObserver,
     MemberStops,
@@ -464,6 +467,46 @@ class SubagentsPlugin(WairuPlugin):
         }
         return scoped, policy
 
+    def worktree_scope(self) -> tuple[list, list[dict]]:
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.sessions.swarm_roles import freeze_readers, reader_catalog
+
+        parent = self._parent_dispatcher
+        allowed = parent.tool_allowlist
+        entries = freeze_readers([
+            (td, None) for td, source in parent.list_tool_entries()
+            if source is None and td.name in WORKTREE_READS | WORKTREE_EDITS
+            and td.execution_target != "remote"
+            and type(getattr(td.handler, "__self__", None)) is FilesPlugin
+            and td.handler.__func__ is getattr(FilesPlugin, td.name)
+            and td.requires_approval == (td.name in WORKTREE_EDITS)
+            and (allowed is None or td.name in allowed)
+            and (not self._allow_tools or td.name in self._allow_tools)
+        ])
+        names = {td.name for td, _ in entries}
+        if not (names & WORKTREE_READS and names & WORKTREE_EDITS):
+            raise ValueError("Writable worktrees require permitted built-in readers and editors")
+        catalog = []
+        for schema, (td, _) in zip(reader_catalog(entries), entries, strict=True):
+            owner = td.handler.__self__
+            catalog.append({
+                "schema": schema, "approval": td.requires_approval,
+                "roots": sorted(str(Path(root).expanduser().resolve()) for root in owner.allowed_dirs),
+                "max_read_size": owner.max_read_size,
+            })
+        return entries, catalog
+
+    @staticmethod
+    def _mount_worktree(checkout, entries, catalog):
+        mounted = []
+        for (td, _), policy in zip(entries, catalog, strict=True):
+            owner = copy(td.handler.__self__)
+            owner.worker_checkout = checkout
+            owner.allowed_dirs = policy["roots"]
+            owner.max_read_size = policy["max_read_size"]
+            mounted.append((replace(td, handler=getattr(owner, td.name)), None))
+        return mounted
+
     async def review_items(
         self,
         description: str,
@@ -481,13 +524,16 @@ class SubagentsPlugin(WairuPlugin):
         member_systems: list[str | None] | None = None,
         inboxes: list | None = None,
         recorded_workers: list | None = None,
+        worktree_scope: tuple[list, list[dict]] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
         if not scoped:
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
             self._runner_from_scope(
-                scoped, self._max_iterations, prefix, guard, schedule,
+                self._mount_worktree(worker.checkout, *worktree_scope)
+                if worker and worker.checkout else scoped,
+                self._max_iterations, prefix, guard, schedule,
                 route if isinstance(route, MemberRoute) else None,
                 review=True, inbox=inbox, system_prompt=system, recorded_worker=worker,
             )

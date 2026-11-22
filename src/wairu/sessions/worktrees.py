@@ -137,7 +137,7 @@ class Worktrees:
             if path.is_relative_to(registered):
                 raise ValueError("Choose a directory outside existing worktrees")
 
-    def _live_tree(self, manifest: dict[str, Any]) -> tuple[str, str | None, bytes]:
+    def _live_tree(self, manifest: dict[str, Any], *, status: bool = True) -> tuple[str, str | None, bytes]:
         path = Path(manifest["path"])
         for row in self._registered():
             if Path(os.fsdecode(row["worktree"])) != path:
@@ -155,12 +155,12 @@ class Worktrees:
                 branch = _git(path, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
                 expected = manifest["branch"].encode()
                 if row.get("branch") == expected and branch.stdout.removesuffix(b"\n") == expected:
-                    return "ready", head, _tree_status(path)
+                    return "ready", head, _tree_status(path) if status else b""
                 if "detached" in row and branch.returncode == 1:
                     for operation in ("rebase-merge", "rebase-apply"):
                         head_name = _git_path(path, "--git-path", f"{operation}/head-name")
                         if head_name.is_file() and head_name.read_bytes().strip() == expected:
-                            return "rebasing", head, _tree_status(path)
+                            return "rebasing", head, _tree_status(path) if status else b""
                 return "mismatch", None, b""
             except (OSError, ValueError):
                 return "mismatch", None, b""
@@ -256,6 +256,19 @@ class Worktrees:
         except (FileNotFoundError, UninitializedJournal):
             return []
         return [self.show(row["id"]) for row in rows]
+
+    def bind_worker(self, assignment: str) -> dict[str, Any]:
+        current = self.show(assignment)
+        if current["state"] != "ready" or current["dirty"] or current["head"] != current["base"]:
+            raise ValueError("A new worker needs a clean assignment at its original base")
+        return {
+            key: current[key] for key in ("assignment", "path", "branch", "base", "owned_paths")
+        } | {"common": str(self.common)}
+
+    def check_worker_checkout(self, binding: dict) -> None:
+        state, head, _ = self._live_tree(binding, status=False)
+        if binding["common"] != str(self.common) or state != "ready" or head != binding["base"]:
+            raise ValueError("The worker's registered checkout or base changed")
 
     def _check_revisions(self, manifest: dict[str, Any], base: str, head: str) -> None:
         state, worktree_head, dirty = self._live_tree(manifest)

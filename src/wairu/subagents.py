@@ -394,6 +394,7 @@ class SubagentRunner:
         self._review = review
         self._inbox = inbox
         self._recorded_worker = recorded_worker
+        self._checkout = recorded_worker.checkout if recorded_worker else None
         self._request_schedule = request_schedule
         self._spend_guard = spend_guard
         self._parent_session_id = str(parent_session_id)
@@ -403,7 +404,11 @@ class SubagentRunner:
             (td, src)
             for td, src in tool_entries
             if str(getattr(td, "name", "")) not in RESTRICTED_TOOL_NAMES
-            and not getattr(td, "requires_approval", False)
+            and (
+                not getattr(td, "requires_approval", False)
+                or (self._checkout and src is None
+                    and getattr(getattr(td.handler, "__self__", None), "worker_checkout", None) is self._checkout)
+            )
         ]
         self._max_iterations = max(1, int(max_iterations))
         self._max_cost = max_cost
@@ -450,12 +455,24 @@ class SubagentRunner:
     # Internals
     # ------------------------------------------------------------------
 
+    @staticmethod
+    async def _approve_worktree_edit(definition, arguments, context) -> bool:
+        from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
+
+        preview = context.preview
+        return (
+            definition.name in WORKTREE_EDITS and preview is not None and preview.error is None
+            and bool(preview.revision and preview.proposed_revision)
+        )
+
     async def _drive(self, description: str, result: SubagentResult) -> None:
         """Run the worker loop, mutating ``result`` in place."""
         if not self._tool_entries:
             result.ok = False
             result.error = "no tools available to the subagent after scoping"
             return
+        if self._checkout:
+            await asyncio.to_thread(self._checkout.worktrees.check_worker_checkout, self._checkout.binding)
 
         child_session_id = f"{self._parent_session_id}-sub{self._child_index}-{uuid.uuid4().hex[:8]}"
         instruction = self._system_prompt
@@ -485,15 +502,18 @@ class SubagentRunner:
             coding_loop=self._coding_loop,
             provider=None if pool else self._provider,
             model=None if pool else self._model,
-            sources=[source, self._inbox.peers] if self._inbox and self._inbox.peers else [source],
+            **({"tools": [td for td, _ in self._tool_entries]} if self._checkout else {}),
+            sources=([] if self._checkout else [source]) + (
+                [self._inbox.peers] if self._inbox and self._inbox.peers else []
+            ),
             spend_guard=self._spend_guard,
             request_schedule=self._request_schedule,
             member_route=self._member_route,
             coding_pool=pool,
             # Autonomous worker: no human in the loop, so any approval-gated
             # tool that slips through is denied (and never fed back).
-            approval_callback=None,
-            defer_pending_approvals=True,
+            approval_callback=self._approve_worktree_edit if self._checkout else None,
+            defer_pending_approvals=not self._checkout,
             on_tool_activity=self._child_activity if self._on_activity else None,
         )
 

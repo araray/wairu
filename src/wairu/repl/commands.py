@@ -1005,7 +1005,7 @@ class REPLCommandHandler:
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
                 peer_group = None
-                routes, roles = [], []
+                routes, roles, worktrees = [], [], []
                 try:
                     while tokens:
                         option = tokens.pop(0)
@@ -1027,12 +1027,15 @@ class REPLCommandHandler:
                             routes.append(tokens.pop(0))
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
                             roles.append(tokens.pop(0))
+                        elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
+                            worktrees.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]")
+                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),
+                        **({"worktree_grants": worktrees} if worktrees else {}),
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
                         **({"accept_attached_retries": True} if accept_retries else {}),

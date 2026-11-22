@@ -13,6 +13,7 @@ from wairu.sessions.swarm_continuations import claim_sources, continuation_recor
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_parent import require_parent_effect
+from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, review_progress
 from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
 from wairu.sessions.swarm_peer_wakes import (
     BUFFERED_WAKE_TOOLS,
@@ -47,8 +48,10 @@ class SwarmReceipts(JournalWriter):
         self, command: str, kind: str, body: dict[str, Any], *, retry_request=None,
     ) -> None:
         claim = None
+        worktrees = []
         if kind == "batch.opened":
             manifest_roles(body)
+            worktrees = member_worktrees(body)
             routes = manifest_routes(body)
             if "worker_transport" in body and (
                 body["worker_transport"] != GUARDED_WORKER_TRANSPORT or not body.get("budget_id")
@@ -81,6 +84,8 @@ class SwarmReceipts(JournalWriter):
         def admit(db):
             if kind == "batch.opened" and "parent_effect" in body:
                 require_parent_effect(db, self, body["parent_effect"])
+            if worktrees:
+                reserve_worktrees(db, self.id, worktrees)
             if kind == "batch.opened" and "worker_transport" in body:
                 ensure_stop_table(db)
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_worker_transport BEFORE INSERT ON events
@@ -277,6 +282,8 @@ def read_swarm(
     if pool_binding and not transport:
         raise ValueError("Worker pools require guarded streaming")
     packets = manifest_roles(opened)
+    worktrees = member_worktrees(opened)
+    worktree_reviews = review_progress(journal, worktrees) if worktrees else {}
     members = [
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
         for i, item in enumerate(opened["items"], 1)
@@ -287,6 +294,10 @@ def read_swarm(
         pos = member["ordinal"]
         if packets and packets[pos - 1]:
             member["role"] = public_role(packets[pos - 1])
+        if worktrees and worktrees[pos - 1]:
+            member["worktree"] = {key: value for key, value in worktrees[pos - 1].items() if key != "common"}
+            if review := worktree_reviews.get(member["worktree"]["assignment"]):
+                member["worktree"]["review"] = review
         member["agent_id"] = member["id"]
         if pos in links:
             member["continued_as"] = links[pos]
@@ -316,6 +327,7 @@ def read_swarm(
                 or body.get("guarded_wake_inputs") != guarded_wake
                 or body.get("peer_wake_tools") != native_wakes
                 or body.get("pool_binding") != pool_binding
+                or body.get("worktree_binding") != opened.get("worktree_binding")
                 or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
             ):
                 raise ValueError("The resumed batch changed its worker protocol")

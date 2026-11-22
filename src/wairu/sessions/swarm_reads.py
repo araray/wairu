@@ -151,6 +151,35 @@ def verify_buffered_feedback(worker, calls, results):
         raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {path!r}")
 
 
+def verify_worktree_feedback(checkout, calls, results):
+    """Validate the last recorded file image per path before resending a round."""
+    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+
+    latest = {}
+    for call, result in zip(calls, results, strict=True):
+        name, page = call["name"], result.get("result")
+        if name not in WORKTREE_READS | WORKTREE_EDITS or not result["success"]:
+            continue
+        try:
+            if not isinstance(page, dict):
+                raise ValueError
+            if page.get("error"):
+                continue
+            resolved = checkout.resolve(call["arguments"]["path"], [], write=name in WORKTREE_EDITS)
+            if str(resolved) != page.get("path") or not page.get("revision"):
+                raise ValueError
+            latest[resolved] = page["revision"]
+        except (OSError, ValueError) as exc:
+            raise UnsettledTurn("worker_source_changed", "The recorded worktree effect no longer matches its path") from exc
+    for path, revision in latest.items():
+        try:
+            if file_revision(path) == revision:
+                continue
+        except OSError:
+            pass
+        raise UnsettledTurn("worker_source_changed", f"The recorded worktree file changed: {path.name}")
+
+
 def confirm_recorded_reads(
     db, worker, feedback_ids, completion, spending, observations, *, request_generation, recovered,
 ):

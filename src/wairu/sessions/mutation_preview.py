@@ -85,6 +85,8 @@ def mutation_target_path(
         if getattr(definition, "execution_target", None) == "remote":
             return None
         owner = getattr(getattr(definition, "handler", None), "__self__", None)
+        if getattr(owner, "worker_checkout", None):
+            return str(owner._resolve(raw, write=True))
         roots = getattr(owner, "allowed_dirs", [])
         return str(resolve_workspace_path(raw, roots if isinstance(roots, list) else []))
     except (OSError, RuntimeError):

@@ -92,8 +92,10 @@ class FilesPlugin(WairuPlugin):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _resolve(self, path: str) -> Path:
+    def _resolve(self, path: str, *, write: bool = False) -> Path:
         """Resolve and validate a path against allowed_dirs."""
+        if checkout := getattr(self, "worker_checkout", None):
+            return checkout.resolve(path, self.allowed_dirs, write=write)
         return resolve_workspace_path(path, self.allowed_dirs)
 
     @staticmethod
@@ -423,7 +425,7 @@ class FilesPlugin(WairuPlugin):
             Dict describing the result, including ``path`` and ``replaced`` count.
         """
         try:
-            resolved = self._resolve(path)
+            resolved = await asyncio.to_thread(self._resolve, path, write=True)
         except PermissionError as exc:
             return {"error": str(exc)}
 
@@ -522,7 +524,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": "edits must be a non-empty list of {old, new} objects"}
 
         try:
-            resolved = self._resolve(path)
+            resolved = await asyncio.to_thread(self._resolve, path, write=True)
         except PermissionError as exc:
             return {"error": str(exc)}
         if not resolved.exists() or not resolved.is_file():

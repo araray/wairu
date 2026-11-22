@@ -1983,6 +1983,31 @@ record a fresh review for the new base and head. A `changes-requested` review
 supersedes the previous verdict. The journal retains earlier reviews and
 publication receipts for inspection.
 
+#### Give a swarm worker a writable worktree
+
+Create a clean managed worktree for each writer and grant its ID in the lite
+REPL or AVUI session.
+
+```text
+/swarm on --worktree ASSIGNMENT_A --worktree ASSIGNMENT_B
+```
+
+Ask the parent to use one grant per fresh item. The native `agent_swarm`
+proposal uses `member_worktrees` in fresh-item order. A `null` entry keeps that
+member read-only. Review and approve the proposal before it launches. The
+checkout and allowed paths bind to the original worker for recovery.
+
+The worker can read lines in its own checkout and apply revision-checked
+edits within the owned paths. Configured Files roots and tool allowlists
+still apply. Writers leave the changes in their own worktrees for review.
+Inspect the retained changes, run tests and commit them before recording a
+verdict. Each assignment belongs to one swarm member across retry
+generations. Resume that member to recover its existing tool receipts.
+
+`wairu swarm status BATCH` and `wairu swarm attach BATCH` show the worktree and
+latest recorded review. The operator can then use the existing `worktree`
+commands to review and prepare a fast-forward branch.
+
 ## REPL Slash Commands
 
 Inside `wairu run`, lines beginning with `/` are commands. Everything else is a

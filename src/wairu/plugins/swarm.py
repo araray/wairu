@@ -62,6 +62,8 @@ from wairu.sessions.swarm_streams import (
     RecordedWorker,
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake
+from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, WorkerCheckout, member_worktrees
+from wairu.sessions.worktrees import Worktrees
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -72,6 +74,10 @@ MAX_MEMBERS = 128
 GENERATION_SECONDS = 2 * 60 * 60
 ITEM = "{{item}}"
 _OMITTED = object()
+_SWARM_DESCRIPTION = (
+    "Give independent code reviews to read-only workers. Send this call alone. "
+    "Use {{item}} in the template for new reviews. Continue saved reviews by agent ID when offered. Continued results precede new items."
+)
 
 
 def expand_swarm_prompts(
@@ -136,6 +142,7 @@ class LocalSwarm:
     ) -> None:
         self.runtime = runtime
         self.role_grants: tuple[str, ...] = ()
+        self.worktree_grants: tuple[str, ...] = ()
         self.dispatcher = dispatcher
         self.plugin = plugin
         self.journal = journal or default_journal()
@@ -158,10 +165,7 @@ class LocalSwarm:
         self._active_batch: tuple[SwarmReceipts, str | None] | None = None
         self._tool = ToolDefinition(
             name="agent_swarm",
-            description=(
-                "Give independent code reviews to read-only workers. Send this call alone. "
-                "Use {{item}} in the template for new reviews. Continue saved reviews by agent ID when offered. Continued results precede new items."
-            ),
+            description=_SWARM_DESCRIPTION,
             parameters={
                 "type": "object",
                 "additionalProperties": False,
@@ -208,7 +212,11 @@ class LocalSwarm:
         routes: list[str] | None = None,
         roles: list[str] | None = None,
         guarded_streams: bool = False,
+        worktree_grants: list[str] | None = None,
     ) -> None:
+        if enabled and worktree_grants:
+            if any(not isinstance(key, str) or not ASSIGNMENT_ID.fullmatch(key) for key in worktree_grants):
+                raise ValueError("Supply managed worktree assignment IDs")
         if enabled and guarded_streams:
             if not budget_id or not self._can_guard_workers() or not self._can_stop_members():
                 raise ValueError("Guarded workers require a workspace budget and saved scheduled native streaming support")
@@ -243,10 +251,22 @@ class LocalSwarm:
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
         self.budget_id = budget_id if enabled else None
         self.guarded_streams = enabled and guarded_streams
+        self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self.allow_fork = enabled and allow_fork
         self._history = None
         properties = self._tool.parameters["properties"]
+        description = _SWARM_DESCRIPTION
+        if self.worktree_grants:
+            description += " Assign a granted worktree to a fresh item to authorize scoped file edits."
+            properties["member_worktrees"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS,
+                "items": {"enum": [None, *self.worktree_grants]},
+                "description": "One managed worktree ID per fresh item, or null for an ordinary reviewer.",
+            }
+        else:
+            properties.pop("member_worktrees", None)
+        self._tool.description = description
         support = getattr(self.plugin, "supports_continuations", None)
         if enabled and callable(support) and support() is True:
             self._tool.parameters["required"] = ["description"]
@@ -465,6 +485,7 @@ class LocalSwarm:
             "allow_fork": self.allow_fork, "allow_peers": self.allow_peers, "peer_group": self.peer_group,
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
+            **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
         }
 
     def restore_recorded_scope(self, scope: dict) -> None:
@@ -559,6 +580,8 @@ class LocalSwarm:
             if ordinal > len(roster["members"]):
                 raise ValueError("Unknown source member ordinal")
             member = roster["members"][ordinal - 1]
+            if member.get("worktree"):
+                raise ValueError("Use the original batch to recover a writable worktree member")
             if member["agent_id"] in seen or member.get("continued_as"):
                 raise ValueError("Repeated agent or stale continuation handle")
             seen.add(member["agent_id"])
@@ -649,6 +672,7 @@ class LocalSwarm:
         resume_agent_ids: object = _OMITTED,
         role: object = _OMITTED,
         member_roles: object = _OMITTED,
+        member_worktrees: object = _OMITTED,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -663,6 +687,17 @@ class LocalSwarm:
             return {"ok": False, "error": str(exc)}
         if requests and "resume_agent_ids" not in self._tool.parameters["properties"]:
             return {"ok": False, "error": "This session lacks llmcore worker continuation support"}
+        assignments = []
+        if member_worktrees is not _OMITTED:
+            if (
+                not self.worktree_grants or not items or not isinstance(member_worktrees, list)
+                or len(member_worktrees) != len(items)
+                or any(key is not None and key not in self.worktree_grants for key in member_worktrees)
+            ):
+                return {"ok": False, "error": "Choose one granted worktree ID or null per fresh item"}
+            assignments = [key for key in member_worktrees if key is not None]
+            if len(set(assignments)) != len(assignments) or (assignments and fork):
+                return {"ok": False, "error": "Use distinct worktree assignments without a parent history fork"}
         if requests and fork:
             return {
                 "ok": False,
@@ -730,8 +765,28 @@ class LocalSwarm:
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
                 worker_store = None
-                if _parent_effect and not (budget_id or self.allow_peers or self.peer_group or _wake_request):
+                if (_parent_effect or assignments) and not (budget_id or self.allow_peers or self.peer_group or _wake_request):
                     worker_store = self.plugin.buffered_worker_store()
+                checkout_mounts, worktree_scope, worktree_manifest = {}, None, {}
+                if assignments:
+                    from wairu.subagents import subagent_system_prompt
+
+                    if not (guarded or worker_store):
+                        raise ValueError("Writable worktrees require checkpointed native workers")
+                    manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))
+                    bindings = [None] * (len(items) + len(requests))
+                    for ordinal, assignment in enumerate(member_worktrees, len(requests) + 1):
+                        if assignment is not None:
+                            binding = await asyncio.to_thread(manager.bind_worker, assignment)
+                            bindings[ordinal - 1] = binding
+                            checkout_mounts[ordinal] = WorkerCheckout(manager, binding)
+                    worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope)
+                    catalog = worktree_scope[1]
+                    system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
+                    worktree_manifest = {
+                        "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
+                        "worktree_binding": contract_digest({"members": bindings, "catalog": catalog, "system": system}),
+                    }
                 if any(selected_roles) or requests or worker_store:
                     scoped = freeze_readers(scoped)
                 sources, packets = [], []
@@ -753,6 +808,8 @@ class LocalSwarm:
                     packets.extend(role_packet(bound, base) if bound else None for bound in selected_roles)
                     for ordinal, packet in enumerate(packets, 1):
                         if packet:
+                            if ordinal in checkout_mounts:
+                                raise ValueError("Read-only review roles cannot be assigned to worktree writers")
                             check_readers(packet, scoped, ordinal)
                     role_manifest = freeze_roles(packets, base, scoped)
                 worker_checkpoint = None
@@ -803,6 +860,7 @@ class LocalSwarm:
                     {
                         "version": SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1,
                         **role_manifest,
+                        **worktree_manifest,
                         **(
                             {"continuations": sources, "member_prompts": prompts} if sources else {}
                         ),
@@ -858,6 +916,9 @@ class LocalSwarm:
                     guarded_peers=guarded_peers,
                     guarded_wake=bool(guarded and _wake_request),
                     recorded_parent=_parent_effect is not None,
+                    checkouts=checkout_mounts,
+                    worktree_scope=worktree_scope,
+                    worktree_system=worktree_manifest.get("worktree_system"),
                 )
         except (ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
@@ -979,6 +1040,21 @@ class LocalSwarm:
                     for m in roster["members"]
                 )
                 ordinals = [m["ordinal"] for m in selected]
+                bindings = member_worktrees(manifest)
+                checkouts, worktree_scope = {}, None
+                selected_bindings = [(n, bindings[n - 1]) for n in ordinals if bindings and bindings[n - 1]]
+                if selected_bindings:
+                    if restart:
+                        raise ValueError("Writable members must recover their original recorded effects")
+                    worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope)
+                    if worktree_scope[1] != manifest["worktree_catalog"]:
+                        raise ValueError("The admitted worktree tool catalog changed")
+                    manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))
+                    for ordinal, binding in selected_bindings:
+                        if binding["assignment"] not in self.worktree_grants:
+                            raise ValueError("Reattach the original worktree grant before resuming")
+                        await asyncio.to_thread(manager.check_worker_checkout, binding)
+                        checkouts[ordinal] = WorkerCheckout(manager, binding)
                 pending = [
                     m
                     for m in roster["members"]
@@ -1072,6 +1148,7 @@ class LocalSwarm:
                         **({"guarded_peer_effects": GUARDED_PEER_EFFECTS} if guarded_peers else {}),
                         **({"guarded_wake_inputs": GUARDED_WAKE_INPUTS} if guarded_wake else {}),
                         **({"pool_binding": manifest["pool_binding"]} if "pool_binding" in manifest else {}),
+                        **({"worktree_binding": manifest["worktree_binding"]} if bindings else {}),
                         **({"retry_request": retry_request["id"]} if retry_request else {}),
                     },
                     **({"retry_request": retry_request} if retry_request else {}),
@@ -1106,6 +1183,9 @@ class LocalSwarm:
                         for m in selected
                     } if guarded or checkpoint else None,
                     buffered_checkpoint=bool(checkpoint),
+                    checkouts=checkouts,
+                    worktree_scope=worktree_scope,
+                    worktree_system=manifest.get("worktree_system"),
                     retry_unknown=retry_unknown,
                     guarded_steering=guarded_steering,
                     guarded_peers=guarded_peers,
@@ -1332,6 +1412,9 @@ class LocalSwarm:
         guarded_peers: bool = False,
         guarded_wake: bool = False,
         recorded_parent: bool = False,
+        checkouts: dict[int, WorkerCheckout] | None = None,
+        worktree_scope: tuple[list, list[dict]] | None = None,
+        worktree_system: str | None = None,
     ) -> dict[str, Any]:
         state = "failed"
         parent_result = None
@@ -1392,6 +1475,7 @@ class LocalSwarm:
                     retry_unknown=retry_unknown, forked=prefix is not None,
                     steering=guarded_steering or (buffered_checkpoint and inboxes is not None),
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
+                    checkout=(checkouts or {}).get(ordinal),
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
@@ -1409,9 +1493,13 @@ class LocalSwarm:
                     for index, ordinal in enumerate(ordinals)
                 ]
             systems = []
-            for pos, packet in enumerate(packets or []):
+            for pos, packet in enumerate(packets or ([None] * len(items) if checkouts else [])):
                 if packet:
                     systems.append(packet["system"])
+                elif checkouts and ordinals[pos] in checkouts:
+                    checkout = checkouts[ordinals[pos]]
+                    paths = checkout.binding["owned_paths"]
+                    systems.append(f"{worktree_system}\nYour editable paths are {paths!r}.")
                 elif histories and histories[pos]:
                     systems.append(None)  # A legacy continuation verifies its stored system.
                 else:
@@ -1432,6 +1520,7 @@ class LocalSwarm:
                     **({"member_histories": histories} if histories else {}),
                     **({"history": history} if history else {}),
                     **({"recorded_workers": recorded_workers} if recorded_workers else {}),
+                    **({"worktree_scope": worktree_scope} if worktree_scope else {}),
                 ),
                 timeout=max(0, deadline - time.time()),
             )
@@ -1457,6 +1546,8 @@ class LocalSwarm:
                     member["role"] = public_role(packets[position])
                 if routes and routes[position]:
                     member["requested_route"] = routes[position].record()
+                if checkouts and ordinal in checkouts:
+                    member["worktree_assignment"] = checkouts[ordinal].binding["assignment"]
                 source = sources[position] if sources and position < len(sources) else None
                 member_id = f"{receipt.id}/{ordinal}"
                 member.update(
@@ -1521,7 +1612,11 @@ class LocalSwarm:
                 }
             elif data is None:
                 data = {"ok": False, "cancelled": True, "summary": "Cancelled before dispatch."}
-            members.append({**data, **{key: member[key] for key in fields if key in member}})
+            worktree = member.get("worktree")
+            members.append({
+                **data, **{key: member[key] for key in fields if key in member},
+                **({"worktree_assignment": worktree["assignment"]} if worktree else {}),
+            })
         parent = {**result, "members": members, "count": len(members), "ok": all(member["ok"] for member in members)}
         for key in ("remaining_members", "unresolved_attempts"):
             parent.pop(key, None)

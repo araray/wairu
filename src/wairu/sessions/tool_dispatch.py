@@ -89,7 +89,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
 from wairu.sessions.swarm_peers import PeerMessenger
-from wairu.sessions.swarm_reads import confirm_reads, prepare_reads, verify_buffered_feedback
+from wairu.sessions.swarm_reads import confirm_reads, prepare_reads, verify_buffered_feedback, verify_worktree_feedback
 from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, RecordedWorkerTurn
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
@@ -1942,8 +1942,11 @@ class ToolDispatcher:
                     tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                 )),
             )
-            if worker_turn and not guarded_worker and cached and not recovered:
-                await asyncio.to_thread(verify_buffered_feedback, worker_turn.worker, tool_calls, round_results)
+            if worker_turn and cached and not recovered:
+                if checkout := worker_turn.worker.checkout:
+                    await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
+                elif not guarded_worker:
+                    await asyncio.to_thread(verify_buffered_feedback, worker_turn.worker, tool_calls, round_results)
             if worker_turn and request_id and feedback_messages:
                 feedback_messages, pending_reads = await asyncio.to_thread(
                     worker_turn.feedback, _round, request_id, round_results, feedback_messages, observe=observe_reads,
@@ -2705,6 +2708,12 @@ class ToolDispatcher:
                     recorder.tool_event("approval.granted" if approved else "approval.denied", ref)
                 if not approved:
                     await self._emit_tool_activity(call["name"], call["arguments"], "denied")
+                    if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
+                        round_results.append({
+                            "tool_name": call["name"], "call_id": call["id"], "success": False,
+                            "result": None, "error": "Worktree edit denied by the assigned path or revision policy",
+                        })
+                        continue
                     pending = {
                         "tool_name": call["name"],
                         "risk_level": str(getattr(tool_def, "risk_level", "unknown")),
@@ -2728,7 +2737,10 @@ class ToolDispatcher:
                     )
                     continue
 
-            if receipts and receipts.interactive and receipts.budget_id:
+            if receipts and receipts.budget_id and (
+                receipts.interactive or (isinstance(receipts, RecordedWorkerTurn)
+                                         and receipts.worker.checkout and preview)
+            ):
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
 
             # F3: the pre_tool hook may veto this execution (its own
@@ -2755,8 +2767,10 @@ class ToolDispatcher:
                 from wairu.plugins.builtin.shell import ShellPlugin
                 from wairu.subagents import ScopedToolSource
 
-                if type(tool_source) is ScopedToolSource and tool_def.idempotent:
-                    handler = tool_source.direct_handler(call["name"])
+                if tool_def.idempotent and (
+                    type(tool_source) is ScopedToolSource or (tool_source is None and receipts.worker.checkout)
+                ):
+                    handler = tool_source.direct_handler(call["name"]) if tool_source else tool_def.handler
                     pure_worker_read = type(getattr(handler, "__self__", None)) in (FilesPlugin, ShellPlugin)
             if receipts and not (pure_output_read or pure_worker_read):
                 # A pre/post hook can have its own external effects. In that case

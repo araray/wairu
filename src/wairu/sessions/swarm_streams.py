@@ -23,6 +23,7 @@ from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, mes
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_routes import WorkerRoute
+from wairu.sessions.swarm_worktrees import WorkerCheckout
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
 BUFFERED_WORKER_CHECKPOINT = 1
@@ -49,6 +50,7 @@ class RecordedWorker:
     steering: bool = False
     peer_effects: bool = False
     wake_inputs: bool = False
+    checkout: WorkerCheckout | None = None
 
     @property
     def guarded(self) -> bool:
@@ -90,11 +92,14 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        worktree = (manifest.get("member_worktrees") or [None] * len(manifest["items"]))[self.member - 1]
         if (
             manifest.get("budget_id") != self.budget
             or (manifest.get("member_routes") or [None] * len(manifest["items"]))[self.member - 1]
             != (self.route.record() if self.route else None)
             or admission.get("pool_binding") != manifest.get("pool_binding")
+            or admission.get("worktree_binding") != manifest.get("worktree_binding")
+            or worktree != (self.checkout.binding if self.checkout else None)
             or (not self.guarded and manifest.get("worker_checkpoint", {}).get("version") != BUFFERED_WORKER_CHECKPOINT)
         ):
             raise ValueError("The recorded worker's profile, budget or route differs from admission")
@@ -104,7 +109,7 @@ class RecordedWorker:
 
 
 class RecordedWorkerTurn(CodingReceipts):
-    """Reuse the coding journal for a read-only worker without exposing a user turn."""
+    """Reuse the coding journal for a worker without exposing a user turn."""
 
     stream_category = "swarm-turn"
 
@@ -191,6 +196,7 @@ class RecordedWorkerTurn(CodingReceipts):
         return {
             "batch": self.worker.batch, "member": self.worker.member, "origin": self.worker.origin,
             "iteration": self.iteration, "route": self.worker.route.record() if self.worker.route else None,
+            **({"worktree": self.worker.checkout.binding} if self.worker.checkout else {}),
         }
 
     def _wake_step(self, step):

@@ -63,6 +63,23 @@ def _summary(record: dict) -> str:
         lines.append(f"Role {role['id']} · {role['name']} {role['version']} · {role['layer']}")
         lines.append(f"Role SHA256 {role['sha256']}")
         lines.append(f"System SHA256 {role['system_sha256']}")
+    if worktree := record.get("worktree"):
+        review = worktree.get("review")
+        if review:
+            lines.append(f"Review #{review['seq']} · {review['decision']}")
+            if branch := review.get("published_branch"):
+                lines.extend(("Prepared branch", branch))
+        else:
+            lines.append("Awaiting worktree review")
+        lines.extend((
+            f"Worktree {worktree['assignment']} · {worktree['path']}",
+            f"Pinned base {worktree['base']}",
+            "Owned paths " + ", ".join(worktree["owned_paths"]),
+            f"wairu worktree show {worktree['assignment']}",
+        ))
+        if review:
+            lines.append(f"Reviewed base {review['base']}")
+            lines.append(f"Reviewed head {review['head']}")
     if service := result.get("last_service"):
         lines.append(f"Last service {service.get('provider') or '?'}/{service.get('model') or '?'}")
         if (instance := service.get("configured_instance")) and instance != service.get("provider"):

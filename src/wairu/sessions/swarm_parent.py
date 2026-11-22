@@ -6,14 +6,23 @@ import json
 from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID
 
 
 def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
-    if not isinstance(scope, dict) or set(scope) != flags | grants | selectors | {"history"}:
+    if not isinstance(scope, dict) or set(scope) - {"worktree_grants"} != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
+    if "worktree_grants" in scope:
+        assignments = scope["worktree_grants"]
+        if (
+            not isinstance(assignments, list) or not assignments
+            or any(not isinstance(a, str) or not ASSIGNMENT_ID.fullmatch(a) for a in assignments)
+            or len(set(assignments)) != len(assignments)
+        ):
+            raise ValueError("Invalid recorded worktree grants")
     if any(type(scope[key]) is not bool for key in flags):
         raise ValueError("Invalid recorded swarm switches")
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
