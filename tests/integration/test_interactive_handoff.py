@@ -177,7 +177,7 @@ def _install_handoff_provider(root, cut=None, reached=None):
 
     if cut == "admitted":
         async def run_turn(self, *args, receipts=None, **kwargs):
-            assert receipts and receipts.opened["history_handoff"]["sequence"] == 1
+            assert receipts and receipts.opened["history_handoff"]["sequence"] > 0
             reached.set()
             await asyncio.Event().wait()
             return await original(self, *args, receipts=receipts, **kwargs)
@@ -300,12 +300,14 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
 ):
     from llmcore.api import LLMCore
     from llmcore.models import ChatSession, Message
+    from llmcore.routing import context_manifest
 
     from wairu.sessions.coding_handoff import supports_handoff
     from wairu.sessions.trace import inspect_trace
 
     if not supports_handoff(LLMCore):
         pytest.skip("installed llmcore predates verified handoffs")
+    ranges_supported = hasattr(context_manifest, "handoff_context_identity")
     if summarize:
         from inspect import signature
 
@@ -340,7 +342,11 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     path.write_text(source.model_dump_json())
     closed = _closed_turn(workspace, source.messages)
     review_args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
+    earlier_cut = None
     if summarize:
+        first_args = [*review_args[:-1], "7"]
+        first_preview = json.loads(_complete(workspace, first_args))
+        earlier_cut = json.loads(_complete(workspace, [*first_args, "--commit", first_preview["proposal"]]))
         config_path = workspace / "fixture.toml"
         config = config_path.read_text()
         config_path.write_text(config + '\n[wairu.compaction]\nsummary_route="fixture:fixture-model"\n')
@@ -371,7 +377,7 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     assert partial["turn_id"] == head["id"] and not partial["closed"]
     assert partial["counts"] == {"run.started": 1}
     pinned = _command(["turn", "show", head["id"]])["history_handoff"]
-    assert pinned == {"sequence": 1, "proposal": preview["proposal"]}
+    assert pinned == {"sequence": 2 if earlier_cut else 1, "proposal": preview["proposal"]}
     assert not (workspace / "normalized.jsonl").exists()
 
     resume = [*profile, "--resume-turn", head["id"]]
@@ -394,6 +400,8 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     [denied] = refusal["provider_attempts"]
     assert denied["required_context_source"] == "history_handoff"
     assert denied["required_input_tokens"] > denied["available_input_tokens"]
+    preflight = _command(["trace", "ancestry", str(refusal_capture), "1"])
+    assert preflight["state"] == "refused_before_adapter" and preflight["adapter_input"] is None
     status = _command(["turn", "show", head["id"]])
     assert status["last_context_preflight"]["context_source"] == "history_handoff"
     assert status["unsettled_model_step"] is None
@@ -421,14 +429,14 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
 
         def inspect_from_composer():
             [produced] = set(captures.glob("*.jsonl")) - known
-            return f'/trace "{produced.relative_to(workspace)}"'.encode()
+            return f'/trace ancestry "{produced.relative_to(workspace)}" 1'.encode()
 
         run_terminal_case(
             [sys.executable, "-m", __name__, str(workspace), "--config", "fixture.toml", "run",
              "--engine", "lite", "--tui-backend", "avui", *trace_flags, "--resume-turn", head["id"]],
             {**os.environ, "TERM": "xterm-256color"},
             [(b"Verified across the handoff.", inspect_from_composer),
-             (b"Replaced by history handoff", b"/quit")],
+             (b"Receipt chain", b"/quit")],
             cwd=Path(__file__).resolve().parents[2], dimensions=(26, 98),
         )
     [resumed_capture] = set(captures.glob("*.jsonl")) - known
@@ -441,6 +449,26 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
     assert returned["context"]["native_pairs_observed"] == 1
     assert returned["context"]["preparation"]["source_counts"]["compacted_history"] == 1
 
+    outside = workspace / "offline-inspector"
+    outside.mkdir()
+    with monkeypatch.context() as offline:
+        offline.chdir(outside)
+        offline.setenv("HOME", str(outside))
+        ancestry = _command(["trace", "ancestry", str(resumed_capture), returned["provider_attempt"]])
+    assert ancestry["history_coverage"] == "complete"
+    assert ancestry["state"] == ("matched_at_adapter_input" if ranges_supported else "producer_range_unavailable")
+    current, *ancestors = ancestry["cuts"]
+    assert current["covered_messages"] == len(committed["source_ids"])
+    assert current["scope"] == "handoff" and current["source_turn"] == closed.id
+    assert current["sequence"] == pinned["sequence"] and current["source_sequence"] == closed.tail
+    assert current["projection"] == ("model" if summarize else "literal")
+    if earlier_cut:
+        assert [(row["sequence"], row["covered_messages"]) for row in ancestors] == [
+            (1, len(earlier_cut["source_ids"])),
+        ]
+    else:
+        assert not ancestors
+
     for index, capture in enumerate((feedback_capture, resumed_capture)):
         assert capture.stat().st_mode & 0o777 == 0o600
         portable = workspace / f"portable-{index}.jsonl"
@@ -451,6 +479,7 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
         private_values = (
             head["id"], pinned["proposal"], preview["source_digest"], "Do not run a deployment",
             "VERIFIED RESULT", str(workspace), "answer.py", "reusable", "context_manifest",
+            "history_ancestry", "history_handoff", closed.id,
         )
         assert all(value not in portable.read_text() for value in private_values)
     initial, follow_up = [
@@ -462,6 +491,9 @@ def test_admitted_handoff_replays_after_process_death_and_fences_a_changed_sourc
         assert not set(committed["source_ids"]).intersection(m["id"] for m in message_list)
         attachment = next(m for m in message_list if m["id"] == "attachment")
         assert attachment["metadata"] == source.messages[-3].metadata
+    if ranges_supported:
+        position = next(index for index, row in enumerate(follow_up, 1) if row["content"] == preview["text"])
+        assert ancestry["adapter_input"] == {"start": 1, "end": 1 + len(committed["source_ids"]), "position": position}
     assert [m["tool_call_id"] for m in follow_up if m["role"] == "tool"] == ["reusable"]
     persisted = ChatSession.model_validate_json(path.read_text())
     assert persisted.messages[:len(source.messages)] == source.messages
@@ -702,6 +734,11 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
         assert reopened["pressure_bindings"] == [
             {"attempt": number, "journal_seq": status["context_pressure"]["sequence"]} for number in (1, 2)
         ]
+        ancestry = _command(["trace", "ancestry", str(second), "1"])
+        cut, = ancestry["cuts"]
+        assert ancestry["history_coverage"] == "complete"
+        assert cut["cause"] == "watermark" and cut["projection"] == "model"
+        assert cut["sequence"] == status["history_handoff"]["sequence"]
     assert reopened["counts"]["feedback.compacted"] == 1
     first_reply, final_reply = reopened["provider_attempts"]
     assert first_reply["context"]["native_pairs_observed"] == 1

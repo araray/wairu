@@ -1177,6 +1177,23 @@ and where history policy, context budgets, item limits or tool repairs changed
 the input. A native assistant request and its contiguous results are counted as
 separate messages in one budget unit.
 
+### Inspect a saved history handoff in a trace
+
+With `--trace-context` on a recorded interactive turn, use the attempt number
+from `trace show --tree` or the provider attempt ID from JSON.
+
+```sh
+wairu trace ancestry turn.jsonl 1 --tree
+```
+
+In either composer use `/trace ancestry FILE ATTEMPT`. The private report
+shows the exact zero-based saved-history interval and the one-based replacement
+position in the normalized adapter input when both observations can be linked.
+It identifies the source turn and retained handoff receipts, including the
+earlier cut when a new handoff extends it. A refused adapter preflight, missing
+observation or unverified link has its own status. The report opens from the
+private trace alone. Shareable exports keep their existing metadata profile.
+
 ### Export a shareable trace
 
 ```sh

@@ -448,16 +448,17 @@ def main_callback(
 def trace(
     action: str,
     path: Path = typer.Argument(..., exists=True, dir_okay=False),
-    left: str | None = typer.Argument(None, help="First attempt number or ID for a comparison."),
+    left: str | None = typer.Argument(None, help="First or selected attempt number or ID."),
     right: str | None = typer.Argument(None, help="Second attempt number or ID for a comparison."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local export file."),
 ) -> None:
-    """Show a trace, compare attempts, or export shareable evidence."""
+    """Show a trace, compare attempts, inspect ancestry, or export shareable evidence."""
     import json
 
     from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
     from wairu.sessions.trace_context import compare_contexts, format_context_diff
     from wairu.sessions.trace_export import (
         export_shareable_trace,
@@ -480,8 +481,11 @@ def trace(
         elif action == "diff" and left is not None and right is not None:
             comparison = compare_contexts(inspect_trace(path, include_context=True), left, right)
             typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))
+        elif action == "ancestry" and left is not None and right is None:
+            ancestry = inspect_ancestry(inspect_trace(path, include_context=True), left)
+            typer.echo(format_ancestry(ancestry) if tree else json.dumps(ancestry, indent=2))
         else:
-            raise ValueError("Use wairu trace show FILE, trace diff FILE LEFT RIGHT, or trace export FILE --output NEW_FILE.")
+            raise ValueError("Choose trace show, diff, ancestry, or export. See wairu trace --help.")
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

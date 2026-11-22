@@ -19,6 +19,12 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import BinaryIO
 
+from wairu.sessions.trace_ancestry import (
+    format_ancestry,
+    inspect_ancestry,
+    record_ancestry,
+    validate_ancestry,
+)
 from wairu.sessions.trace_context import (
     PUBLIC_TOOLS,
     compare_contexts,
@@ -131,7 +137,7 @@ class TraceRecorder:
         self._queue = queue.Queue(maxsize=capacity)
         self._seq = 0
         self._attempt = 0
-        self._context_sequences: dict[str, int] = {}
+        self._context_bindings: dict = {}
         self._call = 0
         self._dropped = 0
         self._run = uuid.uuid4().hex
@@ -193,17 +199,27 @@ class TraceRecorder:
                         failed = True
 
     @contextmanager
-    def bind_context_sequences(self, instructions: int | None, pressure: int | None, retry: int | None = None):
-        previous = self._context_sequences
-        self._context_sequences = {
+    def bind_context_sequences(self, instructions: int | None, pressure: int | None, retry: int | None = None, *, ancestry: dict | None = None):
+        previous = self._context_bindings
+        self._context_bindings = {
             f"{kind}_sequence": at
             for kind, at in (("instruction", instructions), ("pressure", pressure), ("context_retry", retry))
             if at is not None
         }
+        if ancestry is not None:
+            self._context_bindings["history_ancestry"] = ancestry
         try:
             yield
         finally:
-            self._context_sequences = previous
+            self._context_bindings = previous
+
+    @property
+    def captures_ancestry(self) -> bool:
+        return self._turn is not None and self._context_key is not None
+
+    def capture_ancestry(self, receipts) -> dict | None:
+        key = self._context_key
+        return record_ancestry(receipts, key) if self._turn is not None and key is not None else None
 
     @contextmanager
     def attempt(self, schemas: int, feedback: int, staged: int):
@@ -211,7 +227,7 @@ class TraceRecorder:
         attempt = self._attempt
         self._event(
             "attempt.started", attempt=attempt, schemas=schemas, feedback=feedback, staged=staged,
-            **(self._context_sequences if self._turn else {}),
+            **(self._context_bindings if self._turn else {}),
         )
         try:
             yield
@@ -346,6 +362,7 @@ def inspect_trace(
     provider_projection = ProviderProjection(include_context=include_context)
     context_comparison = False
     context_bindings: dict[str, dict[int, int]] = {"instruction": {}, "pressure": {}, "context_retry": {}}
+    history_bindings: dict[int, dict] = {}
     schema = _SCHEMA
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         while line := stream.readline(_RECORD_LIMIT + 1):
@@ -421,6 +438,18 @@ def inspect_trace(
                 ):
                     raise ValueError(f"Invalid trace {source} binding")
                 bindings[attempt] = at
+            if "history_ancestry" in row:
+                attempt = row.get("attempt")
+                if (
+                    kind != "attempt.started" or turn_id is None or not context_comparison
+                    or type(attempt) is not int or attempt < 1 or attempt in history_bindings
+                ):
+                    raise ValueError("Invalid trace history ancestry binding")
+                ancestry = validate_ancestry(row["history_ancestry"])
+                if include_context:
+                    history_bindings[attempt] = ancestry
+                else:
+                    history_bindings[attempt] = {"coverage": ancestry["coverage"], "cuts": len(ancestry["cuts"])}
             if kind in _PROVIDER_KINDS:
                 if ("participant" in row) != bool(council_id):
                     raise ValueError("Invalid provider trace host")
@@ -500,6 +529,8 @@ def inspect_trace(
         "counts": dict(kinds),
         **(provider_projection.result() if schema == _PROVIDER_SCHEMA else {}),
         **({"context_comparison": True} if context_comparison else {}),
+        **({"history_bindings": [{"attempt": key, "ancestry": value} for key, value in history_bindings.items()]}
+           if history_bindings else {}),
         **{
             f"{source}_bindings": [{"attempt": attempt, "journal_seq": at} for attempt, at in bindings.items()]
             for source, bindings in context_bindings.items() if bindings
@@ -519,6 +550,7 @@ def format_trace(summary: dict) -> str:
     instructions = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("instruction_bindings", ())}
     pressure = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("pressure_bindings", ())}
     retries = {binding["attempt"]: binding["journal_seq"] for binding in summary.get("context_retry_bindings", ())}
+    ancestry = {binding["attempt"]: binding["ancestry"] for binding in summary.get("history_bindings", ())}
     for number, attempt in enumerate(summary.get("provider_attempts", ()), 1):
         if role := attempt.get("participant"):
             position = f" {attempt['seat']}" if role == "seat" else ""
@@ -537,6 +569,8 @@ def format_trace(summary: dict) -> str:
             lines.append(f"  Context pressure · journal sequence {at}")
         if at := retries.get(attempt["attempt"]):
             lines.append(f"  Context retry · journal sequence {at}")
+        if history := ancestry.get(attempt["attempt"]):
+            lines.append(f"  History ancestry · {history['coverage']} · trace ancestry FILE {number}")
         details = []
         if reported := attempt.get("reported_model"):
             if reported != attempt["model"]:
@@ -585,6 +619,9 @@ def inspect_trace_command(args: str) -> str:
     if len(parts) == 4 and parts[0] == "diff":
         _, path, left, right = parts
         return format_context_diff(compare_contexts(inspect_trace(Path(path).expanduser(), include_context=True), left, right))
+    if len(parts) == 3 and parts[0] == "ancestry":
+        _, path, attempt = parts
+        return format_ancestry(inspect_ancestry(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE or /trace diff FILE LEFT RIGHT")
+        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT or /trace ancestry FILE ATTEMPT")
     return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

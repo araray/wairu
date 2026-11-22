@@ -6,6 +6,7 @@ import pytest
 
 from wairu.sessions import trace
 from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_ancestry import inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, format_context_diff, validate_manifest
 
 
@@ -32,6 +33,26 @@ def report(before, after):
             for identifier, evidence in zip("ab", (before, after), strict=True)
         ],
     }
+
+
+def test_ancestry_requires_same_capture_identity_and_exact_covered_count():
+    identity = "a" * 32
+    position = {"start": 2, "end": 6, "position": 1, "identity": identity}
+    prepared = manifest([[1, "assistant", identity, None, None]], [])
+    malformed = {**prepared, "history_handoff": {**position, "identity": "b" * 32}}
+    with pytest.raises(ValueError, match="differs from its prepared message"):
+        validate_manifest(malformed)
+    observed = validate_manifest({**prepared, "history_handoff": position})
+    binding = {"identity": "b" * 32, "coverage": "complete", "cuts": [{"covered_messages": 4}]}
+    capture = {
+        "provider_attempts": [{"attempt": 1, "route_ordinal": 2, "context_manifest": observed}],
+        "history_bindings": [{"attempt": 1, "ancestry": binding}],
+    }
+    assert inspect_ancestry(capture, "1")["state"] == "evidence_mismatch"
+    binding["identity"] = identity
+    assert inspect_ancestry(capture, "1")["state"] == "matched_at_adapter_input"
+    binding["cuts"][0]["covered_messages"] = 3
+    assert inspect_ancestry(capture, "1")["state"] == "evidence_mismatch"
 
 
 def test_comparison_matches_occurrences_and_separates_relative_order_from_shift():

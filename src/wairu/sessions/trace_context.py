@@ -85,6 +85,14 @@ def manifest_fields(manifest):
                 result[key] = validated
         except (AttributeError, TypeError, ValueError):
             pass  # Older or incompatible provenance must not hide the attempt or its base manifest.
+    if (handoff := getattr(manifest, "history_handoff", None)) is not None:
+        try:
+            result["history_handoff"] = _validate_handoff(
+                {name: getattr(handoff, name) for name in ("start", "end", "position", "identity")},
+                result["messages"], result.get("preparation_v2"),
+            )
+        except (AttributeError, TypeError, ValueError):
+            pass
     return result
 
 
@@ -159,6 +167,30 @@ def _validate_preparation(preparation, messages):
     return preparation
 
 
+def _validate_handoff(handoff, messages, preparation):
+    if not isinstance(handoff, dict) or handoff.keys() != {"start", "end", "position", "identity"}:
+        raise ValueError("Invalid prepared history range")
+    start, end, position, identity = (handoff[key] for key in ("start", "end", "position", "identity"))
+    if (
+        not all(_count(value) for value in (start, end, position, messages["total"]))
+        or end <= start or not 1 <= position <= messages["total"]
+        or not isinstance(identity, str) or not _HASH.fullmatch(identity)
+    ):
+        raise ValueError("Invalid prepared history replacement")
+    for index, block in enumerate(messages["blocks"]):
+        if block[0] == position and (
+            block[1:3] != ["assistant", identity]
+            or (preparation and preparation["positions"][index] != "compacted_history")
+        ):
+            raise ValueError("History replacement differs from its prepared message")
+    if preparation and (
+        preparation["source_counts"].get("compacted_history") != 1
+        or sum(count for action, _, count in preparation["changes"] if action == "history_handoff") != end - start
+    ):
+        raise ValueError("History range differs from preparation evidence")
+    return handoff
+
+
 def validate_manifest(manifest):
     if not isinstance(manifest, dict) or type(manifest.get("version")) is not int or manifest["version"] != 1:
         raise ValueError("Invalid context manifest version")
@@ -181,6 +213,10 @@ def validate_manifest(manifest):
     for key in ("preparation", "preparation_v2"):
         if key in manifest:
             result["preparation"] = _validate_preparation(manifest[key], result["messages"])
+    if "history_handoff" in manifest:
+        result["history_handoff"] = _validate_handoff(
+            manifest["history_handoff"], result["messages"], result.get("preparation"),
+        )
     return result
 
 
@@ -205,6 +241,8 @@ def context_summary(manifest):
         "estimated_budget": manifest["estimated_budget"],
         "truncation_observed": manifest["truncation_observed"],
         **({"preparation": preparation} if (preparation := _preparation_summary(manifest)) is not None else {}),
+        **({"history_handoff": {k: handoff[k] for k in ("start", "end", "position")}}
+           if (handoff := manifest.get("history_handoff")) is not None else {}),
     }
 
 

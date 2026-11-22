@@ -132,6 +132,8 @@ def test_unconfigured_retry_route_fails_before_opening_a_turn(routes, monkeypatc
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize("provider", ["kimi", "deepseek"])
 def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(routes, monkeypatch, provider):
+    from llmcore.routing import context_manifest
+
     _, start, calls, source, _, captures = prepare_reactive(routes, monkeypatch, provider=provider)
     assert "Checked." in run(start)
     sent = [body for _, body in calls]
@@ -153,9 +155,23 @@ def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(
     published, = source.journal.events(source.workspace, CATEGORY, stream["id"])
     assert published["body"]["text"] in [m["content"] for m in following["messages"]]
     assert _command(["turn", "show", next_turn["id"]])["history_handoff"]["sequence"] == published["seq"]
-    trace = next(report for path in captures.glob("*.jsonl")
-                 if (report := _command(["trace", "show", str(path)]))["turn_id"] == retried["id"])
+    traces = {
+        (report := _command(["trace", "show", str(path)]))["turn_id"]: (path, report)
+        for path in captures.glob("*.jsonl")
+    }
+    path, trace = traces[retried["id"]]
     assert trace["context_retry_bindings"] == [{"attempt": 3, "journal_seq": status["context_retry"]["sequence"]}]
+    assert _command(["trace", "ancestry", str(path), "2"])["state"] == "no_handoff_evidence"
+    repaired = _command(["trace", "ancestry", str(path), "3"])
+    subsequent = _command(["trace", "ancestry", str(traces[next_turn["id"]][0]), "1"])
+    state = "matched_at_adapter_input" if hasattr(context_manifest, "handoff_context_identity") else "producer_range_unavailable"
+    assert repaired["state"] == subsequent["state"] == state
+    source_cut = {
+        "source_turn": retried["id"], "source_sequence": proof["sequence"],
+        "covered_messages": len(published["body"]["source_ids"]), "cause": "rejection", "projection": "literal",
+    }
+    assert repaired["cuts"] == [{"scope": "turn", "sequence": status["context_retry"]["sequence"], **source_cut}]
+    assert subsequent["cuts"] == [{"scope": "handoff", "sequence": published["seq"], **source_cut}]
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)

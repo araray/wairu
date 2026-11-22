@@ -2096,6 +2096,9 @@ class ToolDispatcher:
             replay_pin = self._provider_replay_pin(receipts, step, attempt_text, runtime_digest, prepared_options, initial)
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
+            ancestry = None
+            if self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None:
+                ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
             await receipts.add(
                 "attempt.started", attempt, step=step,
                 **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
@@ -2111,8 +2114,8 @@ class ToolDispatcher:
             )
             try:
                 with (
-                    self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence, retry_sequence)
-                    if self._recorder and (receipts.tracks_file_instructions or pressure_sequence) else nullcontext()
+                    self._recorder.bind_context_sequences(receipts.instruction_sequence, pressure_sequence, retry_sequence, ancestry=ancestry)
+                    if self._recorder and (receipts.tracks_file_instructions or pressure_sequence or retry_sequence or ancestry) else nullcontext()
                 ):
                     answer = await self._chat(
                         attempt_text, system_prompt,
