@@ -2816,12 +2816,36 @@ The worker can read lines in its own checkout and apply revision-checked
 edits within the owned paths. Configured Files roots and tool allowlists
 still apply. Writers leave the changes in their own worktrees for review.
 Inspect the retained changes, run tests and commit them before recording a
-verdict. Each assignment belongs to one swarm member across retry
-generations. Resume that member to recover its existing tool receipts.
+verdict. Each assignment belongs to one logical worker across retry
+generations and follow-up batches. Resume the original batch to recover an
+interrupted edit and its existing tool receipts.
 
 `wairu swarm status BATCH` and `wairu swarm attach BATCH` show the worktree and
 latest recorded review. The operator can then use the existing `worktree`
 commands to review and prepare a fast-forward branch.
+
+#### Continue a writable swarm worker
+
+In the original parent conversation, grant the same worktree ID and use the
+worker's stable `agent_id` in `resume_agent_ids`. An approved follow-up can
+also include fresh items. Restore any original route and budget grants. A
+budgeted writer keeps its original budget and transport.
+
+```json
+{
+  "description": "Revisit the isolated parser fix",
+  "resume_agent_ids": {
+    "0123456789abcdef0123456789abcdef/1": "Handle the remaining parser case in your assignment."
+  }
+}
+```
+
+The source needs a settled checkout recorded in `wairu swarm status`. You can
+leave the prior edit unstaged or commit the same bytes on the assignment
+branch. Wairu checks the checkout contents and permits only descendant
+commits within the assignment's owned paths. Staged changes or a different
+file tree prevent the follow-up. The source roster links to the successor.
+For a crash after transfer, recover the new batch from the recorded parent.
 
 ## REPL Slash Commands
 
