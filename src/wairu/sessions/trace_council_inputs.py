@@ -66,7 +66,7 @@ def validate_council_input_basis(basis):
     return basis
 
 
-def facilitator_input_basis(sequence, source_seal, source_round, workflow_owned, material, ordinals):
+def facilitator_input_basis(sequence, source_seal, source_round, material, ordinals):
     prior = material["previous_round"]
     passages = material.get("source_passages", ())
     ballots = []
@@ -83,7 +83,7 @@ def facilitator_input_basis(sequence, source_seal, source_round, workflow_owned,
         "facilitator_started_sequence": sequence,
         "source_round": source_round,
         "source_seal_sequence": source_seal,
-        "system_origin": "workflow_facilitator_role" if workflow_owned else "facilitator_role",
+        "system_origin": "facilitator_role",
         "ballot_count": len(prior),
         "ballots": ballots,
         "passage_count": len(passages),
@@ -105,7 +105,7 @@ def validate_facilitator_input_basis(basis):
     passage_count, passages = basis["passage_count"], basis["passages"]
     if (
         not _count(start, 1) or not _count(seal, 1) or seal >= start or not _count(basis["source_round"], 1)
-        or basis["system_origin"] not in ("facilitator_role", "workflow_facilitator_role")
+        or basis["system_origin"] != "facilitator_role"
         or not _count(ballot_count, 2) or not isinstance(ballots, list) or len(ballots) != min(ballot_count, MAX_BALLOTS)
         or not _count(passage_count) or not isinstance(passages, list) or len(passages) != min(passage_count, MAX_PASSAGES)
     ):

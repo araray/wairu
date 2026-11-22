@@ -424,7 +424,7 @@ def _challenges(text: str, prior: list[dict], round_number: int) -> list[dict]:
 
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
-    sort_brief_keys, ordinals, source_seal_sequence, workflow_owned,
+    sort_brief_keys, ordinals, source_seal_sequence,
     trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None,
 ) -> dict:
     prior = material["previous_round"]
@@ -453,7 +453,7 @@ async def _facilitate(
 
         try:
             trace_inputs = facilitator_input_basis(
-                started, source_seal_sequence, number - 1, workflow_owned, material, ordinals,
+                started, source_seal_sequence, number - 1, material, ordinals,
             )
         except (AttributeError, KeyError, TypeError, ValueError):
             pass  # Optional provenance leaves the admitted request unchanged.
@@ -1038,7 +1038,6 @@ async def deliberate(
                 sort_brief_keys=sort_brief_keys,
                 ordinals=ordinals,
                 source_seal_sequence=source_seal_sequence,
-                workflow_owned=workflow_owned,
                 trace=trace,
                 revision=revision,
                 attempt=moderator_attempt,
